@@ -1,6 +1,6 @@
 # 0009. HTML mail rendering
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context

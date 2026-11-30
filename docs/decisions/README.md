@@ -23,14 +23,14 @@ This folder holds the project's architectural and key product decisions, one per
 | # | Title | Status |
 |---|-------|--------|
 | [0001](0001-pure-client-no-server.md) | Pure client, no project-run server | Accepted |
-| [0002](0002-platforms.md) | Platforms | Accepted (platform list); minimum OS 26 and build order Proposed |
+| [0002](0002-platforms.md) | Platforms | Accepted |
 | [0003](0003-free-and-apache-2.md) | Free for everyone, Apache-2.0 | Accepted |
-| [0004](0004-swift-only-core.md) | Swift-only core | Proposed |
-| [0005](0005-provider-abstraction.md) | Provider abstraction, IMAP/SMTP first | Proposed |
-| [0006](0006-local-store-sqlite.md) | Local store on SQLite | Proposed |
-| [0007](0007-layered-on-device-classification.md) | Layered on-device classification | Proposed |
+| [0004](0004-swift-only-core.md) | Swift-only core | Accepted |
+| [0005](0005-provider-abstraction.md) | Provider abstraction, IMAP/SMTP first | Accepted |
+| [0006](0006-local-store-sqlite.md) | Local store on SQLite | Accepted |
+| [0007](0007-layered-on-device-classification.md) | Layered on-device classification | Accepted |
 | [0008](0008-notifications-without-relay.md) | Notifications without a push relay | Accepted |
-| [0009](0009-html-mail-rendering.md) | HTML mail rendering | Proposed |
+| [0009](0009-html-mail-rendering.md) | HTML mail rendering | Accepted |
 | [0010](0010-device-sync-via-icloud.md) | Settings sync between devices through the user's iCloud | Accepted |
 | [0011](0011-multiple-accounts-unified.md) | Multiple accounts with a unified view | Accepted |
-| [0012](0012-credential-storage.md) | Credential storage | Proposed |
+| [0012](0012-credential-storage.md) | Credential storage | Accepted |

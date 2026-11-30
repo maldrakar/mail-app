@@ -1,6 +1,6 @@
 # 0002. Platforms
 
-- Status: Accepted for the platform list; the minimum OS version and build order are Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context
@@ -9,13 +9,8 @@ The goal is a fast, native client for Apple devices. A web version was considere
 
 ## Decision
 
-Accepted (stated by the owner):
-
 - Platforms are macOS, iOS, iPadOS and watchOS.
 - There is no web version.
-
-Proposed (coordinator's recommendation, awaiting the owner's approval):
-
 - Minimum OS version 26 on all four platforms. This gives one set of current SwiftUI and system APIs everywhere, covers the requirements of the candidate mail libraries (see 0004), and makes Apple Foundation Models available as an optional layer (see 0007).
 - Build order: macOS first, then iOS and iPadOS, watchOS last.
 

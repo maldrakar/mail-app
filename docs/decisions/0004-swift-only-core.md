@@ -1,6 +1,6 @@
 # 0004. Swift-only core
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context

@@ -1,6 +1,6 @@
 # 0005. Provider abstraction, IMAP/SMTP first
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context
