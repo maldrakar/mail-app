@@ -27,5 +27,5 @@ Proposed (coordinator's recommendation, awaiting the owner's approval):
 
 ## Revisit when
 
-- Minimum OS: before stage 6 (iPhone and iPad) if the version 26 floor is shown to exclude a large share of likely users.
+- Minimum OS: before stage 7 (iPhone and iPad) if the version 26 floor is shown to exclude a large share of likely users.
 - Web: if browsers gain a way to reach IMAP/SMTP without a server, which is not expected.

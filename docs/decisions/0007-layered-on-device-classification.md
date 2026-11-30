@@ -27,7 +27,7 @@ Classify in three layers. Mail content never leaves the device for classificatio
 
 - Classification works offline, on all devices, in any language the embedding model covers.
 - We must choose, bundle and update an embedding model; its size, licence and speed on older devices and on Apple Watch are not yet measured.
-- Quality of layer 2 is unproven until stage 7.
+- Quality of layer 2 is unproven until stage 8 (user-defined groups).
 
 ## Revisit when
 

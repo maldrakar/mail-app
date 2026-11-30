@@ -31,3 +31,6 @@ This folder holds the project's architectural and key product decisions, one per
 | [0007](0007-layered-on-device-classification.md) | Layered on-device classification | Proposed |
 | [0008](0008-notifications-without-relay.md) | Notifications without a push relay | Accepted |
 | [0009](0009-html-mail-rendering.md) | HTML mail rendering | Proposed |
+| [0010](0010-device-sync-via-icloud.md) | Settings sync between devices through the user's iCloud | Accepted |
+| [0011](0011-multiple-accounts-unified.md) | Multiple accounts with a unified view | Accepted |
+| [0012](0012-credential-storage.md) | Credential storage | Proposed |

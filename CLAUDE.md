@@ -37,7 +37,8 @@ English for code, comments, docs, commit messages and pull requests.
 ## Hard constraints
 
 - No project-run server of any kind (0001).
-- No network calls except to the user's mail providers: no analytics, no telemetry, no crash reporting services.
+- Network calls go to exactly two destinations: the user's mail providers, and the user's own iCloud account for settings and Keychain sync (0010, 0012). Mail content never goes to iCloud. No analytics, no telemetry, no crash reporting services.
+- Multi-account from the start: nothing may assume a single account (0011).
 - No GPL or AGPL dependencies (0003).
 - Every new dependency needs a licence check, recorded in its pull request.
 - All functionality stays free; only cosmetics may be paid (0003).

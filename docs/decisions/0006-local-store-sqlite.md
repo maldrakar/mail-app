@@ -23,4 +23,4 @@ The app keeps a local copy of mail for speed, offline reading, on-device classif
 
 ## Revisit when
 
-Stage 1 or stage 8 (search) shows that this store cannot meet sync or search performance targets.
+Stage 1 or stage 9 (search) shows that this store cannot meet sync or search performance targets.
