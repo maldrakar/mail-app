@@ -1,0 +1,27 @@
+# mail-app
+
+A free, open-source email client for macOS, iOS, iPadOS and watchOS.
+
+"mail-app" is a working placeholder; the project name is not decided yet.
+
+## Status
+
+Planning, no code yet.
+
+## Principles
+
+- **Pure client.** The project runs no server that stores, processes or relays mail or credentials. The app talks only to your mail providers.
+- **Native, fast, secure.** Built for Apple platforms only; there is no web version.
+- **Any mailbox.** Generic IMAP/SMTP, Gmail, Microsoft, iCloud, Yahoo, Fastmail, Yandex, Mail.ru.
+- **Smart inbox on device.** Mail is sorted into groups you define (for example "Newsletters", "Finance", "Family"), each with its own display and sorting settings. Classification happens entirely on your device.
+- **Free forever.** All functionality is free for everyone. The only thing that may ever cost money is cosmetics (alternate app icons, themes) for a fixed one-time price.
+
+## Where to look
+
+- [ROADMAP.md](ROADMAP.md): the stages, as outcomes, and where the project is now.
+- [docs/decisions/](docs/decisions/README.md): architectural decision records, with the reasoning and their status.
+- [CLAUDE.md](CLAUDE.md): rules for agent sessions working on this repository.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -1,0 +1,13 @@
+# Agent tooling
+.orchestrator/
+.claude/worktrees/
+
+# macOS
+.DS_Store
+
+# Swift / Xcode
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.swiftpm/

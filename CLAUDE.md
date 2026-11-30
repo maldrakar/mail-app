@@ -1,0 +1,47 @@
+# CLAUDE.md
+
+Rules for agent sessions working on this repository.
+
+## Read first
+
+1. This file.
+2. [ROADMAP.md](ROADMAP.md): where the project is and what comes next.
+3. The index in [docs/decisions/README.md](docs/decisions/README.md), then the records relevant to your task.
+
+Accepted decision records bind all work. Proposed records are recommendations only and do not bind; do not treat them as settled, and do not build on them in ways that would be hard to undo without saying so.
+
+## Language
+
+English for code, comments, docs, commit messages and pull requests.
+
+## Process
+
+- Hosted on GitHub. One pull request per piece of work.
+- The owner approves only architectural and key product decisions, and does so through decision records (only the owner sets a record to Accepted or Rejected).
+- Everything else the coordinator decides, and merges after checks and review pass.
+- Do not push or open pull requests until the GitHub remote exists.
+- To change an accepted decision, write a new record that supersedes it; never edit the old decision.
+
+## Roadmap rules
+
+- ROADMAP.md holds outcomes only: no library names, file names or implementation detail.
+- The coordinator rewrites it after each iteration; finished stages collapse to one line.
+- If it contradicts an accepted decision record, the record wins.
+
+## Plans
+
+- A detailed plan for a stage is written when that stage starts, not before.
+- It lives in the pull request or in a `docs/plans/` file, and is deleted when the stage is finished.
+- Conclusions that should outlast the stage go into a decision record.
+
+## Hard constraints
+
+- No project-run server of any kind (0001).
+- No network calls except to the user's mail providers: no analytics, no telemetry, no crash reporting services.
+- No GPL or AGPL dependencies (0003).
+- Every new dependency needs a licence check, recorded in its pull request.
+- All functionality stays free; only cosmetics may be paid (0003).
+
+## Build and test
+
+To be added in stage 0 when the project skeleton exists.
