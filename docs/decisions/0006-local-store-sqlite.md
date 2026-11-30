@@ -1,6 +1,6 @@
 # 0006. Local store on SQLite
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context

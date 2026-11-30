@@ -1,6 +1,6 @@
 # 0007. Layered on-device classification
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context
