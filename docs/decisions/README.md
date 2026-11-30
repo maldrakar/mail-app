@@ -34,3 +34,4 @@ This folder holds the project's architectural and key product decisions, one per
 | [0010](0010-device-sync-via-icloud.md) | Settings sync between devices through the user's iCloud | Accepted |
 | [0011](0011-multiple-accounts-unified.md) | Multiple accounts with a unified view | Accepted |
 | [0012](0012-credential-storage.md) | Credential storage | Accepted |
+| [0013](0013-native-ui-first.md) | Native UI first | Accepted |
