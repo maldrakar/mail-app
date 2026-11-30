@@ -45,4 +45,7 @@ English for code, comments, docs, commit messages and pull requests.
 
 ## Build and test
 
-To be added in stage 0 when the project skeleton exists.
+- One command validates everything: `scripts/check.sh`. It runs, in order, a strict format lint (`swift format lint`), `swift build` and `swift test`, and stops at the first failure.
+- CI runs the same script, and so does the orchestrator's test gate (`.claude/test-command`). Every pull request must pass it.
+- Run a single test with `swift test --filter <name>`.
+- New validations are added to `scripts/check.sh`, not run as ad-hoc commands.
