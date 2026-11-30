@@ -1,0 +1,33 @@
+# Decision records
+
+This folder holds the project's architectural and key product decisions, one per file. The roadmap says what we build; these records say why it is built that way.
+
+## How they work
+
+- One file per decision, numbered `NNNN-short-title.md` (for example `0004-swift-only-core.md`). Numbers are never reused.
+- Each record has these fields:
+  - **Status**: Proposed, Accepted, Superseded by NNNN, or Rejected.
+  - **Date**: when the record was written.
+  - **Context**: the situation and forces that call for a decision.
+  - **Decision**: what is decided.
+  - **Consequences**: what follows, good and bad, including open uncertainty.
+  - **Revisit when**: the condition that should reopen the decision.
+- Only the owner moves a record to Accepted (or Rejected). Agents write records as Proposed.
+- Accepted records bind all work. Proposed records are recommendations and do not bind.
+- A record is never edited to change its decision. To change a decision, write a new record and set the old one's status to "Superseded by NNNN". Fixing typos or adding links is fine.
+- Keep each record under about 40 lines. Put long analysis in the pull request that introduces the record.
+- Update the index below whenever a record is added or its status changes.
+
+## Index
+
+| # | Title | Status |
+|---|-------|--------|
+| [0001](0001-pure-client-no-server.md) | Pure client, no project-run server | Accepted |
+| [0002](0002-platforms.md) | Platforms | Accepted (platform list); minimum OS 26 and build order Proposed |
+| [0003](0003-free-and-apache-2.md) | Free for everyone, Apache-2.0 | Accepted |
+| [0004](0004-swift-only-core.md) | Swift-only core | Proposed |
+| [0005](0005-provider-abstraction.md) | Provider abstraction, IMAP/SMTP first | Proposed |
+| [0006](0006-local-store-sqlite.md) | Local store on SQLite | Proposed |
+| [0007](0007-layered-on-device-classification.md) | Layered on-device classification | Proposed |
+| [0008](0008-notifications-without-relay.md) | Notifications without a push relay | Accepted |
+| [0009](0009-html-mail-rendering.md) | HTML mail rendering | Proposed |
