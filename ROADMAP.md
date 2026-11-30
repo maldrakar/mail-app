@@ -11,8 +11,8 @@
 
 | # | Outcome | Status |
 |---|---------|--------|
-| 0 | Foundations: decisions approved, repository and CI set up | in progress |
-| 1 | Sync core: IMAP accounts sync into a local store (multi-account model), proven by automated tests against a local test mail server | not started |
+| 0 | Foundations: decisions accepted; repository, check script and CI in place | done |
+| 1 | Sync core: IMAP accounts sync into a local store (multi-account model), proven by automated tests against a local test mail server | next |
 | 2 | Read mail on macOS | not started |
 | 3 | Compose and send | not started |
 | 4 | Smart inbox v1: built-in groups from rule-based signals | not started |

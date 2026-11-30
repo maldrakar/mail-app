@@ -49,3 +49,5 @@ English for code, comments, docs, commit messages and pull requests.
 - CI runs the same script, and so does the orchestrator's test gate (`.claude/test-command`). Every pull request must pass it.
 - Run a single test with `swift test --filter <name>`.
 - New validations are added to `scripts/check.sh`, not run as ad-hoc commands.
+- `scripts/check.sh` stays fast: format lint, build and unit tests only. Heavy checks (simulators, UI tests, device runs) never go into it and are not run locally by default; they run in CI or as a separate step on request.
+- The format lint covers only the paths listed in `scripts/check.sh`. When a new source folder is added (for example app targets), add it to that line in the same pull request.
