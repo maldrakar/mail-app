@@ -17,14 +17,15 @@
 | 3 | Compose and send | not started |
 | 4 | Smart inbox v1: built-in groups from rule-based signals | not started |
 | 5 | Sign-in for Google and Microsoft (OAuth), provider verification | not started |
-| 6 | iPhone and iPad | not started |
-| 7 | User-defined groups (on-device ML) | not started |
-| 8 | Search, notifications polish | not started |
-| 9 | Apple Watch | not started |
-| 10 | Cosmetic purchases, App Store release | not started |
+| 6 | Several accounts in one unified inbox | not started |
+| 7 | iPhone and iPad; settings and groups sync between the user's devices | not started |
+| 8 | User-defined groups (on-device ML) | not started |
+| 9 | Search, notifications polish | not started |
+| 10 | Apple Watch | not started |
+| 11 | Cosmetic purchases, App Store release | not started |
 
 ## Open questions
 
-- Project name.
+- Working name is `mail-app`; it may change.
 - Apple Developer account and domain: the owner will set these up.
 - The order of stages after 3 may change.

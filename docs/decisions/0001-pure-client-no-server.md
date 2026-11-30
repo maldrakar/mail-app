@@ -17,6 +17,7 @@ The project operates no backend. There is no project-run server for mail, creden
 - Features that normally need a server must be built on device or dropped: classification runs locally (see 0007), and there is no push relay (see 0008).
 - Probably also the reason Google's paid annual security assessment (CASA) does not apply to us: Google ties CASA to apps that access Gmail data through a third-party server. This exemption is not confirmed on an official Google page, and Google decides per app during verification, so it must be treated as likely, not certain.
 - Remote images cannot be proxied, so loading them reveals the user's IP address (see 0009).
+- See also 0010: settings sync between the user's devices through the user's own iCloud account, which is not a project-run server.
 
 ## Revisit when
 
