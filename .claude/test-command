@@ -1,0 +1,2 @@
+# The orchestrator's test gate runs this command in an implementer's worktree before its report is accepted.
+scripts/check.sh

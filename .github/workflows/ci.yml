@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, build and test
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Select the newest Xcode 26.x
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null \
+            | grep -viE 'beta|release_candidate' | sort -V | tail -n 1 || true)
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run scripts/check.sh
+        run: scripts/check.sh
