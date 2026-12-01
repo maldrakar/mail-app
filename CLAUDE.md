@@ -42,11 +42,13 @@ English for code, comments, docs, commit messages and pull requests.
 - No GPL or AGPL dependencies (0003).
 - Every new dependency needs a licence check, recorded in its pull request.
 - All functionality stays free; only cosmetics may be paid (0003).
+- Core targets (everything except Apple-only adapters and UI) must build and pass their unit tests on Linux; Apple-only APIs go behind an interface implemented in Apple-only code (0017).
 
 ## Build and test
 
 - One command validates everything: `scripts/check.sh`. It runs, in order, a strict format lint (`swift format lint`), `swift build` and `swift test`, and stops at the first failure.
 - CI runs the same script, and so does the orchestrator's test gate (`.claude/test-command`). Every pull request must pass it.
+- A Linux CI job (`linux`) builds and tests the package on every pull request; the format lint runs only on macOS.
 - Run a single test with `swift test --filter <name>`.
 - `scripts/integration.sh` runs the checks that need a real IMAP server; it is not part of `scripts/check.sh` and CI runs it as a separate job. It needs Homebrew Dovecot (`brew install dovecot`).
 - `scripts/mail-test-server.sh start|stop` runs a throwaway Dovecot as the current user on free localhost ports and prints its connection details as shell-quoted, exported variables for `eval` or `source` (usage at the top of the script). `stop` removes only directories that `start` created.

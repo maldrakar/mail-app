@@ -68,3 +68,35 @@ jobs:
 
       - name: Run scripts/integration.sh
         run: scripts/integration.sh
+
+  # Core targets must build and pass their unit tests on Linux too (decision 0017). The format
+  # lint runs only in the macOS `check` job: its result depends on the source and the
+  # swift-format version, not on the platform, so a second lint here would add nothing but the
+  # risk of two swift-format versions disagreeing.
+  linux:
+    name: Linux build and test
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install the SQLite development package
+        # GRDB links the system SQLite on Linux and needs its headers.
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libsqlite3-dev
+          dpkg-query -W libsqlite3-dev libsqlite3-0
+
+      - name: Show Swift version
+        run: |
+          swift --version
+          uname -m
+          grep PRETTY_NAME /etc/os-release
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
