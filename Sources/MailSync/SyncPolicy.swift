@@ -18,6 +18,16 @@ public struct SyncPolicy: Hashable, Sendable {
   public var retryJitter: Double
   /// The time between the end of a successful sync of an account and the start of the next.
   public var periodicInterval: Duration
+  /// How many mailboxes in a row may fail with a transient error (a dropped connection, a
+  /// timeout) before a pass ends. A transient failure in one mailbox lets the pass go on with
+  /// the next mailbox on a new session; this many in a row means the connection fails, not a
+  /// mailbox, and the account retries after a backoff delay. Values below 1 count as 1.
+  public var consecutiveMailboxFailureLimit = 3
+  /// How many mailboxes may fail with a transient error in one pass, in a row or not, before
+  /// the pass ends. Each such failure costs a new session for the next mailbox, so this caps
+  /// the sessions one pass opens (for example against a server that refuses every other
+  /// mailbox); the account then retries after a backoff delay. Values below 1 count as 1.
+  public var mailboxFailuresPerPassLimit = 5
 
   /// Creates a policy.
   public init(

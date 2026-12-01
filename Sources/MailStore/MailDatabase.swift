@@ -477,7 +477,8 @@ public final class MailDatabase: Sendable {
   /// Messages are ordered by received date (the server's INTERNALDATE), descending, then by
   /// local identifier, descending. Local identifiers grow in the order messages were first
   /// stored, so messages with identical dates appear in reverse insertion order: the one
-  /// stored last comes first. Rewriting a stored message does not change its place.
+  /// stored last comes first. Rewriting a stored message keeps its local identifier, so it
+  /// keeps its place unless the rewrite changes its received date.
   ///
   /// - Parameters:
   ///   - cursor: Where the page starts: `nil` for the first page, otherwise the

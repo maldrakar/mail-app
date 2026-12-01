@@ -41,16 +41,121 @@ final class BugRecorder: Sendable {
   var count: Int { reports.withLock { $0.count } }
 }
 
-/// The fake server of each account.
+/// The fake server of each account, or a provider of a test's own.
 final class ServerDirectory: Sendable {
   private let servers = Mutex<[AccountID: FakeMailServer]>([:])
+  private let providers = Mutex<[AccountID: any MailProvider]>([:])
 
   func set(_ server: FakeMailServer, for account: AccountID) {
     servers.withLock { $0[account] = server }
   }
 
+  /// Makes the engine use `provider` for the account instead of a plain fake one.
+  func setProvider(_ provider: any MailProvider, for account: AccountID) {
+    providers.withLock { $0[account] = provider }
+  }
+
   func provider(for account: Account) -> any MailProvider {
-    FakeMailProvider(server: servers.withLock { $0[account.id]! })
+    if let provider = providers.withLock({ $0[account.id] }) { return provider }
+    return FakeMailProvider(server: servers.withLock { $0[account.id]! })
+  }
+}
+
+/// A gate a task waits at until a test opens it; the test can wait until a task arrived.
+final class Gate: Sendable {
+  private struct State {
+    var entered = false
+    var open = false
+    var waiting: [CheckedContinuation<Void, Never>] = []
+    var arrivals: [CheckedContinuation<Void, Never>] = []
+  }
+
+  private let state = Mutex(State())
+
+  /// Waits until the gate is open (at once when it is).
+  func enter() async {
+    let arrivals = state.withLock { state in
+      state.entered = true
+      defer { state.arrivals = [] }
+      return state.arrivals
+    }
+    for continuation in arrivals { continuation.resume() }
+    await withCheckedContinuation { continuation in
+      let open = state.withLock { state -> Bool in
+        if state.open { return true }
+        state.waiting.append(continuation)
+        return false
+      }
+      if open { continuation.resume() }
+    }
+  }
+
+  /// Returns once a task has entered the gate.
+  func waitUntilEntered() async {
+    await withCheckedContinuation { continuation in
+      let entered = state.withLock { state -> Bool in
+        if state.entered { return true }
+        state.arrivals.append(continuation)
+        return false
+      }
+      if entered { continuation.resume() }
+    }
+  }
+
+  func open() {
+    let waiting = state.withLock { state in
+      state.open = true
+      defer { state.waiting = [] }
+      return state.waiting
+    }
+    for continuation in waiting { continuation.resume() }
+  }
+}
+
+/// A provider whose first sign-in waits at a gate and is then rejected (a server that delays a
+/// failed login); later sign-ins reach the fake server.
+final class FirstSignInRejected: MailProvider {
+  let gate = Gate()
+  private let server: FakeMailServer
+  private let attempts = Mutex(0)
+
+  init(server: FakeMailServer) { self.server = server }
+
+  func openSession() async throws -> any MailProviderSession {
+    let attempt = attempts.withLock { attempts in
+      attempts += 1
+      return attempts
+    }
+    guard attempt > 1 else {
+      await gate.enter()
+      throw MailProviderError(.authenticationRejected, "old password", sessionEnded: true)
+    }
+    return try await FakeMailProvider(server: server).openSession()
+  }
+}
+
+/// A provider that, like a real one, looks for the credential before connecting: without it,
+/// it fails with "credentials missing" and the fake server sees no session at all.
+final class CredentialCheckingProvider: MailProvider {
+  private let server: FakeMailServer
+  private let state = Mutex((present: false, checks: 0))
+
+  init(server: FakeMailServer) { self.server = server }
+
+  /// Makes the credential present (as when it arrives from another device).
+  func storeCredential() { state.withLock { $0.present = true } }
+  /// How many times a session was asked for.
+  var checks: Int { state.withLock { $0.checks } }
+
+  func openSession() async throws -> any MailProviderSession {
+    let present = state.withLock { state in
+      state.checks += 1
+      return state.present
+    }
+    guard present else {
+      throw MailProviderError(.credentialsMissing, "no credential", sessionEnded: true)
+    }
+    return try await FakeMailProvider(server: server).openSession()
   }
 }
 
@@ -117,13 +222,16 @@ struct Harness {
 
 /// The mailboxes of the scenario server: the standard ones, a hierarchy level that holds no
 /// messages, and a mailbox below it.
-func scenarioServer(detection: FakeMailServer.ChangeDetection = .history) -> FakeMailServer {
+func scenarioServer(
+  detection: FakeMailServer.ChangeDetection = .history, reportsNextUID: Bool = true
+) -> FakeMailServer {
   let server = FakeMailServer(
     mailboxes: FakeMailServer.standardMailboxes + [
       FakeMailServer.mailbox("Projects", isSelectable: false),
       FakeMailServer.mailbox("Projects/2026"),
     ])
   server.setChangeDetection(detection)
+  server.setReportsNextUID(reportsNextUID)
   server.appendMessages(25, to: "INBOX")
   server.appendMessages(7, to: "Sent")
   server.appendMessages(12, to: "Archive")
@@ -276,4 +384,27 @@ extension FakeMailServer {
 
 func transient(_ detail: String = "the connection dropped") -> MailProviderError {
   MailProviderError(.transient, detail, sessionEnded: true)
+}
+
+// MARK: Concurrency
+
+/// A flag one task sets and another reads.
+final class Flag: Sendable {
+  private let value = Mutex(false)
+  func set() { value.withLock { $0 = true } }
+  var isSet: Bool { value.withLock { $0 } }
+}
+
+/// Lets other tasks run until `condition` holds, at most `limit` times; returns whether it held.
+///
+/// For a call that must wait for another (it cannot be seen waiting): the call gets every chance
+/// to run first, which it takes when it does not wait, and the test then checks the outcome.
+/// Never waits for wall-clock time.
+@discardableResult
+func yieldUntil(limit: Int = 2_000, _ condition: () async -> Bool) async -> Bool {
+  for _ in 0..<limit {
+    if await condition() { return true }
+    await Task.yield()
+  }
+  return await condition()
 }

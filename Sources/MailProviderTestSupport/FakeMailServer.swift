@@ -101,6 +101,12 @@ public final class FakeMailServer: Sendable {
     var calls: [Call] = []
     var hanging = 0
     var hangWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    var removalsMoveChangeCursor = true
+    var reportsNextUID = true
+    var leftOutOfNextHeaderFetch = MessageUIDSet()
+    var holdingCloses = false
+    var heldCloses: [CheckedContinuation<Void, Never>] = []
+    var heldCloseWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
     var supportsChangeCursors: Bool { changeDetection != .comparison }
   }
@@ -215,7 +221,9 @@ public final class FakeMailServer: Sendable {
       guard var mailbox = state.mailboxes[path] else { return }
       for uid in mailbox.uids.intersection(uids).ascending {
         mailbox.messages[uid] = nil
-        mailbox.removed.append((uid, mailbox.bump()))
+        let modSequence =
+          state.removalsMoveChangeCursor ? mailbox.bump() : mailbox.highestModSequence
+        mailbox.removed.append((uid, modSequence))
       }
       state.mailboxes[path] = mailbox
     }
@@ -265,6 +273,100 @@ public final class FakeMailServer: Sendable {
   /// Chooses how every mailbox finds changes since a cursor.
   public func setChangeDetection(_ detection: ChangeDetection) {
     state.withLock { $0.changeDetection = detection }
+  }
+
+  /// Chooses whether removing a message moves the mailbox's change cursor (the default).
+  ///
+  /// With `false`, the server behaves like an IMAP server with CONDSTORE but without QRESYNC,
+  /// which is not required to raise the highest mod-sequence on expunge: after a removal the
+  /// status shows the same change cursor and next UID, and only the message count tells that
+  /// something changed. Meant for ``ChangeDetection/flagHistory``, which finds removals by
+  /// comparing every UID; with ``ChangeDetection/history`` such a removal would never be
+  /// reported, which is not a server that exists.
+  public func setRemovalsMoveChangeCursor(_ moves: Bool) {
+    state.withLock { $0.removalsMoveChangeCursor = moves }
+  }
+
+  /// Chooses whether ``MailProvider/MailboxStatus/nextUID`` is reported (the default) or `nil`,
+  /// as for a backend that cannot tell which UID it assigns next.
+  public func setReportsNextUID(_ reports: Bool) {
+    state.withLock { $0.reportsNextUID = reports }
+  }
+
+  /// Leaves `uids` out of the next header fetch whose request includes any of them, as a
+  /// provider may leave out messages that arrived after the call started: the fetch delivers
+  /// the other requested messages and ends normally. Use it only for messages that a test
+  /// treats as having arrived during that call (for example the lower of two messages that
+  /// arrived during it); leaving out one that existed when the call started breaks the
+  /// provider contract.
+  public func leaveOutOfNextHeaderFetch(_ uids: MessageUIDSet) {
+    state.withLock { $0.leftOutOfNextHeaderFetch = $0.leftOutOfNextHeaderFetch.union(uids) }
+  }
+
+  // MARK: Slow sign-outs
+
+  /// Makes every session's ``MailProvider/MailProviderSession/close()`` wait, from now on,
+  /// until ``releaseCloses()``, as a server that is slow to answer a sign-out does. The call is
+  /// recorded at once; the session ends when the close is released. Cancelling the closing
+  /// task does not end the wait (`close()` cannot fail).
+  public func holdCloses() {
+    state.withLock { $0.holdingCloses = true }
+  }
+
+  /// Lets every held close finish, and closes from now on finish at once.
+  public func releaseCloses() {
+    let held = state.withLock { state in
+      state.holdingCloses = false
+      defer { state.heldCloses = [] }
+      return state.heldCloses
+    }
+    for continuation in held { continuation.resume() }
+  }
+
+  /// The number of closes waiting right now (see ``holdCloses()``).
+  public var heldCloses: Int { state.withLock { $0.heldCloses.count } }
+
+  /// Returns once at least `count` closes wait at the same time (see ``holdCloses()``).
+  public func waitForHeldCloses(_ count: Int = 1) async {
+    await withCheckedContinuation { continuation in
+      let ready = state.withLock { state -> Bool in
+        if state.heldCloses.count >= count { return true }
+        state.heldCloseWaiters.append((count, continuation))
+        return false
+      }
+      if ready { continuation.resume() }
+    }
+  }
+
+  /// Takes the UIDs to leave out of a header fetch of `uids` (see
+  /// ``leaveOutOfNextHeaderFetch(_:)``).
+  func takeLeftOut(_ uids: MessageUIDSet) -> MessageUIDSet {
+    state.withLock { state in
+      guard !state.leftOutOfNextHeaderFetch.intersection(uids).isEmpty else {
+        return MessageUIDSet()
+      }
+      defer { state.leftOutOfNextHeaderFetch = MessageUIDSet() }
+      return state.leftOutOfNextHeaderFetch
+    }
+  }
+
+  /// Waits while closes are held (see ``holdCloses()``).
+  func passCloseGate() async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      let ready = state.withLock { state -> [CheckedContinuation<Void, Never>]? in
+        guard state.holdingCloses else { return nil }
+        state.heldCloses.append(continuation)
+        let count = state.heldCloses.count
+        let ready = state.heldCloseWaiters.filter { $0.count <= count }.map(\.continuation)
+        state.heldCloseWaiters.removeAll { $0.count <= count }
+        return ready
+      }
+      guard let ready else {
+        continuation.resume()
+        return
+      }
+      for waiter in ready { waiter.resume() }
+    }
   }
 
   // MARK: Scripted events
@@ -366,7 +468,7 @@ public final class FakeMailServer: Sendable {
       path: mailbox.info.path, validity: MailboxValidity(uidValidity: mailbox.validity),
       changeCursor: state.supportsChangeCursors
         ? ChangeCursor(modSequence: mailbox.highestModSequence) : nil,
-      messageCount: mailbox.messages.count, nextUID: mailbox.nextUID)
+      messageCount: mailbox.messages.count, nextUID: state.reportsNextUID ? mailbox.nextUID : nil)
   }
 
   static func defaultBody(_ header: MessageHeader) -> Data {

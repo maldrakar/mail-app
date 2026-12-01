@@ -94,4 +94,86 @@ struct FakeMailServerScriptingTests {
     #expect(server.hangingCalls == 0)
     #expect(!session.isUsable)
   }
+
+  /// Without moving the change cursor on removals (CONDSTORE without QRESYNC), only the
+  /// message count shows a removal; changes since the cursor still report it.
+  @Test func removalsCanLeaveTheChangeCursorAlone() async throws {
+    let server = FakeMailServer()
+    server.setChangeDetection(.flagHistory)
+    server.setRemovalsMoveChangeCursor(false)
+    server.appendMessages(6, to: "INBOX")
+    let session = try await FakeMailProvider(server: server).openSession()
+    let before = try await session.status(of: "INBOX")
+    server.remove([2...3], from: "INBOX")
+    let after = try await session.status(of: "INBOX")
+    #expect(after.changeCursor == before.changeCursor)
+    #expect(after.nextUID == before.nextUID)
+    #expect(after.messageCount == 4)
+    let changes = try await session.fetchChanges(
+      in: "INBOX", since: before.syncPoint, known: [1...6]
+    ) { try await $0.collect() }
+    #expect(changes == [.removed([2...3])])
+    // Flag changes still move it.
+    server.setFlags([.seen], uid: 1, in: "INBOX")
+    #expect(try await session.status(of: "INBOX").changeCursor != before.changeCursor)
+    await session.close()
+  }
+
+  @Test func theNextUIDCanBeLeftOutOfTheStatus() async throws {
+    let server = FakeMailServer()
+    server.appendMessages(3, to: "INBOX")
+    let session = try await FakeMailProvider(server: server).openSession()
+    #expect(try await session.status(of: "INBOX").nextUID == 4)
+    server.setReportsNextUID(false)
+    let status = try await session.status(of: "INBOX")
+    #expect(status.nextUID == nil)
+    #expect(status.messageCount == 3)
+    await session.close()
+  }
+
+  /// A message left out of the next header fetch that requests it, as one that arrived during
+  /// the call may be; later fetches deliver it.
+  @Test func aMessageCanBeLeftOutOfTheNextHeaderFetch() async throws {
+    let server = FakeMailServer()
+    server.appendMessages(5, to: "INBOX")
+    server.leaveOutOfNextHeaderFetch([3...3])
+    let session = try await FakeMailProvider(server: server).openSession()
+    let status = try await session.status(of: "INBOX")
+    func fetch(_ uids: MessageUIDSet) async throws -> [UInt32] {
+      try await session.fetchHeaders(
+        in: "INBOX", validity: status.validity, uids: uids,
+        options: HeaderFetchOptions(order: .ascending, batchSize: 2)
+      ) { try await $0.collect().flatMap { $0.map(\.uid) } }
+    }
+    #expect(try await fetch([1...2]) == [1, 2], "a fetch that does not request it")
+    #expect(try await fetch(.all) == [1, 2, 4, 5])
+    #expect(try await fetch(.all) == [1, 2, 3, 4, 5])
+    await session.close()
+  }
+
+  @Test func closesCanBeHeldUntilReleased() async throws {
+    let server = FakeMailServer()
+    let session = try await FakeMailProvider(server: server).openSession()
+    server.holdCloses()
+    let closed = Mutex(false)
+    let closing = Task {
+      await session.close()
+      closed.withLock { $0 = true }
+    }
+    await server.waitForHeldCloses(1)
+    #expect(server.heldCloses == 1)
+    #expect(server.calls.last == .close)
+    #expect(!closed.withLock { $0 })
+    closing.cancel()
+    #expect(server.heldCloses == 1, "cancelling the closing task does not end the wait")
+    server.releaseCloses()
+    await closing.value
+    #expect(closed.withLock { $0 })
+    #expect(!session.isUsable)
+    #expect(server.heldCloses == 0)
+    // Released: closes finish at once again.
+    let other = try await FakeMailProvider(server: server).openSession()
+    await other.close()
+    #expect(!other.isUsable)
+  }
 }

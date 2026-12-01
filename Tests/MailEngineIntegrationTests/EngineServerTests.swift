@@ -227,7 +227,9 @@ struct EngineServerTests {
     let requests = observer.requests.filter { $0.mailbox == mailbox }
     #expect(requests.count == 2)
     #expect(requests.last.map { $0.uids.intersection(storedBeforeKill).isEmpty } == true)
-    #expect(observer.sessions == 2)
+    // The killed connection; a new one for the mailboxes after this one in the same pass (Junk
+    // and Trash at least: a failure in one mailbox does not end the pass); and the retry.
+    #expect(observer.sessions == 3)
     var retried = false
     for await status in updates {
       if case .waitingToRetry(_, let issue) = status.accounts[alice.id]?.activity {

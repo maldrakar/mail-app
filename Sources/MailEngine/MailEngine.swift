@@ -14,6 +14,19 @@ import MailSync
 /// this stage.
 ///
 /// Secrets go to the credential store only (0012), never to the database or the status.
+///
+/// ## Accounts, secrets and order
+/// An account is its row in the store plus its secret in the credential store, which may be
+/// shared with the user's other devices (iCloud Keychain, 0012), so a secret deleted by mistake
+/// is lost everywhere. Every operation therefore touches the secret of an account only after
+/// the store has accepted the change, and an account whose row exists without a secret is a
+/// supported state ("needs attention: credentials missing"), so an interruption between the two
+/// writes leaves nothing worse.
+///
+/// The operations on accounts and ``start()`` and ``stop()`` take effect one at a time, in the
+/// order they were called, each as if it ran alone: the last call wins, and once
+/// ``removeAccount(_:)`` has returned, no task, status or row of that account is left, whatever
+/// ran at the same time.
 public actor MailEngine {
   /// The version of the engine, in semantic versioning form (`major.minor.patch`).
   public static let version = "0.1.0"
@@ -21,7 +34,10 @@ public actor MailEngine {
   /// The local store. Read and observe it; only the engine writes mail data.
   public nonisolated let database: MailDatabase
   private let credentials: any CredentialStore
-  private let sync: SyncEngine
+  let sync: SyncEngine
+  private let lifecycle = LifecycleQueue()
+  /// Deletes an account's rows from the store; replaced by tests to make the deletion fail.
+  var deleteAccountRows: @Sendable (AccountID) async throws -> Void
 
   /// Creates an engine with a provider factory of your own (tests pass fakes).
   ///
@@ -45,6 +61,7 @@ public actor MailEngine {
   ) {
     self.database = database
     self.credentials = credentialStore
+    self.deleteAccountRows = { [database] id in try await database.deleteAccount(id) }
     self.sync = SyncEngine(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
       policy: policy, reportBug: reportBug)
@@ -84,48 +101,91 @@ public actor MailEngine {
 
   /// Adds an account: its settings to the store, its secret to the credential store. Once the
   /// engine is started, the account syncs at once.
+  ///
+  /// The row is written first: for an identifier already in use it fails before any secret is
+  /// touched, so the existing account keeps its secret. When storing the secret fails, the new
+  /// row is deleted again (if even that fails, the account stays without a secret and needs
+  /// attention) and the error is thrown.
   public func addAccount(_ account: Account, secret: AccountSecret) async throws {
-    try await credentials.setSecret(secret, for: account.id)
-    do {
+    try await lifecycle.run {
       try await database.createAccount(account)
-    } catch {
-      try? await credentials.deleteSecret(for: account.id)
-      throw error
+      do {
+        try await credentials.setSecret(secret, for: account.id)
+      } catch {
+        do {
+          try await database.deleteAccount(account.id)
+        } catch {
+          await sync.add(account)
+        }
+        throw error
+      }
+      await sync.add(account)
     }
-    await sync.add(account)
   }
 
   /// Changes an account's settings and, when given, its secret. Failures that waited for the
   /// user (a rejected password) are forgotten, and the account syncs now.
+  ///
+  /// The settings are written first: for an account that is not stored it fails before any
+  /// secret is touched. When storing the secret fails afterwards, the new settings are kept
+  /// and used from the account's next session on, the previous secret stays, a failure that
+  /// waited for the user keeps waiting (the previous secret is not tried again), and the error
+  /// is thrown.
   public func updateAccount(_ account: Account, secret: AccountSecret? = nil) async throws {
-    try await database.updateAccount(account)
-    if let secret { try await credentials.setSecret(secret, for: account.id) }
-    await sync.update(account)
+    try await lifecycle.run {
+      try await database.updateAccount(account)
+      if let secret {
+        do {
+          try await credentials.setSecret(secret, for: account.id)
+        } catch {
+          await sync.update(account, retrying: false)
+          throw error
+        }
+      }
+      await sync.update(account)
+    }
   }
 
   /// Removes an account: stops its sync (returning once it has stopped), then deletes its
-  /// mailboxes, messages and settings from the store and its secret from the credential store.
+  /// mailboxes, messages and settings from the store, then its secret from the credential
+  /// store.
+  ///
+  /// When deleting the rows fails, the account is kept as it was (a failure that waits for
+  /// the user keeps waiting) and syncs as before, and the error is thrown. When deleting the
+  /// secret fails, the account is gone (no task, status or row) and the error is thrown;
+  /// removing it again deletes the secret.
   public func removeAccount(_ id: AccountID) async throws {
-    await sync.remove(id)
-    try await database.deleteAccount(id)
-    try await credentials.deleteSecret(for: id)
+    try await lifecycle.run {
+      let deleteRows = deleteAccountRows
+      try await sync.remove(id, deletingWhileStopped: { try await deleteRows(id) })
+      try await credentials.deleteSecret(for: id)
+    }
+  }
+
+  /// Replaces how an account's rows are deleted, for tests.
+  func setDeleteAccountRows(_ delete: @escaping @Sendable (AccountID) async throws -> Void) {
+    deleteAccountRows = delete
   }
 
   // MARK: Sync
 
   /// Starts syncing every stored account.
   public func start() async throws {
-    let known = Set(await sync.accountIDs)
-    for account in try await database.accounts() where !known.contains(account.id) {
-      await sync.add(account)
+    try await lifecycle.run {
+      let known = Set(await sync.accountIDs)
+      for account in try await database.accounts() where !known.contains(account.id) {
+        await sync.add(account)
+      }
+      await sync.start()
     }
-    await sync.start()
   }
 
   /// Stops syncing and returns once every account has stopped. The store is consistent, and
   /// the next ``start()`` resumes where sync stopped.
   public func stop() async {
-    await sync.stop()
+    await lifecycle.run {
+      await sync.stop()
+    }
   }
 
   /// Syncs one account now, or all of them; see ``MailSync/SyncEngine/syncNow(_:)``.

@@ -103,7 +103,7 @@ enum Scenario: String, CaseIterable, CustomStringConvertible {
 @Suite(.timeLimit(.minutes(1)))
 struct ResumeTests {
   static let operations: [FakeMailServer.Operation] = [
-    .openSession, .listMailboxes, .status, .fetchChanges, .fetchHeaders,
+    .openSession, .listMailboxes, .status, .messageUIDs, .fetchChanges, .fetchHeaders,
   ]
 
   /// Every interruption point of the scenario's pass is tried, for both kinds of interruption:
@@ -119,9 +119,22 @@ struct ResumeTests {
   ) async throws {
     // A first sync does not depend on how changes are found.
     if scenario == .firstSync && detection != .history { return }
+    try await checkEveryPoint(scenario, detection, reportsNextUID: true)
+  }
+
+  /// The same for a backend that does not report the next UID: the engine derives it from the
+  /// UIDs it holds.
+  @Test(arguments: Scenario.allCases)
+  func anInterruptedPassWithoutNextUIDsResumesToTheSameResult(scenario: Scenario) async throws {
+    try await checkEveryPoint(scenario, .history, reportsNextUID: false)
+  }
+
+  private func checkEveryPoint(
+    _ scenario: Scenario, _ detection: FakeMailServer.ChangeDetection, reportsNextUID: Bool
+  ) async throws {
     // The calls of an uninterrupted pass, per operation.
     let reference = try Harness()
-    let referenceServer = scenarioServer(detection: detection)
+    let referenceServer = scenarioServer(detection: detection, reportsNextUID: reportsNextUID)
     let referenceAccount = try await reference.addAccount(server: referenceServer)
     try await scenario.prepare(reference, referenceAccount, referenceServer)
     let mark = referenceServer.calls.count
@@ -136,10 +149,11 @@ struct ResumeTests {
         var after = 0
         while true {
           let point = InterruptionPoint(operation: operation, call: call, after: after)
-          let fired = try await check(scenario, detection, point, .connectionLost)
+          let fired = try await check(
+            scenario, detection, reportsNextUID, point, .connectionLost)
           // A point past the stream's end does not interrupt anything: the stream is done.
           guard fired else { break }
-          _ = try await check(scenario, detection, point, .processStopped)
+          _ = try await check(scenario, detection, reportsNextUID, point, .processStopped)
           tried += 1
           if !streamed { break }
           after += 1
@@ -152,11 +166,11 @@ struct ResumeTests {
 
   /// Interrupts a pass at `point`, then runs another; returns whether the interruption fired.
   private func check(
-    _ scenario: Scenario, _ detection: FakeMailServer.ChangeDetection,
+    _ scenario: Scenario, _ detection: FakeMailServer.ChangeDetection, _ reportsNextUID: Bool,
     _ point: InterruptionPoint, _ interruption: Interruption
   ) async throws -> Bool {
     let harness = try Harness()
-    let server = scenarioServer(detection: detection)
+    let server = scenarioServer(detection: detection, reportsNextUID: reportsNextUID)
     let account = try await harness.addAccount(server: server)
     try await scenario.prepare(harness, account, server)
     switch interruption {
@@ -175,7 +189,7 @@ struct ResumeTests {
 
     let stored = try await storedUIDs(harness.database, account.id)
     if scenario == .firstSync, interruption == .connectionLost, point.operation == .fetchHeaders,
-      point.call == 0
+      point.call == 0, reportsNextUID
     {
       // The inbox's first fetch: whole batches, newest first, are stored as they arrive.
       let expected =
@@ -192,8 +206,10 @@ struct ResumeTests {
       let refetched = fetch.uids.intersection(stored[fetch.path] ?? MessageUIDSet())
       #expect(
         refetched.isEmpty,
-        "\(scenario) \(detection) \(point) \(interruption): refetched \(refetched) of \(fetch.path)"
-      )
+        """
+        \(scenario) \(detection) next UID \(reportsNextUID) \(point) \(interruption): \
+        refetched \(refetched) of \(fetch.path)
+        """)
     }
     return fired
   }
@@ -294,6 +310,27 @@ struct RepeatedSyncTests {
       #expect(FakeMailServer.changeFetches(calls).isEmpty)
       #expect(calls.count == 7 + 3)  // open, list, 7 statuses, close
     }
+  }
+
+  /// A server whose change cursor does not move on removals (CONDSTORE without QRESYNC is not
+  /// required to move it): the status shows the same cursor and next UID, and only the message
+  /// count tells that the mailbox changed. The removal must still reach the store.
+  @Test func aRemovalThatLeavesTheChangeCursorAloneIsFound() async throws {
+    let harness = try Harness()
+    let server = scenarioServer(detection: .flagHistory)
+    server.setRemovalsMoveChangeCursor(false)
+    let account = try await harness.addAccount(server: server)
+    try await harness.syncOnce(account)
+    let before = try #require(server.status(of: "INBOX"))
+    server.remove([3...3, 17...17], from: "INBOX")
+    let after = try #require(server.status(of: "INBOX"))
+    #expect(after.changeCursor == before.changeCursor)
+    #expect(after.nextUID == before.nextUID)
+    #expect(after.messageCount == before.messageCount - 2)
+    let mark = server.calls.count
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+    #expect(FakeMailServer.changeFetches(server.calls[mark...]) == ["INBOX"])
   }
 
   @Test func aMailboxAddedOnTheServerIsSynchronised() async throws {
@@ -430,6 +467,31 @@ struct TooLargeTests {
     #expect(FakeMailServer.headerFetches(server.calls).count <= 8)
   }
 
+  /// A named too-large header (20) is skipped in the first batch, newest first; the fetch of
+  /// the rest is cut off after its first batch, before the minimal fetch. The store holds
+  /// 15-19 and 21-25, so the lowest stored UID is above 20: the next pass must compute what is
+  /// left from the stored UIDs (1-14 and 20), not from the lowest one, and store 20 minimal.
+  @Test func aTooLargeHeaderSkippedBeforeAnInterruptionIsFetchedNext() async throws {
+    let harness = try Harness()
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    server.appendMessages(25, to: "INBOX")
+    server.makeHeaderTooLarge(uid: 20, in: "INBOX", reportsUID: true)
+    server.failNext(.fetchHeaders, with: transient(), afterElements: 1, skippingCalls: 1)
+    let account = try await harness.addAccount(server: server)
+    await #expect(throws: MailProviderError.self) { try await harness.syncOnce(account) }
+    #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == [15...19, 21...25])
+    #expect(
+      FakeMailServer.headerFetches(server.calls).map(\.uids) == [[1...25], [1...19, 21...25]])
+
+    let mark = server.calls.count
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server, minimal: ["INBOX": [20]])
+    let fetches = FakeMailServer.headerFetches(server.calls[mark...])
+    #expect(fetches.first?.uids == [1...14, 20...20])
+    #expect(fetches.last?.uids == [20...20])
+    #expect(fetches.last?.options.detail == .minimal)
+  }
+
   /// A minimal header stays stored: the next passes do not try the full one again.
   @Test func storedMinimalHeadersAreNotFetchedAgain() async throws {
     let (harness, account, server) = try await setUp(reportsUID: true)
@@ -437,5 +499,83 @@ struct TooLargeTests {
     let mark = server.calls.count
     try await harness.syncOnce(account)
     #expect(FakeMailServer.headerFetches(server.calls[mark...]).isEmpty)
+  }
+}
+
+// MARK: - Without a next UID
+
+/// A backend that does not report the next UID: the engine derives it from the UIDs it holds.
+@Suite(.timeLimit(.minutes(1)))
+struct NoNextUIDTests {
+  @Test func aFirstSyncAndLaterChangesReachTheServerState() async throws {
+    let harness = try Harness()
+    let server = scenarioServer(reportsNextUID: false)
+    let account = try await harness.addAccount(server: server)
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+    // The first sync lists the UIDs of each mailbox to find where new mail starts.
+    #expect(
+      server.calls.filter { if case .messageUIDs = $0 { true } else { false } }.count == 7)
+
+    changeScenarioServer(server)
+    var mark = server.calls.count
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+    let inbox = FakeMailServer.headerFetches(server.calls[mark...]).filter { $0.path == "INBOX" }
+    #expect(inbox.map(\.uids) == [[26...UInt32.max]])
+
+    // Nothing new: the fetch above the highest UID finds nothing, and nothing is refetched.
+    mark = server.calls.count
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+    let again = FakeMailServer.headerFetches(server.calls[mark...]).filter { $0.path == "INBOX" }
+    #expect(again.map(\.uids) == [[39...UInt32.max]])
+  }
+
+  /// UIDs 26-28 arrive; the fetch delivers 26 and 28 but leaves 27 out, as a provider may leave
+  /// out a message that arrived during the call while delivering a later one. The next UID is
+  /// not advanced past 27 before 27 is fetched.
+  @Test func aMessageLeftOutOfTheNewMailFetchIsNotSkipped() async throws {
+    let harness = try Harness()
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    server.setReportsNextUID(false)
+    server.appendMessages(25, to: "INBOX")
+    let account = try await harness.addAccount(server: server)
+    try await harness.syncOnce(account)
+
+    server.appendMessages(3, to: "INBOX")
+    server.leaveOutOfNextHeaderFetch([27...27])
+    let mark = server.calls.count
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+    #expect(
+      FakeMailServer.headerFetches(server.calls[mark...]).map(\.uids) == [
+        [26...UInt32.max], [27...27],
+      ])
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// Messages removed among the new ones leave gaps below the highest delivered UID; the one
+  /// narrow fetch of those gaps finds nothing, and they are never asked for again.
+  @Test func gapsAmongNewMailCostOneNarrowFetch() async throws {
+    let harness = try Harness()
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    server.setReportsNextUID(false)
+    server.appendMessages(5, to: "INBOX")
+    let account = try await harness.addAccount(server: server)
+    try await harness.syncOnce(account)
+    server.appendMessages(5, to: "INBOX")
+    server.remove([7...8], from: "INBOX")
+    var mark = server.calls.count
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+    #expect(
+      FakeMailServer.headerFetches(server.calls[mark...]).map(\.uids) == [
+        [6...UInt32.max], [7...8],
+      ])
+    mark = server.calls.count
+    try await harness.syncOnce(account)
+    #expect(FakeMailServer.headerFetches(server.calls[mark...]).map(\.uids) == [[11...UInt32.max]])
   }
 }
