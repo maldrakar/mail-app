@@ -53,7 +53,8 @@ public struct SelectedMailbox: Sendable, Hashable {
 /// One message's header data from ``IMAPConnection/fetchHeaders(uids:items:_:)``.
 public struct FetchedHeader: Sendable, Hashable {
   /// The header mapped to the store's type. ``MailModel/MessageHeader/bodyStructure`` holds a
-  /// ``MIMEStructure`` blob (see ``MIMEStructure/encoded()``).
+  /// ``MIMEStructure`` blob (see ``MIMEStructure/encoded()``); it is absent for a minimal fetch,
+  /// and when the server's BODYSTRUCTURE could not be parsed (the rest of the header is kept).
   public var header: MessageHeader
   /// The message's MODSEQ, when the server has CONDSTORE.
   public var modSequence: UInt64?

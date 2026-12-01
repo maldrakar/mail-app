@@ -11,7 +11,11 @@ struct FetchAssembly {
   var internalDate: ServerMessageDate?
   var size: Int?
   var modSequence: UInt64?
+  /// The parsed BODYSTRUCTURE; `nil` when none arrived or the server's could not be parsed.
   var bodyStructure: BodyStructure?
+  /// Whether a BODYSTRUCTURE arrived, parsable or not. The parser skips one it cannot read and
+  /// reports it as invalid; the message then has no structure but is not incomplete.
+  var bodyStructureArrived = false
   /// The streamed `BODY[HEADER.FIELDS (REFERENCES)]` bytes, if that section arrived.
   var referencesField: [UInt8]?
   /// Whether a streamed section is open, and which kind.
@@ -26,7 +30,9 @@ struct FetchAssembly {
     case .internalDate(let value): internalDate = value
     case .rfc822Size(let value): size = value
     case .fetchModificationSequence(let value): modSequence = UInt64(value)
-    case .body(.valid(let value), _): bodyStructure = value
+    case .body(let structure, _):
+      bodyStructureArrived = true
+      if case .valid(let value) = structure { bodyStructure = value }
     case .nilBody(let kind) where Self.isReferencesSection(kind): referencesField = []
     default: break
     }
@@ -54,6 +60,7 @@ struct FetchAssembly {
     size = later.size ?? size
     modSequence = later.modSequence ?? modSequence
     bodyStructure = later.bodyStructure ?? bodyStructure
+    bodyStructureArrived = bodyStructureArrived || later.bodyStructureArrived
     referencesField = later.referencesField ?? referencesField
   }
 
@@ -61,7 +68,7 @@ struct FetchAssembly {
   func isComplete(items: HeaderItems, withModSequence: Bool) -> Bool {
     guard uid != nil, flags != nil, internalDate != nil, size != nil else { return false }
     if withModSequence, modSequence == nil { return false }
-    if items == .full, envelope == nil || bodyStructure == nil || referencesField == nil {
+    if items == .full, envelope == nil || !bodyStructureArrived || referencesField == nil {
       return false
     }
     return true
@@ -70,7 +77,7 @@ struct FetchAssembly {
   /// Whether this carries any header data beyond UID, FLAGS and MODSEQ (which unsolicited
   /// flag updates also carry).
   var hasHeaderData: Bool {
-    envelope != nil || internalDate != nil || size != nil || bodyStructure != nil
+    envelope != nil || internalDate != nil || size != nil || bodyStructureArrived
       || referencesField != nil
   }
 

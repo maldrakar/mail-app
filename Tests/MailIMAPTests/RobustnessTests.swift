@@ -301,4 +301,66 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
           + envelope(recipients: 1) + ")\r\n")
     }
   }
+
+  /// A BODYSTRUCTURE the parser cannot read (a non-numeric size here) still counts as arrived:
+  /// the message is delivered without a structure, and the command ends normally.
+  @Test func anUnparseableBodyStructureIsDeliveredWithoutAStructure() async throws {
+    let server = try await ScriptedServer.start { session in
+      try await prelude(session)
+      let tag = try await session.expect("UID FETCH 1:* ", prefix: true)
+      try await session.send(
+        headerResponse(sequence: 1, uid: 1, envelope: envelope(recipients: 1))
+          + "* 2 FETCH (UID 2 FLAGS () INTERNALDATE \"28-May-2026 12:00:00 +0000\" RFC822.SIZE 100 "
+          + "ENVELOPE " + envelope(recipients: 1) + " " + Self.unparseableStructure + " "
+          + "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)\r\n"
+          + headerResponse(sequence: 3, uid: 3, envelope: envelope(recipients: 1))
+          + "\(tag) OK done\r\n")
+      let next = try await session.expect("UID FETCH 1:* (UID)")
+      try await session.send(lines: "* 1 FETCH (UID 1)", "* 2 FETCH (UID 2)", "\(next) OK done")
+      try await session.drain()
+    }
+    let connection = try await openInbox(server)
+    let headers = try await collectHeaders(connection)
+    #expect(headers.map(\.uid) == [1, 2, 3])
+    #expect(headers.map { $0.bodyStructure != nil } == [true, false, true])
+    let odd = try #require(headers.dropFirst().first)
+    #expect(odd.flags == [])
+    #expect(odd.size == 100)
+    #expect(odd.subject == "Hi")
+    #expect(odd.to.map(\.address) == ["r0@example.test"])
+    #expect(try await connection.allUIDs() == [1...2])
+    await connection.close()
+    try await server.result()
+  }
+
+  @Test func anUnparseableBodyStructureInASplitResponse() async throws {
+    let headers = try await fetch(
+      "* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n"
+        + "* 1 FETCH (UID 7 INTERNALDATE \"28-May-2026 12:00:00 +0000\" RFC822.SIZE 100 ENVELOPE "
+        + envelope(recipients: 1) + " " + Self.unparseableStructure + " "
+        + "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)\r\n")
+    #expect(headers.map(\.uid) == [7])
+    #expect(headers.first?.flags == [.seen])
+    #expect(headers.first?.subject == "Hi")
+    #expect(headers.first?.bodyStructure == nil)
+  }
+
+  /// An EXPUNGE between two parts of a message moves its sequence number down, so a later part
+  /// without a UID is merged by the new number; the expunged message's own partial data no longer
+  /// matches any number.
+  @Test func anExpungeRenumbersMessagesWaitingForTheirRest() async throws {
+    let headers = try await fetch(
+      "* 1 FETCH (UID 5 FLAGS ())\r\n"
+        + "* 2 FETCH (UID 7 FLAGS (\\Seen))\r\n"
+        + "* 1 EXPUNGE\r\n"
+        + headerDataWithoutFlags(sequence: 1, uid: nil))
+    #expect(headers.map(\.uid) == [7])
+    #expect(headers.first?.flags == [.seen])
+    #expect(headers.first?.subject == "Hi")
+  }
+
+  /// A BODYSTRUCTURE whose size is not a number, which the parser reports as invalid.
+  private static let unparseableStructure =
+    "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"7BIT\" \"notanumber\" 1 "
+    + "NIL NIL NIL NIL)"
 }
