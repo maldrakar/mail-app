@@ -29,6 +29,13 @@ $BIN verify --deep                       # does every mailbox match the server r
 
 Every command takes `--help`, `--json` (machine-readable output) and `--data-dir`. The commands, JSON shapes and exit statuses are described in [docs/cli.md](docs/cli.md).
 
+Things to know:
+
+- After each new build, macOS asks whether `mail-app` may use its Keychain items (a local build has no stable signature); choose **Always Allow**. Over SSH the Keychain cannot ask and refuses access: run the command once in a Terminal on the Mac.
+- `--password-stdin` is for pipes and files; typed on a terminal, standard input echoes the password. Leave the flag out to get a prompt that does not echo.
+- IMAP servers are reached over TLS (port 993); STARTTLS is not supported yet.
+- `sync --watch` and other commands that change the data can't run twice at once on the same data directory; reading commands work alongside them.
+
 ## Principles
 
 - **Pure client.** The project runs no server that stores, processes or relays mail or credentials. The app talks only to your mail providers, plus your own iCloud account to sync settings between your devices (never mail content).

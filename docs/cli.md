@@ -8,7 +8,7 @@ Every command takes `--help`, `--json` and `--data-dir <path>`, after the comman
 
 | Command | What it does |
 |---|---|
-| `account add` | Adds an IMAP account after signing in once to check it. Flags: `--email`, `--name`, `--provider gmail\|icloud\|yandex\|mailru\|fastmail\|imap`, `--host`, `--port`, `--security tls\|starttls\|none`, `--username`, `--password-stdin`. Missing values are asked for on a terminal. The provider is guessed from the address when `--host` is not given. `--security none` is accepted only for `localhost`. |
+| `account add` | Adds an IMAP account after signing in once to check it. Flags: `--email`, `--name`, `--provider gmail\|icloud\|yandex\|mailru\|fastmail\|imap`, `--host`, `--port`, `--security tls\|none`, `--username`, `--password-stdin`. Missing values are asked for on a terminal. The provider is guessed from the address when `--host` is not given. `--security none` is accepted only for `localhost`. STARTTLS is not supported yet: `--security starttls` is a usage error ("STARTTLS is not supported yet; use TLS on port 993"). A preset also stores the provider's documented outgoing (SMTP) server, for sending in a later stage; for any other server the outgoing settings are left unset (`"outgoing": null`) rather than guessed. |
 | `account list` | Lists the accounts. |
 | `account remove <account> [--yes]` | Removes the account's local mail, settings and stored password. Asks for confirmation on a terminal; `--yes` is needed otherwise. Nothing changes on the server. |
 | `account set-password <account> [--password-stdin]` | Replaces the stored password after checking it. |
@@ -22,23 +22,43 @@ Every command takes `--help`, `--json` and `--data-dir <path>`, after the comman
 
 ### Passwords
 
-A password is read from a prompt that does not echo it, or from standard input with `--password-stdin` (one line; a final line ending is removed). It is never taken from an argument or an environment variable, never printed, and never written anywhere but the credential store. On macOS that is the login keychain (service `mail-app.accounts`, one item per account ID). A binary built with `swift build` is not signed with a keychain entitlement, so it cannot use iCloud Keychain; its items stay on this Mac. On other platforms there is no credential store yet, and `account add` fails with "not supported on this platform yet".
+A password is read from a prompt that does not echo it, or from standard input with `--password-stdin`. It is never taken from an argument or an environment variable, never printed, and never written anywhere but the credential store.
+
+- `--password-stdin` reads all of standard input and removes one final line ending (LF or CRLF). A password that still contains a carriage return, a line feed or NUL is refused, as is an empty one. Pipe or redirect it (`security find-generic-password -w ... | mail-app account add --password-stdin`, or `< file`): typed on a terminal, standard input echoes what you type.
+- The prompt reads at most 4094 bytes; a longer typed password is refused rather than cut. Use `--password-stdin` for longer ones.
+
+On macOS the credential store is the login keychain (service `mail-app.accounts`, one item per account ID). A binary built with `swift build` is not signed with a keychain entitlement, so it cannot use iCloud Keychain; its items stay on this Mac. On other platforms there is no credential store yet, and `account add` fails with "not supported on this platform yet".
+
+The Keychain and an unsigned binary:
+
+- The Keychain remembers which program may read an item by the program's code signature. A locally built `mail-app` has only an ad-hoc signature, which changes with every build, so after each rebuild macOS asks again whether `mail-app` may use its items. Choose **Always Allow** to stop the prompts until the next build.
+- The prompt needs a logged-in desktop session. Over SSH (or from a launch agent without one) the Keychain cannot ask and refuses access; `sync` and `verify` then report a `credentialStore` error naming the Keychain, with exit status 2. Run the command in a Terminal on the Mac once and choose Always Allow, or unlock the login keychain for the SSH session with `security unlock-keychain`.
+- A failure of the Keychain is reported as such (code `credentialStore`), never as a network or server problem.
 
 ### Data
 
 The database lives in `~/Library/Application Support/mail-app/` on macOS and in `$XDG_DATA_HOME/mail-app/` (or `~/.local/share/mail-app/`) elsewhere, or in `--data-dir`. A directory the client creates is owner-only (0700); the database file and its journal files are owner-only (0600).
 
+Several processes may use one data directory:
+
+- Commands that only read (`account list`, `status`, `mailboxes`, `messages`, `verify`) run while another process syncs: the database is in WAL mode, so reads see the last committed state without waiting. Opening the database checks its schema, which needs SQLite's write lock for a moment; while a sync is inside a write transaction, opening retries for up to five seconds.
+- Commands that change the database (`account add`, `account remove`, `account set-password`, `sync`) take an exclusive lock on the directory (the file `mail-app.lock` in it). A second one fails at once with code `busy`: "Another mail-app process is using the data directory ...". Stop the other process (for example a `sync --watch`) or wait for it to finish.
+
 ### Output
 
-Human output is aligned in columns. On a terminal it is cut to the terminal's width with an ellipsis, uses colours unless `NO_COLOR` is set (or `TERM` is `dumb`), and counts wide characters (CJK, emoji) as two columns. Piped, nothing is cut and nothing is coloured. Control characters in mail headers are shown as spaces, so a subject cannot move the cursor or change colours.
+Human output is aligned in columns. On a terminal it is cut to the terminal's width with an ellipsis, uses colours unless `NO_COLOR` is set (or `TERM` is `dumb`), and counts wide characters (CJK, emoji) as two columns. Piped, nothing is cut and nothing is coloured.
+
+Text that does not come from the client itself (mail headers, mailbox names, account names and addresses, server error messages, paths) is never written to a terminal as it is: control characters (C0, DEL, C1, so every escape sequence) become spaces and bidirectional overrides are removed, so a server or a sender cannot move the cursor, change colours, set the window title or reorder what is shown. JSON output keeps the text exact, escaped by the JSON encoder.
+
+Like other command-line tools, `mail-app` ends silently on SIGPIPE when the reader of its output goes away (`mail-app messages | head`); the exit status is then that of the signal.
 
 ## Exit statuses
 
 | Status | Meaning |
 |---|---|
 | 0 | Success (also: `sync --watch` stopped by SIGINT or SIGTERM). |
-| 1 | Failure: the network, the server, the store, an unknown account. |
-| 2 | Needs attention: a rejected password, a missing credential, an untrusted certificate, something the server does not support. |
+| 1 | Failure: the network, the server, the store, an unknown account, another process using the data directory. |
+| 2 | Needs attention: a rejected password, a missing credential, an untrusted certificate, something the server does not support, a Keychain that refuses access. |
 | 3 | `verify` found a mailbox that does not match the server. |
 | 64 | Usage error. |
 | 130 | `sync` (one pass) interrupted; the next `sync` resumes. |
@@ -53,7 +73,7 @@ Errors go to standard error as one line, and the exit status is non-zero:
 {"error":{"code":"authenticationRejected","message":"Sign-in to imap.gmail.com:993 failed: ..."},"exitCode":2}
 ```
 
-Error codes: `usage`, `notFound`, `ambiguous`, `alreadyExists`, `authenticationRejected`, `credentialsMissing`, `network`, `certificate`, `unsupported`, `server`, `platformUnsupported`, `credentialStore`, `store`, `interrupted`, `failed`.
+Error codes: `usage`, `notFound`, `ambiguous`, `alreadyExists`, `authenticationRejected`, `credentialsMissing`, `network`, `certificate`, `unsupported`, `server`, `platformUnsupported`, `credentialStore`, `store`, `busy`, `interrupted`, `failed`.
 
 An **account** object, used below:
 
@@ -63,7 +83,7 @@ An **account** object, used below:
  "outgoing": {"host": "smtp.gmail.com", "port": 465, "security": "tls", "username": "alice@example.com"}}
 ```
 
-`provider` is one of `genericIMAP`, `gmail`, `iCloud`, `yandex`, `mailRu`, `fastmail` (others may appear). `security` is `tls`, `startTLS` or `none`.
+`provider` is one of `genericIMAP`, `gmail`, `iCloud`, `yandex`, `mailRu`, `fastmail` (others may appear). `security` is `tls`, `startTLS` or `none`. `outgoing` is `null` when not set (an account on a server without a preset). The presets' outgoing servers, from the providers' documentation for mail clients: Gmail `smtp.gmail.com` 465 TLS, iCloud `smtp.mail.me.com` 587 STARTTLS, Yandex `smtp.yandex.com` 465 TLS, Mail.ru `smtp.mail.ru` 465 TLS, Fastmail `smtp.fastmail.com` 465 TLS.
 
 | Command | Document |
 |---|---|
@@ -93,7 +113,6 @@ Unit tests (`Tests/MailCLITests`) run every command in-process with captured out
 
 That store is fenced off from real use:
 
-- It is compiled only into debug builds (what `swift build` and `swift test` make) and builds made with `-Xswiftc -DMAIL_APP_TEST_CREDENTIALS`. A release build (`swift build -c release`) does not contain it; the variable has no effect there.
-- It is used only when that clearly named variable is set to an absolute path, and every run that uses it prints a warning on standard error.
-
-Build with `-c release` for real use.
+- It is compiled only into builds made with `-Xswiftc -DMAIL_APP_TEST_CREDENTIALS`, which the two scripts make in build paths of their own (`.build/test-credentials`, `.build/measure`). Normal builds, debug (`swift build`, `swift test`) and release (`swift build -c release`) alike, contain neither the store nor the variable's name, so setting the variable does nothing there.
+- Even in such a build it is used only when that clearly named variable is set to an absolute path, and every run that uses it prints a warning on standard error. The file is created owner-only (0600) from its first byte.
+- Its own unit tests are compiled only with the flag, so `scripts/integration.sh` runs them.
