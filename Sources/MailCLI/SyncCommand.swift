@@ -58,10 +58,8 @@ struct SyncCommand: RunnableCommand {
     let reporter = SyncReporter(
       context: context, accounts: targets, database: database, store: store, watch: watch)
     let watch = watch
-    if !watch, Self.passFinished(engine.status, ids) {
-      await engine.stop()
-      return await reporter.finish(engine.status, interrupted: false)
-    }
+    // No shortcut when a pass has already ended: the updates subscribed above deliver it, and
+    // the report needs that status (after `stop()` every account shows as stopped).
     let outcome = await withTaskGroup(of: Outcome?.self) { group in
       group.addTask {
         for await status in updates {
