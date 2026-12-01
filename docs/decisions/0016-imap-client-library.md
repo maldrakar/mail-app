@@ -18,7 +18,7 @@ The IMAP provider (0005) needs an IMAP client library. 0004 keeps the core in Sw
 
 - It was the only candidate to pass every checklist item, alone or with small code of ours. It streams 10,000-message fetches (0.56 s, 17 MB peak) and 20 MB bodies (11 MB peak). QRESYNC/VANISHED, AUTHENTICATE (XOAUTH2) and Gmail extensions are already in the codec.
 - Apache-2.0 and maintained by Apple, but 0.x and marked "not yet ready for production". API changes between releases are expected; our client layer contains them.
-- We write and test the client layer ourselves (the spike's covered the checklist in about 150 lines; a production one is much larger). 0004 already expected this.
+- We write and test the client layer ourselves (the spike covered the checklist in about 150 lines; a production one is much larger). 0004 already expected this.
 - swift-nio-imap's new async client (IMAPCommands) is not used yet: it lacks custom TLS trust and timeouts, and a cancelled fetch ends without an error or the final reply.
 - swift-nio-imap refuses response lines over 8,192 bytes by default; a 400-recipient ENVELOPE (about 18 KB) failed the spike's whole fetch. The client layer must set `IMAPClientHandler(maximumBufferSize:)` deliberately, and tests must include long ENVELOPE and BODYSTRUCTURE lines (the 10,000-message measurement used short lines only).
 - SwiftMail is rejected: no custom trust roots, no way to send raw commands, bodies collected in memory, misleading errors after a silent reconnect, and partial QRESYNC. Minor: one maintainer, and a dependency by revision until it stops pinning swift-nio-imap by revision.

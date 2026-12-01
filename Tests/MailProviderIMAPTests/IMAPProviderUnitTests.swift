@@ -31,7 +31,7 @@ struct IMAPProviderUnitTests {
     (.commandFailed(command: "EXAMINE", response: no), .permanent, false),
     (.protocolViolation("x"), .permanent, true),
     (.connectionClosed("BYE"), .transient, true),
-    (.responseTooLarge(limit: 1, uid: 9), .messageTooLarge, true),
+    (.responseTooLarge(limit: 1, uid: 9), .permanent, true),
     (.commandInProgress, .invalidRequest, false),
     (.streamReadConcurrently, .invalidRequest, false),
     (.connectionUnavailable(reason: "x"), .transient, true),
@@ -48,7 +48,13 @@ struct IMAPProviderUnitTests {
       #expect(classified.sessionEnded == ended, "\(error)")
       #expect(classified.detail == error.description)
     }
-    #expect(ErrorClassification.classify(IMAPError.responseTooLarge(limit: 1, uid: 9)).uid == 9)
+    // Too large is `messageTooLarge` only in a header batch, which re-maps it there.
+    let tooLarge = ErrorClassification.classify(
+      IMAPError.responseTooLarge(limit: 1, uid: 9), during: "fetching changes in INBOX")
+    #expect(tooLarge.uid == nil)
+    #expect(
+      tooLarge.detail
+        == "a response element exceeded 1 bytes (UID 9) while fetching changes in INBOX")
     #expect(ErrorClassification.classify(IMAPError.messageNotFound(uid: 5)).uid == 5)
     let cancelled = ErrorClassification.classify(CancellationError())
     #expect(cancelled.kind == .cancelled && cancelled.sessionEnded)

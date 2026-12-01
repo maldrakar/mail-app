@@ -8,7 +8,7 @@ The working name is `mail-app`; it may change.
 
 ## Status
 
-Stage 1 (sync core) is in progress. There is no usable app yet.
+Stage 1, the sync core, is in progress: there is no user interface and no usable app yet. See [ROADMAP.md](ROADMAP.md) for the stages and what comes next.
 
 ## Principles
 

@@ -29,6 +29,8 @@ final class IMAPProviderSession: MailProviderSession {
 
   private struct State {
     var busy = false
+    /// What the running operation does, for error details ("fetching changes in INBOX").
+    var operation: String?
     var endReason: String?
   }
 
@@ -42,17 +44,19 @@ final class IMAPProviderSession: MailProviderSession {
   // MARK: Operations
 
   func listMailboxes() async throws -> [ProviderMailbox] {
-    try await perform { Mapping.mailboxes(try await connection.listMailboxes()) }
+    try await perform("listing mailboxes") {
+      Mapping.mailboxes(try await connection.listMailboxes())
+    }
   }
 
   func status(of mailbox: String) async throws -> MailboxStatus {
-    try await perform {
+    try await perform("fetching the status of \(mailbox)") {
       Mapping.status(try await connection.examine(Mapping.normalizedPath(mailbox)))
     }
   }
 
   func messageUIDs(in mailbox: String, validity: MailboxValidity) async throws -> MessageUIDSet {
-    try await perform {
+    try await perform("listing the UIDs of \(mailbox)") {
       let selected = try await select(mailbox, validity: validity)
       if selected.messageCount == 0 { return MessageUIDSet() }
       return try await listUIDs(in: [1...UInt32.max])
@@ -64,7 +68,7 @@ final class IMAPProviderSession: MailProviderSession {
     options: HeaderFetchOptions,
     _ body: (ProviderStream<[MessageHeader]>) async throws -> Result
   ) async throws -> Result {
-    try await perform {
+    try await perform("fetching headers in \(mailbox)") {
       let selected = try await select(mailbox, validity: validity)
       if selected.messageCount == 0 || uids.isEmpty { return try await call(body, .empty) }
       // Both orders: list which requested UIDs exist (only the requested ranges, so the cost
@@ -124,7 +128,7 @@ final class IMAPProviderSession: MailProviderSession {
     in mailbox: String, since: SyncPoint, known: MessageUIDSet,
     _ body: (ProviderStream<MessageChange>) async throws -> Result
   ) async throws -> Result {
-    try await perform {
+    try await perform("fetching changes in \(mailbox)") {
       let selected = try await select(mailbox, validity: since.validity)
       if known.isEmpty { return try await call(body, .empty) }
       if selected.messageCount == 0 {
@@ -157,7 +161,7 @@ final class IMAPProviderSession: MailProviderSession {
     in mailbox: String, validity: MailboxValidity, uid: UInt32,
     _ body: (ProviderStream<Data>) async throws -> Result
   ) async throws -> Result {
-    try await perform {
+    try await perform("fetching the body of UID \(uid) in \(mailbox)") {
       _ = try await select(mailbox, validity: validity)
       let tracker = StreamTracker()
       return try await withOpenStream(tracker) {
@@ -279,9 +283,10 @@ final class IMAPProviderSession: MailProviderSession {
   }
 
   /// Runs one operation: refuses it when the session has ended or is busy, and classifies every
-  /// failure that is not the caller's own.
+  /// failure that is not the caller's own. `name` says what the operation does, for the details
+  /// of errors that need it (a response too large).
   private nonisolated(nonsending) func perform<Result>(
-    _ operation: () async throws -> Result
+    _ name: String, _ operation: () async throws -> Result
   ) async throws -> Result {
     try state.withLock { state in
       if let reason = state.endReason { throw MailProviderError.sessionHasEnded(reason) }
@@ -290,8 +295,14 @@ final class IMAPProviderSession: MailProviderSession {
           .invalidRequest, "another operation is running on this session", sessionEnded: false)
       }
       state.busy = true
+      state.operation = name
     }
-    defer { state.withLock { $0.busy = false } }
+    defer {
+      state.withLock { state in
+        state.busy = false
+        state.operation = nil
+      }
+    }
     do {
       return try await operation()
     } catch let error as CallerError {
@@ -308,7 +319,8 @@ final class IMAPProviderSession: MailProviderSession {
   /// failure is a consequence of that, whatever the IMAP layer said (for example
   /// `commandInProgress` while LOGOUT runs), so it is reported as the session-ended error.
   func failure(_ error: any Error) async -> MailProviderError {
-    let classified = ErrorClassification.classify(error)
+    let operation = state.withLock { $0.operation }
+    let classified = ErrorClassification.classify(error, during: operation)
     if classified.sessionEnded {
       await end(classified.description)
       return classified
@@ -493,15 +505,19 @@ final class HeaderBatchSource: Sendable {
     return nil
   }
 
-  /// Classifies a failed batch. A too-large error names a UID of the batch, or none: a server may
-  /// send a message's ENVELOPE or BODYSTRUCTURE before its UID, so the IMAP layer cannot always
-  /// tell which message was too large. The commands cover no other message that might exist, so
-  /// in a batch of one UID that UID is the message: with a batch size of 1 the error always
-  /// names it.
+  /// Classifies a failed batch. Only here is a response too large
+  /// ``MailProviderError/Kind/messageTooLarge`` (everywhere else it is
+  /// ``MailProviderError/Kind/permanent``): the commands cover, besides the batch, only UIDs
+  /// known not to exist, so it concerns the header of a message of the batch. The error names
+  /// that message's UID, or none: a server may send a message's ENVELOPE or BODYSTRUCTURE before
+  /// its UID, so the IMAP layer cannot always tell which message was too large. In a batch of
+  /// one UID that UID is the message: with a batch size of 1 the error always names it.
   private func failure(_ error: any Error, in batch: MessageUIDSet) async -> MailProviderError {
     var failure = await session.failure(error)
-    if failure.kind == .messageTooLarge, failure.uid.map(batch.contains) != true {
-      failure.uid = batch.count == 1 ? batch.min : nil
+    if case IMAPError.responseTooLarge(_, let uid) = error, failure.sessionEnded {
+      failure.kind = .messageTooLarge
+      failure.uid =
+        uid.flatMap { batch.contains($0) ? $0 : nil } ?? (batch.count == 1 ? batch.min : nil)
     }
     return failure
   }
