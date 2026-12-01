@@ -1,6 +1,7 @@
 import Foundation
 import NIOCore
 import NIOPosix
+import NIOSSL
 import Synchronization
 import Testing
 
@@ -20,15 +21,19 @@ final class ScriptedServer: Sendable {
     self.port = port
   }
 
-  /// Starts listening and runs `script` for the first connection.
+  /// Starts listening and runs `script` for the first connection, over TLS when `tls` is given.
   static func start(
+    tls: NIOSSLContext? = nil,
     _ script: @escaping @Sendable (ServerSession) async throws -> Void
   ) async throws -> ScriptedServer {
     let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
       .bind(host: "127.0.0.1", port: 0) { channel in
         channel.eventLoop.makeCompletedFuture {
-          try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: channel)
+          if let tls {
+            try channel.pipeline.syncOperations.addHandler(NIOSSLServerHandler(context: tls))
+          }
+          return try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: channel)
         }
       }
     let server = ScriptedServer(port: listener.channel.localAddress!.port!)
@@ -64,9 +69,11 @@ final class ScriptedServer: Sendable {
     task.withLock { $0?.cancel() }
   }
 
-  /// A client configuration for this server with short timeouts.
+  /// A client configuration for this server. The timeouts are long on purpose: tests that are
+  /// not about timeouts must not fail because a loaded machine was slow, and tests about the
+  /// inactivity timeout use a ``ManualClock``.
   func configuration(
-    inactivity: Duration = .seconds(5), connect: Duration = .seconds(5),
+    inactivity: Duration = .seconds(60), connect: Duration = .seconds(60),
     maximumResponseSize: Int = 1024 * 1024
   ) -> IMAPConfiguration {
     IMAPConfiguration(
@@ -78,6 +85,43 @@ final class ScriptedServer: Sendable {
 
 struct ScriptError: Error, CustomStringConvertible {
   var description: String
+}
+
+/// A clock for the client's timeouts that moves only when a test advances it.
+final class ManualClock: Sendable {
+  private let base = NIODeadline.now().uptimeNanoseconds
+  private let offset = Atomic<Int64>(0)
+
+  var timeoutClock: TimeoutClock {
+    TimeoutClock(now: { [self] in
+      NIODeadline.uptimeNanoseconds(base + UInt64(offset.load(ordering: .relaxed)))
+    })
+  }
+
+  func advance(by duration: Duration) {
+    let (seconds, attoseconds) = duration.components
+    offset.add(seconds * 1_000_000_000 + attoseconds / 1_000_000_000, ordering: .relaxed)
+  }
+}
+
+/// A one-shot signal between a test and a server script: `wait()` returns once `open()` was
+/// called (before or after).
+final class Gate: Sendable {
+  private let stream: AsyncStream<Void>
+  private let continuation: AsyncStream<Void>.Continuation
+
+  init() {
+    (stream, continuation) = AsyncStream.makeStream(of: Void.self)
+  }
+
+  func open() {
+    continuation.yield()
+    continuation.finish()
+  }
+
+  func wait() async {
+    for await _ in stream { return }
+  }
 }
 
 /// The server side of one connection.

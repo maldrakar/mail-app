@@ -11,7 +11,10 @@ public struct IMAPConfiguration: Sendable, Hashable {
   /// How the connection is secured.
   public var security: Security
   /// The longest time allowed for the TCP connect, the TLS handshake and the server's greeting
-  /// together. Default: 30 seconds, enough for a TLS handshake over a slow mobile link.
+  /// together: one deadline, taken when ``IMAPConnection/connect(_:)`` starts connecting, which
+  /// bytes trickling in do not extend. It does not cover reading the capabilities when the
+  /// greeting lacks them (that is a command, bounded by ``commandInactivityTimeout``). Default:
+  /// 30 seconds, enough for a TLS handshake over a slow mobile link.
   public var connectTimeout: Duration
   /// The longest time the server may stay silent while a command is waiting for its response.
   ///
@@ -59,8 +62,8 @@ public struct IMAPConfiguration: Sendable, Hashable {
   /// STARTTLS is not offered yet. It would be a third case here, upgrading the plaintext stream
   /// after the greeting (see `IMAPTransport` for where the TLS handler is installed).
   public enum Security: Sendable, Hashable {
-    /// TLS from the first byte (implicit TLS, usually port 993). The server certificate and its
-    /// host name are always verified.
+    /// TLS from the first byte (implicit TLS, usually port 993), version 1.2 or later. The
+    /// certificate chain and the server's name are always verified; see ``TLSOptions``.
     case tls(TLSOptions)
     /// No encryption at all. Only for test servers: connecting fails with
     /// ``IMAPError/invalidConfiguration(_:)`` unless the host is a loopback address
@@ -72,9 +75,16 @@ public struct IMAPConfiguration: Sendable, Hashable {
   public struct TLSOptions: Sendable, Hashable {
     /// Which certificate authorities are trusted.
     public var trustRoots: TrustRoots
-    /// The name the server certificate must carry, and the name sent in SNI. `nil` means the
-    /// configuration's host; when the host is an IP address and this is `nil`, the certificate
-    /// must carry that IP address instead.
+    /// The name the server certificate is verified against. `nil` means the configuration's
+    /// host.
+    ///
+    /// What is verified, besides a certificate chain to one of ``trustRoots``:
+    /// - When the name is a DNS name, it is sent in SNI, and the certificate must carry a
+    ///   matching DNS name in its subjectAltName: equal ignoring case, or a wildcard `*.` that
+    ///   stands for exactly one leftmost label. IP-address entries never satisfy a DNS name, even
+    ///   when they equal the address actually connected to.
+    /// - When the name is an IP address literal, no SNI is sent, and the certificate must carry
+    ///   an IP-address entry equal to the address actually connected to.
     public var serverName: String?
 
     /// Creates TLS settings. The default trusts the system's certificate authorities.

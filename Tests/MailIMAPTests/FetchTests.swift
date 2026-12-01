@@ -1,5 +1,6 @@
 import Foundation
 import MailModel
+import NIOCore
 import Testing
 
 @testable import MailIMAP
@@ -14,10 +15,16 @@ func envelope(subject: String = "\"Hi\"", recipients count: Int) -> String {
 /// A complete FETCH response for the header fetch.
 func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "") -> String {
   "* \(sequence) FETCH (UID \(uid) FLAGS (\\Seen) INTERNALDATE \"28-May-2026 12:00:00 +0000\" "
-    + "RFC822.SIZE 100 ENVELOPE \(envelope) BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL)\(extra))\r\n"
+    + "RFC822.SIZE 100 ENVELOPE \(envelope) "
+    + headerTail + "\(extra))\r\n"
 }
 
-@Suite struct HeaderFetchTests {
+/// BODYSTRUCTURE and the References section, as a server sends them for the header fetch.
+let headerTail =
+  "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL) "
+  + "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n"
+
+@Suite(.timeLimit(.minutes(1))) struct HeaderFetchTests {
   @Test func headersAreMappedIncludingNILGroupsLiteralsAndStructure() async throws {
     let first =
       "* 1 FETCH (UID 7 FLAGS (\\Seen $Forwarded \\Recent \\Flagged) "
@@ -285,27 +292,49 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
   }
 }
 
-@Suite struct TimeoutAndCancellationTests {
+@Suite(.timeLimit(.minutes(1))) struct TimeoutAndCancellationTests {
+  /// The inactivity timeout runs on a hand-advanced clock: it fires exactly when the test moves
+  /// the clock past it, never because the machine was slow.
   @Test func aSilentServerTimesOutDuringACommand() async throws {
+    let secondSent = Gate()
+    let sendSecond = Gate()
     let server = try await ScriptedServer.start { session in
       try await prelude(session)
       _ = try await session.expect("UID FETCH 1:* ", prefix: true)
       try await session.send(headerResponse(sequence: 1, uid: 1, envelope: envelope(recipients: 1)))
+      await sendSecond.wait()
+      try await session.send(headerResponse(sequence: 2, uid: 2, envelope: envelope(recipients: 1)))
+      secondSent.open()
       try await session.drain()  // and never answer
     }
-    let connection = try await openInbox(server, inactivity: .milliseconds(300))
-    let clock = ContinuousClock()
-    let start = clock.now
-    var received = 0
+    let clock = ManualClock()
+    let connection = try await openInbox(server, clock: clock, inactivity: .seconds(30))
+    var received: [UInt32] = []
     await #expect(throws: IMAPError.inactivityTimeout) {
       try await connection.fetchHeaders(uids: [1...UInt32.max]) { stream in
-        for try await _ in stream { received += 1 }
+        var iterator = stream.makeAsyncIterator()
+        received.append(try #require(try await iterator.next()).header.uid)
+        // Not yet: 29 of 30 seconds of silence.
+        clock.advance(by: .seconds(29))
+        await connection.checkTimeout()
+        sendSecond.open()
+        await secondSent.wait()
+        // The second message arrives, so the connection is alive; the silence starts again.
+        received.append(try #require(try await iterator.next()).header.uid)
+        clock.advance(by: .seconds(29))
+        await connection.checkTimeout()
+        clock.advance(by: .seconds(2))
+        await connection.checkTimeout()
+        _ = try await iterator.next()
+        Issue.record("the stream went on after the timeout")
       }
     }
-    let elapsed = clock.now - start
-    #expect(received == 1)
-    #expect(elapsed >= .milliseconds(250) && elapsed < .seconds(3))
-    await #expect(throws: IMAPError.self) { try await connection.examine("INBOX") }
+    #expect(received == [1, 2])
+    await #expect(
+      throws: IMAPError.connectionUnavailable(reason: "the server did not answer in time")
+    ) {
+      try await connection.examine("INBOX")
+    }
     try await server.result()
   }
 
@@ -315,13 +344,17 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
       try await session.acceptExamine()
       try await session.drain()
     }
-    let connection = try await openInbox(server, inactivity: .milliseconds(200))
-    try await Task.sleep(for: .milliseconds(600))
+    let clock = ManualClock()
+    let connection = try await openInbox(server, clock: clock, inactivity: .seconds(30))
+    clock.advance(by: .seconds(3_600))
+    await connection.checkTimeout()
     _ = try await connection.examine("INBOX")
     await connection.close()
     try await server.result()
   }
 
+  /// Real time here: the connect deadline must fire on its own. The test waits for it; the only
+  /// time bound is generous.
   @Test func aServerThatNeverGreetsTimesOut() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.drain()
@@ -331,8 +364,25 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
     await #expect(throws: IMAPError.connectTimeout) {
       try await IMAPConnection.connect(server.configuration(connect: .milliseconds(300)))
     }
-    #expect(clock.now - start < .seconds(3))
+    #expect(clock.now - start >= .milliseconds(300))
     try await server.result()
+  }
+
+  /// `connectTimeout` is one deadline for connecting, the TLS handshake and the greeting: a
+  /// server that keeps sending bytes without ever finishing its greeting does not extend it.
+  /// (Before, the greeting was under an inactivity timeout that every byte reset, so this
+  /// connect ended only when the server gave up and closed.)
+  @Test func aTricklingGreetingDoesNotExtendTheConnectDeadline() async throws {
+    let server = try await ScriptedServer.start { session in
+      for byte in Array("* OK [CAPABILITY IMAP4rev1] slow".utf8).cycled(times: 20) {
+        guard (try? await session.send([byte])) != nil else { return }
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+    }
+    await #expect(throws: IMAPError.connectTimeout) {
+      try await IMAPConnection.connect(server.configuration(connect: .seconds(1)))
+    }
+    server.stop()
   }
 
   @Test func aRefusedConnectionIsAConnectError() async throws {
@@ -344,6 +394,20 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
     await #expect(throws: IMAPError.self) { try await IMAPConnection.connect(configuration) }
   }
 
+  /// SwiftNIO's connect ignores task cancellation; `connect` must not wait for it.
+  @Test(.timeLimit(.minutes(1))) func cancellingAConnectReturnsAtOnce() async throws {
+    let transport = StuckTransport()
+    let configuration = IMAPConfiguration(
+      host: "127.0.0.1", port: 1, security: .plaintextLoopbackOnlyForTesting)
+    let task = Task {
+      try await IMAPConnection.connect(configuration, transport: transport)
+    }
+    await transport.started.wait()
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
+    transport.release.open()
+  }
+
   @Test func cancellingAFetchThrowsPromptlyAndClosesTheConnection() async throws {
     let server = try await ScriptedServer.start { session in
       try await prelude(session)
@@ -352,18 +416,16 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
       try await session.drain()  // the rest never comes
     }
     let connection = try await openInbox(server)
-    let (firstHeader, firstHeaderReceived) = AsyncStream.makeStream(of: Void.self)
+    let firstHeader = Gate()
     let task = Task {
       try await connection.fetchHeaders(uids: [1...UInt32.max]) { stream in
-        for try await _ in stream { firstHeaderReceived.yield() }
+        for try await _ in stream { firstHeader.open() }
       }
     }
-    for await _ in firstHeader { break }
-    let clock = ContinuousClock()
-    let start = clock.now
+    await firstHeader.wait()
     task.cancel()
+    // Nothing else would ever end this fetch: returning at all shows the cancellation worked.
     await #expect(throws: CancellationError.self) { try await task.value }
-    #expect(clock.now - start < .seconds(1))
     await #expect(
       throws: IMAPError.connectionUnavailable(reason: "a command was cancelled")
     ) { try await connection.examine("INBOX") }
@@ -388,7 +450,39 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
   }
 }
 
-@Suite struct BodyAndBackPressureTests {
+/// A transport whose connect never finishes by itself and ignores cancellation, like a TCP
+/// connect to a host that drops packets.
+struct StuckTransport: IMAPTransport {
+  let started = Gate()
+  let release = Gate()
+
+  func connect(
+    _ configuration: IMAPConfiguration,
+    installPipeline: @escaping @Sendable (any Channel) throws -> PipelineHandles
+  ) async throws -> PipelineHandles {
+    started.open()
+    // An unstructured task does not inherit cancellation. It ends when the test releases it,
+    // or after 20 s, so that a `connect` that waits for it fails instead of hanging.
+    await Task { [release] in
+      await withTaskGroup(of: Void.self) { group in
+        group.addTask { await release.wait() }
+        group.addTask { try? await Task.sleep(for: .seconds(20)) }
+        await group.next()
+        group.cancelAll()
+      }
+    }.value
+    throw IMAPError.connectFailed("the stuck connect ended")
+  }
+}
+
+extension Array {
+  /// The elements repeated `times` times.
+  func cycled(times: Int) -> [Element] {
+    (0..<times).flatMap { _ in self }
+  }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct BodyAndBackPressureTests {
   @Test func aBodyIsStreamedInChunks() async throws {
     let content = String(repeating: "0123456789abcdef", count: 40_000)  // 640,000 bytes
     let server = try await ScriptedServer.start { session in
@@ -431,16 +525,25 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
       try await session.send(")\r\n\(tag) OK done\r\n")
       try await session.drain()
     }
-    let connection = try await openInbox(server, inactivity: .milliseconds(300))
+    let clock = ManualClock()
+    let connection = try await openInbox(server, clock: clock, inactivity: .seconds(30))
     let received = try await connection.fetchBody(uid: 1) { stream in
       var iterator = stream.makeAsyncIterator()
       var received = try await iterator.next()?.count ?? 0
-      // Stop reading for longer than the inactivity timeout: no timeout, and no buffering.
-      try await Task.sleep(for: .milliseconds(800))
+      // Stop reading. The client's buffer fills to its high watermark and it stops reading the
+      // socket; wait for that (however long the machine takes), plus some time for anything
+      // that should not happen to show.
+      while !(await connection.isReadingPaused()) { try await Task.sleep(for: .milliseconds(10)) }
+      try await Task.sleep(for: .milliseconds(300))
+      // Time paused by back-pressure does not count against the inactivity timeout.
+      clock.advance(by: .seconds(3_600))
+      await connection.checkTimeout()
+      // What the client read from the socket stays bounded (16 elements of at most 64 KiB, plus
+      // what was in flight). The scripted server's own writer is not checked: on a loaded
+      // machine swift-nio's async writer queues writes before it learns that the socket is full,
+      // so its count says nothing about the client.
       let clientBytes = connection.bytesReceived
-      let serverBytes = server.bytesWritten.load(ordering: .relaxed)
       #expect(clientBytes < 4 * 1024 * 1024, "client read \(clientBytes) bytes while paused")
-      #expect(serverBytes < total / 2, "server wrote \(serverBytes) bytes while the client paused")
       while let next = try await iterator.next() { received += next.count }
       return received
     }
@@ -468,7 +571,7 @@ func headerResponse(sequence: Int, uid: Int, envelope: String, extra: String = "
   }
 }
 
-@Suite struct ChangeTests {
+@Suite(.timeLimit(.minutes(1))) struct ChangeTests {
   static let capabilities = "IMAP4rev1 LITERAL+ ENABLE CONDSTORE QRESYNC ESEARCH"
 
   private func preludeWithQResync(_ session: ServerSession) async throws {

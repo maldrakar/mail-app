@@ -16,20 +16,23 @@ func prelude(_ session: ServerSession, capabilities: String = "IMAP4rev1 LITERAL
   try await session.acceptExamine()
 }
 
-/// Connects, logs in and opens INBOX.
+/// Connects, logs in and opens INBOX. The inactivity timeout runs on `clock`, which moves only
+/// when the test advances it.
 func openInbox(
-  _ server: ScriptedServer, inactivity: Duration = .seconds(5), maximumResponseSize: Int = 1 << 20
+  _ server: ScriptedServer, clock: ManualClock = ManualClock(), inactivity: Duration = .seconds(30),
+  maximumResponseSize: Int = 1 << 20
 )
   async throws -> IMAPConnection
 {
   let connection = try await IMAPConnection.connect(
-    server.configuration(inactivity: inactivity, maximumResponseSize: maximumResponseSize))
+    server.configuration(inactivity: inactivity, maximumResponseSize: maximumResponseSize),
+    transport: PosixTransport(), clock: clock.timeoutClock)
   try await connection.authenticate(.password(username: "alice", password: "secret"))
   _ = try await connection.examine("INBOX")
   return connection
 }
 
-@Suite struct GreetingAndAuthenticationTests {
+@Suite(.timeLimit(.minutes(1))) struct GreetingAndAuthenticationTests {
   @Test func greetingCapabilitiesAreRead() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.greet("IMAP4rev1 LITERAL+ AUTH=PLAIN SASL-IR")
@@ -220,7 +223,7 @@ func openInbox(
   }
 }
 
-@Suite struct MailboxTests {
+@Suite(.timeLimit(.minutes(1))) struct MailboxTests {
   @Test func listMapsSpecialUseOddNamesAndModifiedUTF7() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.greet("IMAP4rev1 LITERAL+ SPECIAL-USE LIST-EXTENDED")

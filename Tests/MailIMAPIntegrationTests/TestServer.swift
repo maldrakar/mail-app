@@ -164,7 +164,12 @@ enum Memory {
   /// Peak resident set size so far, in bytes.
   static var peakResident: Int {
     var usage = rusage()
-    getrusage(RUSAGE_SELF, &usage)
+    #if canImport(Darwin)
+      getrusage(RUSAGE_SELF, &usage)
+    #else
+      // Glibc imports RUSAGE_SELF as an enum value; getrusage takes its raw value.
+      getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
+    #endif
     #if canImport(Darwin)
       return Int(usage.ru_maxrss)  // bytes on Darwin
     #else

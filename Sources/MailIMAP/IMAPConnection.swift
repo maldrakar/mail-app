@@ -3,6 +3,7 @@ import MailModel
 import NIOCore
 import NIOIMAP
 import NIOSSL
+import Synchronization
 
 /// One connection to an IMAP server: the only code in the project that speaks IMAP.
 ///
@@ -15,7 +16,11 @@ import NIOSSL
 ///   ``fetchChanges(since:uids:_:)``, ``fetchBody(uid:_:)``) are scoped: the
 ///   stream is valid only inside the closure, and the command occupies the connection until the
 ///   closure returns. If the closure returns or throws before the stream ended, the rest of the
-///   response is not read and the connection is **closed**.
+///   response is not read and the connection is **closed**. A stream is read by one task at a
+///   time: a second task asking for an element while another waits gets
+///   ``IMAPError/streamReadConcurrently`` (nothing else changes).
+/// - A call refused with ``IMAPError/commandInProgress`` (including ``logout()``) sends nothing
+///   and changes no state. ``close()`` is the way to abort a running command.
 /// - After a NO or BAD answer (``IMAPError/commandFailed(command:response:)``,
 ///   ``IMAPError/authenticationFailed(_:)``) the connection stays usable.
 /// - After any other error — a timeout, a protocol violation, a dropped connection, an oversized
@@ -26,9 +31,10 @@ import NIOSSL
 ///   waits for its response (including while a stream is being read), the call throws
 ///   `CancellationError` promptly and the connection is closed, because the server's answer
 ///   would otherwise be left half-read.
-/// - Timeouts: ``IMAPConfiguration/connectTimeout`` bounds connecting;
-///   ``IMAPConfiguration/commandInactivityTimeout`` bounds the server's silence during a command.
-///   Neither applies while the connection is idle between commands.
+/// - Timeouts: ``IMAPConfiguration/connectTimeout`` is one deadline for the TCP connect, the TLS
+///   handshake and the greeting; ``IMAPConfiguration/commandInactivityTimeout`` bounds the
+///   server's silence during a command. Neither applies while the connection is idle between
+///   commands. Cancelling ``connect(_:)`` returns at once, even during the TCP connect.
 /// - Credentials are used for one call and never stored or logged.
 ///
 /// Call ``logout()`` (or ``close()``) when done; a connection that is released without it closes
@@ -61,11 +67,60 @@ public actor IMAPConnection {
   var didEnableExtensions = false
   private var stream: StreamState?
   private var streamCounter = 0
+  private var streamReading = false
 
   enum State {
     case ready
     case busy
     case closed(String)
+  }
+
+  /// Hands the result of an open to whichever comes first: the open, or the caller's
+  /// cancellation.
+  private final class OpenRace: Sendable {
+    private enum Phase {
+      case waiting
+      case cancelledEarly
+      case installed(CheckedContinuation<PipelineHandles, any Error>)
+      case done
+    }
+
+    private let phase = Mutex(Phase.waiting)
+
+    /// Stores the continuation; returns `false` (after resuming it) when the caller was already
+    /// cancelled.
+    func install(_ continuation: CheckedContinuation<PipelineHandles, any Error>) -> Bool {
+      let cancelled = phase.withLock { phase in
+        if case .cancelledEarly = phase {
+          phase = .done
+          return true
+        }
+        phase = .installed(continuation)
+        return false
+      }
+      if cancelled { continuation.resume(throwing: CancellationError()) }
+      return !cancelled
+    }
+
+    /// Resumes the caller with `result` unless it was already resumed; returns whether it was.
+    @discardableResult
+    func finish(_ result: Result<PipelineHandles, any Error>) -> Bool {
+      let continuation = phase.withLock {
+        phase -> CheckedContinuation<PipelineHandles, any Error>? in
+        switch phase {
+        case .installed(let continuation):
+          phase = .done
+          return continuation
+        case .waiting:
+          phase = .cancelledEarly
+          return nil
+        case .cancelledEarly, .done:
+          return nil
+        }
+      }
+      continuation?.resume(with: result)
+      return continuation != nil
+    }
   }
 
   // MARK: Connecting
@@ -80,14 +135,16 @@ public actor IMAPConnection {
     try await connect(configuration, transport: PosixTransport())
   }
 
+  /// Connects through `transport`, timing out on `clock` (tests pass their own of both).
   static func connect(
-    _ configuration: IMAPConfiguration, transport: some IMAPTransport
+    _ configuration: IMAPConfiguration, transport: some IMAPTransport,
+    clock: TimeoutClock = .system
   ) async throws -> IMAPConnection {
     try configuration.validate()
     try Task.checkCancellation()
     let handles: PipelineHandles
     do {
-      handles = try await transport.open(configuration)
+      handles = try await openCancellably(configuration, transport: transport, clock: clock)
     } catch {
       throw Self.connectError(error)
     }
@@ -100,6 +157,32 @@ public actor IMAPConnection {
       throw Self.connectError(error)
     }
     return connection
+  }
+
+  /// Opens the transport, returning as soon as the calling task is cancelled.
+  ///
+  /// SwiftNIO's connect does not observe task cancellation; it would run until it succeeds, fails
+  /// or reaches the connect timeout. So the open runs in a task of its own, and a cancelled
+  /// caller gets `CancellationError` at once; a channel that opens after that is closed.
+  private static func openCancellably(
+    _ configuration: IMAPConfiguration, transport: some IMAPTransport, clock: TimeoutClock
+  ) async throws -> PipelineHandles {
+    let race = OpenRace()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        guard race.install(continuation) else { return }
+        Task {
+          do {
+            let handles = try await transport.open(configuration, clock: clock)
+            if !race.finish(.success(handles)) { handles.channel.close(promise: nil) }
+          } catch {
+            race.finish(.failure(error))
+          }
+        }
+      }
+    } onCancel: {
+      race.finish(.failure(CancellationError()))
+    }
   }
 
   private init(configuration: IMAPConfiguration, handles: PipelineHandles) {
@@ -116,6 +199,16 @@ public actor IMAPConnection {
   /// Bytes of IMAP data received so far (after TLS), for diagnostics and tests.
   nonisolated var bytesReceived: Int {
     handles.statistics.bytesReceived.load(ordering: .relaxed)
+  }
+
+  /// Whether reading from the server is paused by back-pressure (for tests).
+  nonisolated func isReadingPaused() async -> Bool {
+    await handles.control.isPaused()
+  }
+
+  /// Checks the running command's timeout now (tests advance their clock, then call this).
+  nonisolated func checkTimeout() async {
+    await handles.control.checkTimeout()
   }
 
   private func readGreeting() async throws {
@@ -145,7 +238,7 @@ public actor IMAPConnection {
     case let error as ChannelError:
       if case .connectTimeout = error { return IMAPError.connectTimeout }
       return IMAPError.connectFailed(String(describing: error))
-    case is NIOSSLError, is NIOSSLExtraError, is BoringSSLError:
+    case is NIOSSLError, is NIOSSLExtraError, is BoringSSLError, is ServerNameVerifier.Mismatch:
       return IMAPError.tlsHandshakeFailed(String(describing: error))
     default:
       return IMAPError.connectFailed(String(describing: error))
@@ -154,12 +247,16 @@ public actor IMAPConnection {
 
   // MARK: Closing
 
-  /// Sends LOGOUT, waits for the server's answer and closes the connection. The connection is
-  /// closed afterwards even when this throws.
+  /// Sends LOGOUT, waits for the server's answer and closes the connection.
+  ///
+  /// Once LOGOUT was sent, the connection is closed afterwards even when this throws. When
+  /// another command or a stream is still running, this throws ``IMAPError/commandInProgress``
+  /// like any other call and changes nothing; use ``close()`` to abort a running command.
   public func logout() async throws {
-    defer { closeChannel(reason: "logged out") }
+    var sent = false
+    defer { if sent { closeChannel(reason: "logged out") } }
     do {
-      _ = try await run(.logout, name: "LOGOUT")
+      _ = try await run(.logout, name: "LOGOUT", onSent: { sent = true })
     } catch IMAPError.connectionClosed where serverBye != nil {
       // The server said BYE and closed before the tagged OK: that is a completed logout.
     }
@@ -256,7 +353,7 @@ public actor IMAPConnection {
     case let error as NIOSSLError:
       if case .uncleanShutdown = error { return IMAPError.connectionClosed(serverBye) }
       return IMAPError.tlsHandshakeFailed(String(describing: error))
-    case is NIOSSLExtraError, is BoringSSLError:
+    case is NIOSSLExtraError, is BoringSSLError, is ServerNameVerifier.Mismatch:
       return IMAPError.tlsHandshakeFailed(String(describing: error))
     default:
       return IMAPError.connectionClosed(serverBye ?? String(describing: error))
@@ -289,11 +386,25 @@ public actor IMAPConnection {
 
   /// Runs a command to its tagged response, passing every other response to `handle`.
   /// NO and BAD become ``IMAPError/commandFailed(command:response:)``.
+  ///
+  /// `onSent` runs once the command was actually sent: state that depends on the command (the
+  /// selected mailbox, for example) changes there, so a call refused before sending (another
+  /// command running, cancellation, a closed connection) leaves everything as it was.
+  @discardableResult
+  func run(_ command: Command, name: String, onSent: () -> Void = {}) async throws
+    -> ResponseText
+  {
+    try await run(command, name: name, onSent: onSent) { _ in }
+  }
+
+  /// ``run(_:name:onSent:)`` with every untagged response passed to `handle`.
   @discardableResult
   func run(
-    _ command: Command, name: String, _ handle: (Response) throws -> Void = { _ in }
+    _ command: Command, name: String, onSent: () -> Void = {},
+    _ handle: (Response) throws -> Void
   ) async throws -> ResponseText {
     let tag = try send(command)
+    onSent()
     while true {
       let response = try await nextResponse()
       if case .tagged(let tagged) = response {
@@ -341,14 +452,38 @@ public actor IMAPConnection {
     var tag: Command.Tag
     var name: String
     var ended = false
+    /// The FETCH response being read, and its sequence number.
     var assembly: FetchAssembly?
+    var responseSequence: UInt32?
     var payload: Payload
 
     enum Payload {
-      case headers(HeaderItems)
+      case headers(HeaderFetch)
       case changes
-      case body(uid: UInt32, sawBody: Bool, inBody: Bool)
+      case body(BodyFetch)
     }
+  }
+
+  /// A header fetch: what was asked for, and messages whose attributes have arrived only in part
+  /// (a server may split one message's data over several FETCH responses).
+  struct HeaderFetch {
+    var items: HeaderItems
+    var withModSequence: Bool
+    /// Incomplete messages by UID, with their sequence numbers.
+    var partial: [UInt32: (sequence: UInt32?, assembly: FetchAssembly)] = [:]
+  }
+
+  /// A body fetch: the UID asked for, and what the responses so far carried.
+  struct BodyFetch {
+    var uid: UInt32
+    /// Whether a response carried the message's `BODY[]` (or NIL for it).
+    var sawBody = false
+    /// Whether body bytes are being streamed now.
+    var inBody = false
+    /// The UID of the response being read, once it arrived.
+    var responseUID: UInt32?
+    /// Whether the response being read carries `BODY[]`.
+    var responseHasBody = false
   }
 
   func startStream(_ command: Command, name: String, payload: StreamState.Payload) throws -> Int {
@@ -367,6 +502,9 @@ public actor IMAPConnection {
     }
   }
 
+  /// Whether a task is waiting for the next element of the current stream.
+  var isReadingStream: Bool { streamReading }
+
   private func currentStream(_ id: Int) throws -> StreamState {
     guard let current = stream, current.id == id else {
       throw IMAPError.invalidArgument("a stream was used outside the closure it was given to")
@@ -381,13 +519,25 @@ public actor IMAPConnection {
   ) async throws -> Element? {
     var current = try currentStream(id)
     if current.ended { return nil }
-    defer { if stream?.id == id { stream = current } }
+    // Two tasks reading one stream would interleave the halves of responses (and swift-nio's
+    // sequence allows only one waiting reader): the second is refused.
+    guard !streamReading else { throw IMAPError.streamReadConcurrently }
+    streamReading = true
+    defer {
+      streamReading = false
+      if stream?.id == id { stream = current }
+    }
     while true {
       let response = try await nextResponse()
       if case .tagged(let tagged) = response {
         current.ended = true
         _ = try complete(tagged, tag: current.tag, name: current.name)
-        return try finalElement(current)
+        do {
+          return try finalElement(current)
+        } catch let error as IMAPError {
+          if case .messageNotFound = error { throw error }
+          throw fail(error)
+        }
       }
       do {
         if let element = try emit(&current, response) { return element }
@@ -398,10 +548,20 @@ public actor IMAPConnection {
   }
 
   /// What a stream yields after its tagged OK: nothing, except a body stream whose message did
-  /// not exist.
+  /// not exist, and a header fetch that left a message incomplete.
   private func finalElement<Element>(_ current: StreamState) throws -> Element? {
-    if case .body(let uid, let sawBody, _) = current.payload, !sawBody {
-      throw IMAPError.messageNotFound(uid: uid)
+    switch current.payload {
+    case .body(let body) where !body.sawBody:
+      throw IMAPError.messageNotFound(uid: body.uid)
+    case .headers(let fetch):
+      // Flag updates (UID, FLAGS, MODSEQ only) are unsolicited and ignored; a message with some
+      // of the header data but not all would otherwise be lost silently.
+      if let uid = fetch.partial.filter({ $0.value.assembly.hasHeaderData }).keys.min() {
+        throw IMAPError.protocolViolation(
+          "the server's FETCH data for UID \(uid) is incomplete at the end of the command")
+      }
+    default:
+      break
     }
     return nil
   }
@@ -410,9 +570,13 @@ public actor IMAPConnection {
   /// end of a FETCH response.
   private func assemble(_ current: inout StreamState, _ event: FetchResponse) -> FetchAssembly? {
     switch event {
-    case .start, .startUID:
+    case .start(let sequence):
       current.assembly = FetchAssembly()
-      if case .startUID(let uid) = event { current.assembly?.uid = uid.rawValue }
+      current.responseSequence = sequence.rawValue
+    case .startUID(let uid):
+      current.assembly = FetchAssembly()
+      current.assembly?.uid = uid.rawValue
+      current.responseSequence = nil
     case .simpleAttribute(let attribute):
       current.assembly?.add(attribute)
       if case .uid(let uid) = attribute { currentUID = uid.rawValue }
@@ -436,11 +600,61 @@ public actor IMAPConnection {
 
   func nextHeader(_ id: Int) async throws -> FetchedHeader? {
     try await nextElement(id) { current, response in
-      guard case .fetch(let event) = response, case .headers(let items) = current.payload,
-        let finished = assemble(&current, event)
-      else { return nil }
-      return finished.header(items: items)
+      guard case .headers(var fetch) = current.payload else { return nil }
+      defer { current.payload = .headers(fetch) }
+      switch response {
+      case .fetch(let event):
+        let sequence = current.responseSequence
+        guard let finished = assemble(&current, event) else { return nil }
+        return try Self.collect(finished, sequence: sequence, into: &fetch)
+      case .untagged(.messageData(.expunge(let expunged))):
+        // Later sequence numbers move down by one.
+        for (uid, entry) in fetch.partial {
+          guard let sequence = entry.sequence else { continue }
+          if sequence == expunged.rawValue {
+            fetch.partial[uid]?.sequence = nil
+          } else if sequence > expunged.rawValue {
+            fetch.partial[uid]?.sequence = sequence - 1
+          }
+        }
+        return nil
+      default:
+        return nil
+      }
     }
+  }
+
+  /// Adds one FETCH response to a header fetch and returns the message once all its requested
+  /// attributes have arrived, possibly over several responses.
+  ///
+  /// A response is matched to its message by UID, or, when it carries none (an unsolicited flag
+  /// update), by sequence number to a message still incomplete; a response without a UID that
+  /// matches nothing cannot belong to the result and is ignored.
+  static func collect(
+    _ response: FetchAssembly, sequence: UInt32?, into fetch: inout HeaderFetch
+  ) throws -> FetchedHeader? {
+    let uid: UInt32
+    if let known = response.uid {
+      uid = known
+    } else if let sequence,
+      let match = fetch.partial.first(where: { $0.value.sequence == sequence })?.key
+    {
+      uid = match
+    } else {
+      return nil
+    }
+    var merged = fetch.partial[uid]?.assembly ?? FetchAssembly()
+    merged.merge(response)
+    merged.uid = uid
+    guard merged.isComplete(items: fetch.items, withModSequence: fetch.withModSequence) else {
+      fetch.partial[uid] = (sequence ?? fetch.partial[uid]?.sequence, merged)
+      return nil
+    }
+    fetch.partial[uid] = nil
+    guard let header = merged.header(items: fetch.items) else {
+      throw IMAPError.protocolViolation("the FETCH data for UID \(uid) has an invalid UID or date")
+    }
+    return header
   }
 
   func nextChange(_ id: Int) async throws -> MailboxChange? {
@@ -459,26 +673,54 @@ public actor IMAPConnection {
 
   func nextBodyChunk(_ id: Int) async throws -> Data? {
     try await nextElement(id) { current, response in
-      guard case .fetch(let event) = response,
-        case .body(let uid, let sawBody, let inBody) = current.payload
-      else { return nil }
+      guard case .fetch(let event) = response, case .body(var body) = current.payload else {
+        return nil
+      }
+      defer { current.payload = .body(body) }
       switch event {
+      case .start:
+        body.responseUID = nil
+        body.responseHasBody = false
+      case .startUID(let uid):
+        body.responseUID = uid.rawValue
+        body.responseHasBody = false
+      case .simpleAttribute(.uid(let uid)):
+        body.responseUID = uid.rawValue
+        try Self.checkBodyUID(body)
       case .streamingBegin(let kind, _):
         if case .body(let section, _) = kind, section == SectionSpecifier() {
-          current.payload = .body(uid: uid, sawBody: true, inBody: true)
+          body.responseHasBody = true
+          try Self.checkBodyUID(body)
+          body.sawBody = true
+          body.inBody = true
         }
-      case .streamingBytes(let bytes) where inBody:
+      case .streamingBytes(let bytes) where body.inBody:
         return Data(bytes.readableBytesView)
       case .streamingEnd:
-        current.payload = .body(uid: uid, sawBody: sawBody, inBody: false)
+        body.inBody = false
       case .simpleAttribute(.nilBody(let kind)):
         if case .body(let section, _) = kind, section == SectionSpecifier() {
-          current.payload = .body(uid: uid, sawBody: true, inBody: false)
+          body.responseHasBody = true
+          try Self.checkBodyUID(body)
+          body.sawBody = true
+        }
+      case .finish:
+        if body.responseHasBody, body.responseUID == nil {
+          throw IMAPError.protocolViolation(
+            "the server sent BODY[] without the message's UID (asked for UID \(body.uid))")
         }
       default:
         break
       }
       return nil
+    }
+  }
+
+  /// Throws when the response carrying `BODY[]` is for another message than the one asked for.
+  private static func checkBodyUID(_ body: BodyFetch) throws {
+    if body.responseHasBody, let received = body.responseUID, received != body.uid {
+      throw IMAPError.protocolViolation(
+        "asked for the body of UID \(body.uid), the server sent UID \(received)")
     }
   }
 

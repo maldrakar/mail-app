@@ -40,6 +40,9 @@ struct PosixTransport: IMAPTransport {
           let handler = try NIOSSLClientHandler(
             context: tls.context, serverHostname: tls.serverName)
           try channel.pipeline.syncOperations.addHandler(handler)
+          if let name = tls.serverName {
+            try channel.pipeline.syncOperations.addHandler(ServerNameVerifier(serverName: name))
+          }
         }
         return try installPipeline(channel)
       }
@@ -48,6 +51,7 @@ struct PosixTransport: IMAPTransport {
 
   private struct TLSSetup: Sendable {
     var context: NIOSSLContext
+    /// The DNS name to verify and send in SNI, or `nil` to verify the peer's IP address.
     var serverName: String?
   }
 
@@ -77,12 +81,14 @@ struct PosixTransport: IMAPTransport {
     } catch {
       throw IMAPError.invalidConfiguration("TLS cannot be set up: \(error)")
     }
-    // SNI cannot carry an IP address; without a name, NIOSSL checks the certificate against the
-    // peer's IP address instead.
-    let name =
-      options.serverName
-      ?? (IMAPConfiguration.isIPAddress(configuration.host) ? nil : configuration.host)
-    return TLSSetup(context: context, serverName: name)
+    // The name to verify is the configured server name, else the host. A DNS name goes into SNI
+    // and must match a DNS entry of the certificate (swift-nio-ssl's check plus
+    // ServerNameVerifier, which refuses IP entries for it). An IP address cannot go into SNI;
+    // without a name, swift-nio-ssl checks the certificate's IP entries against the peer's
+    // address.
+    let name = options.serverName ?? configuration.host
+    return TLSSetup(
+      context: context, serverName: IMAPConfiguration.isIPAddress(name) ? nil : name)
   }
 }
 
@@ -108,14 +114,23 @@ typealias ResponseSequence = NIOThrowingAsyncSequenceProducer<
 extension IMAPTransport {
   /// Connects and installs the IMAP pipeline: an activity tracker on the decrypted bytes, the
   /// swift-nio-imap codec with the configured size limit, and the bridge to async code.
-  func open(_ configuration: IMAPConfiguration) async throws -> PipelineHandles {
+  ///
+  /// ``IMAPConfiguration/connectTimeout`` is one deadline, taken here: the transport bounds the
+  /// TCP connect by it, and the bridge fails with ``IMAPError/connectTimeout`` when the TLS
+  /// handshake and the greeting are not done by the same deadline.
+  func open(_ configuration: IMAPConfiguration, clock: TimeoutClock) async throws
+    -> PipelineHandles
+  {
     let limit = configuration.effectiveResponseSizeLimit
     let connectTimeout = TimeAmount(configuration.connectTimeout)
+    let deadline = clock.now() + connectTimeout
     return try await connect(configuration) { channel in
       let statistics = TransportStatistics()
-      let tracker = ActivityTracker(statistics: statistics)
+      let tracker = ActivityTracker(statistics: statistics, clock: clock)
       let bridge = ResponseBridge(
-        tracker: tracker, watch: .init(timeout: connectTimeout, error: .connectTimeout))
+        tracker: tracker,
+        watch: .init(timeout: connectTimeout, error: .connectTimeout, deadline: deadline),
+        clock: clock)
       let operations = channel.pipeline.syncOperations
       try operations.addHandler(tracker)
       try operations.addHandler(

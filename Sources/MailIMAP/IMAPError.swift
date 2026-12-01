@@ -10,7 +10,7 @@ public enum IMAPError: Error, Sendable, Hashable {
   /// The TCP connection could not be opened (refused, unreachable, name not resolved).
   case connectFailed(String)
   /// The TLS handshake failed, for example because the certificate is not trusted or does not
-  /// carry the expected host name.
+  /// carry the expected server name or IP address (see ``IMAPConfiguration/TLSOptions``).
   case tlsHandshakeFailed(String)
   /// The TCP connect, the TLS handshake and the greeting did not finish within
   /// ``IMAPConfiguration/connectTimeout``.
@@ -39,6 +39,10 @@ public enum IMAPError: Error, Sendable, Hashable {
   /// Another command is still running on this connection (one command at a time). Nothing was
   /// sent; the running command is not affected.
   case commandInProgress
+  /// Another task is already waiting for the next element of the same streamed result: a
+  /// stream must be read by one task at a time. Nothing was read; the other task's read and the
+  /// connection are not affected.
+  case streamReadConcurrently
   /// The connection was closed before this call: by ``IMAPConnection/close()``, by
   /// ``IMAPConnection/logout()``, or after an earlier error, timeout, cancellation or a stream
   /// left before its end. `reason` describes what closed it.
@@ -105,6 +109,7 @@ extension IMAPError: CustomStringConvertible {
     case .responseTooLarge(let limit, let uid):
       "a response element exceeded \(limit) bytes" + (uid.map { " (UID \($0))" } ?? "")
     case .commandInProgress: "another command is running on this connection"
+    case .streamReadConcurrently: "another task is already reading this stream"
     case .connectionUnavailable(let reason): "the connection is closed: \(reason)"
     case .noMailboxSelected: "no mailbox is selected"
     case .messageNotFound(let uid): "message UID \(uid) does not exist"

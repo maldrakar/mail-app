@@ -200,24 +200,24 @@ extension IMAPConnection {
     var uidValidity: UInt32?
     var uidNext: UInt32?
     var highestModSequence: UInt64?
-    selectedMailbox = nil
-    do {
-      try await run(.examine(name, parameters), name: "EXAMINE") { response in
-        switch response {
-        case .untagged(.mailboxData(.exists(let value))):
-          count = value
-        case .untagged(.conditionalState(.ok(let text))):
-          switch text.code {
-          case .uidValidity(let value)?: uidValidity = UInt32(value)
-          case .uidNext(let value)?: uidNext = value.rawValue
-          case .highestModificationSequence(let value)?: highestModSequence = UInt64(value)
-          default: break
-          }
-        default:
-          break
+    func handle(_ response: Response) {
+      switch response {
+      case .untagged(.mailboxData(.exists(let value))):
+        count = value
+      case .untagged(.conditionalState(.ok(let text))):
+        switch text.code {
+        case .uidValidity(let value)?: uidValidity = UInt32(value)
+        case .uidNext(let value)?: uidNext = value.rawValue
+        case .highestModificationSequence(let value)?: highestModSequence = UInt64(value)
+        default: break
         }
+      default:
+        break
       }
     }
+    // The server deselects its mailbox once EXAMINE is sent, even when EXAMINE fails.
+    try await run(
+      .examine(name, parameters), name: "EXAMINE", onSent: { selectedMailbox = nil }, handle)
     guard let uidValidity else {
       throw fail(IMAPError.protocolViolation("EXAMINE \(path) returned no UIDVALIDITY"))
     }
@@ -234,20 +234,36 @@ extension IMAPConnection {
     return MailboxName(ModifiedUTF7.encode(path))
   }
 
+  /// Sends ENABLE once per connection. The flag is set only once ENABLE was sent (or is not
+  /// needed), so a call refused before sending tries again next time. A NO to ENABLE is not
+  /// fatal: the connection continues without the extension.
   private func enableExtensionsIfNeeded() async throws {
     guard !didEnableExtensions, isAuthenticated else { return }
-    didEnableExtensions = true
-    guard capabilities.contains("ENABLE") else { return }
-    if capabilities.contains("QRESYNC") {
-      try await run(.enable([.qresync]), name: "ENABLE")
-    } else if capabilities.contains("CONDSTORE") {
-      try await run(.enable([.condStore]), name: "ENABLE")
+    let capability: Capability
+    if capabilities.contains("ENABLE"), capabilities.contains("QRESYNC") {
+      capability = .qresync
+    } else if capabilities.contains("ENABLE"), capabilities.contains("CONDSTORE") {
+      capability = .condStore
+    } else {
+      didEnableExtensions = true
+      return
+    }
+    do {
+      try await run(.enable([capability]), name: "ENABLE", onSent: { didEnableExtensions = true })
+    } catch IMAPError.commandFailed {
+      // Continue without the extension.
     }
   }
 
   private var hasCondStore: Bool {
     capabilities.contains("CONDSTORE") || enabledExtensions.contains("CONDSTORE")
       || enabledExtensions.contains("QRESYNC")
+  }
+
+  /// Whether the selected mailbox keeps mod-sequences: CONDSTORE, and EXAMINE returned
+  /// HIGHESTMODSEQ (a mailbox answered with NOMODSEQ refuses MODSEQ and CHANGEDSINCE).
+  private var selectedMailboxHasModSequences: Bool {
+    hasCondStore && selectedMailbox?.highestModSequence != nil
   }
 
   private func requireSelection() throws -> SelectedMailbox {
@@ -263,10 +279,17 @@ extension IMAPConnection {
   /// them to `body` as a stream, in the order the server sends them (ascending UID on common
   /// servers).
   ///
-  /// The stream yields each message as soon as its response is complete; nothing is collected,
-  /// and a consumer that reads slowly slows the server down (back-pressure) instead of making
-  /// the client buffer. UIDs that no longer exist are skipped by the server. FETCH responses
-  /// that do not carry the requested items (flag updates caused by other sessions) are ignored.
+  /// The stream yields each message as soon as all its requested attributes have arrived (a
+  /// server may split them over several FETCH responses; they are merged); nothing else is
+  /// collected, and a consumer that reads slowly slows the server down (back-pressure) instead of
+  /// making the client buffer. UIDs that no longer exist are skipped by the server. FETCH
+  /// responses that carry only flags for a message that is not otherwise in the result
+  /// (flag updates caused by other sessions) are ignored. When the command ends while a message
+  /// has some but not all of its header data, the stream throws
+  /// ``IMAPError/protocolViolation(_:)`` naming its UID instead of dropping it.
+  ///
+  /// `MODSEQ` is requested (and ``FetchedHeader/modSequence`` set) when the selected mailbox
+  /// keeps mod-sequences.
   ///
   /// The stream throws instead of ending early when anything goes wrong; in particular a
   /// connection dropped mid-fetch throws ``IMAPError/connectionClosed(_:)``, and a message whose
@@ -278,8 +301,10 @@ extension IMAPConnection {
   /// - Parameters:
   ///   - uids: UID ranges; `UInt32.max` as an upper bound means "up to the last message".
   ///   - items: ``HeaderItems/full`` (default) or ``HeaderItems/minimal``.
-  ///   - body: Reads the stream. The stream must not be used after `body` returns. If `body`
-  ///     returns or throws before the stream ended, the connection is closed.
+  ///   - body: Reads the stream, from one task at a time (a second task asking for the next
+  ///     element while one waits gets ``IMAPError/streamReadConcurrently``). The stream must not
+  ///     be used after `body` returns. If `body` returns or throws before the stream ended, the
+  ///     connection is closed.
   public nonisolated(nonsending) func fetchHeaders<Result>(
     uids: [ClosedRange<UInt32>],
     items: HeaderItems = .full,
@@ -292,7 +317,8 @@ extension IMAPConnection {
   private func startHeaderFetch(uids: [ClosedRange<UInt32>], items: HeaderItems) throws -> Int {
     _ = try requireSelection()
     var attributes: [FetchAttribute] = [.uid, .flags, .internalDate, .rfc822Size]
-    if hasCondStore { attributes.append(.modificationSequence) }
+    let withModSequence = selectedMailboxHasModSequences
+    if withModSequence { attributes.append(.modificationSequence) }
     if items == .full {
       attributes += [
         .envelope, .bodyStructure(extensions: true),
@@ -301,7 +327,7 @@ extension IMAPConnection {
     }
     return try startStream(
       .uidFetch(try Self.uidSet(uids), attributes, []), name: "UID FETCH",
-      payload: .headers(items))
+      payload: .headers(HeaderFetch(items: items, withModSequence: withModSequence)))
   }
 
   /// Fetches what changed in the selected mailbox since `modSequence` (CONDSTORE/QRESYNC), as a
@@ -314,8 +340,11 @@ extension IMAPConnection {
   ///
   /// Streaming, errors and closing work as in ``fetchHeaders(uids:items:_:)``.
   ///
-  /// - Throws: ``IMAPError/unsupportedByServer(_:)`` when the server has no CONDSTORE,
-  ///   ``IMAPError/noMailboxSelected``, or a connection error.
+  /// - Parameter modSequence: At most `Int64.max` (RFC 7162's limit); larger values throw
+  ///   ``IMAPError/invalidArgument(_:)``.
+  /// - Throws: ``IMAPError/unsupportedByServer(_:)`` when the server has no CONDSTORE or the
+  ///   selected mailbox keeps no mod-sequences (NOMODSEQ), ``IMAPError/noMailboxSelected``,
+  ///   ``IMAPError/invalidArgument(_:)``, or a connection error.
   public nonisolated(nonsending) func fetchChanges<Result>(
     since modSequence: UInt64,
     uids: [ClosedRange<UInt32>] = [1...UInt32.max],
@@ -335,6 +364,12 @@ extension IMAPConnection {
     _ = try requireSelection()
     guard hasCondStore else {
       throw IMAPError.unsupportedByServer("CONDSTORE is needed for changes since a mod-sequence")
+    }
+    guard selectedMailboxHasModSequences else {
+      throw IMAPError.unsupportedByServer("the selected mailbox keeps no mod-sequences (NOMODSEQ)")
+    }
+    guard modSequence <= UInt64(Int64.max) else {
+      throw IMAPError.invalidArgument("a mod-sequence is at most \(Int64.max), not \(modSequence)")
     }
     var modifiers: [FetchModifier] = [
       .changedSince(
@@ -381,8 +416,12 @@ extension IMAPConnection {
   /// memory stays bounded whatever the message size.
   ///
   /// The stream throws ``IMAPError/messageNotFound(uid:)`` at its end when the server returned
-  /// no such message, and ``IMAPError/connectionClosed(_:)`` when the connection drops before the
-  /// end. Closing works as in ``fetchHeaders(uids:items:_:)``.
+  /// no such message, ``IMAPError/protocolViolation(_:)`` when the server sends the body of
+  /// another UID or without its UID, and ``IMAPError/connectionClosed(_:)`` when the connection
+  /// drops before the end. Closing works as in ``fetchHeaders(uids:items:_:)``.
+  ///
+  /// - Parameter uid: A UID from 1 to `UInt32.max - 1` (`UInt32.max` would be sent as `*`, which
+  ///   means "the last message"); others throw ``IMAPError/invalidArgument(_:)``.
   public nonisolated(nonsending) func fetchBody<Result>(
     uid: UInt32,
     _ body: (BodyStream) async throws -> Result
@@ -392,11 +431,14 @@ extension IMAPConnection {
   }
 
   private func startBodyFetch(uid: UInt32) throws -> Int {
+    guard uid != 0, uid != UInt32.max else {
+      throw IMAPError.invalidArgument("UID \(uid) does not name one message")
+    }
     _ = try requireSelection()
     return try startStream(
       .uidFetch(
         try Self.uidSet([uid...uid]), [.uid, .bodySection(peek: true, SectionSpecifier(), nil)], []),
-      name: "UID FETCH", payload: .body(uid: uid, sawBody: false, inBody: false))
+      name: "UID FETCH", payload: .body(BodyFetch(uid: uid)))
   }
 
   private nonisolated(nonsending) func withStream<Result>(
@@ -449,7 +491,8 @@ struct UIDRangeBuilder {
 
 // MARK: - Streams
 
-/// The headers of a fetch, in arrival order. Valid only inside the closure it was passed to.
+/// The headers of a fetch, in arrival order. Valid only inside the closure it was passed to, and
+/// read by one task at a time (see ``IMAPError/streamReadConcurrently``).
 public struct HeaderStream: AsyncSequence, Sendable {
   public typealias Element = FetchedHeader
   let connection: IMAPConnection
@@ -470,7 +513,7 @@ public struct HeaderStream: AsyncSequence, Sendable {
 }
 
 /// Changes since a mod-sequence, in arrival order. Valid only inside the closure it was passed
-/// to.
+/// to, and read by one task at a time (see ``IMAPError/streamReadConcurrently``).
 public struct ChangeStream: AsyncSequence, Sendable {
   public typealias Element = MailboxChange
   let connection: IMAPConnection
@@ -490,7 +533,8 @@ public struct ChangeStream: AsyncSequence, Sendable {
   }
 }
 
-/// A message's bytes as chunks, in order. Valid only inside the closure it was passed to.
+/// A message's bytes as chunks, in order. Valid only inside the closure it was passed to, and
+/// read by one task at a time (see ``IMAPError/streamReadConcurrently``).
 public struct BodyStream: AsyncSequence, Sendable {
   public typealias Element = Data
   let connection: IMAPConnection

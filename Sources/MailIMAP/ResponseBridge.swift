@@ -2,6 +2,14 @@ import NIOCore
 import NIOIMAP
 import Synchronization
 
+/// The time source of the timeouts. Production uses the system's monotonic clock; tests use a
+/// clock they advance by hand, so no timeout depends on how fast a loaded machine runs.
+struct TimeoutClock: Sendable {
+  let now: @Sendable () -> NIODeadline
+
+  static let system = TimeoutClock(now: { .now() })
+}
+
 /// Records when decrypted bytes last arrived, below the IMAP codec, so the inactivity timeout sees
 /// progress even while one long response element is still incomplete.
 final class ActivityTracker: ChannelInboundHandler {
@@ -9,21 +17,24 @@ final class ActivityTracker: ChannelInboundHandler {
   typealias InboundOut = ByteBuffer
 
   private let statistics: TransportStatistics
-  private(set) var lastRead = NIODeadline.now()
+  private let clock: TimeoutClock
+  private(set) var lastRead: NIODeadline
 
-  init(statistics: TransportStatistics) {
+  init(statistics: TransportStatistics, clock: TimeoutClock) {
     self.statistics = statistics
+    self.clock = clock
+    self.lastRead = clock.now()
   }
 
   func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-    lastRead = .now()
+    lastRead = clock.now()
     statistics.bytesReceived.add(unwrapInboundIn(data).readableBytes, ordering: .relaxed)
     context.fireChannelRead(data)
   }
 }
 
 /// The last handler of the pipeline: hands responses to async code with back-pressure, and
-/// enforces the inactivity timeout.
+/// enforces the timeouts.
 ///
 /// Back-pressure: responses go into a `NIOThrowingAsyncSequenceProducer` with a high/low
 /// watermark. When the consumer falls behind and the buffer passes the high watermark, this
@@ -33,10 +44,11 @@ final class ActivityTracker: ChannelInboundHandler {
 /// element (a network read of at most 64 KiB, or one response element within the size limit),
 /// plus the kernel's socket buffers.
 ///
-/// Timeout: while a command is running (see ``BridgeControl``) and a read is outstanding, the
+/// Timeouts: while a command is running (see ``BridgeControl``) and a read is outstanding, the
 /// handler checks that bytes keep arriving; when none arrived for the configured time it fails the
 /// stream with the configured error and closes the channel. Time while reading is paused by
-/// back-pressure does not count.
+/// back-pressure does not count. Connecting is watched differently: one absolute deadline, taken
+/// before the TCP connect, covers the TLS handshake and the greeting, whatever arrives meanwhile.
 ///
 /// All state is confined to the channel's event loop.
 final class ResponseBridge: ChannelDuplexHandler {
@@ -47,6 +59,8 @@ final class ResponseBridge: ChannelDuplexHandler {
   struct Watch {
     var timeout: TimeAmount
     var error: IMAPError
+    /// When set, the watch fails at this time whether or not bytes arrive (the connect deadline).
+    var deadline: NIODeadline?
   }
 
   /// Wakes the handler on its event loop when the consumer wants more or has gone away.
@@ -65,24 +79,28 @@ final class ResponseBridge: ChannelDuplexHandler {
 
   var source: ResponseSequence.Source?
   private let tracker: ActivityTracker
+  private let clock: TimeoutClock
   private var context: ChannelHandlerContext?
   private var pending: [Response] = []
   private var producing = true
   private var deferredRead = false
   private var watch: Watch?
-  private var watchStarted = NIODeadline.now()
+  private var watchStarted: NIODeadline
   private var readOutstandingSince: NIODeadline?
   private var timer: Scheduled<Void>?
 
-  init(tracker: ActivityTracker, watch: Watch) {
+  init(tracker: ActivityTracker, watch: Watch, clock: TimeoutClock) {
     self.tracker = tracker
     self.watch = watch
+    self.clock = clock
+    self.watchStarted = clock.now()
   }
 
   // MARK: Inbound
 
   func handlerAdded(context: ChannelHandlerContext) {
     self.context = context
+    armTimer()
   }
 
   func handlerRemoved(context: ChannelHandlerContext) {
@@ -122,7 +140,7 @@ final class ResponseBridge: ChannelDuplexHandler {
   }
 
   private func forwardRead(_ context: ChannelHandlerContext) {
-    if readOutstandingSince == nil { readOutstandingSince = .now() }
+    if readOutstandingSince == nil { readOutstandingSince = clock.now() }
     armTimer()
     context.read()
   }
@@ -146,7 +164,7 @@ final class ResponseBridge: ChannelDuplexHandler {
 
   func beginWatch(_ watch: Watch) {
     self.watch = watch
-    watchStarted = .now()
+    watchStarted = clock.now()
     cancelTimer()
     armTimer()
   }
@@ -154,6 +172,17 @@ final class ResponseBridge: ChannelDuplexHandler {
   func endWatch() {
     watch = nil
     cancelTimer()
+  }
+
+  /// Whether reading is paused by back-pressure, with no read outstanding (for tests).
+  var isPaused: Bool { !producing && readOutstandingSince == nil }
+
+  /// Checks the watch now instead of when its timer fires (tests advance their clock, then call
+  /// this).
+  func checkTimeout() {
+    if let deadline = currentDeadline(), deadline <= clock.now(), let watch {
+      fail(watch.error)
+    }
   }
 
   // MARK: Delivery
@@ -185,29 +214,36 @@ final class ResponseBridge: ChannelDuplexHandler {
     context?.close(promise: nil)
   }
 
-  // MARK: Inactivity timer
+  // MARK: Timer
 
   private func armTimer() {
-    guard timer == nil, let watch, let since = readOutstandingSince else { return }
-    schedule(at: quietSince(since) + watch.timeout)
+    guard timer == nil, let deadline = currentDeadline() else { return }
+    schedule(at: deadline)
   }
 
-  private func quietSince(_ readSince: NIODeadline) -> NIODeadline {
-    max(readSince, tracker.lastRead, watchStarted)
+  /// When the current watch fails if nothing changes, or `nil` when nothing is being timed (no
+  /// watch, or an inactivity watch while no read is outstanding).
+  private func currentDeadline() -> NIODeadline? {
+    guard let watch else { return nil }
+    if let deadline = watch.deadline { return deadline }
+    guard let since = readOutstandingSince else { return nil }
+    return max(since, tracker.lastRead, watchStarted) + watch.timeout
   }
 
+  /// Schedules a check at `deadline` of the timeout clock. The delay is measured on that clock,
+  /// so a test clock that is not advanced never lets a timer expire on its own.
   private func schedule(at deadline: NIODeadline) {
     guard let context else { return }
-    timer = context.eventLoop.assumeIsolated().scheduleTask(deadline: deadline) {
+    let delay = max(deadline - clock.now(), .milliseconds(1))
+    timer = context.eventLoop.assumeIsolated().scheduleTask(in: delay) {
       self.timerFired()
     }
   }
 
   private func timerFired() {
     timer = nil
-    guard let watch, let since = readOutstandingSince else { return }
-    let deadline = quietSince(since) + watch.timeout
-    if deadline <= .now() {
+    guard let deadline = currentDeadline(), let watch else { return }
+    if deadline <= clock.now() {
       fail(watch.error)
     } else {
       schedule(at: deadline)
@@ -231,5 +267,15 @@ struct BridgeControl: Sendable {
 
   func endWatch() {
     eventLoop.execute { bridge.value.endWatch() }
+  }
+
+  /// Whether reading is paused by back-pressure (for tests).
+  func isPaused() async -> Bool {
+    (try? await eventLoop.submit { bridge.value.isPaused }.get()) ?? false
+  }
+
+  /// Checks the running watch against the clock now (for tests with a hand-advanced clock).
+  func checkTimeout() async {
+    try? await eventLoop.submit { bridge.value.checkTimeout() }.get()
   }
 }

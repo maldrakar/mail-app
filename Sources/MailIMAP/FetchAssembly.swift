@@ -45,8 +45,37 @@ struct FetchAssembly {
     referencesField = field
   }
 
-  /// The header, or `nil` when this FETCH does not carry what a header fetch asked for (an
-  /// unsolicited FETCH, for example a flag update from another session).
+  /// Adds what `later`, a later FETCH response for the same message, carries; its values win.
+  mutating func merge(_ later: FetchAssembly) {
+    uid = later.uid ?? uid
+    flags = later.flags ?? flags
+    envelope = later.envelope ?? envelope
+    internalDate = later.internalDate ?? internalDate
+    size = later.size ?? size
+    modSequence = later.modSequence ?? modSequence
+    bodyStructure = later.bodyStructure ?? bodyStructure
+    referencesField = later.referencesField ?? referencesField
+  }
+
+  /// Whether every attribute a header fetch asked for has arrived.
+  func isComplete(items: HeaderItems, withModSequence: Bool) -> Bool {
+    guard uid != nil, flags != nil, internalDate != nil, size != nil else { return false }
+    if withModSequence, modSequence == nil { return false }
+    if items == .full, envelope == nil || bodyStructure == nil || referencesField == nil {
+      return false
+    }
+    return true
+  }
+
+  /// Whether this carries any header data beyond UID, FLAGS and MODSEQ (which unsolicited
+  /// flag updates also carry).
+  var hasHeaderData: Bool {
+    envelope != nil || internalDate != nil || size != nil || bodyStructure != nil
+      || referencesField != nil
+  }
+
+  /// The header, or `nil` when the UID or the INTERNALDATE is missing or invalid. Callers check
+  /// ``isComplete(items:withModSequence:)`` first.
   func header(items: HeaderItems) -> FetchedHeader? {
     guard let uid, uid != 0, let internalDate, let received = Self.date(internalDate) else {
       return nil

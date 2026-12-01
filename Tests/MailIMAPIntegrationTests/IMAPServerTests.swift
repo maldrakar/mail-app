@@ -26,7 +26,7 @@ struct IMAPServerTests {
     }
   }
 
-  @Test func tlsFailsWhenTheCertificateIsNotTrusted() async throws {
+  @Test func tlsFailsWhenTheCertificateIsNotTrustedOrNamesAnotherHost() async throws {
     // The per-run certificate is self-signed, so it is not under any system root.
     await #expect {
       try await IMAPConnection.connect(server.tlsConfiguration(trust: .system))
@@ -34,9 +34,14 @@ struct IMAPServerTests {
       guard case IMAPError.tlsHandshakeFailed = error else { return false }
       return true
     }
-    // A name mismatch cannot be shown with this certificate: it also names IP 127.0.0.1, and
-    // swift-nio-ssl accepts a certificate whose IP address entry matches the peer's address
-    // whatever name was asked for.
+    // It names DNS:localhost and IP:127.0.0.1. Its IP entry equals the address connected to,
+    // which must not stand in for another DNS name (swift-nio-ssl alone would accept it).
+    await #expect {
+      try await IMAPConnection.connect(server.tlsConfiguration(serverName: "mail.example.com"))
+    } throws: { error in
+      guard case IMAPError.tlsHandshakeFailed = error else { return false }
+      return true
+    }
   }
 
   @Test func aWrongPasswordIsRejected() async throws {
@@ -267,7 +272,9 @@ struct IMAPServerTests {
     }
     let size = header.count + lines * line.count
     let path = (folder as NSString).appendingPathComponent("cur/1780000001.M1P1.big,S=\(size):2,")
-    FileManager.default.createFile(atPath: path, contents: Data(header))
+    guard FileManager.default.createFile(atPath: path, contents: Data(header)) else {
+      throw FixtureError("cannot write \(path)")
+    }
     let handle = try #require(FileHandle(forWritingAtPath: path))
     try handle.seekToEnd()
     let block = Data((0..<256).flatMap { _ in line })
