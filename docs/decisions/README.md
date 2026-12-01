@@ -35,3 +35,5 @@ This folder holds the project's architectural and key product decisions, one per
 | [0011](0011-multiple-accounts-unified.md) | Multiple accounts with a unified view | Accepted |
 | [0012](0012-credential-storage.md) | Credential storage | Accepted |
 | [0013](0013-native-ui-first.md) | Native UI first | Accepted |
+| [0014](0014-command-line-client.md) | Command-line client | Accepted |
+| [0015](0015-offline-depth.md) | Offline depth | Accepted |
