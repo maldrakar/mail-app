@@ -14,6 +14,9 @@ let package = Package(
     .watchOS(.v26),
   ],
   products: [
+    // The command-line client (0014). Its name is the owner's open decision; it is also kept in
+    // AppIdentity.name (Sources/MailCLI).
+    .executable(name: "mail-app", targets: ["mail-app"]),
     .library(name: "MailCredentials", targets: ["MailCredentials"]),
     .library(name: "MailCredentialsKeychain", targets: ["MailCredentialsKeychain"]),
     .library(name: "MailEngine", targets: ["MailEngine"]),
@@ -32,8 +35,27 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.29.0"),
     // Already in the graph through swift-nio-imap; used directly to read certificate names.
     .package(url: "https://github.com/apple/swift-asn1.git", from: "1.0.0"),
+    // Argument parsing for the command-line client. Apache-2.0.
+    .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
   ],
   targets: [
+    // The command-line client: a thin entry point over MailCLI.
+    .executableTarget(
+      name: "mail-app",
+      dependencies: ["MailCLI"],
+      swiftSettings: strictSettings
+    ),
+    // The command-line client's commands and output, unit-testable with an injected
+    // environment. Portable; holds no mail logic of its own (0014).
+    .target(
+      name: "MailCLI",
+      dependencies: [
+        "MailCredentials", "MailCredentialsKeychain", "MailEngine", "MailModel", "MailProvider",
+        "MailProviderIMAP", "MailStore", "MailSync",
+        .product(name: "ArgumentParser", package: "swift-argument-parser"),
+      ],
+      swiftSettings: strictSettings
+    ),
     // The facade apps and the command-line client use: accounts with their credentials, sync,
     // status. Portable; builds IMAP providers for real accounts.
     .target(
@@ -121,6 +143,20 @@ let package = Package(
         "MailStore",
         "MailSync",
       ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailCLITests",
+      dependencies: [
+        "MailCLI", "MailCredentials", "MailEngine", "MailModel", "MailProvider",
+        "MailProviderTestSupport", "MailStore", "MailSync",
+      ],
+      swiftSettings: strictSettings
+    ),
+    // Run only by scripts/integration.sh: drives the built executable against the test server.
+    .testTarget(
+      name: "MailCLIIntegrationTests",
+      dependencies: [],
       swiftSettings: strictSettings
     ),
     .testTarget(

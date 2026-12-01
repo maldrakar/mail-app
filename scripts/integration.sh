@@ -192,5 +192,20 @@ if grep -q 'skipped' "$WORK/swift-engine.log"; then
   fail "MailEngineIntegrationTests were skipped although the server is running"
 fi
 
+# The command-line client as a subprocess, after the engine suite. It runs the debug build of the
+# executable, whose secrets go to a test credential file in a temporary directory (never the
+# Keychain; see Sources/MailCLI/InsecureTestCredentialStore.swift).
+log "Swift: MailCLIIntegrationTests (the built executable) against this server"
+swift build --product mail-app || fail "building the mail-app executable failed"
+MAIL_APP_CLI="$(swift build --show-bin-path)/mail-app"
+export MAIL_APP_CLI
+swift test --filter MailCLIIntegrationTests 2>&1 | tee "$WORK/swift-cli.log" ||
+  fail "MailCLIIntegrationTests failed (output above)"
+grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-cli.log" | grep -q '^✔' ||
+  fail "MailCLIIntegrationTests did not report a passing run"
+if grep -q 'skipped' "$WORK/swift-cli.log"; then
+  fail "MailCLIIntegrationTests were skipped although the server is running"
+fi
+
 log "All server-backed checks ran"
 COMPLETED=1

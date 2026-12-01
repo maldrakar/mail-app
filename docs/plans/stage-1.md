@@ -55,7 +55,7 @@ One pull request per piece. Pieces 3a and 4 always get a reviewer (concurrency, 
 | 3b | Provider interface; IMAP provider mapping onto the model; credential store interface with a Keychain implementation | Provider tests pass against the local test server | 2, 3a | done |
 | 4 | Sync engine: first and repeated sync, new mail, flags, removals, mailbox reset, resume after interruption, several accounts at once | All sync scenarios pass against a scripted fake provider and against the test server | 2, 3b | done |
 | 5 | Message bodies on demand and background download per 0015, stored as files | Tests cover the retention period, on-demand fetch and the download queue | 4 | not started |
-| 6 | Command-line client; acceptance on the owner's Gmail with an app password; speed measurement on a 50,000-message mailbox | Owner's Gmail syncs and per-mailbox counts match the server; first-sync time recorded | 4 | not started |
+| 6 | Command-line client; acceptance on the owner's Gmail with an app password; speed measurement on a 50,000-message mailbox | Owner's Gmail syncs and per-mailbox counts match the server; first-sync time recorded | 4 | done except the owner's Gmail acceptance (`mail-app verify --deep`); see [docs/cli.md](../cli.md) and the measurement below |
 
 Pieces 5 and 6 run in parallel.
 
@@ -80,6 +80,17 @@ Pieces 5 and 6 run in parallel.
 - An interrupted sync resumes and reaches the same result as an uninterrupted one.
 - The owner's Gmail syncs through the command-line client, and per-mailbox message counts match the server.
 - First-sync speed is measured on 50,000 messages. The target number is set after the first measurement.
+
+## First-sync measurement
+
+`scripts/measure-first-sync.sh 50000`, run on 2026-12-02 on an Apple M4 Pro (macOS, local Dovecot 2.4 over plaintext on localhost, release build of the command-line client). One INBOX of 50,000 generated messages (205 MB of Maildir: one to three recipients, every 50th message with 150-300 recipients, every 5th subject non-ASCII, some threads and multipart messages), headers only (bodies come with piece 5):
+
+| | Wall time | Rate | Peak memory |
+|---|---|---|---|
+| First sync | 5.9 s | 8,500 messages/s | 41 MB |
+| Second sync, no changes | 0.05 s | | 18 MB |
+
+Database after the first sync: 49 MB. `verify --deep` matched every mailbox. The first sync includes Dovecot building its own index of the mailbox. A real provider over the internet will be slower (latency, TLS, server limits); the owner's Gmail run gives that number. No target is set yet.
 
 ## Not in stage 1
 

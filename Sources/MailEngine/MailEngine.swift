@@ -146,3 +146,21 @@ public actor MailEngine {
     sync.statusUpdates(bufferingPolicy: bufferingPolicy)
   }
 }
+
+// MARK: - Syncing some of the accounts
+
+extension MailEngine {
+  /// Starts syncing only the stored accounts in `accounts`; the others are not synced by this
+  /// engine. For a command-line run that syncs one account (`sync --account`).
+  ///
+  /// Accounts this engine already knows (added through it, or by an earlier start) start too.
+  /// Identifiers of accounts that are not stored are ignored.
+  public func start(only accounts: Set<AccountID>) async throws {
+    let known = Set(await sync.accountIDs)
+    for account in try await database.accounts()
+    where accounts.contains(account.id) && !known.contains(account.id) {
+      await sync.add(account)
+    }
+    await sync.start()
+  }
+}

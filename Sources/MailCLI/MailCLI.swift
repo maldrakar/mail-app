@@ -1,0 +1,258 @@
+import ArgumentParser
+import Foundation
+import MailCredentials
+import MailEngine
+import MailModel
+import MailProvider
+import MailStore
+import MailSync
+
+/// The command-line client: parses the arguments, runs the command and returns the exit status.
+/// `main` only calls ``run(_:environment:)`` with the live environment.
+public enum MailCLI {
+  /// Runs the client with `arguments` (without the program name).
+  ///
+  /// - Returns: The exit status (see ``ExitStatus``).
+  public static func run(_ arguments: [String], environment: CLIEnvironment) async -> Int32 {
+    let wantsJSON = arguments.contains("--json")
+    let parsed: any ParsableCommand
+    do {
+      parsed = try RootCommand.parseAsRoot(arguments)
+    } catch {
+      return finishParsing(error, json: wantsJSON, environment: environment)
+    }
+    guard let command = parsed as? any RunnableCommand else {
+      // `help`, or a command group without a subcommand: their `run` asks for help.
+      var other = parsed
+      do {
+        try other.run()
+        return ExitStatus.success
+      } catch {
+        return finishParsing(error, json: wantsJSON, environment: environment)
+      }
+    }
+    let context = CommandContext(environment: environment, global: command.global)
+    do {
+      return try await command.execute(context)
+    } catch {
+      let failure = CLIError.from(error)
+      report(failure, json: command.global.json, environment: environment)
+      return failure.exitStatus
+    }
+  }
+
+  /// Prints help, the version, or a usage error, and returns the exit status.
+  private static func finishParsing(_ error: any Error, json: Bool, environment: CLIEnvironment)
+    -> Int32
+  {
+    let status = RootCommand.exitCode(for: error).rawValue
+    let message = RootCommand.fullMessage(for: error, columns: environment.terminal.width)
+    if status == 0 {
+      environment.output.write(message + "\n")
+      return ExitStatus.success
+    }
+    let failure = CLIError(.usage, message, exitStatus: ExitStatus.usage)
+    report(failure, json: json, environment: environment)
+    return failure.exitStatus
+  }
+
+  static func report(_ error: CLIError, json: Bool, environment: CLIEnvironment) {
+    if json {
+      environment.errorOutput.write(JSONOutput.error(error))
+    } else if error.code == .usage {
+      environment.errorOutput.write(error.message + "\n")
+    } else {
+      environment.errorOutput.write("\(AppIdentity.name): error: \(error.message)\n")
+    }
+  }
+}
+
+/// The options every command takes.
+struct GlobalOptions: ParsableArguments {
+  @Flag(help: "Print JSON instead of text; errors go to standard error as JSON.")
+  var json = false
+
+  @Option(
+    help: ArgumentHelp(
+      "The directory that holds the database (default: the platform's data directory).",
+      valueName: "path"))
+  var dataDir: String?
+}
+
+/// A command that does something (as opposed to a group of commands).
+protocol RunnableCommand: ParsableCommand {
+  var global: GlobalOptions { get }
+  /// Runs the command and returns the exit status; errors are reported by the caller.
+  func execute(_ context: CommandContext) async throws -> Int32
+}
+
+struct RootCommand: ParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: AppIdentity.name,
+    abstract: "A mail client for the terminal: sync IMAP accounts and list their mail.",
+    discussion: """
+      Every command takes --json (machine-readable output) and --data-dir. Exit status: \
+      0 success, 1 failure, 2 needs attention (for example a rejected password), 3 verify \
+      found a mismatch, 64 usage error, 130 interrupted.
+      """,
+    version: AppIdentity.versionLine,
+    subcommands: [
+      AccountCommand.self, SyncCommand.self, StatusCommand.self, MailboxesCommand.self,
+      MessagesCommand.self, VerifyCommand.self,
+    ])
+}
+
+/// What a running command works with.
+struct CommandContext: Sendable {
+  let environment: CLIEnvironment
+  let json: Bool
+  let dataDirectory: URL
+
+  init(environment: CLIEnvironment, global: GlobalOptions) {
+    self.environment = environment
+    json = global.json
+    dataDirectory = DataDirectory.resolve(
+      global.dataDir, home: environment.homeDirectory, variables: environment.variables)
+  }
+
+  var terminal: TerminalInfo { environment.terminal }
+  /// Whether human output may use colours.
+  var colors: Bool { !json && terminal.colors }
+
+  func print(_ text: String) {
+    environment.output.write(text)
+  }
+
+  func printLine(_ text: String = "") {
+    environment.output.write(text + "\n")
+  }
+
+  /// A note for people on standard error (never in JSON mode, where only errors go there).
+  func note(_ text: String) {
+    guard !json else { return }
+    environment.errorOutput.write(text + "\n")
+  }
+
+  func openDatabase() throws -> MailDatabase {
+    try DataDirectory.openDatabase(in: dataDirectory)
+  }
+
+  func credentialStore() throws -> any CredentialStore {
+    try environment.credentialStore(dataDirectory)
+  }
+
+  func provider(for account: Account, store: any CredentialStore) -> any MailProvider {
+    environment.makeProvider(account, store)
+  }
+
+  /// An engine over `database` whose providers sign in with `store`.
+  func engine(
+    database: MailDatabase, store: any CredentialStore, policy: SyncPolicy = SyncPolicy()
+  ) -> MailEngine {
+    let environment = environment
+    return MailEngine(
+      database: database, credentialStore: store,
+      providerFactory: { environment.makeProvider($0, store) }, clock: environment.clock,
+      policy: policy, reportBug: environment.reportBug)
+  }
+
+  /// Formats dates for people: `2026-12-01 14:05` in the environment's time zone.
+  func formatDate(_ date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.timeZone = environment.timeZone
+    formatter.dateFormat = "yyyy-MM-dd HH:mm"
+    return formatter.string(from: date)
+  }
+
+  /// Asks for a value on the terminal; fails when there is no terminal to ask on.
+  func ask(_ question: String, missing option: String) throws -> String {
+    guard terminal.inputIsTerminal, !json else {
+      throw CLIError.usage("Missing \(option).")
+    }
+    environment.errorOutput.write(question)
+    guard let answer = environment.input.readLine()?.trimmingCharacters(in: .whitespaces),
+      !answer.isEmpty
+    else { throw CLIError.usage("Missing \(option).") }
+    return answer
+  }
+}
+
+/// Finding the accounts a command is about.
+enum AccountSelection {
+  /// The account `query` names: its identifier or a unique prefix of it (at least 4
+  /// characters), its address, or its name.
+  static func resolve(_ query: String, in accounts: [Account]) throws -> Account {
+    let needle = query.lowercased()
+    var matches = accounts.filter {
+      $0.id.description.lowercased() == needle || $0.emailAddress.lowercased() == needle
+    }
+    if matches.isEmpty, needle.count >= 4 {
+      matches = accounts.filter { $0.id.description.lowercased().hasPrefix(needle) }
+    }
+    if matches.isEmpty {
+      matches = accounts.filter { $0.displayName == query }
+    }
+    switch matches.count {
+    case 1:
+      return matches[0]
+    case 0:
+      throw CLIError(
+        .notFound,
+        "No account matches \"\(TextWidth.sanitize(query))\". List them with `\(AppIdentity.name) account list`."
+      )
+    default:
+      let ids = matches.map { $0.id.description }.joined(separator: ", ")
+      throw CLIError(
+        .ambiguous,
+        "Several accounts match \"\(TextWidth.sanitize(query))\" (\(ids)); use the account ID.")
+    }
+  }
+
+  /// The accounts selected by an optional `--account`, or every account.
+  static func select(_ query: String?, from accounts: [Account]) throws -> [Account] {
+    guard let query else { return accounts }
+    return [try resolve(query, in: accounts)]
+  }
+
+  /// A short label for an account in human output.
+  static func label(_ account: Account) -> String {
+    account.emailAddress
+  }
+}
+
+/// Reading a password safely: from standard input or a no-echo prompt, never from an argument
+/// or an environment variable.
+enum PasswordInput {
+  static func read(
+    _ context: CommandContext, fromStandardInput: Bool, prompt: String
+  ) throws -> String {
+    let password: String
+    if fromStandardInput {
+      var text = context.environment.input.readAll()
+      // One final line ending ("\r\n" is a single Character).
+      if let last = text.last, last == "\n" || last == "\r\n" {
+        text.removeLast()
+      }
+      password = text
+    } else {
+      guard context.terminal.inputIsTerminal else {
+        throw CLIError.usage(
+          "No terminal to ask for the password on. Pass it on standard input with "
+            + "--password-stdin.")
+      }
+      guard let typed = context.environment.input.readSecret(prompt: prompt) else {
+        throw CLIError.usage(
+          "Could not read the password from the terminal. Pass it on standard input with "
+            + "--password-stdin.")
+      }
+      password = typed
+    }
+    guard !password.isEmpty else { throw CLIError.usage("The password is empty.") }
+    guard !password.contains("\n") else {
+      throw CLIError.usage("The password must be a single line.")
+    }
+    return password
+  }
+}

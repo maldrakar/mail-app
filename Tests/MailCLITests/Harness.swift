@@ -1,0 +1,254 @@
+import Foundation
+import MailCredentials
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailSync
+import Synchronization
+import Testing
+
+@testable import MailCLI
+
+/// Output captured in memory; a test can wait until some text has been written.
+final class CapturedOutput: TextOutput {
+  private struct State {
+    var text = ""
+    var waiters: [(needle: String, continuation: CheckedContinuation<Void, Never>)] = []
+  }
+
+  private let state = Mutex(State())
+
+  var text: String { state.withLock { $0.text } }
+
+  func write(_ text: String) {
+    let ready = state.withLock { state in
+      state.text += text
+      let all = state.text
+      let ready = state.waiters.filter { all.contains($0.needle) }.map(\.continuation)
+      state.waiters.removeAll { all.contains($0.needle) }
+      return ready
+    }
+    for continuation in ready { continuation.resume() }
+  }
+
+  /// Returns once `needle` has been written.
+  func waitFor(_ needle: String) async {
+    await withCheckedContinuation { continuation in
+      let done = state.withLock { state in
+        if state.text.contains(needle) { return true }
+        state.waiters.append((needle, continuation))
+        return false
+      }
+      if done { continuation.resume() }
+    }
+  }
+}
+
+/// Standard input with fixed content, answers to prompts, and a typed secret.
+final class ScriptedInput: TextInput {
+  private struct State {
+    var all: String
+    var lines: [String]
+    var secret: String?
+  }
+
+  private let state: Mutex<State>
+
+  init(all: String = "", lines: [String] = [], secret: String? = nil) {
+    state = Mutex(State(all: all, lines: lines, secret: secret))
+  }
+
+  func readAll() -> String {
+    state.withLock { state in
+      defer { state.all = "" }
+      return state.all
+    }
+  }
+
+  func readLine() -> String? {
+    state.withLock { $0.lines.isEmpty ? nil : $0.lines.removeFirst() }
+  }
+
+  func readSecret(prompt: String) -> String? {
+    state.withLock { $0.secret }
+  }
+}
+
+/// A provider that signs in like a real one: with the secret in the credential store it was
+/// given, which must be the fake server's password.
+struct FakeSigningInProvider: MailProvider {
+  let server: FakeMailServer?
+  let password: String
+  let credentials: any CredentialStore
+  let accountID: AccountID
+  let failure: MailProviderError?
+
+  func openSession() async throws -> any MailProviderSession {
+    if let failure { throw failure }
+    guard let server else {
+      throw MailProviderError(.transient, "connection refused", sessionEnded: true)
+    }
+    guard let secret = try await credentials.secret(for: accountID) else {
+      throw MailProviderError(.credentialsMissing, "no credential", sessionEnded: true)
+    }
+    guard secret == .password(password) || secret == .appPassword(password) else {
+      throw MailProviderError(
+        .authenticationRejected, "[AUTHENTICATIONFAILED] Authentication failed.",
+        sessionEnded: true)
+    }
+    return try await FakeMailProvider(server: server).openSession()
+  }
+}
+
+/// A command-line client wired to fake servers (by email address), an in-memory credential
+/// store, a temporary data directory, a manual clock and scripted signals.
+final class Harness: Sendable {
+  struct Result {
+    var status: Int32
+    var output: String
+    var errors: String
+  }
+
+  private struct Server {
+    var server: FakeMailServer
+    var password: String
+  }
+
+  let directory: URL
+  let credentials = InMemoryCredentialStore()
+  let clock = ManualSyncClock()
+  private let servers = Mutex<[String: Server]>([:])
+  /// Failures to throw when opening a session, by host.
+  private let hostFailures = Mutex<[String: MailProviderError]>([:])
+  private let interruptStream: AsyncStream<Int32>
+  private let interruptContinuation: AsyncStream<Int32>.Continuation
+
+  init() throws {
+    directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "mail-cli-tests-\(UUID().uuidString)", isDirectory: true)
+    (interruptStream, interruptContinuation) = AsyncStream<Int32>.makeStream()
+  }
+
+  deinit {
+    try? FileManager.default.removeItem(at: directory)
+  }
+
+  var dataDirectory: URL { directory.appendingPathComponent("data", isDirectory: true) }
+
+  /// A fake server for `email`, signing in with `password`.
+  @discardableResult
+  func addServer(
+    _ email: String, password: String, server: FakeMailServer = FakeMailServer()
+  ) -> FakeMailServer {
+    servers.withLock { $0[email] = Server(server: server, password: password) }
+    return server
+  }
+
+  func failConnections(to host: String, with error: MailProviderError) {
+    hostFailures.withLock { $0[host] = error }
+  }
+
+  /// Sends an interrupting signal to the running command.
+  func interrupt() {
+    interruptContinuation.yield(2)
+  }
+
+  func environment(
+    terminal: TerminalInfo = .none, input: any TextInput = ScriptedInput(),
+    output: CapturedOutput, errors: CapturedOutput,
+    timeZone: TimeZone = TimeZone(identifier: "UTC")!
+  ) -> CLIEnvironment {
+    let stream = interruptStream
+    return CLIEnvironment(
+      output: output, errorOutput: errors, input: input, terminal: terminal,
+      variables: [:], homeDirectory: directory, timeZone: timeZone,
+      credentialStore: { [credentials] _ in credentials },
+      makeProvider: { [self] account, store in
+        let entry = servers.withLock { $0[account.emailAddress] }
+        return FakeSigningInProvider(
+          server: entry?.server, password: entry?.password ?? "", credentials: store,
+          accountID: account.id,
+          failure: hostFailures.withLock { $0[account.incoming.host] })
+      },
+      clock: clock, reportBug: { Issue.record("engine bug: \($0)") },
+      interrupts: { stream })
+  }
+
+  /// Runs the client with `arguments` and `--data-dir` pointing at the test's directory.
+  func run(
+    _ arguments: [String], stdin: String = "", terminal: TerminalInfo = .none,
+    input: (any TextInput)? = nil, output: CapturedOutput = CapturedOutput(),
+    errors: CapturedOutput = CapturedOutput(), dataDirectoryOption: Bool = true
+  ) async -> Result {
+    let environment = environment(
+      terminal: terminal, input: input ?? ScriptedInput(all: stdin), output: output,
+      errors: errors)
+    let status = await MailCLI.run(
+      arguments + (dataDirectoryOption ? ["--data-dir", dataDirectory.path] : []),
+      environment: environment)
+    return Result(status: status, output: output.text, errors: errors.text)
+  }
+
+  /// Adds an account for `email` on a generic IMAP server through `account add`.
+  @discardableResult
+  func addAccount(
+    _ email: String, password: String, server: FakeMailServer = FakeMailServer(),
+    extra: [String] = []
+  ) async throws -> FakeMailServer {
+    addServer(email, password: password, server: server)
+    let result = await run(
+      ["account", "add", "--email", email, "--host", "imap.example.test", "--password-stdin"]
+        + extra, stdin: password + "\n")
+    try #require(result.status == 0, "account add failed: \(result.errors)")
+    return server
+  }
+
+  /// Every byte of the database files.
+  func databaseBytes() throws -> Data {
+    var data = Data()
+    for name in try FileManager.default.contentsOfDirectory(atPath: dataDirectory.path) {
+      data += try Data(contentsOf: dataDirectory.appendingPathComponent(name))
+    }
+    return data
+  }
+}
+
+/// Parses a JSON document printed by the client.
+func json(_ text: String) throws -> [String: Any] {
+  let object = try JSONSerialization.jsonObject(with: Data(text.utf8))
+  return try #require(object as? [String: Any])
+}
+
+/// The permission bits in file attributes (an NSNumber on Darwin, possibly another integer type
+/// elsewhere).
+func permissions(_ attributes: [FileAttributeKey: Any]) -> Int? {
+  switch attributes[.posixPermissions] {
+  case let value as Int: value & 0o777
+  case let value as UInt16: Int(value) & 0o777
+  case let value as NSNumber: value.intValue & 0o777
+  default: nil
+  }
+}
+
+/// The identifier of an account in the client's JSON.
+func accountID(_ account: [String: Any]) throws -> AccountID {
+  let text = try #require(account["id"] as? String)
+  return AccountID(rawValue: try #require(UUID(uuidString: text)))
+}
+
+/// Parses JSON lines printed by the client.
+func jsonLines(_ text: String) throws -> [[String: Any]] {
+  try text.split(separator: "\n").map { try json(String($0)) }
+}
+
+/// A header with the given subject, sender and date (minutes after a fixed time).
+func header(_ subject: String, from: String = "Sender", minute: Int, seen: Bool = false)
+  -> MessageHeader
+{
+  MessageHeader(
+    uid: 1, messageIDHeader: "<\(UUID().uuidString)@example.test>", subject: subject,
+    from: [EmailAddress(name: from, address: "sender@example.test")],
+    to: [EmailAddress(address: "alice@example.test")],
+    receivedDate: Date(timeIntervalSince1970: 1_780_000_000 + TimeInterval(minute * 60)),
+    size: 100, flags: seen ? [.seen] : [])
+}
