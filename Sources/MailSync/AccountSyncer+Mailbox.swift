@@ -1,0 +1,279 @@
+import Foundation
+import MailModel
+import MailProvider
+import MailStore
+
+/// Bringing one mailbox up to date.
+///
+/// ## What the stored sync state means
+/// - `uidValidity`: the validity every stored UID belongs to.
+/// - `uidNext` (N): every message with a UID below N is stored, except, while a first sync is
+///   unfinished, the ones it has not reached yet.
+/// - `highestModSeq` (C): every stored message's flags are at least as recent as C, and every
+///   message removed after C is reported by `fetchChanges(since: C)`. A message fetched after
+///   the status that gave C is newer than C, so this holds for messages stored later too.
+/// - `progressCursor`: set while a first sync (of the UIDs below N) is unfinished.
+///
+/// Every value is saved only after the work it vouches for is in the store, so an
+/// interruption at any point leaves a state from which the next pass reaches the same result.
+/// What remains to fetch is always computed from the stored UIDs (the provider's resume rule:
+/// requested minus delivered), never from the last UID received.
+extension AccountSyncer {
+  /// The progress cursor of an unfinished first sync.
+  static let initialSyncMarker = "initial-sync/1"
+
+  func synchronize(_ mailbox: Mailbox, storedCount: Int?) async throws {
+    let status = try await usableSession().status(of: mailbox.path)
+    guard let current = MailboxSyncState(storing: status) else {
+      throw MailProviderError(
+        .unsupported, "the server's sync tokens for this mailbox do not fit the store",
+        sessionEnded: false)
+    }
+    var state = try await database.syncState(of: mailbox.id)
+    var known = MessageUIDSet()
+    if state.uidValidity != nil && state.uidValidity == current.uidValidity {
+      if let storedCount, Self.isUnchanged(state, status: status, storedCount: storedCount) {
+        return
+      }
+      known = MessageUIDSet(try await database.storedUIDRanges(in: mailbox.id))
+    } else {
+      // Never synchronised, or the server rebuilt the mailbox (new validity): start from
+      // scratch, remembering where the server stands now.
+      state = current
+      if state.uidNext == nil {
+        state.uidNext = try await firstUnusedUID(mailbox, status.validity)
+      }
+      state.progressCursor = Self.initialSyncMarker
+      try await database.resetMailbox(mailbox.id, syncState: state)
+    }
+    progress = (mailbox.path, known.count, status.messageCount)
+    publishProgress()
+
+    // 1. Changes to the messages stored before this pass: flags and removals since C. Then
+    //    C becomes the cursor of `status`, which was taken before the changes were fetched
+    //    (changes made in between are reported again next time, harmlessly).
+    if !known.isEmpty {
+      let since = SyncPoint(
+        validity: status.validity,
+        cursor: state.highestModSequence.map { ChangeCursor(modSequence: $0) })
+      try await applyChanges(in: mailbox, since: since, known: known)
+      if state.highestModSequence != current.highestModSequence {
+        state.highestModSequence = current.highestModSequence
+        if let cursor = current.highestModSequence {
+          try await database.applyFlagChanges(
+            [], in: mailbox.id, syncState: MailboxSyncStateUpdate(highestModSequence: cursor))
+        } else {
+          // The server keeps no cursor any more: forget ours (the whole state is replaced).
+          try await database.writeMessages([], to: mailbox.id, syncState: state)
+        }
+      }
+    }
+
+    // 2. New mail: the UIDs from N on that are not stored, oldest first. Then N becomes the
+    //    next UID of `status`: every message below it existed when the fetch started, so the
+    //    completed fetch delivered it.
+    let floor = state.uidNext ?? 1
+    if status.nextUID.map({ $0 > floor }) ?? true {
+      let stored = MessageUIDSet(try await database.storedUIDRanges(in: mailbox.id))
+      let wanted = MessageUIDSet([floor...UInt32.max]).subtracting(stored)
+      let delivered = try await fetchAndStore(
+        wanted, order: .ascending, in: mailbox, validity: status.validity, state: state)
+      let highest = stored.union(delivered).max ?? 0
+      let next =
+        status.nextUID ?? max(floor, highest == UInt32.max ? UInt32.max : highest + 1)
+      if next != state.uidNext {
+        state.uidNext = next
+        try await database.applyFlagChanges(
+          [], in: mailbox.id, syncState: MailboxSyncStateUpdate(uidNext: next))
+      }
+    }
+
+    // 3. The rest of an unfinished first sync: the UIDs below N that are not stored, newest
+    //    first. Then the progress cursor is cleared.
+    if state.progressCursor != nil {
+      let ceiling = state.uidNext ?? 1
+      if ceiling > 1 {
+        let stored = MessageUIDSet(try await database.storedUIDRanges(in: mailbox.id))
+        let wanted = MessageUIDSet([1...(ceiling - 1)]).subtracting(stored)
+        try await fetchAndStore(
+          wanted, order: .newestFirst, in: mailbox, validity: status.validity, state: state)
+      }
+      state.progressCursor = nil
+      try await database.applyFlagChanges(
+        [], in: mailbox.id, syncState: MailboxSyncStateUpdate(progressCursor: .clear))
+    }
+  }
+
+  /// Whether a synchronised mailbox has certainly not changed since its state was saved: the
+  /// same change cursor, next UID and message count. Then nothing is fetched at all.
+  ///
+  /// The count guards against a server whose cursor does not move on removals (CONDSTORE
+  /// without QRESYNC is not required to); new mail moves the next UID.
+  static func isUnchanged(_ state: MailboxSyncState, status: MailboxStatus, storedCount: Int)
+    -> Bool
+  {
+    guard state.progressCursor == nil, let cursor = status.changeCursor?.modSequence,
+      let nextUID = status.nextUID
+    else { return false }
+    return state.highestModSequence == cursor && state.uidNext == nextUID
+      && status.messageCount == storedCount
+  }
+
+  /// For a backend that does not report the next UID: one above the highest UID in the mailbox.
+  private func firstUnusedUID(_ mailbox: Mailbox, _ validity: MailboxValidity) async throws
+    -> UInt32
+  {
+    let highest = try await usableSession().messageUIDs(in: mailbox.path, validity: validity).max
+    guard let highest else { return 1 }
+    return highest == UInt32.max ? UInt32.max : highest + 1
+  }
+
+  // MARK: Changes
+
+  private struct FlagValue: Hashable {
+    var flags: MessageFlags
+    var keywords: Set<String>
+  }
+
+  /// Applies every change the provider reports since `since` for `known`, in transactions of
+  /// up to a batch each. Flags replace the stored ones; removed messages are deleted.
+  private func applyChanges(in mailbox: Mailbox, since: SyncPoint, known: MessageUIDSet)
+    async throws
+  {
+    let session = try await usableSession()
+    let limit = context.policy.batchSize
+    let database = database
+    try await session.fetchChanges(in: mailbox.path, since: since, known: known) { stream in
+      var flags: [FlagValue: [UInt32]] = [:]
+      var flagCount = 0
+      var removed = MessageUIDSet()
+      func flush() async throws {
+        if flagCount > 0 {
+          let changes = flags.map { value, uids in
+            FlagChange(
+              uids: uids, operation: .replace, flags: value.flags, keywords: value.keywords)
+          }
+          try await database.applyFlagChanges(changes, in: mailbox.id)
+          flags = [:]
+          flagCount = 0
+        }
+        if !removed.isEmpty {
+          try await database.removeMessages(uidRanges: removed.ranges, in: mailbox.id)
+          removed = MessageUIDSet()
+        }
+      }
+      for try await change in stream {
+        try Task.checkCancellation()
+        switch change {
+        case .flags(let uid, let messageFlags, let keywords):
+          flags[FlagValue(flags: messageFlags, keywords: keywords), default: []].append(uid)
+          flagCount += 1
+        case .removed(let uids):
+          removed = removed.union(uids)
+        }
+        if flagCount >= limit || removed.ranges.count >= limit { try await flush() }
+      }
+      try await flush()
+    }
+  }
+
+  // MARK: Headers
+
+  /// Fetches the headers of `wanted` in batches and stores each batch with `state` in one
+  /// transaction. Follows the provider's recipe for headers too large for its limits: they
+  /// are stored with minimal detail at the end.
+  ///
+  /// - Returns: The UIDs stored.
+  @discardableResult
+  func fetchAndStore(
+    _ wanted: MessageUIDSet, order: HeaderFetchOptions.Order, in mailbox: Mailbox,
+    validity: MailboxValidity, state: MailboxSyncState
+  ) async throws -> MessageUIDSet {
+    guard !wanted.isEmpty else { return MessageUIDSet() }
+    let original = HeaderFetchOptions(order: order, batchSize: context.policy.batchSize)
+    var options = original
+    // The recipe's two sets, kept across attempts.
+    var delivered = MessageUIDSet()
+    var tooLarge = MessageUIDSet()
+    while true {
+      let remaining = wanted.subtracting(delivered).subtracting(tooLarge)
+      if remaining.isEmpty { break }
+      let session = try await usableSession()
+      do {
+        let leftEarly = try await session.fetchHeaders(
+          in: mailbox.path, validity: validity, uids: remaining, options: options
+        ) { stream in
+          var deliveredInAttempt = 0
+          for try await batch in stream {
+            try await store(batch, in: mailbox, state: state)
+            delivered = delivered.union(MessageUIDSet(uids: batch.map(\.uid)))
+            deliveredInAttempt += batch.count
+            // In batches of one after an unnamed too-large error: past the failed batch, go
+            // back to the original batch size.
+            if options.batchSize < original.batchSize
+              && deliveredInAttempt >= original.batchSize
+            {
+              return true
+            }
+          }
+          return false
+        }
+        if leftEarly {
+          options = original
+          continue
+        }
+        break
+      } catch let error as MailProviderError where error.kind == .messageTooLarge {
+        if let uid = error.uid {
+          guard remaining.contains(uid) else {
+            throw MailProviderError(
+              .permanent, "the provider named UID \(uid) as too large, which was not requested",
+              sessionEnded: false)
+          }
+          tooLarge.insert(uid)
+          options = original
+        } else {
+          guard options.batchSize > 1 else {
+            throw MailProviderError(
+              .permanent, "the provider did not name a too-large header in a batch of one",
+              sessionEnded: false)
+          }
+          options.batchSize = 1
+        }
+      }
+    }
+    if !tooLarge.isEmpty {
+      let minimal = HeaderFetchOptions(
+        order: order, batchSize: original.batchSize, detail: .minimal)
+      try await usableSession().fetchHeaders(
+        in: mailbox.path, validity: validity, uids: tooLarge, options: minimal
+      ) { stream in
+        for try await batch in stream {
+          try await store(batch, in: mailbox, state: state)
+          delivered = delivered.union(MessageUIDSet(uids: batch.map(\.uid)))
+        }
+      }
+    }
+    return delivered
+  }
+
+  private func store(_ batch: [MessageHeader], in mailbox: Mailbox, state: MailboxSyncState)
+    async throws
+  {
+    try Task.checkCancellation()
+    try await database.writeMessages(batch, to: mailbox.id, syncState: state)
+    if var current = progress, current.path == mailbox.path {
+      current.stored += batch.count
+      progress = current
+      publishProgress()
+    }
+  }
+
+  func publishProgress() {
+    guard let progress else { return }
+    hub.updateMailbox(id, progress.path) { status in
+      status.activity = .syncing(
+        stored: progress.stored, total: max(progress.total, progress.stored))
+    }
+  }
+}

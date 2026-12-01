@@ -53,7 +53,7 @@ One pull request per piece. Pieces 3a and 4 always get a reviewer (concurrency, 
 | 2 | Data model and SQLite store with migrations, multi-account | Unit tests on an in-memory database cover the schema, migrations and several accounts | none | done |
 | 3a | IMAP client layer on swift-nio-imap (0016): connection, TLS, authentication, streaming fetches, timeouts, cancellation, response size limits | Unit tests, and server-backed tests against the local test server | 1 | done |
 | 3b | Provider interface; IMAP provider mapping onto the model; credential store interface with a Keychain implementation | Provider tests pass against the local test server | 2, 3a | done |
-| 4 | Sync engine: first and repeated sync, new mail, flags, removals, mailbox reset, resume after interruption, several accounts at once | All sync scenarios pass against a scripted fake provider and against the test server | 2, 3b | not started |
+| 4 | Sync engine: first and repeated sync, new mail, flags, removals, mailbox reset, resume after interruption, several accounts at once | All sync scenarios pass against a scripted fake provider and against the test server | 2, 3b | done |
 | 5 | Message bodies on demand and background download per 0015, stored as files | Tests cover the retention period, on-demand fetch and the download queue | 4 | not started |
 | 6 | Command-line client; acceptance on the owner's Gmail with an app password; speed measurement on a 50,000-message mailbox | Owner's Gmail syncs and per-mailbox counts match the server; first-sync time recorded | 4 | not started |
 

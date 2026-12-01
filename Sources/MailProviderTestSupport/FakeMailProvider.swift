@@ -14,10 +14,16 @@ public struct FakeMailProvider: MailProvider {
   }
 
   public func openSession() async throws -> any MailProviderSession {
-    if let failure = server.record(.openSession, .openSession) {
-      var error = failure.error
-      error.sessionEnded = true
-      throw error
+    if let event = server.record(.openSession, .openSession) {
+      switch event.action {
+      case .fail(var error):
+        error.sessionEnded = true
+        throw error
+      case .hang:
+        try await server.hang()
+      case .perform(let action):
+        action()
+      }
     }
     return FakeMailSession(server: server)
   }
@@ -49,17 +55,17 @@ final class FakeMailSession: MailProviderSession {
   var isUsable: Bool { state.withLock { $0.endReason == nil } }
 
   func listMailboxes() async throws -> [ProviderMailbox] {
-    try perform(.listMailboxes, .listMailboxes) { server.mailboxList }
+    try await perform(.listMailboxes, .listMailboxes) { server.mailboxList }
   }
 
   func status(of mailbox: String) async throws -> MailboxStatus {
-    try perform(.status(mailbox), .status) {
+    try await perform(.status(mailbox), .status) {
       try server.withMailbox(mailbox) { FakeMailServer.status($0, $1) }
     }
   }
 
   func messageUIDs(in mailbox: String, validity: MailboxValidity) async throws -> MessageUIDSet {
-    try perform(.messageUIDs(mailbox), .messageUIDs) {
+    try await perform(.messageUIDs(mailbox), .messageUIDs) {
       try server.withMailbox(mailbox) { box, _ in
         try Self.check(box, validity)
         return box.uids
@@ -133,7 +139,7 @@ final class FakeMailSession: MailProviderSession {
       setUp: { () -> @Sendable () throws -> MessageChange? in
         let changes = try server.withMailbox(mailbox) { box, state in
           try Self.check(box, since.validity)
-          return Self.changes(box, since: since, known: known, cursors: state.supportsChangeCursors)
+          return Self.changes(box, since: since, known: known, detection: state.changeDetection)
         }
         let remaining = Mutex(changes[...])
         return { remaining.withLock { $0.popFirst() } }
@@ -177,14 +183,23 @@ final class FakeMailSession: MailProviderSession {
   /// Runs a non-streamed operation under the session's rules.
   private func perform<T>(
     _ call: FakeMailServer.Call, _ operation: FakeMailServer.Operation, _ work: () throws -> T
-  ) throws -> T {
+  ) async throws -> T {
     try begin()
     defer { finish() }
-    if let failure = server.record(call, operation) { throw fail(failure.error) }
     do {
+      if let event = server.record(call, operation) { try await run(event) }
       return try work()
     } catch {
       throw fail(error)
+    }
+  }
+
+  /// Applies a scripted event at the point it is due.
+  private func run(_ event: FakeMailServer.ScriptedEvent) async throws {
+    switch event.action {
+    case .fail(let error): throw error
+    case .hang: try await server.hang()
+    case .perform(let action): action()
     }
   }
 
@@ -199,14 +214,15 @@ final class FakeMailSession: MailProviderSession {
   ) async throws -> Result {
     try begin()
     defer { finish() }
-    let failure = server.record(call, operation)
-    if let failure, failure.afterElements <= 0 { throw fail(failure.error) }
+    let event = server.record(call, operation)
     let produce: @Sendable () throws -> Element?
     do {
+      if let event, event.afterElements <= 0 { try await run(event) }
       produce = try setUp()
     } catch {
       throw fail(error)
     }
+    let pending = Mutex(event.flatMap { $0.afterElements > 0 ? $0 : nil })
     let delivered = Mutex(0)
     let finished = Mutex(false)
     let stream = ProviderStream<Element> { [self] in
@@ -214,9 +230,14 @@ final class FakeMailSession: MailProviderSession {
         if let reason = state.withLock({ $0.endReason }) {
           throw MailProviderError.sessionHasEnded(reason)
         }
-        if let failure, delivered.withLock({ $0 }) >= failure.afterElements {
-          throw failure.error
+        let due = pending.withLock { pending -> FakeMailServer.ScriptedEvent? in
+          guard let event = pending, delivered.withLock({ $0 }) >= event.afterElements else {
+            return nil
+          }
+          pending = nil
+          return event
         }
+        if let due { try await run(due) }
         let element = try produce()
         if element == nil { finished.withLock { $0 = true } }
         if element != nil { delivered.withLock { $0 += 1 } }
@@ -285,17 +306,22 @@ final class FakeMailSession: MailProviderSession {
   }
 
   /// The changes for `known` since `since`: from the change history when there is a usable
-  /// cursor, otherwise every known message's flags (the fallback). Removals come first.
+  /// cursor (removals from the history, or by comparing every UID without one), otherwise
+  /// every known message's flags (the fallback). Removals come first.
   static func changes(
     _ mailbox: FakeMailServer.MailboxState, since: SyncPoint, known: MessageUIDSet,
-    cursors: Bool
+    detection: FakeMailServer.ChangeDetection
   ) -> [MessageChange] {
     let present = mailbox.uids
     var changes: [MessageChange] = []
-    if cursors, let cursor = since.cursor?.modSequence, cursor <= mailbox.highestModSequence {
-      let removed = MessageUIDSet(
-        uids: mailbox.removed.filter { $0.modSequence > cursor }.map(\.uid)
-      ).intersection(known)
+    if detection != .comparison, let cursor = since.cursor?.modSequence,
+      cursor <= mailbox.highestModSequence
+    {
+      let removed =
+        detection == .history
+        ? MessageUIDSet(uids: mailbox.removed.filter { $0.modSequence > cursor }.map(\.uid))
+          .intersection(known)
+        : known.subtracting(present)
       if !removed.isEmpty { changes.append(.removed(removed)) }
       for uid in present.intersection(known).ascending {
         guard let message = mailbox.messages[uid], message.modSequence > cursor else { continue }
