@@ -64,19 +64,45 @@ public final class FakeMailServer: Sendable {
     var uids: MessageUIDSet { MessageUIDSet(uids: messages.keys) }
   }
 
-  struct Failure: Sendable {
+  /// How a server finds what changed since a change cursor, as the three IMAP strategies do.
+  /// The provider contract makes them look the same to callers; only the cost differs.
+  public enum ChangeDetection: Hashable, Sendable {
+    /// A change cursor and a history of removals (IMAP QRESYNC): only what changed since the
+    /// cursor is reported.
+    case history
+    /// A change cursor for flags but no history of removals (IMAP CONDSTORE without QRESYNC):
+    /// changed flags are reported, and removals are found by comparing every UID.
+    case flagHistory
+    /// No change cursor (``MailProvider/MailboxStatus/changeCursor`` is `nil`): every known
+    /// message's flags are reported, and removals are found by comparing every UID.
+    case comparison
+  }
+
+  /// What a scripted event does to the call it applies to.
+  enum ScriptedAction: Sendable {
+    case fail(MailProviderError)
+    case hang
+    case perform(@Sendable () -> Void)
+  }
+
+  struct ScriptedEvent: Sendable {
     var operation: Operation
     var afterElements: Int
-    var error: MailProviderError
+    var skippingCalls: Int
+    var action: ScriptedAction
   }
 
   struct State: Sendable {
     var order: [String] = []
     var mailboxes: [String: MailboxState] = [:]
-    var supportsChangeCursors: Bool
+    var changeDetection: ChangeDetection
     var nextValidity: UInt32 = 1_000
-    var failures: [Failure] = []
+    var events: [ScriptedEvent] = []
     var calls: [Call] = []
+    var hanging = 0
+    var hangWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    var supportsChangeCursors: Bool { changeDetection != .comparison }
   }
 
   let state: Mutex<State>
@@ -110,7 +136,7 @@ public final class FakeMailServer: Sendable {
     mailboxes: [ProviderMailbox] = FakeMailServer.standardMailboxes,
     supportsChangeCursors: Bool = true
   ) {
-    state = Mutex(State(supportsChangeCursors: supportsChangeCursors))
+    state = Mutex(State(changeDetection: supportsChangeCursors ? .history : .comparison))
     for mailbox in mailboxes { addMailbox(mailbox) }
   }
 
@@ -230,25 +256,83 @@ public final class FakeMailServer: Sendable {
     state.withLock { $0.mailboxes[path]?.oversized[uid] = reportsUID }
   }
 
-  /// Turns the change history on or off for every mailbox.
+  /// Turns the change history on (``ChangeDetection/history``) or off
+  /// (``ChangeDetection/comparison``) for every mailbox.
   public func setSupportsChangeCursors(_ supported: Bool) {
-    state.withLock { $0.supportsChangeCursors = supported }
+    setChangeDetection(supported ? .history : .comparison)
   }
 
-  // MARK: Scripted failures
+  /// Chooses how every mailbox finds changes since a cursor.
+  public func setChangeDetection(_ detection: ChangeDetection) {
+    state.withLock { $0.changeDetection = detection }
+  }
+
+  // MARK: Scripted events
 
   /// Makes the next call of `operation` fail with `error`: at once when `afterElements` is 0,
   /// otherwise its stream throws after delivering that many elements (batches for headers,
   /// changes, or body chunks). The failure stands for anything that goes wrong while the next
   /// element is being produced, a connection dropped halfway through a batch included: as with
-  /// the IMAP provider, nothing of that element is delivered. Failures are used once, in the
-  /// order they were added. When `error.sessionEnded` is set, the session ends as a real one
-  /// would.
+  /// the IMAP provider, nothing of that element is delivered. When `error.sessionEnded` is set,
+  /// the session ends as a real one would.
+  ///
+  /// Scripted events (failures, ``hangNext(_:afterElements:skippingCalls:)`` and
+  /// ``performDuring(_:afterElements:skippingCalls:_:)``) are used once, in the order they were
+  /// added; a call takes at most one. With `skippingCalls`, the event lets that many calls of
+  /// `operation` pass untouched first.
   public func failNext(
-    _ operation: Operation, with error: MailProviderError, afterElements: Int = 0
+    _ operation: Operation, with error: MailProviderError, afterElements: Int = 0,
+    skippingCalls: Int = 0
+  ) {
+    script(operation, afterElements, skippingCalls, .fail(error))
+  }
+
+  /// Makes the next call of `operation` hang (at once, or its stream after `afterElements`
+  /// elements) until the calling task is cancelled, as a server that stops answering does. It
+  /// then throws ``MailProvider/MailProviderError/Kind/cancelled`` and ends the session, as a
+  /// provider does when a running call is cancelled. See ``failNext(_:with:afterElements:skippingCalls:)``
+  /// for how scripted events are used.
+  public func hangNext(_ operation: Operation, afterElements: Int = 0, skippingCalls: Int = 0) {
+    script(operation, afterElements, skippingCalls, .hang)
+  }
+
+  /// Runs `action` once during the next call of `operation`: at its start when `afterElements`
+  /// is 0, otherwise once its stream has delivered that many elements, before it produces the
+  /// next one. The call then goes on normally. `action` runs on the calling task, without any
+  /// lock held, so it may change the server (new mail, removals) as another client would while
+  /// the call runs, or cancel the calling task (`withUnsafeCurrentTask { $0?.cancel() }`), as a
+  /// process being stopped would. See ``failNext(_:with:afterElements:skippingCalls:)`` for how
+  /// scripted events are used.
+  public func performDuring(
+    _ operation: Operation, afterElements: Int = 0, skippingCalls: Int = 0,
+    _ action: @escaping @Sendable () -> Void
+  ) {
+    script(operation, afterElements, skippingCalls, .perform(action))
+  }
+
+  private func script(
+    _ operation: Operation, _ afterElements: Int, _ skippingCalls: Int, _ action: ScriptedAction
   ) {
     state.withLock {
-      $0.failures.append(Failure(operation: operation, afterElements: afterElements, error: error))
+      $0.events.append(
+        ScriptedEvent(
+          operation: operation, afterElements: afterElements, skippingCalls: skippingCalls,
+          action: action))
+    }
+  }
+
+  /// The number of calls hanging right now (see ``hangNext(_:afterElements:skippingCalls:)``).
+  public var hangingCalls: Int { state.withLock { $0.hanging } }
+
+  /// Returns once at least `count` calls hang at the same time.
+  public func waitForHangingCalls(_ count: Int = 1) async {
+    await withCheckedContinuation { continuation in
+      let ready = state.withLock { state -> Bool in
+        if state.hanging >= count { return true }
+        state.hangWaiters.append((count, continuation))
+        return false
+      }
+      if ready { continuation.resume() }
     }
   }
 
@@ -256,6 +340,9 @@ public final class FakeMailServer: Sendable {
 
   /// The calls sessions received so far, in order.
   public var calls: [Call] { state.withLock { $0.calls } }
+
+  /// The mailboxes, in the order they were added.
+  public var mailboxes: [ProviderMailbox] { mailboxList }
 
   /// The UIDs of a mailbox's messages.
   public func uids(in path: String) -> MessageUIDSet {
@@ -288,15 +375,38 @@ public final class FakeMailServer: Sendable {
         + "Body of UID \(header.uid).\r\n").utf8)
   }
 
-  /// Records a call and takes the first scripted failure for `operation`, if any.
-  func record(_ call: Call, _ operation: Operation) -> Failure? {
+  /// Records a call and takes the first scripted event for `operation`, if any is due.
+  func record(_ call: Call, _ operation: Operation) -> ScriptedEvent? {
     state.withLock { state in
       state.calls.append(call)
-      guard let index = state.failures.firstIndex(where: { $0.operation == operation }) else {
+      guard let index = state.events.firstIndex(where: { $0.operation == operation }) else {
         return nil
       }
-      return state.failures.remove(at: index)
+      if state.events[index].skippingCalls > 0 {
+        state.events[index].skippingCalls -= 1
+        return nil
+      }
+      return state.events.remove(at: index)
     }
+  }
+
+  /// Hangs until the calling task is cancelled, then throws the error a provider throws for a
+  /// cancelled call.
+  func hang() async throws -> Never {
+    let ready = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+      state.hanging += 1
+      let hanging = state.hanging
+      let ready = state.hangWaiters.filter { $0.count <= hanging }.map(\.continuation)
+      state.hangWaiters.removeAll { $0.count <= hanging }
+      return ready
+    }
+    for continuation in ready { continuation.resume() }
+    // An AsyncStream that never yields: iterating it returns once the task is cancelled.
+    let (never, continuation) = AsyncStream<Void>.makeStream()
+    for await _ in never {}
+    continuation.finish()
+    state.withLock { $0.hanging -= 1 }
+    throw MailProviderError(.cancelled, "the call was cancelled", sessionEnded: true)
   }
 
   /// Runs `body` with the mailbox at `path` (inbox spelling normalised), or throws

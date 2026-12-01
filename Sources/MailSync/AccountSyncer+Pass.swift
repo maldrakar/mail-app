@@ -1,0 +1,177 @@
+import Foundation
+import MailModel
+import MailProvider
+import MailStore
+
+/// One pass over an account: read the mailbox list, then bring each mailbox up to date, the
+/// inbox first.
+extension AccountSyncer {
+  /// How many times one mailbox is attempted in a pass when the server says to rebuild it,
+  /// that it vanished, or that a message vanished. Bounded, so a confused server cannot keep
+  /// the engine busy.
+  static let mailboxAttemptsPerPass = 3
+
+  func pass() async throws {
+    hub.update(id) { status in
+      status.activity = .syncing(completed: 0, total: 0)
+      status.nextSync = nil
+    }
+    let mailboxes = try await refreshMailboxList()
+    let storedCounts = Dictionary(
+      try await database.mailboxes(of: id).map { ($0.id, $0.totalCount) },
+      uniquingKeysWith: { first, _ in first })
+    for (index, mailbox) in mailboxes.enumerated() {
+      try Task.checkCancellation()
+      hub.update(id) { $0.activity = .syncing(completed: index, total: mailboxes.count) }
+      // Deleted locally by a listing during this pass: it no longer exists on the server.
+      guard passState.listed.contains(mailbox.path) else { continue }
+      if let issue = stoppedMailboxes[mailbox.path] {
+        hub.updateMailbox(id, mailbox.path) { $0.activity = .needsAttention(issue) }
+        continue
+      }
+      try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
+    }
+    hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
+    try await downloadBodies()
+  }
+
+  /// The place where message bodies will be downloaded (0015: the last 90 days by default, in
+  /// the background; older ones on demand). Bodies come in a later piece of stage 1; headers
+  /// of every mailbox are complete when this runs, and the pass's session is usable through
+  /// ``usableSession()``.
+  func downloadBodies() async throws {}
+
+  // MARK: Mailbox list
+
+  /// Reads the account's mailboxes from the server and makes the store match: new mailboxes are
+  /// added, roles and delimiters updated, and mailboxes gone from the server deleted with
+  /// their messages. Only mailboxes that can hold messages are stored.
+  ///
+  /// - Returns: The stored mailboxes in the order they are synchronised.
+  @discardableResult
+  func refreshMailboxList() async throws -> [Mailbox] {
+    let listing = try await usableSession().listMailboxes()
+    // The contract lists the inbox exactly once; a listing without it is broken, and taking it
+    // at its word would delete the local copy of every mailbox.
+    guard listing.contains(where: { $0.path == "INBOX" }) else {
+      throw MailProviderError(
+        .permanent, "the server's mailbox list has no inbox", sessionEnded: false)
+    }
+    var seen = Set<String>()
+    let descriptors = listing.filter { $0.isSelectable && seen.insert($0.path).inserted }
+      .map(\.descriptor)
+    let stored = Self.syncOrder(try await database.upsertMailboxes(descriptors, for: id))
+    passState.listed = Set(stored.map(\.path))
+    stoppedMailboxes = stoppedMailboxes.filter { passState.listed.contains($0.key) }
+    hub.update(id) { status in
+      let previous = Dictionary(
+        status.mailboxes.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+      status.mailboxes = stored.map { mailbox in
+        var entry =
+          previous[mailbox.path] ?? MailboxSyncStatus(path: mailbox.path, role: mailbox.role)
+        entry.role = mailbox.role
+        return entry
+      }
+    }
+    return stored
+  }
+
+  /// The inbox first, then the mailboxes people look at most, then the rest by path, and the
+  /// large or least useful ones (junk, trash, all mail) last.
+  static func syncOrder(_ mailboxes: [Mailbox]) -> [Mailbox] {
+    func rank(_ mailbox: Mailbox) -> Int {
+      if mailbox.path == "INBOX" { return 0 }
+      switch mailbox.role {
+      case .inbox: return 0
+      case .sent: return 1
+      case .drafts: return 2
+      case .archive: return 3
+      case .flagged: return 4
+      case .none: return 5
+      case .junk: return 6
+      case .trash: return 7
+      case .allMail: return 8
+      }
+    }
+    return mailboxes.sorted { (rank($0), $0.path) < (rank($1), $1.path) }
+  }
+
+  // MARK: One mailbox, with its failures
+
+  /// Brings one mailbox up to date, handling the failures that concern only this mailbox.
+  /// Failures that concern the account or the connection are thrown to the loop.
+  func syncMailbox(_ mailbox: Mailbox, storedCount: Int?) async throws {
+    var attempts = 0
+    var shortcut = storedCount
+    while true {
+      attempts += 1
+      do {
+        try await synchronize(mailbox, storedCount: shortcut)
+        progress = nil
+        let now = context.clock.now
+        hub.updateMailbox(id, mailbox.path) { status in
+          status.activity = .idle
+          status.lastSuccessfulSync = now
+        }
+        return
+      } catch {
+        progress = nil
+        if Task.isCancelled || error is CancellationError { throw error }
+        guard let failure = error as? MailProviderError else { throw error }
+        let issue = SyncIssue(kind: failure.kind, detail: failure.detail)
+        // The stored count may be stale after what follows.
+        shortcut = nil
+        let again = attempts < Self.mailboxAttemptsPerPass
+        switch failure.kind {
+        case .mailboxReset:
+          // The local copy is invalid: delete it and synchronise from scratch.
+          try await database.resetMailbox(mailbox.id)
+          if again { continue }
+          markFailed(mailbox, issue)
+          return
+        case .mailboxNotFound:
+          if !passState.relisted {
+            passState.relisted = true
+            try await refreshMailboxList()
+            // Gone from the server: the listing deleted the local copy.
+            guard passState.listed.contains(mailbox.path) else { return }
+            if again { continue }
+          }
+          markFailed(mailbox, issue)
+          return
+        case .messageNotFound:
+          if let uid = failure.uid {
+            try await database.removeMessages(uids: [uid], in: mailbox.id)
+            if again { continue }
+          }
+          markFailed(mailbox, issue)
+          return
+        case .invalidRequest:
+          // A bug in the engine: loud in debug builds and tests, and in release the mailbox
+          // stops on a fresh session instead of risking a loop.
+          context.reportBug("the engine used a session wrongly in \(mailbox.path): \(issue)")
+          await closeSession()
+          stop(mailbox, issue)
+          return
+        case .permanent, .unsupported, .messageTooLarge:
+          // Retrying the same request will not help (a too-large header outside the header
+          // recipe means the provider broke its contract).
+          stop(mailbox, issue)
+          return
+        case .transient, .cancelled, .authenticationRejected, .credentialsMissing,
+          .secureConnectionFailed:
+          throw error
+        }
+      }
+    }
+  }
+
+  private func markFailed(_ mailbox: Mailbox, _ issue: SyncIssue) {
+    hub.updateMailbox(id, mailbox.path) { $0.activity = .failed(issue) }
+  }
+
+  private func stop(_ mailbox: Mailbox, _ issue: SyncIssue) {
+    stoppedMailboxes[mailbox.path] = issue
+    hub.updateMailbox(id, mailbox.path) { $0.activity = .needsAttention(issue) }
+  }
+}

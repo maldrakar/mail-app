@@ -181,5 +181,16 @@ if grep -q 'skipped' "$WORK/swift-provider.log"; then
   fail "MailProviderIntegrationTests were skipped although the server is running"
 fi
 
+# After the provider suite, in a run of its own for the same reason. It syncs every mailbox the
+# earlier suites left in both accounts, and prints a TIMING line for the first sync.
+log "Swift: MailEngineIntegrationTests against this server"
+swift test --filter MailEngineIntegrationTests 2>&1 | tee "$WORK/swift-engine.log" ||
+  fail "MailEngineIntegrationTests failed (output above)"
+grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-engine.log" | grep -q '^✔' ||
+  fail "MailEngineIntegrationTests did not report a passing run"
+if grep -q 'skipped' "$WORK/swift-engine.log"; then
+  fail "MailEngineIntegrationTests were skipped although the server is running"
+fi
+
 log "All server-backed checks ran"
 COMPLETED=1

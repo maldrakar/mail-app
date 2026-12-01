@@ -22,6 +22,7 @@ let package = Package(
     .library(name: "MailProvider", targets: ["MailProvider"]),
     .library(name: "MailProviderIMAP", targets: ["MailProviderIMAP"]),
     .library(name: "MailStore", targets: ["MailStore"]),
+    .library(name: "MailSync", targets: ["MailSync"]),
   ],
   dependencies: [
     .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
@@ -33,8 +34,20 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-asn1.git", from: "1.0.0"),
   ],
   targets: [
+    // The facade apps and the command-line client use: accounts with their credentials, sync,
+    // status. Portable; builds IMAP providers for real accounts.
     .target(
       name: "MailEngine",
+      dependencies: [
+        "MailCredentials", "MailModel", "MailProvider", "MailProviderIMAP", "MailStore", "MailSync",
+      ],
+      swiftSettings: strictSettings
+    ),
+    // The sync engine proper: keeps the store equal to the server through the provider
+    // interface only. Portable, no IMAP types.
+    .target(
+      name: "MailSync",
+      dependencies: ["MailModel", "MailProvider", "MailStore"],
       swiftSettings: strictSettings
     ),
     .target(
@@ -94,7 +107,27 @@ let package = Package(
     ),
     .testTarget(
       name: "MailEngineTests",
-      dependencies: ["MailEngine"],
+      dependencies: [
+        "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailProviderTestSupport",
+        "MailStore", "MailSync",
+      ],
+      swiftSettings: strictSettings
+    ),
+    // Run only by scripts/integration.sh, against the local test server (skipped without it).
+    .testTarget(
+      name: "MailEngineIntegrationTests",
+      dependencies: [
+        "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailProviderIMAP",
+        "MailStore",
+        "MailSync",
+      ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailSyncTests",
+      dependencies: [
+        "MailModel", "MailProvider", "MailProviderTestSupport", "MailStore", "MailSync",
+      ],
       swiftSettings: strictSettings
     ),
     .testTarget(
