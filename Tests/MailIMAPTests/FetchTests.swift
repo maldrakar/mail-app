@@ -667,13 +667,17 @@ extension Array {
   }
 
   /// With ESEARCH, but a mailbox whose one-line answer could exceed the 128 KiB limit (20,000
-  /// messages at 11 bytes each): the listing arrives as one small response per message instead.
-  /// A listing of two UIDs in the same mailbox still uses the single line.
-  @Test func aListingThatCouldExceedTheLimitFetchesUIDs() async throws {
+  /// messages at 11 bytes each) and whose UIDNEXT the server did not send, so the listing
+  /// cannot be split safely: it arrives as one small response per message instead. A listing
+  /// of two UIDs in the same mailbox still uses the single line.
+  @Test func aListingThatCouldExceedTheLimitWithoutUIDNextFetchesUIDs() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.greet("IMAP4rev1 ESEARCH")
       try await session.acceptLogin(capabilities: "IMAP4rev1 ESEARCH")
-      try await session.acceptExamine(exists: 20_000)
+      let examine = try await session.expect("EXAMINE \"INBOX\"")
+      try await session.send(
+        lines: "* 20000 EXISTS", "* OK [UIDVALIDITY 42] UIDs valid",
+        "\(examine) OK [READ-ONLY] done")
       let tag = try await session.expect("UID FETCH 1:* (UID)")
       try await session.send(
         lines: "* 1 FETCH (UID 1)", "* 2 FETCH (UID 3)", "* 3 FETCH (UID 2)", "\(tag) OK done")
@@ -714,6 +718,173 @@ extension Array {
         hasESearch: false, messageCount: 10, requested: [1...10], limit: mebibyte))
   }
 
+  /// A mailbox of 30,000 messages (UIDNEXT 30001) whose one-line answer could exceed the
+  /// 128 KiB limit: the listing is split into ESEARCH commands over consecutive UID pieces,
+  /// each holding at most 11,869 UIDs below UIDNEXT, so each answer's worst case fits
+  /// (11,869 * 11 + 512 <= 131,072). The last piece keeps `*`.
+  @Test func aListingThatCouldExceedTheLimitIsSplitIntoSearches() async throws {
+    let server = try await ScriptedServer.start { session in
+      try await session.greet("IMAP4rev1 ESEARCH")
+      try await session.acceptLogin(capabilities: "IMAP4rev1 ESEARCH")
+      let examine = try await session.expect("EXAMINE \"INBOX\"")
+      try await session.send(
+        lines: "* 30000 EXISTS", "* OK [UIDVALIDITY 42] UIDs valid", "* OK [UIDNEXT 30001] next",
+        "\(examine) OK [READ-ONLY] done")
+      for (piece, answer) in [
+        ("1:11869", "1:11869"), ("11870:23738", "11870:23738"), ("23739:*", "23739:30000"),
+      ] {
+        let tag = try await session.expect("UID SEARCH RETURN (ALL) UID \(piece)")
+        try await session.send(
+          lines: "* ESEARCH (TAG \"\(tag)\") UID ALL \(answer)", "\(tag) OK done")
+      }
+      // A listing above a known UID: only the UIDs below UIDNEXT count, so one line fits.
+      let above = try await session.expect("UID SEARCH RETURN (ALL) UID 29991:*")
+      try await session.send(
+        lines: "* ESEARCH (TAG \"\(above)\") UID ALL 29991:30000", "\(above) OK done")
+      try await session.drain()
+    }
+    let connection = try await openInbox(server, maximumResponseSize: 0)
+    #expect(try await connection.allUIDs() == [1...30_000])
+    #expect(try await connection.uids(in: [29_991...UInt32.max]) == [29_991...30_000])
+    await connection.close()
+    try await server.result()
+  }
+
+  /// More than 200 ranges are listed with several commands of at most 200 ranges each, in both
+  /// forms.
+  @Test func moreThan200RangesAreSplitIntoSeveralCommands() async throws {
+    let odd = (0..<450).map { UInt32(2 * $0 + 1) }
+    // The UID set each command must carry, and the one UID the server answers with.
+    let pieces = [odd[0..<200], odd[200..<400], odd[400...]].map {
+      (set: $0.map(String.init).joined(separator: ","), answer: $0.first!)
+    }
+    for esearch in [true, false] {
+      let capabilities = esearch ? "IMAP4rev1 ESEARCH" : "IMAP4rev1"
+      let server = try await ScriptedServer.start { session in
+        try await prelude(session, capabilities: capabilities)
+        for piece in pieces {
+          if esearch {
+            let tag = try await session.expect("UID SEARCH RETURN (ALL) UID \(piece.set)")
+            try await session.send(
+              lines: "* ESEARCH (TAG \"\(tag)\") UID ALL \(piece.answer)", "\(tag) OK done")
+          } else {
+            let tag = try await session.expect("UID FETCH \(piece.set) (UID)")
+            try await session.send(lines: "* 1 FETCH (UID \(piece.answer))", "\(tag) OK done")
+          }
+        }
+        try await session.drain()
+      }
+      let connection = try await openInbox(server)
+      let listed = try await connection.uids(in: odd.reversed().map { $0...$0 })
+      #expect(listed == [1...1, 401...401, 801...801], "ESEARCH: \(esearch)")
+      await connection.close()
+      try await server.result()
+    }
+  }
+
+  /// Where the split listing is chosen, and where it is not.
+  @Test func theSplitListingIsChosenOnlyWhenItIsSafeAndWorthIt() {
+    func plan(_ count: Int, _ uidNext: UInt32?, _ requested: [ClosedRange<UInt32>])
+      -> IMAPConnection.UIDListingPlan
+    {
+      IMAPConnection.uidListingPlan(
+        hasESearch: true, messageCount: count, uidNext: uidNext, requested: requested,
+        limit: 128 * 1024)
+    }
+    // A million messages, UIDs up to 1,200,000: 102 searches instead of 27 MB of responses.
+    let million = plan(1_000_000, 1_200_001, [1...UInt32.max])
+    guard case .search(let commands) = million else {
+      Issue.record("expected a split search, got \(million)")
+      return
+    }
+    #expect(commands.count == 102)
+    #expect(commands.first == [1...11_869] && commands.last == [1_198_770...UInt32.max])
+    // UIDNEXT unknown: no safe split.
+    #expect(plan(1_000_000, nil, [1...UInt32.max]) == .fetch([[1...UInt32.max]]))
+    // 20,000 messages spread over four billion UIDs: hundreds of thousands of searches would
+    // cost more than one response per message.
+    #expect(plan(20_000, 4_000_000_000, [1...UInt32.max]) == .fetch([[1...UInt32.max]]))
+    // New mail above a known UID: only the UIDs below UIDNEXT can exist, so one line fits.
+    #expect(plan(200_000, 200_001, [199_991...UInt32.max]) == .search([[199_991...UInt32.max]]))
+  }
+
+  /// Property: for generated mailboxes, requests and limits, the split listing (several
+  /// commands) returns exactly what one command for the whole request returns; every command
+  /// holds at most 200 ranges; the commands cover the request exactly; and every ESEARCH
+  /// answer fits the limit at its worst case. The server is a model with IMAP's `*` semantics.
+  /// The mailboxes are small, so a command is counted as cheap (27 bytes, one per-message
+  /// response) to let the split happen at this scale.
+  @Test func theSplitListingReturnsWhatOneCommandReturns() {
+    var random = SplitMix64(seed: 0x5EED)
+    var split = 0
+    var manyRanges = 0
+    for _ in 0..<400 {
+      // A mailbox: runs of UIDs with gaps; UIDNEXT at or above the highest UID + 1.
+      var existing: [UInt32] = []
+      var next = 1 + UInt32(random.next(below: 20))
+      for _ in 0..<random.next(below: 12) {
+        let run = UInt32(random.next(below: 120))
+        existing += (0..<run).map { next + $0 }
+        next += run + UInt32(random.next(below: 200))
+      }
+      let uidNext = (existing.last ?? 0) + 1 + UInt32(random.next(below: 5))
+      // Room for 1 to 60 UIDs per answer, sometimes for many.
+      let perCommand = random.next(below: 8) == 0 ? 100_000 : 1 + random.next(below: 60)
+      let limit = perCommand * 11 + 512
+      // A request of 1 to 450 ranges, the highest often ending at `*` (and maybe starting above
+      // every UID); many ranges spread wider, so that more than 200 remain after merging.
+      var builder = UIDRangeBuilder()
+      let many = random.next(below: 4) == 0
+      let rangeCount = 1 + random.next(below: many ? 450 : 6)
+      let spread = Int(uidNext) + 40 + (many ? 8 * rangeCount : 0)
+      let lowers = (0..<rangeCount).map { _ in 1 + UInt32(random.next(below: spread)) }.sorted()
+      for (index, lower) in lowers.enumerated() {
+        let long = random.next(below: many ? 50 : 3) == 0
+        let length = UInt32(random.next(below: long ? 300 : 3))
+        if index == lowers.count - 1, random.next(below: 2) == 0 {
+          // `N:*`, often with N above every UID: it then matches the highest UID.
+          let above = (existing.last ?? 0) + 1 + UInt32(random.next(below: 40))
+          builder.insert(max(lower, random.next(below: 2) == 0 ? above : lower)...UInt32.max)
+        } else {
+          builder.insert(lower...(lower + length))
+        }
+      }
+      let requested = builder.ranges
+      let plan = IMAPConnection.uidListingPlan(
+        hasESearch: random.next(below: 6) != 0, messageCount: existing.count, uidNext: uidNext,
+        requested: requested, limit: limit, bytesPerCommand: 27)
+      let commands = plan.commands
+      if case .search = plan, commands.count > 1 { split += 1 }
+      if requested.count > 200 { manyRanges += 1 }
+      // The commands cover the request exactly, in order, with at most 200 ranges each.
+      #expect(commands.allSatisfy { !$0.isEmpty && $0.count <= 200 })
+      var covered = UIDRangeBuilder()
+      for range in commands.joined() { covered.insert(range) }
+      #expect(covered.ranges == requested)
+      // The answers, merged and clipped as `uids(in:)` does.
+      var answers = UIDRangeBuilder()
+      for command in commands {
+        let matched = ModelMailbox.matches(command, in: existing)
+        if case .search = plan {
+          #expect(matched.count * 11 + 512 <= limit, "\(command) in \(existing.count) UIDs")
+        }
+        for uid in matched { answers.insert(uid...uid) }
+      }
+      let result = IMAPConnection.clip(answers.ranges, to: requested)
+      var single = UIDRangeBuilder()
+      for uid in ModelMailbox.matches(requested, in: existing) { single.insert(uid...uid) }
+      #expect(result == IMAPConnection.clip(single.ranges, to: requested))
+      // Both are exactly the existing UIDs inside the request.
+      var truth = UIDRangeBuilder()
+      for uid in existing where requested.contains(where: { $0.contains(uid) }) {
+        truth.insert(uid...uid)
+      }
+      #expect(result == truth.ranges)
+    }
+    #expect(split > 100, "only \(split) of 400 listings were split searches")
+    #expect(manyRanges > 10, "only \(manyRanges) of 400 requests had more than 200 ranges")
+  }
+
   @Test func changesNeedCondStore() async throws {
     let server = try await ScriptedServer.start { session in
       try await prelude(session)
@@ -727,5 +898,57 @@ extension Array {
     }
     await connection.close()
     try await server.result()
+  }
+}
+
+/// A model IMAP server's answer to a UID set.
+enum ModelMailbox {
+  /// The UIDs of `existing` (ascending) that the UID set `ranges` matches. As in IMAP, `*`
+  /// (`UInt32.max`) is the highest existing UID, so `N:*` matches it even when N is higher.
+  static func matches(_ ranges: [ClosedRange<UInt32>], in existing: [UInt32]) -> [UInt32] {
+    guard let highest = existing.last else { return [] }
+    var matched = Set<UInt32>()
+    for range in ranges {
+      let bounds = [range.lowerBound, range.upperBound].map { $0 == UInt32.max ? highest : $0 }
+      let start = firstIndex(in: existing) { $0 >= bounds.min()! }
+      let end = firstIndex(in: existing) { $0 > bounds.max()! }
+      if start < end { matched.formUnion(existing[start..<end]) }
+    }
+    return matched.sorted()
+  }
+
+  /// The first index of `sorted` whose element satisfies `predicate` (false for a prefix of the
+  /// array, true for the rest), by binary search.
+  private static func firstIndex(in sorted: [UInt32], where predicate: (UInt32) -> Bool) -> Int {
+    var low = 0
+    var high = sorted.count
+    while low < high {
+      let middle = (low + high) / 2
+      if predicate(sorted[middle]) { high = middle } else { low = middle + 1 }
+    }
+    return low
+  }
+}
+
+/// A seeded random number generator (SplitMix64), so a failing generated case can be
+/// reproduced.
+struct SplitMix64 {
+  private var state: UInt64
+
+  init(seed: UInt64) {
+    state = seed
+  }
+
+  mutating func next() -> UInt64 {
+    state &+= 0x9E37_79B9_7F4A_7C15
+    var value = state
+    value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+    return value ^ (value >> 31)
+  }
+
+  /// A number from 0 to `bound - 1` (`bound` at least 1).
+  mutating func next(below bound: Int) -> Int {
+    Int(next() % UInt64(bound))
   }
 }

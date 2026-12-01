@@ -135,18 +135,23 @@ public protocol MailProviderSession: Sendable {
   ///    detail but a batch size of 1. Every batch is then one message, so a too-large error in
   ///    this attempt names its message: continue with step 1, at the original batch size. You
   ///    may also stop this attempt (leave the closure) as soon as it has delivered as many
-  ///    messages as the original batch size without such an error (it has passed the failed
-  ///    batch, whose too-large message may have been removed meanwhile), and continue by
-  ///    fetching `remaining` with the original options. Reading it to its end instead completes
-  ///    the fetch as well.
+  ///    messages as the original batch size without such an error, and continue by fetching
+  ///    `remaining` with the original options. That attempt need not have reached the failed
+  ///    batch (newest first, messages that arrived since the failure come before it), and the
+  ///    failed batch's too-large message may have been removed meanwhile; either way `delivered`
+  ///    has grown by a whole batch, so the next attempt has less to fetch. Reading it to its end
+  ///    instead completes the fetch as well. If an attempt in batches of 1 ends with an error
+  ///    other than too large (for example ``MailProviderError/Kind/transient``), the next attempt
+  ///    may use either batch size; use the original one (a too-large error in that attempt is
+  ///    handled by step 1 or 2 again).
   /// 3. Once an attempt ends without a too-large error, every requested message that exists has
   ///    been delivered except those in `tooLarge`: fetch those with
   ///    ``HeaderFetchOptions/Detail/minimal``.
   ///
   /// Every too-large error either names a message, which no later attempt requests, or is
-  /// followed by an attempt in batches of 1, which names a message, delivers the original batch
-  /// size of messages, or completes the fetch. So recovery ends. Other errors during recovery
-  /// are handled as usual (for example, retry later); the two sets stay valid.
+  /// followed by an attempt in batches of 1, which names a message, adds the original batch
+  /// size of messages to `delivered`, or completes the fetch. So recovery ends. Other errors
+  /// during recovery are handled as usual (for example, retry later); the two sets stay valid.
   ///
   /// - Parameters:
   ///   - mailbox: The mailbox's path.
