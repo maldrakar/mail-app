@@ -48,11 +48,11 @@ One pull request per piece. Pieces 3a and 4 always get a reviewer (concurrency, 
 
 | # | What | Done check | Depends on | Status |
 |---|------|------------|------------|--------|
-| 0L | Linux CI job: the core builds and passes its unit tests on Linux (0017) | CI runs build and unit tests on a Linux runner on every pull request | none | in progress |
+| 0L | Linux CI job: the core builds and passes its unit tests on Linux (0017) | CI runs build and unit tests on a Linux runner on every pull request | none | done |
 | 1 | Test mail server harness; evaluation of three IMAP libraries: apple/swift-nio-imap used directly, Cocoanetics/SwiftMail, and one Rust library | Harness starts and stops a local server in tests; evaluation ends in decision record 0016 | none | done: see [0016](../decisions/0016-imap-client-library.md) and the [evaluation](stage-1-imap-evaluation.md) |
 | 2 | Data model and SQLite store with migrations, multi-account | Unit tests on an in-memory database cover the schema, migrations and several accounts | none | done |
-| 3a | IMAP client layer on swift-nio-imap (0016): connection, TLS, authentication, streaming fetches, timeouts, cancellation, response size limits | Unit tests, and server-backed tests against the local test server | 1 | not started |
-| 3b | Provider interface; IMAP provider mapping onto the model; credential store interface with a Keychain implementation | Provider tests pass against the local test server | 2, 3a | not started |
+| 3a | IMAP client layer on swift-nio-imap (0016): connection, TLS, authentication, streaming fetches, timeouts, cancellation, response size limits | Unit tests, and server-backed tests against the local test server | 1 | done |
+| 3b | Provider interface; IMAP provider mapping onto the model; credential store interface with a Keychain implementation | Provider tests pass against the local test server | 2, 3a | done |
 | 4 | Sync engine: first and repeated sync, new mail, flags, removals, mailbox reset, resume after interruption, several accounts at once | All sync scenarios pass against a scripted fake provider and against the test server | 2, 3b | not started |
 | 5 | Message bodies on demand and background download per 0015, stored as files | Tests cover the retention period, on-demand fetch and the download queue | 4 | not started |
 | 6 | Command-line client; acceptance on the owner's Gmail with an app password; speed measurement on a 50,000-message mailbox | Owner's Gmail syncs and per-mailbox counts match the server; first-sync time recorded | 4 | not started |

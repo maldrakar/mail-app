@@ -170,5 +170,16 @@ if grep -q 'skipped' "$WORK/swift-imap.log"; then
   fail "MailIMAPIntegrationTests were skipped although the server is running"
 fi
 
+# A separate run, not one filter for both: each suite kills the server's IMAP sessions in one of
+# its tests, which must not hit the other suite's connections.
+log "Swift: MailProviderIntegrationTests against this server"
+swift test --filter MailProviderIntegrationTests 2>&1 | tee "$WORK/swift-provider.log" ||
+  fail "MailProviderIntegrationTests failed (output above)"
+grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-provider.log" | grep -q '^✔' ||
+  fail "MailProviderIntegrationTests did not report a passing run"
+if grep -q 'skipped' "$WORK/swift-provider.log"; then
+  fail "MailProviderIntegrationTests were skipped although the server is running"
+fi
+
 log "All server-backed checks ran"
 COMPLETED=1

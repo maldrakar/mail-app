@@ -51,6 +51,7 @@ English for code, comments, docs, commit messages and pull requests.
 - A Linux CI job (`linux`) builds and tests the package on every pull request; the format lint runs only on macOS.
 - Run a single test with `swift test --filter <name>`.
 - `scripts/integration.sh` runs the checks that need a real IMAP server; it is not part of `scripts/check.sh` and CI runs it as a separate job. It needs Homebrew Dovecot (`brew install dovecot`).
+- The Keychain credential store's tests are opt-in and never part of `scripts/check.sh` (they write to the login keychain of the machine running them): `MAIL_KEYCHAIN_TESTS=1 swift test --filter MailCredentialsKeychainTests`.
 - `scripts/mail-test-server.sh start|stop` runs a throwaway Dovecot as the current user on free localhost ports and prints its connection details as shell-quoted, exported variables for `eval` or `source` (usage at the top of the script). `stop` removes only directories that `start` created.
 - New validations are added to `scripts/check.sh`, not run as ad-hoc commands.
 - `scripts/check.sh` stays fast: format lint, build and unit tests only. Heavy checks (simulators, UI tests, device runs) never go into it and are not run locally by default; they run in CI or as a separate step on request.

@@ -1,0 +1,215 @@
+import Foundation
+import MailModel
+
+/// A source of one account's mail: the interface the sync engine codes against (0005).
+///
+/// A provider is a value describing how to reach an account; it holds no connection and no
+/// secret. Each ``openSession()`` connects and signs in anew (fetching the credential from the
+/// credential store each time). Providers hold no global state, so any number of accounts can
+/// have providers and sessions at the same time.
+///
+/// Reconnecting is the caller's decision: a provider never reconnects on its own.
+public protocol MailProvider: Sendable {
+  /// Connects to the account's server and signs in.
+  ///
+  /// - Throws: ``MailProviderError`` (``MailProviderError/Kind/credentialsMissing``,
+  ///   ``MailProviderError/Kind/authenticationRejected``, ``MailProviderError/Kind/transient``,
+  ///   ``MailProviderError/Kind/secureConnectionFailed``, ``MailProviderError/Kind/unsupported``,
+  ///   ``MailProviderError/Kind/permanent``, ``MailProviderError/Kind/cancelled``).
+  func openSession() async throws -> any MailProviderSession
+}
+
+/// One signed-in session with an account's server.
+///
+/// ## Lifetime
+/// A session corresponds to one connection (for IMAP, exactly one TCP connection). It ends when
+/// ``close()`` is called or after an error with ``MailProviderError/sessionEnded`` set (a
+/// dropped connection, a timeout, a protocol violation, cancellation of a running call). After
+/// that, every call throws ``MailProviderError/sessionHasEnded(_:)`` (a
+/// ``MailProviderError/Kind/transient`` error); open a new session to continue. Errors with
+/// `sessionEnded == false` (a missing mailbox or message, a reset mailbox, a refused request)
+/// leave the session usable.
+///
+/// ## One operation at a time
+/// A session runs one operation at a time, including the whole closure of a streamed call. A
+/// call made while another runs fails with ``MailProviderError/Kind/invalidRequest`` and changes
+/// nothing. Use one session per concurrent activity (one per account for sync).
+///
+/// ## Messages and mailboxes
+/// - Mailboxes are named by ``ProviderMailbox/path``.
+/// - Messages are named by a UID: a number unique within one mailbox, never 0, assigned in
+///   ascending order as messages arrive, and valid only together with the mailbox's
+///   ``MailboxValidity``. Calls that take UIDs also take the validity the caller's UIDs belong
+///   to, and throw ``MailProviderError/Kind/mailboxReset`` when the mailbox's validity is now
+///   different. (This is IMAP's model and the store's; see the design notes in the pull
+///   request for how other backends map onto it.)
+///
+/// ## Streamed calls
+/// Header, change and body results are handed to a closure as a ``ProviderStream``, valid only
+/// inside the closure. The provider produces elements as the closure reads them
+/// (back-pressure). A stream that cannot deliver everything throws after the elements it did
+/// deliver; it never ends silently. Leaving the closure before the stream ended may end the
+/// session (IMAP closes the connection when a response is left half-read); check ``isUsable``.
+/// Errors thrown by the closure itself are rethrown unchanged.
+///
+/// ## Errors
+/// Every error thrown is a ``MailProviderError`` (other than the closure's own errors).
+public protocol MailProviderSession: Sendable {
+  /// Whether the session can still be used (it has not ended).
+  var isUsable: Bool { get }
+
+  /// Every mailbox of the account, including ones that hold no messages themselves (see
+  /// ``ProviderMailbox/isSelectable``), with their roles and hierarchy. The inbox is listed
+  /// exactly once.
+  func listMailboxes() async throws -> [ProviderMailbox]
+
+  /// The current state of a mailbox: its validity, change cursor, message count and next UID.
+  ///
+  /// Always asks the server (the result is fresh). Compare ``MailboxStatus/validity`` with the
+  /// stored one before using stored UIDs.
+  ///
+  /// - Throws: ``MailProviderError/Kind/mailboxNotFound`` among others.
+  func status(of mailbox: String) async throws -> MailboxStatus
+
+  /// Every message UID currently in the mailbox.
+  ///
+  /// - Throws: ``MailProviderError/Kind/mailboxReset`` when the mailbox's validity is no longer
+  ///   `validity`, among others.
+  func messageUIDs(in mailbox: String, validity: MailboxValidity) async throws -> MessageUIDSet
+
+  /// Streams the headers of the messages in `uids` that exist, in batches.
+  ///
+  /// UIDs that do not exist are skipped. Every batch holds between 1 and
+  /// ``HeaderFetchOptions/batchSize`` headers, in the order of ``HeaderFetchOptions/order``,
+  /// within and across batches. A message is delivered at most once. Messages that arrive
+  /// after the call started may be left out; find them with a later call.
+  ///
+  /// When one message is too large for the provider's limits, the stream delivers the batch so
+  /// far and then throws ``MailProviderError/Kind/messageTooLarge`` naming it.
+  ///
+  /// - Parameters:
+  ///   - mailbox: The mailbox's path.
+  ///   - validity: The validity `uids` belong to.
+  ///   - uids: The messages wanted; ``MessageUIDSet/all`` for every message.
+  ///   - options: Order, batch size and detail.
+  ///   - body: Reads the stream; its result is returned.
+  nonisolated(nonsending) func fetchHeaders<Result>(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet,
+    options: HeaderFetchOptions,
+    _ body: (ProviderStream<[MessageHeader]>) async throws -> Result
+  ) async throws -> Result
+
+  /// Streams what changed in the mailbox since `since`, for the messages in `known` (the UIDs
+  /// the caller holds): their flags, and which of them were removed.
+  ///
+  /// - A ``MessageChange/flags(uid:flags:keywords:)`` element gives a message's complete
+  ///   current flags (replace, do not merge). It may be reported for a message whose flags did
+  ///   not change.
+  /// - A ``MessageChange/removed(_:)`` element names messages of `known` that no longer exist.
+  /// - Every element concerns UIDs of `known` only; new messages are not reported here (fetch
+  ///   UIDs above the highest known one with
+  ///   ``fetchHeaders(in:validity:uids:options:_:)``). The order of elements is unspecified.
+  ///
+  /// How it is computed is the provider's business, and the cost differs:
+  /// - with a cursor (``SyncPoint/cursor``) and a backend that keeps change history (IMAP
+  ///   QRESYNC), only what changed is transferred;
+  /// - with a cursor but no removal history (IMAP CONDSTORE without QRESYNC), changed flags are
+  ///   transferred, and removals are found by listing every UID;
+  /// - without a cursor, or when the mailbox keeps none (``MailboxStatus/changeCursor`` is
+  ///   `nil`), the **fallback**: every UID is listed and the flags of every known message are
+  ///   reported.
+  ///
+  /// After applying everything the stream delivered, save the ``MailboxStatus/syncPoint`` of a
+  /// ``status(of:)`` taken *before* this call: changes made in between are then reported again
+  /// next time, which is harmless because flag elements replace.
+  ///
+  /// - Throws: ``MailProviderError/Kind/mailboxReset`` when the mailbox's validity is no longer
+  ///   `since.validity`, or the backend cannot report changes since that cursor.
+  nonisolated(nonsending) func fetchChanges<Result>(
+    in mailbox: String, since: SyncPoint, known: MessageUIDSet,
+    _ body: (ProviderStream<MessageChange>) async throws -> Result
+  ) async throws -> Result
+
+  /// Streams one message's complete raw content (RFC 5322 bytes) in chunks, without marking it
+  /// as read.
+  ///
+  /// The stream throws ``MailProviderError/Kind/messageNotFound`` when the message does not
+  /// exist (any more).
+  nonisolated(nonsending) func fetchBody<Result>(
+    in mailbox: String, validity: MailboxValidity, uid: UInt32,
+    _ body: (ProviderStream<Data>) async throws -> Result
+  ) async throws -> Result
+
+  /// Ends the session: signs out politely when possible, otherwise closes at once (aborting a
+  /// running operation). Never throws; calling it twice is harmless.
+  func close() async
+}
+
+/// How ``MailProviderSession/fetchHeaders(in:validity:uids:options:_:)`` delivers headers.
+public struct HeaderFetchOptions: Hashable, Sendable {
+  /// The order of the messages.
+  public enum Order: Hashable, Sendable {
+    /// Lowest UID first (oldest arrivals first). Cheapest for a few new messages.
+    case ascending
+    /// Highest UID first (newest arrivals first), for a first synchronisation that should show
+    /// recent mail early. Providers may need to list the mailbox's UIDs first.
+    case newestFirst
+  }
+
+  /// How much of each header to fetch.
+  public enum Detail: Hashable, Sendable {
+    /// Everything ``MailModel/MessageHeader`` holds.
+    case full
+    /// UID, flags, keywords, received date and size only: for a message whose full header is
+    /// too large (``MailProviderError/Kind/messageTooLarge``), so it can still be stored.
+    case minimal
+  }
+
+  /// The order of the messages, within and across batches.
+  public var order: Order
+  /// The largest number of headers in one batch (at least 1).
+  public var batchSize: Int
+  /// How much of each header to fetch.
+  public var detail: Detail
+
+  /// Creates options. The defaults suit a first synchronisation: newest first, 500 per batch,
+  /// full headers.
+  public init(order: Order = .newestFirst, batchSize: Int = 500, detail: Detail = .full) {
+    self.order = order
+    self.batchSize = max(batchSize, 1)
+    self.detail = detail
+  }
+}
+
+/// One change from ``MailProviderSession/fetchChanges(in:since:known:_:)``.
+public enum MessageChange: Hashable, Sendable {
+  /// A message's complete current flags and keywords (replace the stored ones).
+  case flags(uid: UInt32, flags: MessageFlags, keywords: Set<String>)
+  /// Messages that no longer exist in the mailbox.
+  case removed(MessageUIDSet)
+}
+
+/// A mailbox as a provider lists it.
+public struct ProviderMailbox: Hashable, Sendable {
+  /// Path, hierarchy delimiter and role, as the store keeps them. The inbox's path is always
+  /// `INBOX`, whatever spelling the server uses.
+  public var descriptor: MailboxDescriptor
+  /// The path of the parent mailbox in the hierarchy, or `nil` for a top-level mailbox. The
+  /// parent may itself be a mailbox that cannot hold messages.
+  public var parentPath: String?
+  /// Whether the mailbox can hold messages (and be opened). A mailbox that cannot exists only
+  /// as a level of the hierarchy (IMAP `\Noselect`).
+  public var isSelectable: Bool
+
+  /// Creates a value.
+  public init(descriptor: MailboxDescriptor, parentPath: String?, isSelectable: Bool) {
+    self.descriptor = descriptor
+    self.parentPath = parentPath
+    self.isSelectable = isSelectable
+  }
+
+  /// The mailbox's path: its name in calls to the session.
+  public var path: String { descriptor.path }
+  /// The mailbox's role.
+  public var role: MailboxRole { descriptor.role }
+}

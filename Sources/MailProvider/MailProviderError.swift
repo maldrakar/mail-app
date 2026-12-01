@@ -1,0 +1,81 @@
+/// A failure reported by a provider, classified so that the sync engine can decide what to do
+/// without knowing the protocol behind it.
+///
+/// Every error a provider throws is a `MailProviderError`, except errors thrown by the caller's
+/// own closure passed to a streamed call, which are rethrown unchanged.
+///
+/// ``detail`` is for logs and diagnostics. It never contains a password or token: providers
+/// build it from protocol errors and remove the secret they signed in with.
+public struct MailProviderError: Error, Hashable, Sendable, CustomStringConvertible {
+  /// What kind of failure this is, and what the engine is expected to do about it.
+  public enum Kind: String, Hashable, Sendable, CaseIterable {
+    /// The server refused the credentials (wrong password, revoked app password, expired or
+    /// revoked token). Ask the user to sign in again; retrying with the same secret will fail.
+    case authenticationRejected
+    /// No credential is stored for the account, or the stored one cannot be read. Ask the user
+    /// to sign in (0012: an account's settings can arrive on a device before its credential).
+    case credentialsMissing
+    /// The network or the server failed in a way that may pass: no connection, a timeout, the
+    /// connection dropped, the server is temporarily unavailable or overloaded, or the device's
+    /// credential store is locked. Retry later, on a new session.
+    case transient
+    /// A secure connection could not be established: the server's certificate is not trusted or
+    /// names another server, or the TLS handshake failed. Do not retry silently; show it to the
+    /// user (it can also be a network that intercepts TLS).
+    case secureConnectionFailed
+    /// The local copy of the mailbox is invalid (its ``MailboxValidity`` changed, or the
+    /// backend can no longer report changes since the given cursor). Delete the local copy and
+    /// synchronise the mailbox from scratch.
+    case mailboxReset
+    /// The mailbox does not exist (any more). List the mailboxes again.
+    case mailboxNotFound
+    /// The message does not exist (any more) in the mailbox. Remove it locally.
+    case messageNotFound
+    /// One message's data is too large for the provider's limits; ``MailProviderError/uid``
+    /// names it. Fetch that message with ``HeaderFetchOptions/Detail/minimal`` (on a new session
+    /// if this one ended) and continue with the rest.
+    case messageTooLarge
+    /// The server lacks something the request needs (a sign-in mechanism for this kind of
+    /// credential, a connection security mode, an extension).
+    case unsupported
+    /// The caller used the session wrongly: two operations at once, an invalid argument. A bug
+    /// in the caller; nothing was changed on the server.
+    case invalidRequest
+    /// The calling task was cancelled.
+    case cancelled
+    /// Anything else that retrying the same request will not fix: the server violated the
+    /// protocol or refused the request, or the account's settings are invalid. Report it.
+    case permanent
+  }
+
+  /// The classification.
+  public var kind: Kind
+  /// A description for logs. Contains no secret.
+  public var detail: String
+  /// The message concerned, when the failure is about one message
+  /// (``Kind/messageTooLarge``, ``Kind/messageNotFound``) and the provider knows it.
+  public var uid: UInt32?
+  /// Whether the session that reported the error can no longer be used. When `true`, every
+  /// later call on it throws a ``Kind/transient`` error; open a new session.
+  public var sessionEnded: Bool
+
+  /// Creates an error.
+  public init(_ kind: Kind, _ detail: String, uid: UInt32? = nil, sessionEnded: Bool) {
+    self.kind = kind
+    self.detail = detail
+    self.uid = uid
+    self.sessionEnded = sessionEnded
+  }
+
+  public var description: String {
+    var text = "\(kind.rawValue): \(detail)"
+    if let uid { text += " (UID \(uid))" }
+    if sessionEnded { text += " [session ended]" }
+    return text
+  }
+
+  /// The error a session throws for every call after it ended.
+  public static func sessionHasEnded(_ reason: String) -> MailProviderError {
+    MailProviderError(.transient, "the session has ended: \(reason)", sessionEnded: true)
+  }
+}

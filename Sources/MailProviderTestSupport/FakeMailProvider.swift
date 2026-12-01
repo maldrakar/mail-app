@@ -1,0 +1,270 @@
+import Foundation
+import MailModel
+import MailProvider
+import Synchronization
+
+/// A ``MailProvider/MailProvider`` whose sessions read and change a ``FakeMailServer``.
+public struct FakeMailProvider: MailProvider {
+  /// The server sessions talk to.
+  public let server: FakeMailServer
+
+  /// Creates a provider for `server`.
+  public init(server: FakeMailServer) {
+    self.server = server
+  }
+
+  public func openSession() async throws -> any MailProviderSession {
+    if let failure = server.record(.openSession, .openSession) {
+      var error = failure.error
+      error.sessionEnded = true
+      throw error
+    }
+    return FakeMailSession(server: server)
+  }
+}
+
+/// A session on a ``FakeMailServer``. Streams read the server lazily, element by element, so a
+/// test can change the server while the code under test reads.
+final class FakeMailSession: MailProviderSession {
+  private let server: FakeMailServer
+  private let state = Mutex(SessionState())
+
+  private struct SessionState {
+    var busy = false
+    var endReason: String?
+  }
+
+  /// The size of body chunks.
+  static let chunkSize = 16 * 1024
+
+  init(server: FakeMailServer) {
+    self.server = server
+  }
+
+  var isUsable: Bool { state.withLock { $0.endReason == nil } }
+
+  func listMailboxes() async throws -> [ProviderMailbox] {
+    try perform(.listMailboxes, .listMailboxes) { server.mailboxList }
+  }
+
+  func status(of mailbox: String) async throws -> MailboxStatus {
+    try perform(.status(mailbox), .status) {
+      try server.withMailbox(mailbox) { FakeMailServer.status($0, $1) }
+    }
+  }
+
+  func messageUIDs(in mailbox: String, validity: MailboxValidity) async throws -> MessageUIDSet {
+    try perform(.messageUIDs(mailbox), .messageUIDs) {
+      try server.withMailbox(mailbox) { box, _ in
+        try Self.check(box, validity)
+        return box.uids
+      }
+    }
+  }
+
+  nonisolated(nonsending) func fetchHeaders<Result>(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet,
+    options: HeaderFetchOptions,
+    _ body: (ProviderStream<[MessageHeader]>) async throws -> Result
+  ) async throws -> Result {
+    try await performStream(
+      .fetchHeaders(mailbox, uids: uids, options: options), .fetchHeaders,
+      setUp: { () -> @Sendable () throws -> [MessageHeader]? in
+        let (path, batches) = try server.withMailbox(mailbox) { box, _ in
+          try Self.check(box, validity)
+          let present = box.uids.intersection(uids)
+          return (
+            box.info.path,
+            present.batches(ofAtMost: options.batchSize, newestFirst: options.order == .newestFirst)
+          )
+        }
+        let remaining = Mutex(batches[...])
+        let server = server
+        let minimal = options.detail == .minimal
+        return {
+          while let batch = remaining.withLock({ $0.popFirst() }) {
+            // Messages removed since the call started are skipped, as a server does.
+            let headers = server.state.withLock { state in
+              let messages = state.mailboxes[path]?.messages ?? [:]
+              let order =
+                options.order == .newestFirst ? Array(batch.descending) : Array(batch.ascending)
+              return order.compactMap { uid in
+                messages[uid].map { minimal ? Self.minimal($0.header) : $0.header }
+              }
+            }
+            if !headers.isEmpty { return headers }
+          }
+          return nil
+        }
+      }, body)
+  }
+
+  nonisolated(nonsending) func fetchChanges<Result>(
+    in mailbox: String, since: SyncPoint, known: MessageUIDSet,
+    _ body: (ProviderStream<MessageChange>) async throws -> Result
+  ) async throws -> Result {
+    try await performStream(
+      .fetchChanges(mailbox, since: since, known: known), .fetchChanges,
+      setUp: { () -> @Sendable () throws -> MessageChange? in
+        let changes = try server.withMailbox(mailbox) { box, state in
+          try Self.check(box, since.validity)
+          return Self.changes(box, since: since, known: known, cursors: state.supportsChangeCursors)
+        }
+        let remaining = Mutex(changes[...])
+        return { remaining.withLock { $0.popFirst() } }
+      }, body)
+  }
+
+  nonisolated(nonsending) func fetchBody<Result>(
+    in mailbox: String, validity: MailboxValidity, uid: UInt32,
+    _ body: (ProviderStream<Data>) async throws -> Result
+  ) async throws -> Result {
+    try await performStream(
+      .fetchBody(mailbox, uid: uid), .fetchBody,
+      setUp: { () -> @Sendable () throws -> Data? in
+        let content = try server.withMailbox(mailbox) { box, _ in
+          try Self.check(box, validity)
+          return box.messages[uid]?.body
+        }
+        let offset = Mutex(0)
+        return {
+          guard let content else {
+            throw MailProviderError(
+              .messageNotFound, "no message with UID \(uid)", uid: uid, sessionEnded: false)
+          }
+          return offset.withLock { offset -> Data? in
+            guard offset < content.count else { return nil }
+            let end = min(offset + Self.chunkSize, content.count)
+            defer { offset = end }
+            return content.subdata(in: offset..<end)
+          }
+        }
+      }, body)
+  }
+
+  func close() async {
+    server.state.withLock { $0.calls.append(.close) }
+    state.withLock { $0.endReason = $0.endReason ?? "closed by the caller" }
+  }
+
+  // MARK: Machinery
+
+  /// Runs a non-streamed operation under the session's rules.
+  private func perform<T>(
+    _ call: FakeMailServer.Call, _ operation: FakeMailServer.Operation, _ work: () throws -> T
+  ) throws -> T {
+    try begin()
+    defer { finish() }
+    if let failure = server.record(call, operation) { throw fail(failure.error) }
+    do {
+      return try work()
+    } catch {
+      throw fail(error)
+    }
+  }
+
+  /// Runs a streamed operation: `setUp` checks the request and returns the element producer;
+  /// scripted failures interrupt the stream after the scripted number of elements.
+  private nonisolated(nonsending) func performStream<Element: Sendable, Result>(
+    _ call: FakeMailServer.Call, _ operation: FakeMailServer.Operation,
+    setUp: () throws -> @Sendable () throws -> Element?,
+    _ body: (ProviderStream<Element>) async throws -> Result
+  ) async throws -> Result {
+    try begin()
+    defer { finish() }
+    let failure = server.record(call, operation)
+    if let failure, failure.afterElements <= 0 { throw fail(failure.error) }
+    let produce: @Sendable () throws -> Element?
+    do {
+      produce = try setUp()
+    } catch {
+      throw fail(error)
+    }
+    let delivered = Mutex(0)
+    let stream = ProviderStream<Element> { [self] in
+      if let failure, delivered.withLock({ $0 }) >= failure.afterElements {
+        throw fail(failure.error)
+      }
+      do {
+        let element = try produce()
+        if element != nil { delivered.withLock { $0 += 1 } }
+        return element
+      } catch {
+        throw fail(error)
+      }
+    }
+    return try await body(stream)
+  }
+
+  private func begin() throws {
+    try state.withLock { state in
+      if let reason = state.endReason { throw MailProviderError.sessionHasEnded(reason) }
+      guard !state.busy else {
+        throw MailProviderError(
+          .invalidRequest, "another operation is running on this session", sessionEnded: false)
+      }
+      state.busy = true
+    }
+  }
+
+  private func finish() {
+    state.withLock { $0.busy = false }
+  }
+
+  /// Ends the session when `error` says so, and returns it as a provider error.
+  private func fail(_ error: any Error) -> MailProviderError {
+    let classified =
+      error as? MailProviderError
+      ?? MailProviderError(.permanent, "\(error)", sessionEnded: true)
+    if classified.sessionEnded {
+      state.withLock { $0.endReason = $0.endReason ?? classified.description }
+    }
+    return classified
+  }
+
+  private static func check(_ mailbox: FakeMailServer.MailboxState, _ validity: MailboxValidity)
+    throws
+  {
+    let current = MailboxValidity(uidValidity: mailbox.validity)
+    guard current == validity else {
+      throw MailProviderError(
+        .mailboxReset, "the validity of \(mailbox.info.path) is \(current), not \(validity)",
+        sessionEnded: false)
+    }
+  }
+
+  private static func minimal(_ header: MessageHeader) -> MessageHeader {
+    MessageHeader(
+      uid: header.uid, receivedDate: header.receivedDate, size: header.size, flags: header.flags,
+      keywords: header.keywords)
+  }
+
+  /// The changes for `known` since `since`: from the change history when there is a usable
+  /// cursor, otherwise every known message's flags (the fallback). Removals come first.
+  static func changes(
+    _ mailbox: FakeMailServer.MailboxState, since: SyncPoint, known: MessageUIDSet,
+    cursors: Bool
+  ) -> [MessageChange] {
+    let present = mailbox.uids
+    var changes: [MessageChange] = []
+    if cursors, let cursor = since.cursor?.modSequence, cursor <= mailbox.highestModSequence {
+      let removed = MessageUIDSet(
+        uids: mailbox.removed.filter { $0.modSequence > cursor }.map(\.uid)
+      ).intersection(known)
+      if !removed.isEmpty { changes.append(.removed(removed)) }
+      for uid in present.intersection(known).ascending {
+        guard let message = mailbox.messages[uid], message.modSequence > cursor else { continue }
+        changes.append(
+          .flags(uid: uid, flags: message.header.flags, keywords: message.header.keywords))
+      }
+    } else {
+      let removed = known.subtracting(present)
+      if !removed.isEmpty { changes.append(.removed(removed)) }
+      for uid in present.intersection(known).ascending {
+        guard let header = mailbox.messages[uid]?.header else { continue }
+        changes.append(.flags(uid: uid, flags: header.flags, keywords: header.keywords))
+      }
+    }
+    return changes
+  }
+}
