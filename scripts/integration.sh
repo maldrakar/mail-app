@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Entry point for checks that need a real IMAP server. Not part of scripts/check.sh.
+#
+# Starts a throwaway Dovecot with scripts/mail-test-server.sh (needs `brew install dovecot`), runs the
+# checks below against it, stops it, and fails if any check fails or if a process of this run's server
+# is left behind. Cleans up on failure and on Ctrl-C. Several copies can run at the same time.
+#
+# Later pieces add Swift integration tests in the marked section; they read the MAIL_TEST_* variables
+# exported here (see the top of scripts/mail-test-server.sh for their meaning).
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+SERVER=scripts/mail-test-server.sh
+REQUIRED_CAPABILITIES="IMAP4rev1 CONDSTORE QRESYNC IDLE SPECIAL-USE UIDPLUS MOVE ENABLE"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/integration.XXXXXX")
+MAIL_TEST_SERVER_DIR=""
+FAILED=0
+
+log() { echo "==> $*"; }
+
+fail() {
+  echo "FAIL: $*" >&2
+  if [ -n "$MAIL_TEST_SERVER_DIR" ] && [ -f "$MAIL_TEST_SERVER_DIR/log/dovecot.log" ]; then
+    echo "---- last 40 lines of the Dovecot log ----" >&2
+    tail -n 40 "$MAIL_TEST_SERVER_DIR/log/dovecot.log" >&2 || true
+  fi
+  FAILED=1
+  exit 1
+}
+
+leftover_processes() {
+  local name
+  name=$(basename "$1")
+  # Dovecot's master and the TLS proxy name the run directory; Dovecot's children carry the
+  # instance name (dovecot-mailtest-<dir name>/<service>) in their process title.
+  pgrep -fl "$name/" || true
+}
+
+cleanup() {
+  local status=$? leftovers
+  trap - EXIT INT TERM
+  # Interrupted right after `start` finished but before its output was read: stop that server too.
+  if [ -z "$MAIL_TEST_SERVER_DIR" ] && [ -s "$WORK/server.env" ]; then
+    MAIL_TEST_SERVER_DIR=$(sed -n 's/^MAIL_TEST_SERVER_DIR=//p' "$WORK/server.env")
+  fi
+  if [ -n "$MAIL_TEST_SERVER_DIR" ]; then
+    log "Stopping the server"
+    "$SERVER" stop "$MAIL_TEST_SERVER_DIR" || status=1
+    leftovers=$(leftover_processes "$MAIL_TEST_SERVER_DIR")
+    if [ -n "$leftovers" ]; then
+      echo "FAIL: server processes left behind:" >&2
+      echo "$leftovers" >&2
+      status=1
+    fi
+  fi
+  rm -rf "$WORK"
+  if [ "$status" -eq 0 ] && [ "$FAILED" -eq 0 ]; then
+    log "Integration checks passed"
+  else
+    echo "Integration checks FAILED (exit $status)" >&2
+    [ "$status" -ne 0 ] || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'echo "Interrupted" >&2; exit 130' INT TERM
+
+find_openssl() {
+  local candidate
+  for candidate in "$(brew --prefix openssl@3 2>/dev/null)/bin/openssl" "$(command -v openssl || true)"; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return
+    fi
+  done
+  fail "no openssl binary found (brew install openssl@3)"
+}
+
+log "Starting the test mail server"
+"$SERVER" start >"$WORK/server.env" || fail "the test mail server did not start (diagnostics above)"
+# shellcheck disable=SC1091
+source "$WORK/server.env"
+export MAIL_TEST_SERVER_DIR MAIL_TEST_IMAP_HOST MAIL_TEST_IMAP_PORT MAIL_TEST_IMAPS_PORT MAIL_TEST_TLS_CERT \
+  MAIL_TEST_USER1 MAIL_TEST_PASSWORD1 MAIL_TEST_MAILDIR1 MAIL_TEST_USER2 MAIL_TEST_PASSWORD2 \
+  MAIL_TEST_MAILDIR2 MAIL_TEST_DOVECOT_CONF
+log "Server at $MAIL_TEST_IMAP_HOST: IMAP $MAIL_TEST_IMAP_PORT, IMAPS $MAIL_TEST_IMAPS_PORT ($MAIL_TEST_SERVER_DIR)"
+
+PLAIN_URL="imap://$MAIL_TEST_IMAP_HOST:$MAIL_TEST_IMAP_PORT"
+ALICE="$MAIL_TEST_USER1:$MAIL_TEST_PASSWORD1"
+BOB="$MAIL_TEST_USER2:$MAIL_TEST_PASSWORD2"
+
+log "Smoke: CAPABILITY after LOGIN advertises $REQUIRED_CAPABILITIES"
+curl -sS --max-time 10 -u "$ALICE" -X CAPABILITY "$PLAIN_URL/" >"$WORK/capability" ||
+  fail "CAPABILITY over plaintext IMAP failed"
+for capability in $REQUIRED_CAPABILITIES; do
+  grep -qw -- "$capability" "$WORK/capability" ||
+    fail "capability $capability missing; server sent: $(cat "$WORK/capability")"
+done
+
+log "Smoke: LIST returns Drafts, Sent, Trash and Junk with SPECIAL-USE flags"
+curl -sS --max-time 10 -u "$ALICE" -X 'LIST "" "*" RETURN (SPECIAL-USE)' "$PLAIN_URL/" >"$WORK/list" ||
+  fail "LIST failed"
+for mailbox in Drafts Sent Trash Junk; do
+  grep -q "(\\\\$mailbox) \"/\" $mailbox" "$WORK/list" ||
+    fail "mailbox $mailbox with \\$mailbox missing; server sent: $(cat "$WORK/list")"
+done
+
+log "Smoke: APPEND a message to INBOX and read it back"
+marker="integration-$$-$RANDOM"
+printf 'From: Alice <alice@example.test>\r\nTo: Bob <bob@example.test>\r\nSubject: %s\r\nMessage-ID: <%s@example.test>\r\nDate: Mon, 30 Nov 2026 12:00:00 +0000\r\n\r\nHello from %s.\r\n' \
+  "$marker" "$marker" "$marker" >"$WORK/message.eml"
+curl -sS --max-time 10 -u "$ALICE" -T "$WORK/message.eml" "$PLAIN_URL/INBOX" || fail "APPEND failed"
+curl -sS --max-time 10 -u "$ALICE" "$PLAIN_URL/INBOX;UID=1" >"$WORK/fetched.eml" || fail "UID FETCH failed"
+grep -q "Subject: $marker" "$WORK/fetched.eml" || fail "fetched message differs: $(cat "$WORK/fetched.eml")"
+grep -q "Hello from $marker" "$WORK/fetched.eml" || fail "fetched body differs: $(cat "$WORK/fetched.eml")"
+
+log "Smoke: the second user's INBOX is separate and empty"
+curl -sS --max-time 10 -u "$BOB" -X 'EXAMINE INBOX' "$PLAIN_URL/" >"$WORK/bob" || fail "EXAMINE as bob failed"
+grep -q '^\* 0 EXISTS' "$WORK/bob" || fail "bob's INBOX is not empty: $(cat "$WORK/bob")"
+
+log "Smoke: IMAPS with the per-run self-signed certificate (verified), LOGIN, then EXAMINE"
+OPENSSL=$(find_openssl)
+# Commands go in separate writes after LOGIN has completed: pipelining them all would hide a server
+# that breaks the session after LOGIN (Dovecot's own TLS on macOS does; see mail-test-server.sh).
+{
+  printf 'a LOGIN %s %s\r\n' "$MAIL_TEST_USER1" "$MAIL_TEST_PASSWORD1"
+  sleep 0.5
+  printf 'b EXAMINE INBOX\r\n'
+  sleep 0.5
+  printf 'c LOGOUT\r\n'
+  sleep 0.5
+} |
+  "$OPENSSL" s_client -quiet -verify_return_error -CAfile "$MAIL_TEST_TLS_CERT" -verify_hostname localhost \
+    -connect "$MAIL_TEST_IMAP_HOST:$MAIL_TEST_IMAPS_PORT" >"$WORK/tls" 2>"$WORK/tls.err" ||
+  fail "TLS session failed: $(cat "$WORK/tls.err" "$WORK/tls")"
+grep -q '^\* 1 EXISTS' "$WORK/tls" || fail "IMAPS session did not see the appended message: $(cat "$WORK/tls")"
+grep -q '^b OK' "$WORK/tls" || fail "EXAMINE over IMAPS failed: $(cat "$WORK/tls")"
+
+# ---- Swift integration tests go here (later pieces). ----
+
+log "All server-backed checks ran"

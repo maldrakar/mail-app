@@ -1,0 +1,99 @@
+== building rust-async-imap
+    Finished `release` profile [optimized] target(s) in 0.03s
+fixtures: seeded in 0.9 s
+Sync messages=100 uidnext=101 highestmodseq=2
+Big messages=1 uidnext=2 highestmodseq=2
+INBOX messages=10000 uidnext=10001 highestmodseq=2
+### connect
+CHECK gmail-ext | works | X-GM-LABELS: Fetch::gmail_labels (async-imap types/fetch.rs:236), X-GM-MSGID: Fetch::gmail_msg_id (fetch.rs:254); X-GM-THRID parsed by imap-proto (rfc3501/mod.rs:1050 AttributeValue::GmailThrId) but no Fetch accessor (needs a ~10-line accessor upstream or raw read_response); X-GM-RAW search is free text; not testable on Dovecot
+METRIC connect.plain_greeting_ms=8
+CHECK connect-plain | works | tokio TcpStream + Client::new + read_response() for the greeting
+CHECK login | works | Client::login (client.rs:184) returned a Session
+CHECK capability | works | 41 capabilities, has ["CONDSTORE", "QRESYNC", "IDLE", "SPECIAL-USE", "MOVE", "UIDPLUS", "ENABLE"]
+CHECK connect-tls | works | native-tls (Security.framework), only MAIL_TEST_TLS_CERT trusted: handshake + greeting + LOGIN ok; post-login CAPABILITY -> Ok(41) caps, EXAMINE INBOX -> Ok(10000) EXISTS, LOGOUT Ok(()); default trust rejects the cert: The certificate was not trusted.
+CHECK auth-xoauth2 | effort | Client::authenticate("XOAUTH2", impl Authenticator) is generic; we wrote the 8-line XOAUTH2 formatter (OAUTHBEARER the same); server answered: no response: code: Some(Alert), info: Some("Unsupported authentication mechanism.")
+METRIC connect.process_wall_s=0.45
+METRIC connect.peak_rss_mb=11.5
+METRIC connect.peak_footprint_mb=4.1
+EXIT connect=0
+### mailboxes
+CHECK list-special-use | works | Session::list("", "*") attributes as NameAttribute enum: Sync[] Big[] Drafts["Drafts"] Sent["Sent"] Trash["Trash"] Junk["Junk"] INBOX[]
+CHECK select-status | works | select_condstore (client.rs:397): exists=10000 uidvalidity=Some(1796128621) uidnext=Some(10001) highestmodseq=Some(2)
+METRIC mailboxes.process_wall_s=0.14
+METRIC mailboxes.peak_rss_mb=7.2
+METRIC mailboxes.peak_footprint_mb=2.4
+EXIT mailboxes=0
+### fetch10k
+METRIC fetch10k.count=10000
+METRIC fetch10k.fetch_s=0.15
+METRIC fetch10k.first_result_ms=79
+CHECK fetch10k | works | 10000 messages in 0.15 s (first after 79 ms), all with envelope+bodystructure+date+uid, total RFC822.SIZE 8155778; uid_fetch returns a Stream (client.rs:517), each Fetch owns its own response buffer, nothing collected
+METRIC fetch10k.process_wall_s=0.21
+METRIC fetch10k.peak_rss_mb=7.3
+METRIC fetch10k.peak_footprint_mb=2.5
+EXIT fetch10k=0
+### sync
+CHECK condstore | works | before: uidvalidity=1796128623 highestmodseq=2; UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 2) -> uids [1, 2, 3, 4, 5], 5 \Flagged, modseq [Some(3), Some(3), Some(3), Some(3), Some(3)]
+CHECK qresync | effort | no select_qresync/VANISHED API: wrote ENABLE + run_command(SELECT ... (QRESYNC ...)) + raw read_response loop (~30 lines); imap-proto parses Response::Vanished (rfc7162.rs:21); got ["VANISHED earlier=true [6..=10]"] and 5 FETCH
+METRIC qresync.changedsince_vanished_lines=96
+CHECK qresync-vanished-in-fetch | effort | uid_fetch(..CHANGEDSINCE 1 VANISHED) yields 95 Fetch; the VANISHED (EARLIER) line goes to Session::unsolicited_responses as Other: ["Capabilities([Atom(\"QRESYNC\")])", "Vanished { earlier: true, uids: [6..=10] }"] (channel is bounded(100) with try_send().ok(): client.rs:355, parse.rs:396-421 drop overflow silently)
+METRIC sync.process_wall_s=0.25
+METRIC sync.peak_rss_mb=14.8
+METRIC sync.peak_footprint_mb=2.6
+EXIT sync=0
+### idle
+METRIC idle.latency_ms=498
+CHECK idle | works | Handle::init/wait_with_timeout (extensions/idle.rs:121-186) returned NewData MailboxData(Exists(1)) 498 ms after doveadm save returned (server poll interval 1 s)
+METRIC idle.process_wall_s=1.15
+METRIC idle.peak_rss_mb=14.7
+METRIC idle.peak_footprint_mb=2.4
+EXIT idle=0
+### bigbody
+METRIC bigbody.bytes=21523789
+METRIC bigbody.fetch_s=0.03
+CHECK bigbody-stream | unsupported | got 21523789 of 21523789 bytes, but buffered: a literal must be wholly in the read buffer before the response parses (imap_stream.rs:94-125, MAX_CAPACITY 512 MiB at imap_stream.rs:203); Fetch::body() is &[u8]. Workaround: BODY.PEEK[]<offset.len> chunks (see bigbody-chunked)
+METRIC bigbody.process_wall_s=0.09
+METRIC bigbody.peak_rss_mb=27.7
+METRIC bigbody.peak_footprint_mb=22.9
+EXIT bigbody=0
+### bigbody-chunked
+METRIC bigbody_chunked.bytes=21523789
+METRIC bigbody_chunked.fetch_s=0.02
+CHECK bigbody-chunked | effort | 21523789 bytes via 1 MiB BODY.PEEK[]<offset.len> partial fetches (~20 lines of our code); memory bounded by chunk
+METRIC bigbody-chunked.process_wall_s=0.08
+METRIC bigbody-chunked.peak_rss_mb=9.3
+METRIC bigbody-chunked.peak_footprint_mb=4.5
+EXIT bigbody-chunked=0
+### store-move
+CHECK store | works | uid_store("11", "+FLAGS (\\Seen)") (client.rs:848) returned FETCH with \Seen: true
+CHECK move | works | uid_mv (client.rs:960): UID 12 gone from Sync ({}), Trash exists=1; uid_copy + uid_expunge also exist (client.rs:896, 723)
+METRIC store-move.process_wall_s=0.07
+METRIC store-move.peak_rss_mb=7.2
+METRIC store-move.peak_footprint_mb=2.4
+EXIT store-move=0
+### kill
+METRIC kill.results_before_end=1570
+METRIC kill.detect_ms=3
+CHECK kill-midfetch | effort | killed the imap process after 100 results; got 1570 results then stream ended with None (no error!) after 3 ms; NOOP afterwards returned error: None. EOF at a response boundary ends the stream as if complete (imap_stream.rs:176-184 returns None; parse.rs:52-57 ends at any tagged line without checking OK/NO), so truncation is silent unless we drive commands via run_command/read_response and require the tagged OK
+METRIC kill.process_wall_s=0.21
+METRIC kill.peak_rss_mb=7.3
+METRIC kill.peak_footprint_mb=2.5
+EXIT kill=0
+### timeout
+CHECK timeout-connect | effort | TCP accepted, no greeting: library would wait forever; tokio::time::timeout(3 s) fired after 3002 ms
+METRIC timeout.command_detect_ms=3086
+CHECK timeout-command | effort | server SIGSTOPped after 100 results; 1570 results (socket buffer drained), then per-response timeout (3 s) fired 3086 ms after the stop; session must be discarded (response stream is mid-literal)
+METRIC timeout.process_wall_s=6.32
+METRIC timeout.peak_rss_mb=7.3
+METRIC timeout.peak_footprint_mb=2.5
+EXIT timeout=0
+### cancel
+METRIC cancel.results_before_drop=1880
+METRIC cancel.return_ms=100
+METRIC cancel.noop_after_ms=50
+CHECK cancel | effort | dropping the fetch future (tokio::select!, 100 ms) returned at 100 ms after 1880 results; no IMAP-level cancel exists. Next NOOP: Ok(Ok(())) after 50 ms, it skipped the stale FETCH responses by tag; 100 of them reached the unsolicited channel (cap 100, rest dropped); EXAMINE afterwards: ok, exists=94
+METRIC cancel.process_wall_s=0.21
+METRIC cancel.peak_rss_mb=8.4
+METRIC cancel.peak_footprint_mb=3.6
+EXIT cancel=0
+./run.sh rust-async-imap connect mailboxes fetch10k sync idle bigbody   kill   1.74s user 2.08s system 28% cpu 13.419 total
