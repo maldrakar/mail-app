@@ -160,5 +160,15 @@ grep -q '^b OK' "$WORK/tls" || fail "EXAMINE over IMAPS failed: $(cat "$WORK/tls
 
 # ---- Swift integration tests go here (later pieces). ----
 
+log "Swift: MailIMAPIntegrationTests against this server"
+# Fails if the suite is skipped (it must run here: the MAIL_TEST_* variables are exported above).
+swift test --filter MailIMAPIntegrationTests 2>&1 | tee "$WORK/swift-imap.log" ||
+  fail "MailIMAPIntegrationTests failed (output above)"
+grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-imap.log" | grep -q '^✔' ||
+  fail "MailIMAPIntegrationTests did not report a passing run"
+if grep -q 'skipped' "$WORK/swift-imap.log"; then
+  fail "MailIMAPIntegrationTests were skipped although the server is running"
+fi
+
 log "All server-backed checks ran"
 COMPLETED=1

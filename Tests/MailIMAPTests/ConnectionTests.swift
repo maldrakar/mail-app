@@ -81,6 +81,20 @@ func openInbox(
     try await server.result()
   }
 
+  @Test func capabilitiesInTheLoginAnswerReplaceTheGreetingOnes() async throws {
+    let server = try await ScriptedServer.start { session in
+      try await session.greet("IMAP4rev1 LITERAL+ AUTH=PLAIN SASL-IR")
+      let tag = try await session.expect("AUTHENTICATE PLAIN", prefix: true)
+      try await session.send(lines: "\(tag) OK [CAPABILITY IMAP4rev1 ENABLE QRESYNC] Logged in")
+      try await session.drain()
+    }
+    let connection = try await IMAPConnection.connect(server.configuration())
+    try await connection.authenticate(.password(username: "alice", password: "secret"))
+    #expect(await connection.capabilities == ["IMAP4REV1", "ENABLE", "QRESYNC"])
+    await connection.close()
+    try await server.result()
+  }
+
   @Test func rejectedLoginKeepsTheConnectionUsable() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.greet("IMAP4rev1 LITERAL+")

@@ -315,7 +315,9 @@ public actor IMAPConnection {
     }
     finishCommand()
     switch tagged.state {
-    case .ok(let text): return text
+    case .ok(let text):
+      absorbCapabilityCode(text)
+      return text
     case .no(let text):
       throw IMAPError.commandFailed(command: name, response: Self.response(.no, text))
     case .bad(let text):
