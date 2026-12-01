@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # Local IMAP test server: a throwaway Dovecot instance run as the current user, for integration tests.
 #
-# Requires Dovecot 2.4 from Homebrew (`brew install dovecot`) and an `openssl` binary (Homebrew's
-# openssl@3, a Dovecot dependency, is preferred). No root, no system paths, no Docker.
+# Requires Dovecot 2.4 from Homebrew (`brew install dovecot`), an `openssl` binary (Homebrew's
+# openssl@3, a Dovecot dependency, is preferred) and python3. No root, no system paths, no Docker.
+#
+# TLS is terminated by scripts/mail-test-tls-proxy.py in front of Dovecot's plaintext port, not by
+# Dovecot: Dovecot 2.4.3 from Homebrew on macOS drops every TLS session (implicit TLS and STARTTLS)
+# right after LOGIN, because its login process stops passing client data to the imap process. So
+# Dovecot runs with ssl = no and advertises no STARTTLS.
 #
 # Usage:
 #   scripts/mail-test-server.sh start
 #       Creates a fresh directory (under $MAIL_TEST_SERVER_TMP, default /tmp; kept short because
 #       Unix socket paths are limited to 104 bytes), writes a Dovecot config, a self-signed TLS
-#       certificate and two users into it, and starts Dovecot listening only on 127.0.0.1 on two free
-#       ports (plaintext IMAP and implicit-TLS IMAPS). On success it prints KEY=value lines to stdout
+#       certificate and two users into it, and starts Dovecot plus the TLS proxy listening only on
+#       127.0.0.1 on two free ports (plaintext IMAP and implicit-TLS IMAPS). On success it prints KEY=value lines to stdout
 #       and writes the same lines to $MAIL_TEST_SERVER_DIR/server.env, so a caller can do
 #           eval "$(scripts/mail-test-server.sh start)"     # or: source "$dir/server.env"
 #       Keys:
@@ -18,13 +23,14 @@
 #         MAIL_TEST_IMAP_PORT      plaintext IMAP (LOGIN allowed without TLS on localhost)
 #         MAIL_TEST_IMAPS_PORT     IMAP over implicit TLS
 #         MAIL_TEST_TLS_CERT       PEM of the self-signed server certificate (CN=localhost,
-#                                  SAN localhost and 127.0.0.1); trust it as the only anchor
+#                                  SAN localhost and 127.0.0.1, EKU serverAuth, which Apple's
+#                                  TLS stack requires); trust it as the only anchor
 #         MAIL_TEST_USER1, MAIL_TEST_PASSWORD1, MAIL_TEST_MAILDIR1   first user (alice)
 #         MAIL_TEST_USER2, MAIL_TEST_PASSWORD2, MAIL_TEST_MAILDIR2   second user (bob)
 #         MAIL_TEST_DOVECOT_CONF   the config file, for `doveadm -c` if a test needs it
 #       Mail storage is Maildir. Every user has INBOX plus Drafts, Sent, Trash and Junk carrying
 #       SPECIAL-USE flags. Messages may be written straight into a MAILDIR*/cur directory before the
-#       mailbox is first opened. Logs are in $MAIL_TEST_SERVER_DIR/log/dovecot.log.
+#       mailbox is first opened. Logs are in $MAIL_TEST_SERVER_DIR/log/ (dovecot.log, tls-proxy.log).
 #       On failure it prints the Dovecot log and config to stderr, removes the directory and exits 1.
 #
 #   scripts/mail-test-server.sh stop [DIR]
@@ -42,6 +48,7 @@ DOVECOT_PREFIX="${DOVECOT_PREFIX:-$(brew --prefix dovecot 2>/dev/null || echo /o
 DOVECOT="$DOVECOT_PREFIX/sbin/dovecot"
 DOVEADM="$DOVECOT_PREFIX/bin/doveadm"
 DOVECONF="$DOVECOT_PREFIX/bin/doveconf"
+TLS_PROXY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mail-test-tls-proxy.py"
 
 die() {
   echo "mail-test-server: $*" >&2
@@ -99,10 +106,11 @@ instance_pids() {
     process_tree "$master"
   done
   pgrep -f "dovecot-mailtest-$(basename "$dir")/" 2>/dev/null || true
+  pgrep -f "$dir/run/tls-proxy.port" 2>/dev/null || true
 }
 
 write_config() {
-  local dir=$1 imap_port=$2 imaps_port=$3
+  local dir=$1 imap_port=$2
   cat >"$dir/dovecot.conf" <<EOF
 dovecot_config_version = 2.4.3
 dovecot_storage_version = 2.4.3
@@ -163,20 +171,13 @@ namespace inbox {
   }
 }
 
-ssl = yes
-ssl_server {
-  cert_file = $dir/tls/cert.pem
-  key_file = $dir/tls/key.pem
-}
+# TLS is terminated by mail-test-tls-proxy.py (see the top of this script).
+ssl = no
 
 service imap-login {
   chroot =
   inet_listener imap {
     port = $imap_port
-  }
-  inet_listener imaps {
-    port = $imaps_port
-    ssl = yes
   }
 }
 service anvil {
@@ -202,7 +203,7 @@ write_certificate() {
   openssl=$(find_openssl)
   mkdir -p "$dir/tls"
   "$openssl" req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "extendedKeyUsage=serverAuth" \
     -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.pem" >"$dir/log/openssl.log" 2>&1 ||
     {
       cat "$dir/log/openssl.log" >&2
@@ -221,6 +222,8 @@ print_diagnostics() {
     tail -n 60 "$dir/log/dovecot.log" 2>/dev/null || echo "(no log)"
     echo "---- $dir/log/start.log ----"
     cat "$dir/log/start.log" 2>/dev/null || echo "(no start log)"
+    echo "---- $dir/log/tls-proxy.log ----"
+    cat "$dir/log/tls-proxy.log" 2>/dev/null || echo "(no TLS proxy log)"
     echo "---- doveconf -n ----"
     "$DOVECONF" -c "$dir/dovecot.conf" -n 2>&1 || true
     echo "---- processes ----"
@@ -287,6 +290,7 @@ cmd_start() {
     *) die "Dovecot 2.4 is required (found '$version' at $DOVECOT); the config uses 2.4 syntax" ;;
   esac
   command -v nc >/dev/null || die "nc (netcat) is required"
+  command -v python3 >/dev/null || die "python3 is required (for the TLS proxy)"
 
   local root=${MAIL_TEST_SERVER_TMP:-/tmp} dir attempt imap_port imaps_port waited
   dir=$(mktemp -d "$root/mts.XXXXXX") || die "cannot create a directory under $root"
@@ -302,9 +306,7 @@ cmd_start() {
 
   for attempt in 1 2 3 4 5; do
     imap_port=$(random_free_port)
-    imaps_port=$(random_free_port)
-    [ "$imap_port" != "$imaps_port" ] || continue
-    write_config "$dir" "$imap_port" "$imaps_port"
+    write_config "$dir" "$imap_port"
     : >"$dir/log/dovecot.log"
     if ! "$DOVECOT" -c "$dir/dovecot.conf" >"$dir/log/start.log" 2>&1; then
       if grep -q "Address already in use" "$dir/log/start.log" "$dir/log/dovecot.log" 2>/dev/null; then
@@ -317,7 +319,7 @@ cmd_start() {
     # Ready means the login process answers with a greeting, not just that the master listens.
     waited=0
     while [ $waited -lt 100 ]; do
-      if greeting_ok "$imap_port" && port_open "$imaps_port"; then
+      if greeting_ok "$imap_port"; then
         break
       fi
       if [ -z "$(instance_pids "$dir")" ]; then
@@ -326,7 +328,12 @@ cmd_start() {
       sleep 0.1
       waited=$((waited + 1))
     done
-    if greeting_ok "$imap_port" && port_open "$imaps_port"; then
+    if greeting_ok "$imap_port"; then
+      if ! imaps_port=$(start_tls_proxy "$dir" "$imap_port"); then
+        print_diagnostics "$dir"
+        cmd_stop "$dir" || true
+        die "the TLS proxy did not start"
+      fi
       {
         echo "MAIL_TEST_SERVER_DIR=$dir"
         echo "MAIL_TEST_IMAP_HOST=127.0.0.1"
@@ -351,11 +358,25 @@ cmd_start() {
     fi
     print_diagnostics "$dir"
     cmd_stop "$dir" || true
-    die "dovecot did not answer with an IMAP greeting on ports $imap_port/$imaps_port within 10 s"
+    die "dovecot did not answer with an IMAP greeting on port $imap_port within 10 s"
   done
   print_diagnostics "$dir"
   cmd_stop "$dir" || true
   die "could not bind free ports after 5 attempts"
+}
+
+# Starts the TLS proxy in front of Dovecot's plaintext port and prints the port it listens on.
+start_tls_proxy() {
+  local dir=$1 imap_port=$2 waited=0
+  python3 -I "$TLS_PROXY" "$dir/tls/cert.pem" "$dir/tls/key.pem" "$imap_port" "$dir/run/tls-proxy.port" \
+    </dev/null >"$dir/log/tls-proxy.log" 2>&1 &
+  while [ ! -s "$dir/run/tls-proxy.port" ]; do
+    [ $waited -lt 50 ] || return 1
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  port_open "$(cat "$dir/run/tls-proxy.port")" || return 1
+  cat "$dir/run/tls-proxy.port"
 }
 
 # Kill the instance's processes but keep its directory (used between port retries).

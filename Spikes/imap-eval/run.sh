@@ -67,7 +67,8 @@ for check in $checks; do
   started=$(python3 -I -c 'import time; print(time.time())')
   /usr/bin/time -l "$exe" "$check" 2>"$work/time.err" &
   pid=$!
-  (sleep 180 && kill -9 "$pid" 2>/dev/null && echo "WATCHDOG: $check killed after 180 s") &
+  # The watchdog's sleep must not hold our stdout open, or a pipe reading run.sh waits for it.
+  (sleep 180 >/dev/null 2>&1 && kill -9 "$pid" 2>/dev/null && echo "WATCHDOG: $check killed after 180 s") &
   watchdog=$!
   status=0
   wait "$pid" || status=$?

@@ -32,7 +32,9 @@ fail() {
 leftover_processes() {
   local name
   name=$(basename "$1")
-  pgrep -fl "$name/dovecot.conf|dovecot-mailtest-$name/" || true
+  # Dovecot's master and the TLS proxy name the run directory; Dovecot's children carry the
+  # instance name (dovecot-mailtest-<dir name>/<service>) in their process title.
+  pgrep -fl "$name/" || true
 }
 
 cleanup() {
@@ -117,9 +119,18 @@ log "Smoke: the second user's INBOX is separate and empty"
 curl -sS --max-time 10 -u "$BOB" -X 'EXAMINE INBOX' "$PLAIN_URL/" >"$WORK/bob" || fail "EXAMINE as bob failed"
 grep -q '^\* 0 EXISTS' "$WORK/bob" || fail "bob's INBOX is not empty: $(cat "$WORK/bob")"
 
-log "Smoke: IMAPS with the per-run self-signed certificate (verified), LOGIN, EXAMINE"
+log "Smoke: IMAPS with the per-run self-signed certificate (verified), LOGIN, then EXAMINE"
 OPENSSL=$(find_openssl)
-printf 'a LOGIN %s %s\r\nb EXAMINE INBOX\r\nc LOGOUT\r\n' "$MAIL_TEST_USER1" "$MAIL_TEST_PASSWORD1" |
+# Commands go in separate writes after LOGIN has completed: pipelining them all would hide a server
+# that breaks the session after LOGIN (Dovecot's own TLS on macOS does; see mail-test-server.sh).
+{
+  printf 'a LOGIN %s %s\r\n' "$MAIL_TEST_USER1" "$MAIL_TEST_PASSWORD1"
+  sleep 0.5
+  printf 'b EXAMINE INBOX\r\n'
+  sleep 0.5
+  printf 'c LOGOUT\r\n'
+  sleep 0.5
+} |
   "$OPENSSL" s_client -quiet -verify_return_error -CAfile "$MAIL_TEST_TLS_CERT" -verify_hostname localhost \
     -connect "$MAIL_TEST_IMAP_HOST:$MAIL_TEST_IMAPS_PORT" >"$WORK/tls" 2>"$WORK/tls.err" ||
   fail "TLS session failed: $(cat "$WORK/tls.err" "$WORK/tls")"
