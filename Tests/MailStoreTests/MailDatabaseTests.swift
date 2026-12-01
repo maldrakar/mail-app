@@ -158,7 +158,9 @@ import Testing
   @Test func flagChanges() async throws {
     let (store, _, boxes) = try await Fixtures.store()
     let inbox = boxes[0].id
-    try await store.writeMessages(Fixtures.headers(1...4), to: inbox, syncState: MailboxSyncState())
+    try await store.writeMessages(
+      Fixtures.headers(1...4), to: inbox,
+      syncState: MailboxSyncState(uidValidity: 7, uidNext: 5, highestModSequence: 50))
 
     try await store.applyFlagChanges(
       [
@@ -169,7 +171,7 @@ import Testing
         FlagChange(uids: [99], operation: .add, flags: [.seen]),
       ],
       in: inbox,
-      syncState: MailboxSyncState(highestModSequence: 55))
+      syncState: MailboxSyncStateUpdate(highestModSequence: 55))
 
     let byUID = Dictionary(
       uniqueKeysWithValues: try await store.messages(in: inbox, limit: 10).messages.map {
@@ -182,7 +184,9 @@ import Testing
     #expect(byUID[3]?.keywords == [])
     #expect(byUID[4]?.flags == [.answered])
     #expect(byUID[4]?.keywords == ["$Junk"])
-    #expect(try await store.syncState(of: inbox).highestModSequence == 55)
+    #expect(
+      try await store.syncState(of: inbox)
+        == MailboxSyncState(uidValidity: 7, uidNext: 5, highestModSequence: 55))
 
     try await store.applyFlagChanges(
       [FlagChange(uids: [1, 2], operation: .replace, flags: [])], in: inbox)
@@ -196,15 +200,106 @@ import Testing
     let (store, _, boxes) = try await Fixtures.store()
     let inbox = boxes[0].id
     try await store.writeMessages(
-      Fixtures.headers(1...20), to: inbox, syncState: MailboxSyncState())
+      Fixtures.headers(1...20), to: inbox, syncState: MailboxSyncState(uidValidity: 3))
     try await store.removeMessages(
       uids: [3, 4, 10, 15, 16, 17, 20, 50], in: inbox,
-      syncState: MailboxSyncState(uidNext: 21))
+      syncState: MailboxSyncStateUpdate(uidNext: 21))
 
     #expect(
       try await store.storedUIDRanges(in: inbox) == [1...2, 5...9, 11...14, 18...19])
-    #expect(try await store.syncState(of: inbox).uidNext == 21)
+    #expect(try await store.syncState(of: inbox) == MailboxSyncState(uidValidity: 3, uidNext: 21))
     #expect(try await store.storedUIDRanges(in: boxes[0].id).map(\.count).reduce(0, +) == 13)
+  }
+
+  @Test func flagChangeKeepsUntouchedSyncStateFields() async throws {
+    let (store, _, boxes) = try await Fixtures.store()
+    let inbox = boxes[0].id
+    let stored = MailboxSyncState(
+      uidValidity: 7, uidNext: 11, highestModSequence: 100, progressCursor: "resume-here")
+    try await store.writeMessages(Fixtures.headers(1...10), to: inbox, syncState: stored)
+
+    // An empty update changes nothing.
+    try await store.applyFlagChanges(
+      [FlagChange(uids: [1], operation: .add, flags: .seen)], in: inbox)
+    #expect(try await store.syncState(of: inbox) == stored)
+
+    try await store.applyFlagChanges(
+      [FlagChange(uids: [2], operation: .add, flags: .seen)], in: inbox,
+      syncState: MailboxSyncStateUpdate(highestModSequence: 120))
+    var expected = stored
+    expected.highestModSequence = 120
+    #expect(try await store.syncState(of: inbox) == expected)
+
+    try await store.applyFlagChanges(
+      [], in: inbox, syncState: MailboxSyncStateUpdate(progressCursor: .set("next")))
+    expected.progressCursor = "next"
+    #expect(try await store.syncState(of: inbox) == expected)
+
+    try await store.applyFlagChanges(
+      [], in: inbox, syncState: MailboxSyncStateUpdate(uidNext: 12, progressCursor: .clear))
+    expected.uidNext = 12
+    expected.progressCursor = nil
+    #expect(try await store.syncState(of: inbox) == expected)
+
+    let missing = MailboxID(rawValue: 999)
+    await #expect(throws: MailStoreError.mailboxNotFound(missing)) {
+      try await store.applyFlagChanges(
+        [], in: missing, syncState: MailboxSyncStateUpdate(highestModSequence: 1))
+    }
+  }
+
+  @Test func removalKeepsUntouchedSyncStateFields() async throws {
+    let (store, _, boxes) = try await Fixtures.store()
+    let inbox = boxes[0].id
+    let stored = MailboxSyncState(
+      uidValidity: 7, uidNext: 11, highestModSequence: 100, progressCursor: "resume-here")
+    try await store.writeMessages(Fixtures.headers(1...10), to: inbox, syncState: stored)
+
+    try await store.removeMessages(uids: [1], in: inbox)
+    #expect(try await store.syncState(of: inbox) == stored)
+
+    try await store.removeMessages(
+      uids: [2], in: inbox, syncState: MailboxSyncStateUpdate(highestModSequence: 130))
+    var expected = stored
+    expected.highestModSequence = 130
+    #expect(try await store.syncState(of: inbox) == expected)
+
+    try await store.removeMessages(
+      uidRanges: [3...4], in: inbox, syncState: MailboxSyncStateUpdate(uidNext: 15))
+    expected.uidNext = 15
+    #expect(try await store.syncState(of: inbox) == expected)
+    #expect(try await store.storedUIDRanges(in: inbox) == [5...10])
+  }
+
+  @Test func removalByUIDRanges() async throws {
+    let (store, _, boxes) = try await Fixtures.store(mailboxes: [
+      MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+      MailboxDescriptor(path: "Archive", delimiter: "/", role: .archive),
+    ])
+    let inbox = try #require(boxes.first { $0.role == .inbox }).id
+    let archive = try #require(boxes.first { $0.role == .archive }).id
+    try await store.writeMessages(
+      Fixtures.headers(1...30), to: inbox, syncState: MailboxSyncState(uidValidity: 1))
+    try await store.writeMessages(
+      Fixtures.headers(1...30), to: archive, syncState: MailboxSyncState(uidValidity: 2))
+
+    // Single-UID, overlapping and out-of-range ranges, in no particular order.
+    try await store.removeMessages(
+      uidRanges: [20...24, 3...5, 10...10, 22...26, 29...100_000], in: inbox)
+
+    #expect(
+      try await store.storedUIDRanges(in: inbox) == [1...2, 6...9, 11...19, 27...28])
+    #expect(try await store.storedUIDRanges(in: archive) == [1...30])
+
+    // The whole UID space in one statement.
+    try await store.removeMessages(uidRanges: [1...UInt32.max], in: inbox)
+    #expect(try await store.storedUIDRanges(in: inbox).isEmpty)
+    #expect(try await store.storedUIDRanges(in: archive) == [1...30])
+
+    let missing = MailboxID(rawValue: 999)
+    await #expect(throws: MailStoreError.mailboxNotFound(missing)) {
+      try await store.removeMessages(uidRanges: [1...2], in: missing)
+    }
   }
 
   @Test func removalOfManyUIDs() async throws {
@@ -423,6 +518,67 @@ import Testing
       ], for: account.id)
     let afterList = try await iterator.next()
     #expect(afterList?.map(\.mailbox.path) == ["INBOX", "Sent"])
+  }
+
+  @Test func slowMessagePageConsumerGetsTheNewestPageOnly() async throws {
+    let (store, _, boxes) = try await Fixtures.store()
+    let inbox = boxes[0].id
+    let scheduler = DeliverySignallingScheduler()
+    var deliveries = scheduler.deliveries.makeAsyncIterator()
+    var pages = store.observeMessages(in: inbox, after: nil, limit: 100, scheduling: scheduler)
+      .makeAsyncIterator()
+    #expect(try await pages.next()?.messages.isEmpty == true)
+    _ = await deliveries.next()
+
+    // The consumer does not read during five writes. Waiting for each delivery makes sure every
+    // intermediate page has reached the sequence's buffer before the consumer reads again.
+    for uid: UInt32 in 1...5 {
+      try await store.writeMessages([Fixtures.header(uid: uid)], to: inbox, syncState: .init())
+      _ = await deliveries.next()
+    }
+    #expect(try await pages.next()?.messages.map(\.header.uid) == [5, 4, 3, 2, 1])
+
+    // No older page is left queued: the next value is the one after the next write.
+    try await store.writeMessages([Fixtures.header(uid: 6)], to: inbox, syncState: .init())
+    #expect(try await pages.next()?.messages.map(\.header.uid) == [6, 5, 4, 3, 2, 1])
+  }
+
+  @Test func slowMailboxListConsumerGetsTheNewestListOnly() async throws {
+    let (store, account, boxes) = try await Fixtures.store()
+    let inbox = boxes[0].id
+    let scheduler = DeliverySignallingScheduler()
+    var deliveries = scheduler.deliveries.makeAsyncIterator()
+    var lists = store.observeMailboxes(of: account.id, scheduling: scheduler).makeAsyncIterator()
+    #expect(try await lists.next()?.map(\.totalCount) == [0])
+    _ = await deliveries.next()
+
+    for uid: UInt32 in 1...5 {
+      try await store.writeMessages([Fixtures.header(uid: uid)], to: inbox, syncState: .init())
+      _ = await deliveries.next()
+    }
+    #expect(try await lists.next()?.map(\.totalCount) == [5])
+
+    try await store.writeMessages([Fixtures.header(uid: 6)], to: inbox, syncState: .init())
+    #expect(try await lists.next()?.map(\.totalCount) == [6])
+  }
+}
+
+/// A scheduler that delivers each observed value immediately, on the thread that produced it,
+/// and then signals on ``deliveries``: once a signal is received, the value is in the
+/// observation's buffer. This makes buffering tests deterministic without sleeping.
+private final class DeliverySignallingScheduler: ValueObservationScheduler {
+  let deliveries: AsyncStream<Void>
+  private let continuation: AsyncStream<Void>.Continuation
+
+  init() {
+    (deliveries, continuation) = AsyncStream.makeStream(of: Void.self)
+  }
+
+  func immediateInitialValue() -> Bool { false }
+
+  func schedule(_ action: @escaping @Sendable () -> Void) {
+    action()
+    continuation.yield()
   }
 }
 

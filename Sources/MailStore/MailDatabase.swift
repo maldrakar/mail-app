@@ -94,6 +94,15 @@ public final class MailDatabase: Sendable {
   /// messages are kept), and stored mailboxes whose path is not listed are deleted with their
   /// messages.
   ///
+  /// Mailboxes are matched by exact, case-sensitive path within the account. A renamed
+  /// mailbox, or one whose path only changed letter case, is therefore seen as the removal of
+  /// the old mailbox and the addition of a new one: the old mailbox's messages and sync state
+  /// are deleted and the new one starts unsynchronised.
+  ///
+  /// IMAP treats the name INBOX case-insensitively, so a server may list it as `Inbox` or
+  /// `inbox`. Callers must normalise that special name (for example to `INBOX`) before calling,
+  /// or a change of spelling between two listings drops the local inbox.
+  ///
   /// - Returns: The account's mailboxes after the change, ordered by path.
   /// - Throws: ``MailStoreError/accountNotFound(_:)`` if the account is not stored.
   @discardableResult
@@ -143,14 +152,35 @@ public final class MailDatabase: Sendable {
   /// Observes the mailboxes of an account with their message counts.
   ///
   /// The sequence first emits the current list, then a new list after each committed change
-  /// that alters it.
+  /// that alters it. Only the newest unread list is kept: a consumer that reads slowly gets
+  /// the current list, not every intermediate one.
   public func observeMailboxes(of account: AccountID)
     -> some AsyncSequence<[MailboxSummary], any Error> & Sendable
   {
+    observeMailboxes(of: account, scheduling: .task)
+  }
+
+  /// ``observeMailboxes(of:)`` with a chosen scheduler, so that tests can tell when a value
+  /// has been delivered.
+  func observeMailboxes(of account: AccountID, scheduling scheduler: some ValueObservationScheduler)
+    -> AsyncValueObservation<[MailboxSummary]>
+  {
+    observe(scheduling: scheduler) { db in try Self.mailboxSummaries(db, account) }
+  }
+
+  /// Observes a value with the buffering policy shared by every observation of the store.
+  ///
+  /// Only the newest unread value is kept: a consumer that falls behind, for example during a
+  /// long sync, receives the current state when it next reads instead of a replay of every
+  /// intermediate one. Duplicate values are not emitted.
+  private func observe<Value: Equatable & Sendable>(
+    scheduling scheduler: some ValueObservationScheduler,
+    _ fetch: @escaping @Sendable (Database) throws -> Value
+  ) -> AsyncValueObservation<Value> {
     ValueObservation
-      .tracking { db in try Self.mailboxSummaries(db, account) }
+      .tracking(fetch)
       .removeDuplicates()
-      .values(in: writer)
+      .values(in: writer, scheduling: scheduler, bufferingPolicy: .bufferingNewest(1))
   }
 
   private static func mailboxSummaries(_ db: Database, _ account: AccountID) throws
@@ -217,6 +247,9 @@ public final class MailDatabase: Sendable {
   /// Stores a batch of message headers for a mailbox and the mailbox's new sync state in one
   /// transaction: after a crash either both are stored or neither is.
   ///
+  /// `syncState` replaces the entire stored state: a field that is `nil` in it is stored as
+  /// unknown. Pass every field the mailbox should keep.
+  ///
   /// A header whose UID is already stored in the mailbox replaces the stored header; the
   /// message keeps its identifier and body state.
   ///
@@ -243,34 +276,66 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// Applies flag changes to messages of a mailbox, and optionally saves the mailbox's new
-  /// sync state, in one transaction.
+  /// Applies flag changes to messages of a mailbox, and saves a partial update of the
+  /// mailbox's sync state, in one transaction.
   ///
+  /// - Parameter syncState: The sync state fields to change. Fields it leaves out keep their
+  ///   stored values; the default changes nothing.
   /// - Throws: ``MailStoreError/mailboxNotFound(_:)`` if the mailbox is not stored.
   public func applyFlagChanges(
-    _ changes: [FlagChange], in mailbox: MailboxID, syncState: MailboxSyncState? = nil
+    _ changes: [FlagChange], in mailbox: MailboxID,
+    syncState: MailboxSyncStateUpdate = MailboxSyncStateUpdate()
   ) async throws {
     try await writer.write { db in
-      try Self.requireMailbox(db, mailbox, syncState: syncState)
+      try Self.updateSyncState(db, syncState, for: mailbox)
       for change in changes {
         try Self.apply(change, in: mailbox, db)
       }
     }
   }
 
-  /// Deletes messages of a mailbox by UID, and optionally saves the mailbox's new sync state,
-  /// in one transaction. UIDs that are not stored are ignored.
+  /// Deletes messages of a mailbox by UID, and saves a partial update of the mailbox's sync
+  /// state, in one transaction. UIDs that are not stored are ignored.
   ///
+  /// - Parameter syncState: The sync state fields to change. Fields it leaves out keep their
+  ///   stored values; the default changes nothing.
   /// - Throws: ``MailStoreError/mailboxNotFound(_:)`` if the mailbox is not stored.
   public func removeMessages(
-    uids: [UInt32], in mailbox: MailboxID, syncState: MailboxSyncState? = nil
+    uids: [UInt32], in mailbox: MailboxID,
+    syncState: MailboxSyncStateUpdate = MailboxSyncStateUpdate()
   ) async throws {
     try await writer.write { db in
-      try Self.requireMailbox(db, mailbox, syncState: syncState)
+      try Self.updateSyncState(db, syncState, for: mailbox)
       for chunk in Self.chunks(of: uids) {
         try db.execute(
           sql: "DELETE FROM message WHERE mailboxId = ? AND uid IN (\(Self.placeholders(chunk)))",
           arguments: StatementArguments([mailbox.rawValue] + chunk.map { Int64($0) }))
+      }
+    }
+  }
+
+  /// Deletes the messages of a mailbox whose UIDs fall in any of `uidRanges`, and saves a
+  /// partial update of the mailbox's sync state, in one transaction.
+  ///
+  /// Each range is one range delete, so a server report such as "UIDs 1 to 100000 vanished"
+  /// costs one statement however many UIDs it spans. Ranges may overlap or cover UIDs that are
+  /// not stored.
+  ///
+  /// - Parameter syncState: The sync state fields to change. Fields it leaves out keep their
+  ///   stored values; the default changes nothing.
+  /// - Throws: ``MailStoreError/mailboxNotFound(_:)`` if the mailbox is not stored.
+  public func removeMessages(
+    uidRanges: [ClosedRange<UInt32>], in mailbox: MailboxID,
+    syncState: MailboxSyncStateUpdate = MailboxSyncStateUpdate()
+  ) async throws {
+    try await writer.write { db in
+      try Self.updateSyncState(db, syncState, for: mailbox)
+      let delete = try db.cachedStatement(
+        sql: "DELETE FROM message WHERE mailboxId = ? AND uid BETWEEN ? AND ?")
+      for range in uidRanges {
+        try delete.execute(arguments: [
+          mailbox.rawValue, Int64(range.lowerBound), Int64(range.upperBound),
+        ])
       }
     }
   }
@@ -302,16 +367,42 @@ public final class MailDatabase: Sendable {
     if db.changesCount == 0 { throw MailStoreError.mailboxNotFound(mailbox) }
   }
 
-  private static func requireMailbox(
-    _ db: Database, _ mailbox: MailboxID, syncState: MailboxSyncState?
+  /// Writes only the fields that `update` changes, and checks that the mailbox exists.
+  private static func updateSyncState(
+    _ db: Database, _ update: MailboxSyncStateUpdate, for mailbox: MailboxID
   ) throws {
-    if let syncState {
-      try saveSyncState(db, syncState, for: mailbox)
-    } else if try Bool.fetchOne(
-      db, sql: "SELECT EXISTS (SELECT 1 FROM mailbox WHERE id = ?)", arguments: [mailbox.rawValue]
-    ) != true {
-      throw MailStoreError.mailboxNotFound(mailbox)
+    var assignments: [String] = []
+    var arguments: StatementArguments = []
+    if let uidNext = update.uidNext {
+      assignments.append("uidNext = ?")
+      arguments += [Int64(uidNext)]
     }
+    if let highestModSequence = update.highestModSequence {
+      assignments.append("highestModSeq = ?")
+      arguments += [Int64(bitPattern: highestModSequence)]
+    }
+    switch update.progressCursor {
+    case .unchanged: break
+    case .set(let cursor):
+      assignments.append("progressCursor = ?")
+      arguments += [cursor]
+    case .clear:
+      assignments.append("progressCursor = NULL")
+    }
+
+    if assignments.isEmpty {
+      guard
+        try Bool.fetchOne(
+          db, sql: "SELECT EXISTS (SELECT 1 FROM mailbox WHERE id = ?)",
+          arguments: [mailbox.rawValue]) == true
+      else { throw MailStoreError.mailboxNotFound(mailbox) }
+      return
+    }
+    arguments += [mailbox.rawValue]
+    try db.execute(
+      sql: "UPDATE mailbox SET \(assignments.joined(separator: ", ")) WHERE id = ?",
+      arguments: arguments)
+    if db.changesCount == 0 { throw MailStoreError.mailboxNotFound(mailbox) }
   }
 
   private static func apply(_ change: FlagChange, in mailbox: MailboxID, _ db: Database) throws {
@@ -381,8 +472,12 @@ public final class MailDatabase: Sendable {
 
   // MARK: - Message reads
 
-  /// A page of the messages of one mailbox, newest first (by received date, then by
-  /// identifier).
+  /// A page of the messages of one mailbox, newest first.
+  ///
+  /// Messages are ordered by received date (the server's INTERNALDATE), descending, then by
+  /// local identifier, descending. Local identifiers grow in the order messages were first
+  /// stored, so messages with identical dates appear in reverse insertion order: the one
+  /// stored last comes first. Rewriting a stored message does not change its place.
   ///
   /// - Parameters:
   ///   - cursor: Where the page starts: `nil` for the first page, otherwise the
@@ -396,21 +491,36 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// Observes a page of the messages of one mailbox, newest first.
+  /// Observes a page of the messages of one mailbox, newest first, in the order described in
+  /// ``messages(in:after:limit:)``.
   ///
   /// The sequence first emits the current page, then a new page after each committed change
-  /// that alters it. Changes to other mailboxes do not produce a value.
+  /// that alters it. Changes to other mailboxes do not produce a value. Only the newest unread
+  /// page is kept: a consumer that reads slowly gets the current page, not every
+  /// intermediate one.
   public func observeMessages(
     in mailbox: MailboxID, after cursor: MessageCursor? = nil, limit: Int
   ) -> some AsyncSequence<MessagePage, any Error> & Sendable {
-    ValueObservation
-      .tracking { db in try Self.page(db, filter: .mailbox(mailbox), after: cursor, limit: limit) }
-      .removeDuplicates()
-      .values(in: writer)
+    observeMessages(in: mailbox, after: cursor, limit: limit, scheduling: .task)
+  }
+
+  /// ``observeMessages(in:after:limit:)`` with a chosen scheduler, so that tests can tell when
+  /// a value has been delivered.
+  func observeMessages(
+    in mailbox: MailboxID, after cursor: MessageCursor?, limit: Int,
+    scheduling scheduler: some ValueObservationScheduler
+  ) -> AsyncValueObservation<MessagePage> {
+    observe(scheduling: scheduler) { db in
+      try Self.page(db, filter: .mailbox(mailbox), after: cursor, limit: limit)
+    }
   }
 
   /// A page of the messages of every account's mailboxes with the given role (for example
-  /// the unified inbox), newest first (by received date, then by identifier).
+  /// the unified inbox), newest first.
+  ///
+  /// The order is the one described in ``messages(in:after:limit:)``: received date, then
+  /// local identifier, both descending, so messages with identical dates appear in reverse
+  /// insertion order, across accounts as within one.
   public func unifiedMessages(role: MailboxRole, after cursor: MessageCursor? = nil, limit: Int)
     async throws -> MessagePage
   {
@@ -419,14 +529,16 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// Observes a page of the unified list for a role, newest first.
+  /// Observes a page of the unified list for a role, newest first, in the order described in
+  /// ``unifiedMessages(role:after:limit:)``.
+  ///
+  /// Like ``observeMessages(in:after:limit:)``, it keeps only the newest unread page.
   public func observeUnifiedMessages(
     role: MailboxRole, after cursor: MessageCursor? = nil, limit: Int
   ) -> some AsyncSequence<MessagePage, any Error> & Sendable {
-    ValueObservation
-      .tracking { db in try Self.page(db, filter: .role(role), after: cursor, limit: limit) }
-      .removeDuplicates()
-      .values(in: writer)
+    observe(scheduling: .task) { db in
+      try Self.page(db, filter: .role(role), after: cursor, limit: limit)
+    }
   }
 
   private enum PageFilter {
