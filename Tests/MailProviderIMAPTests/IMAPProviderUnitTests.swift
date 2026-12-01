@@ -200,6 +200,28 @@ struct IMAPProviderUnitTests {
     #expect(Mapping.requestRanges(short) == [1...5, 9...9])
   }
 
+  /// A batch's commands join its UIDs only across gaps known to hold no message, so they never
+  /// cover a message outside the batch, and hold at most 200 ranges each.
+  @Test func batchCommandsCoverOnlyTheBatchAndKnownGaps() {
+    let odd = MessageUIDSet(uids: stride(from: UInt32(1), through: 999, by: 2))
+    let even = MessageUIDSet(uids: stride(from: UInt32(2), through: 1_000, by: 2))
+    // Every even UID known absent: one range.
+    #expect(IMAPProviderSession.commands(for: odd, absent: even) == [[1...999]])
+    // UID 6 might exist (it was not listed, it lies outside the request): the command stops
+    // before it and resumes after it.
+    let batch = odd.subtracting([1...5])
+    let commands = IMAPProviderSession.commands(
+      for: batch, absent: even.subtracting([6...6]))
+    #expect(commands == [[7...999]])
+    let unknown = IMAPProviderSession.commands(for: odd, absent: even.subtracting([6...6]))
+    #expect(unknown == [[1...5, 7...999]])
+    // Nothing known absent: one range per UID, 200 per command.
+    let split = IMAPProviderSession.commands(for: odd, absent: MessageUIDSet())
+    #expect(split.map(\.count) == [200, 200, 100])
+    #expect(MessageUIDSet(split.joined()) == odd)
+    #expect(IMAPProviderSession.commands(for: MessageUIDSet(), absent: even).isEmpty)
+  }
+
   // MARK: Settings and credentials
 
   @Test func secretsMapToTheIMAPSignIn() {

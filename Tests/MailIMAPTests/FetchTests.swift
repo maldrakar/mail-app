@@ -639,6 +639,81 @@ extension Array {
     try await server.result()
   }
 
+  /// A listing of some UIDs asks only for those, and keeps only those: IMAP's `N:*` also
+  /// matches the highest UID when it is below N.
+  @Test func uidsInRangesListOnlyThoseRanges() async throws {
+    let server = try await ScriptedServer.start { session in
+      try await prelude(session, capabilities: "IMAP4rev1 ESEARCH")
+      let tag = try await session.expect("UID SEARCH RETURN (ALL) UID 5:*")
+      try await session.send(lines: "* ESEARCH (TAG \"\(tag)\") UID ALL 5:7,9", "\(tag) OK done")
+      let above = try await session.expect("UID SEARCH RETURN (ALL) UID 10:*")
+      try await session.send(lines: "* ESEARCH (TAG \"\(above)\") UID ALL 9", "\(above) OK done")
+      let ranges = try await session.expect("UID SEARCH RETURN (ALL) UID 1:2,6")
+      try await session.send(
+        lines: "* ESEARCH (TAG \"\(ranges)\") UID ALL 1:2,6", "\(ranges) OK done")
+      try await session.drain()
+    }
+    let connection = try await openInbox(server)
+    #expect(try await connection.uids(in: [5...UInt32.max]) == [5...7, 9...9])
+    #expect(try await connection.uids(in: [10...UInt32.max]) == [])
+    #expect(try await connection.uids(in: [6...6, 1...2]) == [1...2, 6...6])
+    await #expect(
+      throws: IMAPError.invalidArgument("UID ranges must be non-empty and start at 1 or above")
+    ) {
+      try await connection.uids(in: [])
+    }
+    await connection.close()
+    try await server.result()
+  }
+
+  /// With ESEARCH, but a mailbox whose one-line answer could exceed the 128 KiB limit (20,000
+  /// messages at 11 bytes each): the listing arrives as one small response per message instead.
+  /// A listing of two UIDs in the same mailbox still uses the single line.
+  @Test func aListingThatCouldExceedTheLimitFetchesUIDs() async throws {
+    let server = try await ScriptedServer.start { session in
+      try await session.greet("IMAP4rev1 ESEARCH")
+      try await session.acceptLogin(capabilities: "IMAP4rev1 ESEARCH")
+      try await session.acceptExamine(exists: 20_000)
+      let tag = try await session.expect("UID FETCH 1:* (UID)")
+      try await session.send(
+        lines: "* 1 FETCH (UID 1)", "* 2 FETCH (UID 3)", "* 3 FETCH (UID 2)", "\(tag) OK done")
+      // Two UIDs requested: the single line fits.
+      let ranged = try await session.expect("UID SEARCH RETURN (ALL) UID 2:3")
+      try await session.send(lines: "* ESEARCH (TAG \"\(ranged)\") UID ALL 3", "\(ranged) OK done")
+      try await session.drain()
+    }
+    let connection = try await openInbox(server, maximumResponseSize: 0)
+    #expect(try await connection.allUIDs() == [1...3])
+    #expect(try await connection.uids(in: [2...3]) == [3...3])
+    await connection.close()
+    try await server.result()
+  }
+
+  /// The single-line form only when its worst case fits: 11 bytes per UID it could hold.
+  @Test func theListingFormIsChosenByItsWorstCaseSize() {
+    let mebibyte = 1 << 20
+    func search(_ count: Int, _ requested: [ClosedRange<UInt32>], limit: Int = mebibyte)
+      -> Bool
+    {
+      IMAPConnection.listsUIDsWithSearch(
+        hasESearch: true, messageCount: count, requested: requested, limit: limit)
+    }
+    // 50,000 messages, resuming after a batch: at most 50,000 UIDs, 550 KB at worst.
+    #expect(search(50_000, [1...49_500, 50_001...UInt32.max]))
+    // At the 128 KiB minimum limit it could not fit: one response per message instead.
+    #expect(!search(50_000, [1...49_500, 50_001...UInt32.max], limit: 128 * 1024))
+    // 200,000 messages, all of them: 2.2 MB at worst.
+    #expect(!search(200_000, [1...UInt32.max]))
+    // New mail in the same mailbox: `N:*` could match every message, so one response per
+    // message, which costs only as many responses as there are new messages.
+    #expect(!search(200_000, [199_991...UInt32.max]))
+    // A bounded request counts only its own UIDs.
+    #expect(search(200_000, [199_991...200_090]))
+    #expect(
+      !IMAPConnection.listsUIDsWithSearch(
+        hasESearch: false, messageCount: 10, requested: [1...10], limit: mebibyte))
+  }
+
   @Test func changesNeedCondStore() async throws {
     let server = try await ScriptedServer.start { session in
       try await prelude(session)

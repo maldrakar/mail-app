@@ -43,9 +43,12 @@ struct ScriptedSessionTests {
   @Test func anAscendingBatchCutOffHalfwayDeliversOnlyWholeBatches() async throws {
     let server = try await ScriptedIMAPServer.start { connection in
       try await connection.openInbox(count: 5)
-      try await connection.expect("UID FETCH 1:* (UID FLAGS INTERNALDATE RFC822.SIZE)")
+      try await connection.answerUIDListing(count: 5)
+      let first = try await connection.expect("UID FETCH 1:2 (UID FLAGS INTERNALDATE RFC822.SIZE)")
       try await connection.sendMinimal(1)
       try await connection.sendMinimal(2)
+      try await connection.send("\(first) OK done")
+      try await connection.expect("UID FETCH 3:4 (UID FLAGS INTERNALDATE RFC822.SIZE)")
       try await connection.sendMinimal(3)
     }
     let session = try await server.provider().openSession()
@@ -64,6 +67,320 @@ struct ScriptedSessionTests {
     #expect(delivered == [[1, 2]])
     #expect(!session.isUsable)
     try await server.result()
+  }
+
+  static let validity = MailboxValidity(uidValidity: 42)
+
+  static func uids(_ batches: [[MessageHeader]]) -> [[UInt32]] {
+    batches.map { $0.map(\.uid) }
+  }
+
+  /// IMAP does not promise FETCH responses in UID order. A server that answers every UID FETCH
+  /// with UIDs 1, 3, 2, 4, whatever was asked (so also with UIDs outside the request), still
+  /// gets whole, sorted batches in both orders, and no error.
+  @Test func batchesAreSortedWhateverOrderTheServerAnswersIn() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn()
+      try await connection.serveInbox(count: 4, answer: { _ in [1, 3, 2, 4] })
+    }
+    let session = try await server.provider().openSession()
+    let expected: [(HeaderFetchOptions.Order, [[UInt32]])] = [
+      (.ascending, [[1, 2], [3, 4]]),
+      (.newestFirst, [[4, 3], [2, 1]]),
+    ]
+    for (order, batches) in expected {
+      let received = try await session.fetchHeaders(
+        in: "INBOX", validity: Self.validity, uids: .all,
+        options: HeaderFetchOptions(order: order, batchSize: 2, detail: .minimal)
+      ) { try await $0.collect() }
+      #expect(Self.uids(received) == batches, "\(order)")
+    }
+    #expect(session.isUsable)
+    await session.close()
+    try await server.result()
+  }
+
+  /// A server that sends one message's FETCH response twice (and, to every batch, the responses
+  /// of the other batches too): each message is delivered once per call, with the later
+  /// response's data.
+  @Test func aMessageSentTwiceIsDeliveredOnce() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn()
+      try await connection.serveInbox(count: 3, answer: { _ in [1, 2, 2, 3] })
+    }
+    let session = try await server.provider().openSession()
+    let expected: [(HeaderFetchOptions.Order, Int, [[UInt32]])] = [
+      (.ascending, 3, [[1, 2, 3]]),
+      (.ascending, 2, [[1, 2], [3]]),
+      (.newestFirst, 3, [[3, 2, 1]]),
+      (.newestFirst, 2, [[3, 2], [1]]),
+    ]
+    for (order, batchSize, batches) in expected {
+      let received = try await session.fetchHeaders(
+        in: "INBOX", validity: Self.validity, uids: .all,
+        options: HeaderFetchOptions(order: order, batchSize: batchSize, detail: .minimal)
+      ) { try await $0.collect() }
+      #expect(Self.uids(received) == batches, "\(order) \(batchSize)")
+      // The second copy of UID 2 carries \Seen, the first none.
+      let flags = received.joined().filter { $0.uid == 2 }.map(\.flags)
+      #expect(flags == [[.seen]], "\(order) \(batchSize)")
+    }
+    #expect(session.isUsable)
+    await session.close()
+    try await server.result()
+  }
+
+  /// New mail in a mailbox of thousands: fetching the UIDs above the highest known lists only
+  /// those UIDs, never the whole mailbox (`UID FETCH 1:* (UID)`), and leaving an ascending fetch
+  /// after its first batch keeps the session usable.
+  @Test func newMailAboveAKnownUIDListsOnlyThoseUIDs() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn()
+      let commands = try await connection.serveInbox(count: 3_000)
+      let items = ScriptedConnection.minimalItems
+      let fetch = [
+        "EXAMINE \"INBOX\"", "UID FETCH 2991:* (UID)", "UID FETCH 2991:2995 \(items)",
+      ]
+      let expected =
+        fetch + ["UID FETCH 2996:3000 \(items)"] + fetch + ["EXAMINE \"INBOX\"", "LOGOUT"]
+      guard commands == expected else {
+        throw ScriptFailure(description: "unexpected commands: \(commands)")
+      }
+    }
+    let session = try await server.provider().openSession()
+    let above: MessageUIDSet = [2_991...UInt32.max]
+    let options = HeaderFetchOptions(order: .ascending, batchSize: 5, detail: .minimal)
+    let batches = try await session.fetchHeaders(
+      in: "INBOX", validity: Self.validity, uids: above, options: options
+    ) { try await $0.collect() }
+    #expect(Self.uids(batches) == [Array(2_991...2_995), Array(2_996...3_000)])
+    let first = try await session.fetchHeaders(
+      in: "INBOX", validity: Self.validity, uids: above, options: options
+    ) { stream in
+      var iterator = stream.makeAsyncIterator()
+      return try await iterator.next()?.map(\.uid)
+    }
+    #expect(first == Array(2_991...2_995))
+    #expect(session.isUsable)
+    #expect(try await session.status(of: "INBOX").messageCount == 3_000)
+    await session.close()
+    try await server.result()
+  }
+
+  /// UID 2's ENVELOPE (about 270 KB, over the 128 KiB limit) comes before its UID, as RFC 9051
+  /// allows, so the IMAP layer cannot say which message was too large. The documented recipe,
+  /// run as the sync engine will run it, still finds it and recovers every other message.
+  @Test func aTooLargeHeaderWithoutItsUIDIsFoundByTheRecipe() async throws {
+    let script: @Sendable (ScriptedConnection) async throws -> Void = { connection in
+      try await connection.signIn()
+      try await connection.serveInbox(
+        count: 3,
+        full: { uid in
+          ScriptedConnection.fullResponse(
+            uid, recipients: uid == 2 ? 6_000 : 1, envelopeFirst: true)
+        })
+    }
+    let server = try await ScriptedIMAPServer.start(connections: [script, script, script])
+    let recovery = try await Self.recover(
+      try await server.provider(maximumResponseSize: 0), batchSize: 3)
+    // The first error cannot name the message; in batches of one, the second does.
+    #expect(recovery.reported == [nil, 2])
+    #expect(recovery.delivered == [1, 3])
+    #expect(recovery.minimal == [2])
+    try await server.result()
+  }
+
+  /// What ``recover(_:order:batchSize:)`` saw.
+  struct Recovery {
+    var delivered: [UInt32] = []
+    var reported: [UInt32?] = []
+    var minimal: [UInt32] = []
+  }
+
+  /// Fetches every header of INBOX with the documented recovery recipe for too-large headers,
+  /// as the sync engine will run it: a new session after every too-large error, which ends it.
+  /// Bounded, so that a recipe that does not end fails instead of hanging.
+  static func recover(
+    _ provider: IMAPProvider, order: HeaderFetchOptions.Order = .ascending, batchSize: Int
+  ) async throws -> Recovery {
+    var recovery = Recovery()
+    var tooLarge = MessageUIDSet()
+    var size = batchSize
+    for _ in 0..<5 {
+      let session = try await provider.openSession()
+      do {
+        let remaining = MessageUIDSet.all.subtracting(MessageUIDSet(uids: recovery.delivered))
+          .subtracting(tooLarge)
+        try await session.fetchHeaders(
+          in: "INBOX", validity: validity, uids: remaining,
+          options: HeaderFetchOptions(order: order, batchSize: size)
+        ) { stream in
+          for try await batch in stream { recovery.delivered += batch.map(\.uid) }
+        }
+        let headers = try await session.fetchHeaders(
+          in: "INBOX", validity: validity, uids: tooLarge,
+          options: HeaderFetchOptions(detail: .minimal)
+        ) { try await $0.collect() }
+        recovery.minimal = headers.joined().map(\.uid)
+        await session.close()
+        return recovery
+      } catch let error as MailProviderError where error.kind == .messageTooLarge {
+        #expect(error.sessionEnded && !session.isUsable)
+        recovery.reported.append(error.uid)
+        if let uid = error.uid {
+          tooLarge.insert(uid)
+          size = batchSize
+        } else {
+          size = 1
+        }
+      }
+    }
+    Issue.record("the recovery did not end")
+    return recovery
+  }
+
+  /// A sparse mailbox (odd UIDs only, so a batch of 300 has 300 ranges) whose UID 5 is too
+  /// large. Once UID 5 is excluded, no batch command may cover it, though the batch around it
+  /// has more ranges than one command takes: otherwise UID 5 fails again outside its batch, the
+  /// error cannot name it, and the rest is fetched one message per command.
+  @Test func anExcludedTooLargeMessageIsNotFetchedAgain() async throws {
+    let log = CommandLog()
+    let odd = Array(stride(from: 1, through: 999, by: 2))
+    let script: @Sendable (ScriptedConnection) async throws -> Void = { connection in
+      try await connection.signIn()
+      try await connection.serveInbox(
+        uids: odd,
+        full: { uid in ScriptedConnection.fullResponse(uid, recipients: uid == 5 ? 6_000 : 1) },
+        log: log)
+    }
+    let server = try await ScriptedIMAPServer.start(connections: [script, script])
+    let recovery = try await Self.recover(
+      try await server.provider(maximumResponseSize: 0), batchSize: 300)
+    #expect(recovery.reported == [5])
+    #expect(recovery.delivered == odd.filter { $0 != 5 }.map(UInt32.init))
+    #expect(recovery.minimal == [5])
+    let fullFetches = log.all.filter { $0.hasSuffix(ScriptedConnection.fullItems) }
+    // The first batch (fails), then the two batches of the rest.
+    #expect(fullFetches.count == 3, "\(fullFetches.count) full header fetches")
+    #expect(fullFetches.last == "UID FETCH 603:999 \(ScriptedConnection.fullItems)")
+    try await server.result()
+  }
+
+  /// A server with ESEARCH and 40,000 scattered messages: the one-line ESEARCH answer for every
+  /// UID would be about 240 KB, over the 128 KiB limit. The listing comes as one small response
+  /// per message instead, and listing and fetching work.
+  @Test func aMailboxTooLargeForAOneLineListingStillSyncs() async throws {
+    let log = CommandLog()
+    let scattered = Array(stride(from: 1, through: 79_999, by: 2))
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn(capabilities: "IMAP4rev1 ESEARCH")
+      try await connection.serveInbox(uids: scattered, log: log)
+    }
+    let session = try await server.provider(maximumResponseSize: 0).openSession()
+    let all = try await session.messageUIDs(in: "INBOX", validity: Self.validity)
+    #expect(all.count == 40_000 && all.max == 79_999)
+    let first = try await session.fetchHeaders(
+      in: "INBOX", validity: Self.validity, uids: .all,
+      options: HeaderFetchOptions(order: .newestFirst, batchSize: 500, detail: .minimal)
+    ) { stream in
+      var iterator = stream.makeAsyncIterator()
+      return try await iterator.next()?.map(\.uid)
+    }
+    #expect(first == Array(stride(from: UInt32(79_999), through: 79_001, by: -2)))
+    // New mail: ten UIDs fit one line.
+    let above = try await session.fetchHeaders(
+      in: "INBOX", validity: Self.validity, uids: [79_981...79_999],
+      options: HeaderFetchOptions(detail: .minimal)
+    ) { try await $0.collect() }
+    #expect(Self.uids(above) == [Array(stride(from: UInt32(79_999), through: 79_981, by: -2))])
+    #expect(session.isUsable)
+    await session.close()
+    try await server.result()
+    let items = ScriptedConnection.minimalItems
+    #expect(
+      log.all == [
+        "EXAMINE \"INBOX\"", "UID FETCH 1:* (UID)",
+        "EXAMINE \"INBOX\"", "UID FETCH 1:* (UID)", "UID FETCH 79001:79999 \(items)",
+        "EXAMINE \"INBOX\"", "UID SEARCH RETURN (ALL) UID 79981:79999",
+        "UID FETCH 79981:79999 \(items)", "LOGOUT",
+      ])
+  }
+
+  /// Safety net: a server that answers a listing with more than it could hold (an ESEARCH line
+  /// of about 240 KB for a mailbox of 3 messages) fails the listing as `permanent`, never as
+  /// `messageTooLarge`, whatever the batch size: the recovery recipe must not loop on it. The
+  /// same for every call that lists UIDs.
+  @Test func aListingTooLargeIsPermanentNotATooLargeMessage() async throws {
+    let script: @Sendable (ScriptedConnection) async throws -> Void = { connection in
+      try await connection.signIn(capabilities: "IMAP4rev1 ESEARCH")
+      try await connection.serveInbox(
+        uids: [1, 2, 3],
+        search: { _ in ScriptedConnection.compact(Array(stride(from: 1, through: 79_999, by: 2))) }
+      )
+    }
+    let server = try await ScriptedIMAPServer.start(connections: [script, script, script])
+    let provider = try await server.provider(maximumResponseSize: 0)
+    func isPermanent(_ error: any Error) -> Bool {
+      let error = error as? MailProviderError
+      return error?.kind == .permanent && error?.sessionEnded == true && error?.uid == nil
+    }
+    let headers = try await provider.openSession()
+    await #expect {
+      try await headers.fetchHeaders(
+        in: "INBOX", validity: Self.validity, uids: .all,
+        options: HeaderFetchOptions(batchSize: 1)
+      ) { _ in }
+    } throws: { isPermanent($0) }
+    let uids = try await provider.openSession()
+    await #expect {
+      try await uids.messageUIDs(in: "INBOX", validity: Self.validity)
+    } throws: { isPermanent($0) }
+    let changes = try await provider.openSession()
+    await #expect {
+      try await changes.fetchChanges(
+        in: "INBOX", since: SyncPoint(validity: Self.validity, cursor: nil), known: [1...3]
+      ) { _ in }
+    } throws: { isPermanent($0) }
+    try await server.result()
+  }
+
+  /// A dense mailbox of 50,000 messages, resumed after its newest batch was delivered: the
+  /// listing asks for UIDs only (never for headers, which are fetched once, by the batches),
+  /// and only among the requested ones: one small response per message without ESEARCH, one
+  /// line with it.
+  @Test func aResumedFetchListsUIDsOnly() async throws {
+    let log = CommandLog()
+    let dense = Array(1...50_000)
+    let plain: @Sendable (ScriptedConnection) async throws -> Void = { connection in
+      try await connection.signIn()
+      try await connection.serveInbox(uids: dense, log: log)
+    }
+    let esearch: @Sendable (ScriptedConnection) async throws -> Void = { connection in
+      try await connection.signIn(capabilities: "IMAP4rev1 ESEARCH")
+      try await connection.serveInbox(uids: dense, log: log)
+    }
+    let server = try await ScriptedIMAPServer.start(connections: [plain, esearch])
+    let provider = try await server.provider()
+    let remaining = MessageUIDSet.all.subtracting([49_501...50_000])
+    for _ in 0..<2 {
+      let session = try await provider.openSession()
+      let first = try await session.fetchHeaders(
+        in: "INBOX", validity: Self.validity, uids: remaining,
+        options: HeaderFetchOptions(order: .newestFirst, batchSize: 500, detail: .minimal)
+      ) { stream in
+        var iterator = stream.makeAsyncIterator()
+        return try await iterator.next()?.map(\.uid)
+      }
+      #expect(first == Array((49_001...49_500).reversed()))
+      await session.close()
+    }
+    try await server.result()
+    let batch = "UID FETCH 49001:49500 \(ScriptedConnection.minimalItems)"
+    #expect(
+      log.all == [
+        "EXAMINE \"INBOX\"", "UID FETCH 1:49500,50001:* (UID)", batch, "LOGOUT",
+        "EXAMINE \"INBOX\"", "UID SEARCH RETURN (ALL) UID 1:49500,50001:*", batch, "LOGOUT",
+      ])
   }
 
   /// `close()` while an operation runs: LOGOUT is in flight when the operation sends its next

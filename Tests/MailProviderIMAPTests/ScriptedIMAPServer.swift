@@ -25,6 +25,14 @@ final class ScriptedIMAPServer: Sendable {
   static func start(_ script: @escaping @Sendable (ScriptedConnection) async throws -> Void)
     async throws -> ScriptedIMAPServer
   {
+    try await start(connections: [script])
+  }
+
+  /// Starts listening and runs one script per connection, in the order the connections arrive;
+  /// each connection is closed when its script returns.
+  static func start(
+    connections scripts: [@Sendable (ScriptedConnection) async throws -> Void]
+  ) async throws -> ScriptedIMAPServer {
     let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
       .bind(host: "127.0.0.1", port: 0) { channel in
@@ -35,11 +43,13 @@ final class ScriptedIMAPServer: Sendable {
     let server = ScriptedIMAPServer(port: listener.channel.localAddress!.port!)
     let task = Task {
       try await listener.executeThenClose { connections in
+        var remaining = scripts[...]
         for try await connection in connections {
+          guard let script = remaining.popFirst() else { break }
           try await connection.executeThenClose { inbound, outbound in
             try await script(ScriptedConnection(inbound: inbound, outbound: outbound))
           }
-          break
+          if remaining.isEmpty { break }
         }
       }
     }
@@ -54,7 +64,9 @@ final class ScriptedIMAPServer: Sendable {
   }
 
   /// A provider for alice/secret on this server, over plaintext loopback.
-  func provider() async throws -> IMAPProvider {
+  ///
+  /// - Parameter maximumResponseSize: The IMAP layer's limit; 0 gives its smallest, 128 KiB.
+  func provider(maximumResponseSize: Int = 1024 * 1024) async throws -> IMAPProvider {
     let account = AccountID()
     let store = InMemoryCredentialStore([account: .password("secret")])
     return IMAPProvider(
@@ -62,7 +74,8 @@ final class ScriptedIMAPServer: Sendable {
       server: ServerSettings(host: "127.0.0.1", port: port, security: .none, username: "alice"),
       credentialStore: store,
       options: IMAPProvider.Options(
-        connectTimeout: .seconds(60), commandInactivityTimeout: .seconds(60)))
+        connectTimeout: .seconds(60), commandInactivityTimeout: .seconds(60),
+        maximumResponseSize: maximumResponseSize))
   }
 }
 
@@ -137,14 +150,27 @@ final class ScriptedConnection {
     }
   }
 
+  /// The next command's tag and text, or `nil` when the client closed the connection.
+  func nextCommand() async -> (tag: String, text: String)? {
+    guard let line = try? await readLine(), let space = line.firstIndex(of: " ") else {
+      return nil
+    }
+    return (String(line[..<space]), String(line[line.index(after: space)...]))
+  }
+
   // MARK: Common exchanges
 
   /// Greets, accepts LOGIN alice/secret and EXAMINE of INBOX with UIDs 1 to `count`.
   func openInbox(count: Int) async throws {
-    try await send("* OK [CAPABILITY IMAP4rev1] scripted server ready")
-    let login = try await expect("LOGIN \"alice\" \"secret\"")
-    try await send("\(login) OK [CAPABILITY IMAP4rev1] Logged in")
+    try await signIn()
     try await answerExamine(count: count)
+  }
+
+  /// Greets and accepts LOGIN alice/secret, announcing `capabilities`.
+  func signIn(capabilities: String = "IMAP4rev1") async throws {
+    try await send("* OK [CAPABILITY \(capabilities)] scripted server ready")
+    let login = try await expect("LOGIN \"alice\" \"secret\"")
+    try await send("\(login) OK [CAPABILITY \(capabilities)] Logged in")
   }
 
   /// Answers EXAMINE INBOX with UIDs 1 to `count`.
@@ -164,8 +190,153 @@ final class ScriptedConnection {
 
   /// One FETCH response of a minimal header fetch.
   func sendMinimal(_ uid: Int) async throws {
-    try await send(
-      "* \(uid) FETCH (UID \(uid) FLAGS (\\Seen) INTERNALDATE \"28-May-2026 12:00:00 +0000\" "
-        + "RFC822.SIZE 100)")
+    try await send(Self.minimalResponse(uid, flags: "\\Seen"))
   }
+
+  static func minimalResponse(_ uid: Int, flags: String) -> String {
+    "* \(uid) FETCH (UID \(uid) FLAGS (\(flags)) INTERNALDATE \"28-May-2026 12:00:00 +0000\" "
+      + "RFC822.SIZE 100)"
+  }
+
+  /// One FETCH response of a full header fetch: subject "Message `uid`" and `recipients` To
+  /// addresses (about 45 bytes each). With `envelopeFirst`, ENVELOPE precedes UID, as RFC 9051
+  /// allows: the IMAP layer then cannot name a message whose ENVELOPE is too large.
+  static func fullResponse(_ uid: Int, recipients: Int = 1, envelopeFirst: Bool = false)
+    -> String
+  {
+    let to = (0..<recipients).map { "(\"Recipient \($0)\" NIL \"r\($0)\" \"example.test\")" }
+      .joined()
+    let envelope =
+      "ENVELOPE (\"Thu, 28 May 2026 12:00:00 +0000\" \"Message \(uid)\" "
+      + "((NIL NIL \"a\" \"x.test\")) NIL NIL (\(to)) NIL NIL NIL \"<m\(uid)@x.test>\")"
+    let attributes =
+      "UID \(uid) FLAGS () INTERNALDATE \"28-May-2026 12:00:00 +0000\" RFC822.SIZE 100"
+    let tail =
+      "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL) "
+      + "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)"
+    let items = envelopeFirst ? "\(envelope) \(attributes)" : "\(attributes) \(envelope)"
+    return "* \(uid) FETCH (\(items) \(tail)"
+  }
+
+  /// The items of a minimal and of a full header fetch, as the provider sends them (the server
+  /// has no CONDSTORE, so no MODSEQ).
+  static let minimalItems = "(UID FLAGS INTERNALDATE RFC822.SIZE)"
+  static let fullItems =
+    "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE "
+    + "BODY.PEEK[HEADER.FIELDS (\"References\")])"
+
+  /// Serves INBOX with UIDs 1 to `count`: ``serveInbox(uids:answer:full:search:log:)``.
+  @discardableResult
+  func serveInbox(
+    count: Int, answer: ([Int]) -> [Int] = { $0 },
+    full: (Int) -> String = { ScriptedConnection.fullResponse($0) }
+  ) async throws -> [String] {
+    try await serveInbox(uids: Array(1...count), answer: answer, full: full)
+  }
+
+  /// Serves INBOX holding the messages `existing` (ascending UIDs) until LOGOUT or until the
+  /// client closes the connection: answers EXAMINE, UID listings (`UID FETCH <set> (UID)`, and
+  /// `UID SEARCH RETURN (ALL) ...`, which a client sends only to a server with ESEARCH), and
+  /// minimal and full header fetches. `answer` gives the UIDs to send for the requested existing
+  /// ones, in that order; it may reorder, repeat, or add UIDs that were not requested. Within
+  /// one command, the first copy of a UID is sent with no flags and later copies with `\Seen`,
+  /// so a test can tell which copy won. `full` gives a full fetch's response for a UID.
+  /// `search` gives the set an ESEARCH answer lists (by default the matching UIDs, compacted).
+  /// Any other command fails the script. Returns the commands received, without tags, and adds
+  /// them to `log`.
+  @discardableResult
+  func serveInbox(
+    uids existing: [Int], answer: ([Int]) -> [Int] = { $0 },
+    full: (Int) -> String = { ScriptedConnection.fullResponse($0) },
+    search: ([Int]) -> String = { ScriptedConnection.compact($0) },
+    log: CommandLog? = nil
+  ) async throws -> [String] {
+    var received: [String] = []
+    let highest = existing.last ?? 0
+    let searchPrefix = "UID SEARCH RETURN (ALL) "
+    while let command = await nextCommand() {
+      let (tag, text) = command
+      received.append(text)
+      log?.append(text)
+      var lines: [String] = []
+      if text == "EXAMINE \"INBOX\"" {
+        lines = [
+          "* \(existing.count) EXISTS", "* OK [UIDVALIDITY 42] UIDs valid",
+          "* OK [UIDNEXT \(highest + 1)] next",
+        ]
+      } else if text == "LOGOUT" {
+        try? await send("* BYE logging out", "\(tag) OK done")
+        return received
+      } else if text.hasPrefix(searchPrefix) {
+        let key = text.dropFirst(searchPrefix.count)
+        let matched: [Int]
+        if key == "ALL" {
+          matched = existing
+        } else if key.hasPrefix("UID ") {
+          matched = Self.uids(in: key.dropFirst(4), of: existing)
+        } else {
+          throw ScriptFailure(description: "unexpected \(text)")
+        }
+        let set = search(matched)
+        lines = ["* ESEARCH (TAG \"\(tag)\") UID" + (set.isEmpty ? "" : " ALL \(set)")]
+      } else if text.hasPrefix("UID FETCH ") {
+        let words = text.split(separator: " ", maxSplits: 3)
+        guard words.count == 4 else { throw ScriptFailure(description: "unexpected \(text)") }
+        var copies: [Int: Int] = [:]
+        for uid in answer(Self.uids(in: words[2], of: existing)) {
+          let flags = copies[uid, default: 0] == 0 ? "" : "\\Seen"
+          copies[uid, default: 0] += 1
+          switch String(words[3]) {
+          case "(UID)": lines.append("* \(uid) FETCH (UID \(uid))")
+          case Self.minimalItems: lines.append(Self.minimalResponse(uid, flags: flags))
+          case Self.fullItems: lines.append(full(uid))
+          default: throw ScriptFailure(description: "unexpected \(text)")
+          }
+        }
+      } else {
+        throw ScriptFailure(description: "unexpected \(text)")
+      }
+      lines.append("\(tag) OK done")
+      // The client closes the connection when a response is too large; then stop serving.
+      do {
+        try await outbound.write(ByteBuffer(string: lines.map { $0 + "\r\n" }.joined()))
+      } catch {
+        return received
+      }
+    }
+    return received
+  }
+
+  /// The UIDs of `existing` (ascending) in an IMAP UID set such as `1:3,7,9:*`. As in IMAP,
+  /// `*` is the highest UID, so `N:*` holds it even when N is higher.
+  static func uids(in set: Substring, of existing: [Int]) -> [Int] {
+    let highest = existing.last ?? 0
+    let parts = set.split(separator: ",").map { part -> ClosedRange<Int> in
+      let bounds = part.split(separator: ":").map { $0 == "*" ? highest : Int($0) ?? 0 }
+      return (bounds.min() ?? 0)...(bounds.max() ?? 0)
+    }
+    return existing.filter { uid in parts.contains { $0.contains(uid) } }
+  }
+
+  /// Ascending UIDs as an IMAP set: `1:3,7,9:12`.
+  static func compact(_ uids: [Int]) -> String {
+    var parts: [String] = []
+    var index = 0
+    while index < uids.count {
+      var end = index
+      while end + 1 < uids.count, uids[end + 1] == uids[end] + 1 { end += 1 }
+      parts.append(end == index ? "\(uids[index])" : "\(uids[index]):\(uids[end])")
+      index = end + 1
+    }
+    return parts.joined(separator: ",")
+  }
+}
+
+/// The commands a scripted server received over all its connections, in order.
+final class CommandLog: Sendable {
+  private let commands = Mutex<[String]>([])
+
+  func append(_ command: String) { commands.withLock { $0.append(command) } }
+
+  var all: [String] { commands.withLock { $0 } }
 }

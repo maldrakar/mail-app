@@ -139,6 +139,48 @@ struct IMAPProviderServerTests {
     await session.close()
   }
 
+  /// New mail in a mailbox of thousands: the UIDs above the highest known, ascending, in whole
+  /// sorted batches. That only those UIDs are listed (not the whole mailbox) is checked against
+  /// exact commands in `ScriptedSessionTests.newMailAboveAKnownUIDListsOnlyThoseUIDs`; here the
+  /// same fetch runs against Dovecot. Leaving an ascending fetch early keeps the session usable.
+  @Test func newMailAboveAKnownUIDStreamsAscendingAndCanBeLeftEarly() async throws {
+    let mailbox = ProviderTestServer.uniqueMailbox("NewMail")
+    let count = 3_000
+    try server.writeMessages(to: mailbox, of: server.alice, count: count) {
+      ProviderTestServer.message($0)
+    }
+    let session = try await session()
+    let status = try await session.status(of: mailbox)
+    let above: MessageUIDSet = [2_991...UInt32.max]
+    let options = HeaderFetchOptions(order: .ascending, batchSize: 4)
+    let batches = try await session.fetchHeaders(
+      in: mailbox, validity: status.validity, uids: above, options: options
+    ) { try await $0.collect() }
+    #expect(
+      batches.map { $0.map(\.uid) } == [
+        [2_991, 2_992, 2_993, 2_994], [2_995, 2_996, 2_997, 2_998], [2_999, 3_000],
+      ])
+    #expect(batches.joined().allSatisfy { $0.subject == "Message \($0.uid)" })
+
+    // Nothing above the last UID: no batch, no error.
+    let none = try await session.fetchHeaders(
+      in: mailbox, validity: status.validity, uids: [3_001...UInt32.max], options: options
+    ) { try await $0.collect() }
+    #expect(none.isEmpty)
+
+    // Leave after the first batch of the whole mailbox, ascending.
+    let first = try await session.fetchHeaders(
+      in: mailbox, validity: status.validity, uids: .all, options: options
+    ) { stream in
+      var iterator = stream.makeAsyncIterator()
+      return try await iterator.next()?.map(\.uid)
+    }
+    #expect(first == [1, 2, 3, 4])
+    #expect(session.isUsable)
+    #expect(try await session.status(of: mailbox).messageCount == count)
+    await session.close()
+  }
+
   @Test func aMessageTooLargeFailsItsBatchAndTheDocumentedRecipeRecoversEverything()
     async throws
   {

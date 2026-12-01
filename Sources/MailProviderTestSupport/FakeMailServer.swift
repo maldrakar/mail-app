@@ -52,8 +52,9 @@ public final class FakeMailServer: Sendable {
     var messages: [UInt32: StoredMessage] = [:]
     /// Removed UIDs with the mod-sequence of their removal.
     var removed: [(uid: UInt32, modSequence: UInt64)] = []
-    /// Messages whose full header is too large for the provider's limits.
-    var oversized: Set<UInt32> = []
+    /// Messages whose full header is too large for the provider's limits, with whether the
+    /// error names them in a batch of several messages.
+    var oversized: [UInt32: Bool] = [:]
 
     mutating func bump() -> UInt64 {
       highestModSequence += 1
@@ -218,10 +219,15 @@ public final class FakeMailServer: Sendable {
 
   /// Makes a message's full header too large for the provider's limits, as a real server's
   /// message with thousands of recipients is: a full-detail header fetch whose batch holds it
-  /// throws ``MailProvider/MailProviderError/Kind/messageTooLarge`` naming it, delivers nothing
-  /// of that batch, and ends the session. Minimal-detail fetches are not affected.
-  public func makeHeaderTooLarge(uid: UInt32, in path: String) {
-    state.withLock { _ = $0.mailboxes[path]?.oversized.insert(uid) }
+  /// throws ``MailProvider/MailProviderError/Kind/messageTooLarge``, delivers nothing of that
+  /// batch, and ends the session. Minimal-detail fetches are not affected.
+  ///
+  /// - Parameter reportsUID: Whether the error names the message
+  ///   (``MailProvider/MailProviderError/uid``). With `false`, it names the message only when
+  ///   the batch holds that one message, and is `nil` otherwise, as with an IMAP server that
+  ///   sends the oversized data before the message's UID.
+  public func makeHeaderTooLarge(uid: UInt32, in path: String, reportsUID: Bool = true) {
+    state.withLock { $0.mailboxes[path]?.oversized[uid] = reportsUID }
   }
 
   /// Turns the change history on or off for every mailbox.

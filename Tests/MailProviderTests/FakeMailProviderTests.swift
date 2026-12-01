@@ -176,8 +176,59 @@ struct FakeMailProviderTests {
     }
   }
 
-  /// Like IMAP, leaving an ascending header, change or body stream before its end ends the
-  /// session; leaving a newest-first header fetch between batches does not.
+  /// A too-large header whose error cannot name the message (as when an IMAP server sends the
+  /// ENVELOPE before the UID): the documented recipe, with batches of 1, still finds it and
+  /// recovers every other message.
+  @Test func aTooLargeHeaderWithoutItsUIDIsFoundByTheRecipe() async throws {
+    for order in [HeaderFetchOptions.Order.ascending, .newestFirst] {
+      let server = FakeMailServer()
+      server.appendMessages(10, to: "INBOX")
+      server.makeHeaderTooLarge(uid: 5, in: "INBOX", reportsUID: false)
+      let provider = FakeMailProvider(server: server)
+      var delivered: [UInt32] = []
+      var tooLarge = MessageUIDSet()
+      var reported: [UInt32?] = []
+      var minimal: [UInt32] = []
+      var batchSize = 4
+      // Bounded, so that a recipe that does not end fails instead of hanging.
+      for _ in 0..<5 {
+        let session = try await provider.openSession()
+        let validity = try await session.status(of: "INBOX").validity
+        do {
+          let remaining = MessageUIDSet.all.subtracting(MessageUIDSet(uids: delivered))
+            .subtracting(tooLarge)
+          try await session.fetchHeaders(
+            in: "INBOX", validity: validity, uids: remaining,
+            options: HeaderFetchOptions(order: order, batchSize: batchSize)
+          ) { stream in
+            for try await batch in stream { delivered += batch.map(\.uid) }
+          }
+          let headers = try await session.fetchHeaders(
+            in: "INBOX", validity: validity, uids: tooLarge,
+            options: HeaderFetchOptions(detail: .minimal)
+          ) { try await $0.collect() }
+          minimal = headers.joined().map(\.uid)
+          break
+        } catch let error as MailProviderError where error.kind == .messageTooLarge {
+          #expect(error.sessionEnded && !session.isUsable)
+          reported.append(error.uid)
+          if let uid = error.uid {
+            tooLarge.insert(uid)
+            batchSize = 4
+          } else {
+            batchSize = 1
+          }
+        }
+      }
+      #expect(reported == [nil, 5], "\(order)")
+      #expect(minimal == [5], "\(order)")
+      #expect(delivered.sorted() == [1, 2, 3, 4, 6, 7, 8, 9, 10], "\(order)")
+      #expect(Set(delivered).count == delivered.count, "\(order)")
+    }
+  }
+
+  /// Like IMAP, leaving a change or body stream before its end ends the session; leaving a
+  /// header fetch between batches does not, in either order.
   @Test func leavingAStreamEarlyEndsTheSessionLikeIMAP() async throws {
     let server = FakeMailServer()
     server.appendMessages(10, to: "INBOX")
@@ -200,9 +251,8 @@ struct FakeMailProviderTests {
     try await session.fetchHeaders(
       in: "INBOX", validity: status.validity, uids: .all,
       options: HeaderFetchOptions(order: .ascending, batchSize: 2), firstOnly)
-    #expect(!session.isUsable)
+    #expect(session.isUsable)
 
-    session = try await provider.openSession()
     server.setFlags([.seen], keywords: [], uid: 1, in: "INBOX")
     try await session.fetchChanges(
       in: "INBOX", since: SyncPoint(validity: status.validity, cursor: nil), known: [1...10],

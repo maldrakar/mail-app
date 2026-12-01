@@ -31,9 +31,13 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
     case mailboxNotFound
     /// The message does not exist (any more) in the mailbox. Remove it locally.
     case messageNotFound
-    /// One message's data is too large for the provider's limits; ``MailProviderError/uid``
-    /// names it. Fetch that message with ``HeaderFetchOptions/Detail/minimal`` (on a new session
-    /// if this one ended) and continue with the rest.
+    /// One message's header is too large for the provider's limits (only ever that: other
+    /// responses too large for the limits are ``permanent``). ``MailProviderError/uid`` names
+    /// it, or is `nil` when the header batch held several messages and the provider could not
+    /// tell which of them it was. Recover as
+    /// ``MailProviderSession/fetchHeaders(in:validity:uids:options:_:)`` describes: fetch a
+    /// named message with ``HeaderFetchOptions/Detail/minimal``, and the rest again (in batches
+    /// of 1 when no message was named).
     case messageTooLarge
     /// The server lacks something the request needs (a sign-in mechanism for this kind of
     /// credential, a connection security mode, an extension).
@@ -53,7 +57,9 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
   /// A description for logs. Contains no secret.
   public var detail: String
   /// The message concerned, when the failure is about one message
-  /// (``Kind/messageTooLarge``, ``Kind/messageNotFound``) and the provider knows it.
+  /// (``Kind/messageTooLarge``, ``Kind/messageNotFound``) and the provider knows it. A
+  /// too-large error always names it when its header batch held one message (so always with a
+  /// batch size of 1).
   public var uid: UInt32?
   /// Whether the session that reported the error can no longer be used. When `true`, every
   /// later call on it throws a ``Kind/transient`` error; open a new session.

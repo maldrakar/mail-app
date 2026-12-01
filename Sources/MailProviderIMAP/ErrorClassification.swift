@@ -17,7 +17,7 @@ import MailProvider
 /// | `commandFailed`, NO or BAD        | by response code (2)     | no           |
 /// | `protocolViolation`               | `permanent`              | yes          |
 /// | `connectionClosed`                | `transient`              | yes          |
-/// | `responseTooLarge`                | `messageTooLarge` + UID  | yes          |
+/// | `responseTooLarge`                | `messageTooLarge` (5)    | yes          |
 /// | `commandInProgress`               | `invalidRequest`         | no           |
 /// | `streamReadConcurrently`          | `invalidRequest`         | no           |
 /// | `connectionUnavailable`           | `transient`              | yes          |
@@ -43,6 +43,10 @@ import MailProvider
 ///     password); any other NO, with or without a code, and no response at all are
 ///     `authenticationRejected`. The IMAP layer reports a BAD to LOGIN as `authenticationFailed`
 ///     and a BAD to AUTHENTICATE as `commandFailed`; both end up `permanent`.
+/// (5) With the UID of the response being read when it had arrived, otherwise none (a server may
+///     send ENVELOPE or BODYSTRUCTURE before UID). A header fetch then names the message itself
+///     when its batch holds one UID (`HeaderBatchSource`). A UID listing that is too large is
+///     not about a message: the session reports it as `permanent` (`listUIDs(in:)`).
 ///
 /// "Session ends" mirrors `IMAPConnection`'s concurrency contract: after these errors the
 /// connection is closed.
