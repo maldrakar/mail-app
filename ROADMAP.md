@@ -9,10 +9,12 @@
 
 ## Stages
 
+The command-line client on macOS is a first-class app, not a test tool: it grows with each stage (decision 0014).
+
 | # | Outcome | Status |
 |---|---------|--------|
 | 0 | Foundations: decisions accepted; repository, check script and CI in place | done |
-| 1 | Sync core: IMAP accounts sync into a local store (multi-account model), proven by automated tests against a local test mail server | next |
+| 1 | Sync core: IMAP accounts sync into a local store (multi-account model), proven by automated tests against a local test mail server; the command-line client is its first consumer | in progress |
 | 2 | Read mail on macOS | not started |
 | 3 | Compose and send | not started |
 | 4 | Smart inbox v1: built-in groups from rule-based signals | not started |

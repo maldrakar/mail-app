@@ -2,6 +2,8 @@
 
 A free, open-source email client for macOS, iOS, iPadOS and watchOS.
 
+Next to the graphical apps there is a command-line client for macOS, built on the same core and usable from scripts.
+
 The working name is `mail-app`; it may change.
 
 ## Status
