@@ -1,0 +1,4 @@
+target/
+bridge/generated/
+bridge/.build/
+bridge/swift-out/

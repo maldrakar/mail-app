@@ -63,6 +63,7 @@ Note on piece 1: 0004 (Swift-only core) is accepted. Choosing the Rust library w
 - **Integration tests** against a real local IMAP server, in a separate script and a separate CI job that runs on every pull request (owner's decision). They never go into `scripts/check.sh`.
   - The server is Dovecot run as an ordinary user process. No Docker: GitHub's macOS runners have none.
   - Each run uses a free port and its own temporary directory, so parallel runs do not collide.
+  - Fixtures must include messages with very long header and structure lines (hundreds of recipients, deep MIME trees), longer than swift-nio-imap's default 8,192-byte line limit.
 
 ## Exit criteria
 
