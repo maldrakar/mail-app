@@ -27,6 +27,49 @@ public struct MessagePage: Hashable, Sendable {
   public var nextCursor: MessageCursor?
 }
 
+/// A partial change to the sync state of a mailbox, saved together with flag changes or
+/// removals.
+///
+/// Every field left at its default leaves the stored value unchanged, so an update can never
+/// erase what it does not mention. To replace the whole state, use
+/// ``MailDatabase/writeMessages(_:to:syncState:)`` or ``MailDatabase/resetMailbox(_:syncState:)``.
+///
+/// There is deliberately no UIDVALIDITY field: a new UIDVALIDITY invalidates every stored UID,
+/// so it is only ever saved together with the message data that matches it, by the two
+/// methods above. UIDNEXT and the highest mod-sequence are server counters that a flag change
+/// or a removal can only move to a new known value, never back to unknown, so `nil` for them
+/// means "unchanged". Only the progress cursor can be cleared, for example when an
+/// interrupted pass that removed or re-flagged messages completes.
+public struct MailboxSyncStateUpdate: Hashable, Sendable {
+  /// What to do with the stored progress cursor.
+  public enum ProgressCursorUpdate: Hashable, Sendable {
+    /// Leave the stored cursor as it is.
+    case unchanged
+    /// Store this cursor.
+    case set(String)
+    /// Remove the stored cursor.
+    case clear
+  }
+
+  /// The server's new UIDNEXT, or `nil` to leave the stored value unchanged.
+  public var uidNext: UInt32?
+  /// The server's new HIGHESTMODSEQ, or `nil` to leave the stored value unchanged.
+  public var highestModSequence: UInt64?
+  /// What to do with the stored progress cursor.
+  public var progressCursor: ProgressCursorUpdate
+
+  /// Creates an update. With no arguments it changes nothing.
+  public init(
+    uidNext: UInt32? = nil,
+    highestModSequence: UInt64? = nil,
+    progressCursor: ProgressCursorUpdate = .unchanged
+  ) {
+    self.uidNext = uidNext
+    self.highestModSequence = highestModSequence
+    self.progressCursor = progressCursor
+  }
+}
+
 /// A change to the flags and keywords of a set of messages in one mailbox.
 public struct FlagChange: Hashable, Sendable {
   /// How the change combines with the flags a message already has.
