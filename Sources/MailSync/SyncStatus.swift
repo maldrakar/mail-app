@@ -51,7 +51,10 @@ public struct AccountSyncStatus: Hashable, Sendable {
     case waitingToRetry(until: Date, issue: SyncIssue)
     /// A failure the user must resolve (wrong password, missing credentials, untrusted
     /// certificate, unsupported or refused by the server). Nothing is retried until the
-    /// account is updated or synced explicitly.
+    /// account is updated or synced explicitly. A wrong password, missing credentials or an
+    /// untrusted certificate stay even across a stop and a start of the engine, and only an
+    /// update or a sync naming the account retries them (providers lock accounts after
+    /// repeated failed sign-ins).
     case needsAttention(SyncIssue)
   }
 

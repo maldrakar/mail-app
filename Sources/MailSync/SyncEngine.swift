@@ -15,7 +15,8 @@ import MailStore
 ///   failure lasts (``SyncPolicy``);
 /// - rejected or missing credentials, a failed secure connection, and unsupported or permanent
 ///   failures of the account: the account stops and needs attention, and nothing is retried
-///   until it is updated or synced explicitly;
+///   until it is updated or synced explicitly; the first three are retried only when the
+///   account is updated or synced by name (see ``syncNow(_:)``), not by a restart;
 /// - a mailbox reset: the local copy is deleted and synchronised again; a mailbox not found:
 ///   the mailbox list is read again; a message not found: it is deleted locally;
 /// - a header too large: the provider's recipe, which stores it with minimal detail;
@@ -25,6 +26,15 @@ import MailStore
 ///
 /// Stopping is prompt and leaves the store consistent: every batch is written in one
 /// transaction with the progress it represents, and the next start resumes from the store.
+///
+/// ## One lifecycle operation at a time
+/// ``add(_:)``, ``update(_:)``, ``remove(_:)``, ``start()`` and ``stop()`` take effect one at a
+/// time, in the order they were called, each as if it ran alone, however long one of them waits
+/// (stopping waits for sessions to close). So the last call wins: a start called while a stop
+/// waits leaves the engine running once both have returned, and a stop called after a start
+/// leaves it stopped. Once ``remove(_:)`` has returned, no task and no status of that account
+/// is left, whatever ran at the same time, until it is added again. ``syncNow(_:)`` and the
+/// status do not wait.
 ///
 /// Apps do not read status from the server: they read the store and observe it, and observe
 /// ``statusUpdates(bufferingPolicy:)`` for where sync stands.
@@ -40,6 +50,7 @@ public actor SyncEngine {
   private let context: SyncContext
   private var syncers: [AccountID: AccountSyncer] = [:]
   private var isRunning = false
+  private let lifecycle = LifecycleQueue()
 
   /// Creates an engine. It does nothing until ``start()``.
   ///
@@ -72,43 +83,60 @@ public actor SyncEngine {
   /// Starts syncing an account (stored in the database), or, when the engine is stopped,
   /// remembers it for ``start()``. An account the engine knows is updated instead.
   public func add(_ account: Account) async {
-    if syncers[account.id] != nil {
-      await update(account)
-      return
+    await lifecycle.run {
+      if let syncer = syncers[account.id] {
+        await syncer.update(account)
+        return
+      }
+      let syncer = AccountSyncer(account: account, context: context)
+      syncers[account.id] = syncer
+      if isRunning { await syncer.start() }
     }
-    let syncer = AccountSyncer(account: account, context: context)
-    syncers[account.id] = syncer
-    if isRunning { await syncer.start() }
   }
 
   /// Uses an account's new settings (or credentials) from its next session on, forgets
   /// failures waiting for the user, and syncs it now. Does nothing for an unknown account.
   public func update(_ account: Account) async {
-    await syncers[account.id]?.update(account)
+    await update(account, retrying: true)
+  }
+
+  /// Uses an account's new settings from its next session on. With `retrying`, also forgets
+  /// failures waiting for the user and syncs it now (``update(_:)``); without, a failure that
+  /// waits for the user keeps waiting. Does nothing for an unknown account.
+  package func update(_ account: Account, retrying: Bool) async {
+    await lifecycle.run {
+      await syncers[account.id]?.update(account, retrying: retrying)
+    }
   }
 
   /// Stops syncing an account and forgets it. Returns once its task has ended, so nothing
   /// writes to its data afterwards and it can be deleted from the store.
   public func remove(_ id: AccountID) async {
-    guard let syncer = syncers.removeValue(forKey: id) else { return }
-    await syncer.stop()
-    context.hub.remove(id)
+    await lifecycle.run {
+      guard let syncer = syncers.removeValue(forKey: id) else { return }
+      await syncer.stop()
+      context.hub.remove(id)
+    }
   }
 
   // MARK: Running
 
   /// Starts syncing every account the engine knows.
   public func start() async {
-    isRunning = true
-    for syncer in syncers.values { await syncer.start() }
+    await lifecycle.run {
+      isRunning = true
+      for syncer in syncers.values { await syncer.start() }
+    }
   }
 
   /// Stops syncing every account and returns once all of them have stopped.
   public func stop() async {
-    isRunning = false
-    let all = Array(syncers.values)
-    await withTaskGroup(of: Void.self) { group in
-      for syncer in all { group.addTask { await syncer.stop() } }
+    await lifecycle.run {
+      isRunning = false
+      let all = Array(syncers.values)
+      await withTaskGroup(of: Void.self) { group in
+        for syncer in all { group.addTask { await syncer.stop() } }
+      }
     }
   }
 
@@ -116,11 +144,16 @@ public actor SyncEngine {
   /// a periodic sync or a retry, and retries what waits for the user (see
   /// ``AccountSyncStatus/Activity/needsAttention(_:)``). Returns at once; observe the status
   /// for the result.
+  ///
+  /// A failure of the account's credentials or secure connection (a rejected password, missing
+  /// credentials, an untrusted certificate) is retried only when the account is named, or
+  /// updated: a sync of every account (`nil`) leaves it waiting, and so do ``stop()`` and
+  /// ``start()``, because providers lock accounts after repeated failed sign-ins.
   public func syncNow(_ account: AccountID? = nil) async {
     if let account {
-      await syncers[account]?.syncNow()
+      await syncers[account]?.syncNow(named: true)
     } else {
-      for syncer in syncers.values { await syncer.syncNow() }
+      for syncer in syncers.values { await syncer.syncNow(named: false) }
     }
   }
 

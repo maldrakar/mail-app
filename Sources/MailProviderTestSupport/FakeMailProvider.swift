@@ -82,9 +82,10 @@ final class FakeMailSession: MailProviderSession {
       .fetchHeaders(mailbox, uids: uids, options: options), .fetchHeaders,
       holdsStreamOpen: false,
       setUp: { () -> @Sendable () throws -> [MessageHeader]? in
+        let leftOut = server.takeLeftOut(uids)
         let (path, batches) = try server.withMailbox(mailbox) { box, _ in
           try Self.check(box, validity)
-          let present = box.uids.intersection(uids)
+          let present = box.uids.intersection(uids).subtracting(leftOut)
           return (
             box.info.path,
             present.batches(ofAtMost: options.batchSize, newestFirst: options.order == .newestFirst)
@@ -175,6 +176,7 @@ final class FakeMailSession: MailProviderSession {
 
   func close() async {
     server.state.withLock { $0.calls.append(.close) }
+    await server.passCloseGate()
     state.withLock { $0.endReason = $0.endReason ?? "closed by the caller" }
   }
 

@@ -5,6 +5,19 @@ import MailStore
 
 /// One pass over an account: read the mailbox list, then bring each mailbox up to date, the
 /// inbox first.
+///
+/// ## Failures that may pass
+/// A transient failure (a dropped connection, a timeout) while working on one mailbox ends
+/// only that operation or session: the mailbox is marked failed for this pass and the pass goes
+/// on with the next mailbox, on a new session. A mailbox that always fails thus never keeps the
+/// ones after it from syncing. A pass with such a failure ends as failed (``IncompletePass``):
+/// the account waits with the usual backoff, and the next pass tries every mailbox again.
+///
+/// Failures of the account as a whole end the pass at once: opening a session or signing in,
+/// listing the mailboxes (``AccountFailure``), and
+/// ``SyncPolicy/consecutiveMailboxFailureLimit`` mailboxes in a row failing with a transient
+/// error, which means the connection, not a mailbox, fails. So an offline device does not walk
+/// through every mailbox reconnecting.
 extension AccountSyncer {
   /// How many times one mailbox is attempted in a pass when the server says to rebuild it,
   /// that it vanished, or that a message vanished. Bounded, so a confused server cannot keep
@@ -20,6 +33,9 @@ extension AccountSyncer {
     let storedCounts = Dictionary(
       try await database.mailboxes(of: id).map { ($0.id, $0.totalCount) },
       uniquingKeysWith: { first, _ in first })
+    var firstFailure: MailProviderError?
+    var failuresInARow = 0
+    let failureLimit = max(context.policy.consecutiveMailboxFailureLimit, 1)
     for (index, mailbox) in mailboxes.enumerated() {
       try Task.checkCancellation()
       hub.update(id) { $0.activity = .syncing(completed: index, total: mailboxes.count) }
@@ -29,10 +45,30 @@ extension AccountSyncer {
         hub.updateMailbox(id, mailbox.path) { $0.activity = .needsAttention(issue) }
         continue
       }
-      try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
+      do {
+        try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
+        failuresInARow = 0
+      } catch let error as MailProviderError
+        where Self.endsOnlyTheMailbox(error) && !Task.isCancelled
+      {
+        markFailed(mailbox, SyncIssue(kind: error.kind, detail: error.detail))
+        // The next mailbox starts on a new session.
+        await closeSession()
+        firstFailure = firstFailure ?? error
+        failuresInARow += 1
+        if failuresInARow >= failureLimit { throw error }
+      }
     }
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
     try await downloadBodies()
+    if let firstFailure { throw IncompletePass(error: firstFailure) }
+  }
+
+  /// Whether a failure while working on one mailbox ends only what was being done for it (an
+  /// operation, or the session), so the pass can go on with the next mailbox: the kinds that
+  /// may pass. A `cancelled` error reaches here only when the engine's task was not cancelled.
+  static func endsOnlyTheMailbox(_ error: MailProviderError) -> Bool {
+    error.kind == .transient || error.kind == .cancelled
   }
 
   /// The place where message bodies will be downloaded (0015: the last 90 days by default, in
@@ -50,7 +86,12 @@ extension AccountSyncer {
   /// - Returns: The stored mailboxes in the order they are synchronised.
   @discardableResult
   func refreshMailboxList() async throws -> [Mailbox] {
-    let listing = try await usableSession().listMailboxes()
+    let listing: [ProviderMailbox]
+    do {
+      listing = try await usableSession().listMailboxes()
+    } catch let error as MailProviderError {
+      throw AccountFailure(error: error)
+    }
     // The contract lists the inbox exactly once; a listing without it is broken, and taking it
     // at its word would delete the local copy of every mailbox.
     guard listing.contains(where: { $0.path == "INBOX" }) else {
@@ -98,8 +139,9 @@ extension AccountSyncer {
 
   // MARK: One mailbox, with its failures
 
-  /// Brings one mailbox up to date, handling the failures that concern only this mailbox.
-  /// Failures that concern the account or the connection are thrown to the loop.
+  /// Brings one mailbox up to date, handling the failures that concern only this mailbox and
+  /// that another attempt in the same pass may resolve. Transient failures are thrown to the
+  /// pass, failures of the account to the loop.
   func syncMailbox(_ mailbox: Mailbox, storedCount: Int?) async throws {
     var attempts = 0
     var shortcut = storedCount

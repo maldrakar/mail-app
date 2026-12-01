@@ -117,13 +117,16 @@ struct Harness {
 
 /// The mailboxes of the scenario server: the standard ones, a hierarchy level that holds no
 /// messages, and a mailbox below it.
-func scenarioServer(detection: FakeMailServer.ChangeDetection = .history) -> FakeMailServer {
+func scenarioServer(
+  detection: FakeMailServer.ChangeDetection = .history, reportsNextUID: Bool = true
+) -> FakeMailServer {
   let server = FakeMailServer(
     mailboxes: FakeMailServer.standardMailboxes + [
       FakeMailServer.mailbox("Projects", isSelectable: false),
       FakeMailServer.mailbox("Projects/2026"),
     ])
   server.setChangeDetection(detection)
+  server.setReportsNextUID(reportsNextUID)
   server.appendMessages(25, to: "INBOX")
   server.appendMessages(7, to: "Sent")
   server.appendMessages(12, to: "Archive")
@@ -276,4 +279,27 @@ extension FakeMailServer {
 
 func transient(_ detail: String = "the connection dropped") -> MailProviderError {
   MailProviderError(.transient, detail, sessionEnded: true)
+}
+
+// MARK: Concurrency
+
+/// A flag one task sets and another reads.
+final class Flag: Sendable {
+  private let value = Mutex(false)
+  func set() { value.withLock { $0 = true } }
+  var isSet: Bool { value.withLock { $0 } }
+}
+
+/// Lets other tasks run until `condition` holds, at most `limit` times; returns whether it held.
+///
+/// For a call that must wait for another (it cannot be seen waiting): the call gets every chance
+/// to run first, which it takes when it does not wait, and the test then checks the outcome.
+/// Never waits for wall-clock time.
+@discardableResult
+func yieldUntil(limit: Int = 2_000, _ condition: () async -> Bool) async -> Bool {
+  for _ in 0..<limit {
+    if await condition() { return true }
+    await Task.yield()
+  }
+  return await condition()
 }
