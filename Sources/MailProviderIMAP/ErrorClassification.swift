@@ -1,0 +1,164 @@
+import Foundation
+import MailCredentials
+import MailIMAP
+import MailProvider
+
+/// How every failure of the IMAP layer maps onto ``MailProvider/MailProviderError``.
+///
+/// | `IMAPError` case                  | Kind                     | Session ends |
+/// |-----------------------------------|--------------------------|--------------|
+/// | `invalidConfiguration`            | `permanent`              | yes          |
+/// | `connectFailed`                   | `transient`              | yes          |
+/// | `tlsHandshakeFailed`              | `secureConnectionFailed` | yes          |
+/// | `connectTimeout`                  | `transient`              | yes          |
+/// | `inactivityTimeout`               | `transient`              | yes          |
+/// | `authenticationFailed`            | by response (4)          | no (1)       |
+/// | `noUsableAuthenticationMechanism` | `unsupported`            | no (1)       |
+/// | `commandFailed`, NO or BAD        | by response code (2)     | no           |
+/// | `protocolViolation`               | `permanent`              | yes          |
+/// | `connectionClosed`                | `transient`              | yes          |
+/// | `responseTooLarge`                | `messageTooLarge` + UID  | yes          |
+/// | `commandInProgress`               | `invalidRequest`         | no           |
+/// | `streamReadConcurrently`          | `invalidRequest`         | no           |
+/// | `connectionUnavailable`           | `transient`              | yes          |
+/// | `noMailboxSelected`               | `invalidRequest`         | no           |
+/// | `messageNotFound`                 | `messageNotFound` + UID  | no           |
+/// | `unsupportedByServer`             | `unsupported`            | no           |
+/// | `invalidArgument`                 | `invalidRequest`         | no           |
+/// | `CancellationError`               | `cancelled`              | yes (3)      |
+/// | anything else                     | `permanent`              | yes          |
+///
+/// (1) These happen while a session is being opened, so no session exists; ``IMAPProvider``
+///     closes the connection.
+/// (2) The response code decides (RFC 5530): `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED` and
+///     `EXPIRED` are `authenticationRejected`; `UNAVAILABLE`, `INUSE`, `LIMIT` and `SERVERBUG`
+///     are `transient`; `NONEXISTENT` is `mailboxNotFound`; every other code, no code, and BAD
+///     are `permanent`.
+/// (3) The IMAP layer leaves the connection untouched when the task was cancelled before a
+///     command was sent, and closes it otherwise; the provider cannot tell which, so it always
+///     closes the session.
+/// (4) A refused sign-in: NO with `UNAVAILABLE`, `INUSE`, `LIMIT` or `SERVERBUG` is `transient`
+///     (the server's authentication backend is down or busy; the password may be right); BAD is
+///     `permanent` (the server did not understand the command, which says nothing about the
+///     password); any other NO, with or without a code, and no response at all are
+///     `authenticationRejected`. The IMAP layer reports a BAD to LOGIN as `authenticationFailed`
+///     and a BAD to AUTHENTICATE as `commandFailed`; both end up `permanent`.
+///
+/// "Session ends" mirrors `IMAPConnection`'s concurrency contract: after these errors the
+/// connection is closed.
+enum ErrorClassification {
+  /// Classifies `error` (an `IMAPError`, a `CancellationError`, or anything else), removing
+  /// every string of `secrets` from the description.
+  static func classify(_ error: any Error, removing secrets: [String] = []) -> MailProviderError {
+    if let error = error as? MailProviderError { return error }
+    var classified = classifyUnredacted(error)
+    classified.detail = Redaction.remove(secrets, from: classified.detail)
+    return classified
+  }
+
+  private static func classifyUnredacted(_ error: any Error) -> MailProviderError {
+    if error is CancellationError {
+      return MailProviderError(.cancelled, "the operation was cancelled", sessionEnded: true)
+    }
+    if let error = error as? CredentialStoreError {
+      switch error {
+      case .temporarilyUnavailable:
+        return MailProviderError(.transient, "\(error)", sessionEnded: true)
+      case .unreadableItem:
+        return MailProviderError(.credentialsMissing, "\(error)", sessionEnded: true)
+      case .failed:
+        return MailProviderError(.permanent, "\(error)", sessionEnded: true)
+      }
+    }
+    guard let error = error as? IMAPError else {
+      return MailProviderError(.permanent, "unexpected error: \(error)", sessionEnded: true)
+    }
+    let detail = error.description
+    switch error {
+    case .invalidConfiguration:
+      return MailProviderError(.permanent, detail, sessionEnded: true)
+    case .connectFailed, .connectTimeout, .inactivityTimeout, .connectionClosed,
+      .connectionUnavailable:
+      return MailProviderError(.transient, detail, sessionEnded: true)
+    case .tlsHandshakeFailed:
+      return MailProviderError(.secureConnectionFailed, detail, sessionEnded: true)
+    case .authenticationFailed(let response):
+      return MailProviderError(signInKind(of: response), detail, sessionEnded: false)
+    case .noUsableAuthenticationMechanism:
+      return MailProviderError(.unsupported, detail, sessionEnded: false)
+    case .commandFailed(_, let response):
+      return MailProviderError(kind(of: response), detail, sessionEnded: false)
+    case .protocolViolation:
+      return MailProviderError(.permanent, detail, sessionEnded: true)
+    case .responseTooLarge(_, let uid):
+      return MailProviderError(.messageTooLarge, detail, uid: uid, sessionEnded: true)
+    case .commandInProgress, .streamReadConcurrently, .noMailboxSelected, .invalidArgument:
+      return MailProviderError(.invalidRequest, detail, sessionEnded: false)
+    case .messageNotFound(let uid):
+      return MailProviderError(.messageNotFound, detail, uid: uid, sessionEnded: false)
+    case .unsupportedByServer:
+      return MailProviderError(.unsupported, detail, sessionEnded: false)
+    }
+  }
+
+  /// The kind of a refused sign-in, from the server's answer (note 4 above).
+  static func signInKind(of response: ServerResponse?) -> MailProviderError.Kind {
+    guard let response else { return .authenticationRejected }
+    guard response.status == .no else { return .permanent }
+    switch codeName(response) {
+    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG": return .transient
+    default: return .authenticationRejected
+    }
+  }
+
+  private static func codeName(_ response: ServerResponse) -> String {
+    response.code?.split(separator: " ", maxSplits: 1).first.map { $0.uppercased() } ?? ""
+  }
+
+  /// The kind of a NO or BAD answer, from its response code.
+  static func kind(of response: ServerResponse) -> MailProviderError.Kind {
+    guard response.status == .no else { return .permanent }
+    switch codeName(response) {
+    case "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED": return .authenticationRejected
+    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG": return .transient
+    case "NONEXISTENT": return .mailboxNotFound
+    default: return .permanent
+    }
+  }
+}
+
+/// Removes secrets from text that may echo them (a server's error message, for example).
+enum Redaction {
+  /// Replaces every occurrence of each non-empty string of `secrets` in `text`.
+  static func remove(_ secrets: [String], from text: String) -> String {
+    // Longest first, so a shorter form inside a longer one does not break the longer one up.
+    secrets.filter { !$0.isEmpty }.sorted { $0.count > $1.count }.reduce(text) {
+      $0.replacingOccurrences(of: $1, with: "<redacted>")
+    }
+  }
+
+  /// What may reveal `secret` in text: the secret itself, its Base64 form, and the Base64 forms
+  /// of the SASL initial responses that carry it (PLAIN, XOAUTH2 and OAUTHBEARER, built as the
+  /// IMAP layer builds them), each with and without padding.
+  static func forms(of secret: String, username: String, host: String, port: Int) -> [String] {
+    guard !secret.isEmpty else { return [] }
+    let escaped = username.replacingOccurrences(of: "=", with: "=3D")
+      .replacingOccurrences(of: ",", with: "=2C")
+    let payloads: [[UInt8]] = [
+      Array(secret.utf8),
+      [0] + Array(username.utf8) + [0] + Array(secret.utf8),
+      Array("user=\(username)\u{1}auth=Bearer \(secret)\u{1}\u{1}".utf8),
+      Array(
+        ("n,a=\(escaped),\u{1}host=\(host)\u{1}port=\(port)\u{1}auth=Bearer \(secret)"
+          + "\u{1}\u{1}").utf8),
+    ]
+    var forms = [secret]
+    for payload in payloads {
+      var encoded = Data(payload).base64EncodedString()
+      forms.append(encoded)
+      while encoded.hasSuffix("=") { encoded.removeLast() }
+      forms.append(encoded)
+    }
+    return forms
+  }
+}

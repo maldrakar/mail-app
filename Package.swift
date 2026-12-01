@@ -14,9 +14,13 @@ let package = Package(
     .watchOS(.v26),
   ],
   products: [
+    .library(name: "MailCredentials", targets: ["MailCredentials"]),
+    .library(name: "MailCredentialsKeychain", targets: ["MailCredentialsKeychain"]),
     .library(name: "MailEngine", targets: ["MailEngine"]),
     .library(name: "MailIMAP", targets: ["MailIMAP"]),
     .library(name: "MailModel", targets: ["MailModel"]),
+    .library(name: "MailProvider", targets: ["MailProvider"]),
+    .library(name: "MailProviderIMAP", targets: ["MailProviderIMAP"]),
     .library(name: "MailStore", targets: ["MailStore"]),
   ],
   dependencies: [
@@ -50,6 +54,36 @@ let package = Package(
       name: "MailModel",
       swiftSettings: strictSettings
     ),
+    // The provider interface the sync engine codes against (0005). Portable, no IMAP types.
+    .target(
+      name: "MailProvider",
+      dependencies: ["MailModel"],
+      swiftSettings: strictSettings
+    ),
+    // The IMAP implementation of the provider interface, on top of MailIMAP.
+    .target(
+      name: "MailProviderIMAP",
+      dependencies: ["MailCredentials", "MailIMAP", "MailModel", "MailProvider"],
+      swiftSettings: strictSettings
+    ),
+    // A scripted fake provider for tests of code that uses the provider interface.
+    .target(
+      name: "MailProviderTestSupport",
+      dependencies: ["MailModel", "MailProvider"],
+      swiftSettings: strictSettings
+    ),
+    // The credential store interface and an in-memory implementation (0012). Portable.
+    .target(
+      name: "MailCredentials",
+      dependencies: ["MailModel"],
+      swiftSettings: strictSettings
+    ),
+    // The Keychain credential store. Apple-only: its sources compile to nothing without Security.
+    .target(
+      name: "MailCredentialsKeychain",
+      dependencies: ["MailCredentials", "MailModel"],
+      swiftSettings: strictSettings
+    ),
     .target(
       name: "MailStore",
       dependencies: [
@@ -80,6 +114,39 @@ let package = Package(
         "MailIMAP",
         "MailModel",
       ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailProviderTests",
+      dependencies: ["MailModel", "MailProvider", "MailProviderTestSupport"],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailProviderIMAPTests",
+      dependencies: [
+        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    // Run only by scripts/integration.sh, against the local test server (skipped without it).
+    .testTarget(
+      name: "MailProviderIntegrationTests",
+      dependencies: [
+        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP", "MailStore",
+      ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailCredentialsTests",
+      dependencies: ["MailCredentials", "MailModel"],
+      swiftSettings: strictSettings
+    ),
+    // Opt-in (MAIL_KEYCHAIN_TESTS=1): touches the login keychain of the machine running it.
+    .testTarget(
+      name: "MailCredentialsKeychainTests",
+      dependencies: ["MailCredentials", "MailCredentialsKeychain", "MailModel"],
       swiftSettings: strictSettings
     ),
     .testTarget(
