@@ -1,0 +1,238 @@
+/// Decoding of raw header text as it arrives in an ENVELOPE: RFC 2047 encoded-words
+/// (`=?charset?B|Q?text?=`), header folding, and the bytes in between.
+///
+/// The rules, chosen to match what real mail needs rather than the strictest reading of RFC 2047:
+/// - Encoded-words are decoded wherever they appear, not only where RFC 2047 allows them (mailers
+///   put them inside quoted display names and next to other text).
+/// - Whitespace between two adjacent encoded-words is dropped. Adjacent words in the same charset
+///   are joined as bytes before decoding, because mailers split one multi-byte UTF-8 character
+///   across two words.
+/// - A word with an unknown charset, an unknown encoding, invalid Base64 or bytes that are invalid
+///   in its charset is kept as its raw text; the rest of the value is still decoded.
+/// - Raw bytes outside encoded-words are UTF-8 when valid, otherwise ISO-8859-1 (which maps every
+///   byte, so nothing is lost).
+enum HeaderText {
+  /// Decodes a raw header value.
+  static func decode(_ raw: [UInt8]) -> String {
+    let bytes = unfold(raw)
+    var output = ""
+    var pendingText: [UInt8] = []  // raw bytes not yet appended
+    var pendingWord: (charset: String, bytes: [UInt8], raw: [UInt8])?
+    var whitespaceAfterWord: [UInt8] = []
+
+    func flushWord() {
+      guard let word = pendingWord else { return }
+      if let charset = Charset(name: word.charset), let text = charset.decode(word.bytes) {
+        output += text
+      } else {
+        output += plainText(word.raw)
+      }
+      pendingWord = nil
+    }
+    func flushText() {
+      if !pendingText.isEmpty {
+        output += plainText(pendingText)
+        pendingText.removeAll()
+      }
+    }
+
+    var index = 0
+    while index < bytes.count {
+      if bytes[index] == UInt8(ascii: "="), let word = encodedWord(in: bytes, at: index) {
+        flushText()
+        if let decoded = word.decoded {
+          // White space between two encoded-words is dropped.
+          whitespaceAfterWord.removeAll()
+          if let pending = pendingWord, pending.charset.lowercased() == word.charset.lowercased() {
+            pendingWord = (pending.charset, pending.bytes + decoded, pending.raw + word.raw)
+          } else {
+            flushWord()
+            pendingWord = (word.charset, decoded, word.raw)
+          }
+        } else {
+          flushWord()
+          output += plainText(whitespaceAfterWord + word.raw)
+          whitespaceAfterWord.removeAll()
+        }
+        index = word.end
+        continue
+      }
+      let byte = bytes[index]
+      if pendingWord != nil, byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") {
+        whitespaceAfterWord.append(byte)
+      } else {
+        if pendingWord != nil {
+          flushWord()
+          pendingText.append(contentsOf: whitespaceAfterWord)
+          whitespaceAfterWord.removeAll()
+        }
+        pendingText.append(byte)
+      }
+      index += 1
+    }
+    flushWord()
+    pendingText.append(contentsOf: whitespaceAfterWord)
+    flushText()
+    return output
+  }
+
+  /// Raw bytes outside encoded-words: UTF-8 when valid, otherwise ISO-8859-1.
+  static func plainText(_ bytes: [UInt8]) -> String {
+    String(validating: bytes, as: UTF8.self) ?? Charset.latin1.decode(bytes) ?? ""
+  }
+
+  /// Removes header folding: CRLF (or a bare LF) followed by white space becomes that white space.
+  static func unfold(_ bytes: [UInt8]) -> [UInt8] {
+    guard bytes.contains(UInt8(ascii: "\n")) else { return bytes }
+    var result: [UInt8] = []
+    result.reserveCapacity(bytes.count)
+    for byte in bytes where byte != UInt8(ascii: "\r") && byte != UInt8(ascii: "\n") {
+      result.append(byte)
+    }
+    return result
+  }
+
+  private struct EncodedWord {
+    var charset: String
+    var decoded: [UInt8]?
+    var raw: [UInt8]
+    var end: Int
+  }
+
+  /// Parses `=?charset?encoding?text?=` starting at `start`, or returns `nil` when there is no
+  /// well-formed encoded-word there. `decoded` is `nil` when the encoding or its text is invalid.
+  private static func encodedWord(in bytes: [UInt8], at start: Int) -> EncodedWord? {
+    let question = UInt8(ascii: "?")
+    guard start + 1 < bytes.count, bytes[start + 1] == question else { return nil }
+    // charset
+    var index = start + 2
+    let charsetStart = index
+    while index < bytes.count, bytes[index] != question {
+      guard isTokenByte(bytes[index]) else { return nil }
+      index += 1
+    }
+    guard index < bytes.count, index > charsetStart else { return nil }
+    let charset = String(decoding: bytes[charsetStart..<index], as: UTF8.self)
+    // encoding
+    index += 1
+    guard index + 1 < bytes.count, bytes[index + 1] == question else { return nil }
+    let encoding = bytes[index] | 0x20  // lower case
+    index += 2
+    // text, up to "?="
+    let textStart = index
+    while index + 1 < bytes.count,
+      !(bytes[index] == question && bytes[index + 1] == UInt8(ascii: "="))
+    {
+      let byte = bytes[index]
+      guard byte > 0x20, byte < 0x7F else { return nil }
+      index += 1
+    }
+    guard index + 1 < bytes.count else { return nil }
+    let text = Array(bytes[textStart..<index])
+    let end = index + 2
+    // A word in an unknown charset counts as malformed: it stays raw.
+    let decoded: [UInt8]? =
+      switch Charset(name: charset) == nil ? 0 : encoding {
+      case UInt8(ascii: "b"): Base64.decode(text)
+      case UInt8(ascii: "q"): decodeQ(text)
+      default: nil
+      }
+    return EncodedWord(charset: charset, decoded: decoded, raw: Array(bytes[start..<end]), end: end)
+  }
+
+  private static func isTokenByte(_ byte: UInt8) -> Bool {
+    byte > 0x20 && byte < 0x7F && byte != UInt8(ascii: "?") && byte != UInt8(ascii: "=")
+  }
+
+  /// The "Q" encoding: `_` is a space, `=XX` a hexadecimal byte, everything else itself.
+  private static func decodeQ(_ text: [UInt8]) -> [UInt8]? {
+    var result: [UInt8] = []
+    result.reserveCapacity(text.count)
+    var index = 0
+    while index < text.count {
+      let byte = text[index]
+      switch byte {
+      case UInt8(ascii: "_"):
+        result.append(0x20)
+        index += 1
+      case UInt8(ascii: "="):
+        guard index + 2 < text.count, let high = hexValue(text[index + 1]),
+          let low = hexValue(text[index + 2])
+        else { return nil }
+        result.append(high << 4 | low)
+        index += 3
+      default:
+        result.append(byte)
+        index += 1
+      }
+    }
+    return result
+  }
+
+  private static func hexValue(_ byte: UInt8) -> UInt8? {
+    switch byte {
+    case UInt8(ascii: "0")...UInt8(ascii: "9"): byte - UInt8(ascii: "0")
+    case UInt8(ascii: "a")...UInt8(ascii: "f"): byte - UInt8(ascii: "a") + 10
+    case UInt8(ascii: "A")...UInt8(ascii: "F"): byte - UInt8(ascii: "A") + 10
+    default: nil
+    }
+  }
+}
+
+/// A small Base64 decoder (standard alphabet), lenient about missing padding.
+enum Base64 {
+  static func decode(_ text: [UInt8]) -> [UInt8]? {
+    var result: [UInt8] = []
+    result.reserveCapacity(text.count * 3 / 4)
+    var accumulator: UInt32 = 0
+    var bits = 0
+    var sawPadding = false
+    for byte in text {
+      if byte == UInt8(ascii: "=") {
+        sawPadding = true
+        continue
+      }
+      guard !sawPadding, let value = value(of: byte) else { return nil }
+      accumulator = accumulator << 6 | UInt32(value)
+      bits += 6
+      if bits >= 8 {
+        bits -= 8
+        result.append(UInt8(truncatingIfNeeded: accumulator >> UInt32(bits)))
+      }
+    }
+    // Six leftover bits cannot come from a valid encoding.
+    guard bits < 6 else { return nil }
+    return result
+  }
+
+  static func encode(_ bytes: [UInt8]) -> String {
+    let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+    var result: [UInt8] = []
+    var index = 0
+    while index < bytes.count {
+      let chunk = bytes[index..<min(index + 3, bytes.count)]
+      var value: UInt32 = 0
+      for (offset, byte) in chunk.enumerated() { value |= UInt32(byte) << UInt32(16 - 8 * offset) }
+      for position in 0..<4 {
+        if position <= chunk.count {
+          result.append(alphabet[Int(value >> UInt32(18 - 6 * position) & 0x3F)])
+        } else {
+          result.append(UInt8(ascii: "="))
+        }
+      }
+      index += 3
+    }
+    return String(decoding: result, as: UTF8.self)
+  }
+
+  private static func value(of byte: UInt8) -> UInt8? {
+    switch byte {
+    case UInt8(ascii: "A")...UInt8(ascii: "Z"): byte - UInt8(ascii: "A")
+    case UInt8(ascii: "a")...UInt8(ascii: "z"): byte - UInt8(ascii: "a") + 26
+    case UInt8(ascii: "0")...UInt8(ascii: "9"): byte - UInt8(ascii: "0") + 52
+    case UInt8(ascii: "+"): 62
+    case UInt8(ascii: "/"): 63
+    default: nil
+    }
+  }
+}
