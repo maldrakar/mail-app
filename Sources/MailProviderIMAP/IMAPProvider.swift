@@ -113,14 +113,16 @@ public struct IMAPProvider: MailProvider {
     do {
       connection = try await IMAPConnection.connect(configuration)
     } catch {
-      throw ErrorClassification.classify(error, removing: secretForms).endingSession()
+      throw ErrorClassification.classify(error, removing: secretForms, during: "connecting")
+        .endingSession()
     }
     do {
       try await connection.authenticate(
         Mapping.credentials(secret, username: server.username))
     } catch {
       await connection.close()
-      throw ErrorClassification.classify(error, removing: secretForms).endingSession()
+      throw ErrorClassification.classify(error, removing: secretForms, during: "signing in")
+        .endingSession()
     }
     return IMAPProviderSession(connection: connection, changeStrategyLimit: changeStrategyLimit)
   }

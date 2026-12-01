@@ -391,12 +391,16 @@ extension IMAPConnection {
 
   /// The UIDs of the selected mailbox that lie in `ranges`, as sorted, merged ranges.
   ///
-  /// The listing never exceeds ``IMAPConfiguration/maximumResponseSize``, however many messages
-  /// match. It is `UID SEARCH RETURN (ALL)` (ESEARCH: one response line of compact ranges) only
-  /// when the server has ESEARCH and that line cannot exceed the limit, counting 11 bytes for
-  /// each UID it could hold (at most the mailbox's message count, and at most the number of UIDs
-  /// in `ranges`). Otherwise it streams `UID FETCH <ranges> (UID)`, one small response per
-  /// message, and merges as it goes.
+  /// No response of the listing exceeds ``IMAPConfiguration/maximumResponseSize``, however many
+  /// messages match. With ESEARCH it is `UID SEARCH RETURN (ALL)`, whose answer is one line of
+  /// compact ranges, counted at its worst case: 11 bytes for each UID it could hold. When one
+  /// line for all of `ranges` could exceed the limit, the listing is split into several such
+  /// commands over consecutive pieces of `ranges`, each piece holding few enough UIDs below the
+  /// mailbox's UIDNEXT that its answer fits. Without ESEARCH, when the mailbox's UIDNEXT is
+  /// unknown, or when the split would take more commands than it saves, it streams
+  /// `UID FETCH <ranges> (UID)` instead, one small response per message, and merges as it goes.
+  /// A command never carries more than ``maximumRangesPerCommand`` ranges; more ranges are
+  /// listed with several commands.
   ///
   /// Only UIDs inside `ranges` are returned (in IMAP, `N:*` also matches the highest UID when
   /// that is below N).
@@ -405,31 +409,89 @@ extension IMAPConnection {
   ///   means "up to the last message". Empty `ranges` throw ``IMAPError/invalidArgument(_:)``.
   public func uids(in ranges: [ClosedRange<UInt32>]) async throws -> [ClosedRange<UInt32>] {
     let selected = try requireSelection()
-    let set = try Self.uidSet(ranges)
+    _ = try Self.uidSet(ranges)
     var requested = UIDRangeBuilder()
     for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) { requested.insert(range) }
     var builder = UIDRangeBuilder()
-    if Self.listsUIDsWithSearch(
+    let plan = Self.uidListingPlan(
       hasESearch: capabilities.contains("ESEARCH"), messageCount: selected.messageCount,
-      requested: requested.ranges, limit: limit)
-    {
-      let key: SearchKey = requested.ranges == [1...UInt32.max] ? .all : .uid(set)
-      try await run(.uidSearch(key: key, returnOptions: [.all]), name: "UID SEARCH") {
-        response in
-        if case .untagged(.mailboxData(.extendedSearch(let result))) = response,
-          let set = result.matchedUIDs
-        {
-          for range in Self.ranges(set) { builder.insert(range) }
+      uidNext: selected.uidNext, requested: requested.ranges, limit: limit)
+    switch plan {
+    case .search(let commands):
+      for command in commands {
+        let key: SearchKey = command == [1...UInt32.max] ? .all : .uid(try Self.uidSet(command))
+        try await run(.uidSearch(key: key, returnOptions: [.all]), name: "UID SEARCH") {
+          response in
+          if case .untagged(.mailboxData(.extendedSearch(let result))) = response,
+            let set = result.matchedUIDs
+          {
+            for range in Self.ranges(set) { builder.insert(range) }
+          }
         }
       }
-    } else {
-      try await run(.uidFetch(set, [.uid], []), name: "UID FETCH") { response in
-        if case .fetch(.simpleAttribute(.uid(let uid))) = response {
-          builder.insert(uid.rawValue...uid.rawValue)
+    case .fetch(let commands):
+      for command in commands {
+        try await run(.uidFetch(try Self.uidSet(command), [.uid], []), name: "UID FETCH") {
+          response in
+          if case .fetch(.simpleAttribute(.uid(let uid))) = response {
+            builder.insert(uid.rawValue...uid.rawValue)
+          }
         }
       }
     }
     return Self.clip(builder.ranges, to: requested.ranges)
+  }
+
+  /// The most UID ranges one command of ``uids(in:)`` carries (each takes up to 22 bytes;
+  /// servers accept lines of at least 8,000 bytes).
+  static let maximumRangesPerCommand = 200
+
+  /// The commands of a UID listing, each with its UID ranges.
+  enum UIDListingPlan: Equatable {
+    /// `UID SEARCH RETURN (ALL)`, one command per element.
+    case search([[ClosedRange<UInt32>]])
+    /// `UID FETCH <ranges> (UID)`, one command per element.
+    case fetch([[ClosedRange<UInt32>]])
+
+    /// The ranges of every command, in order.
+    var commands: [[ClosedRange<UInt32>]] {
+      switch self {
+      case .search(let commands), .fetch(let commands): commands
+      }
+    }
+  }
+
+  /// How ``uids(in:)`` lists `requested` (sorted, merged, non-empty): one ESEARCH line when its
+  /// worst case fits `limit` (``listsUIDsWithSearch(hasESearch:messageCount:requested:limit:)``),
+  /// otherwise ESEARCH in several commands when
+  /// ``searchPieces(messageCount:uidNext:requested:limit:bytesPerCommand:)`` finds a split worth
+  /// it, otherwise one response per message. Every form covers exactly `requested`, in at most
+  /// ``maximumRangesPerCommand`` ranges per command. `bytesPerCommand` is what one command is
+  /// counted as (see ``bytesPerListingCommand``).
+  static func uidListingPlan(
+    hasESearch: Bool, messageCount: Int, uidNext: UInt32?, requested: [ClosedRange<UInt32>],
+    limit: Int, bytesPerCommand: Int = bytesPerListingCommand
+  ) -> UIDListingPlan {
+    if listsUIDsWithSearch(
+      hasESearch: hasESearch, messageCount: messageCount, requested: requested, limit: limit)
+    {
+      return .search(groups(of: requested))
+    }
+    if hasESearch,
+      let pieces = searchPieces(
+        messageCount: messageCount, uidNext: uidNext, requested: requested, limit: limit,
+        bytesPerCommand: bytesPerCommand)
+    {
+      return .search(pieces)
+    }
+    return .fetch(groups(of: requested))
+  }
+
+  /// `ranges` in consecutive groups of at most ``maximumRangesPerCommand``.
+  static func groups(of ranges: [ClosedRange<UInt32>]) -> [[ClosedRange<UInt32>]] {
+    stride(from: 0, to: ranges.count, by: maximumRangesPerCommand).map {
+      Array(ranges[$0..<min($0 + maximumRangesPerCommand, ranges.count)])
+    }
   }
 
   /// Whether a UID listing can use ESEARCH's single response line within `limit` bytes: at most
@@ -439,8 +501,80 @@ extension IMAPConnection {
     hasESearch: Bool, messageCount: Int, requested: [ClosedRange<UInt32>], limit: Int
   ) -> Bool {
     guard hasESearch else { return false }
-    let requestedCount = requested.reduce(0) { $0 + Int($1.upperBound - $1.lowerBound) + 1 }
-    return min(messageCount, requestedCount) * 11 + 512 <= limit
+    return min(messageCount, uidCount(requested)) * 11 + 512 <= limit
+  }
+
+  /// The number of UIDs in `ranges` (disjoint).
+  static func uidCount(_ ranges: [ClosedRange<UInt32>]) -> Int {
+    ranges.reduce(0) { $0 + Int($1.upperBound - $1.lowerBound) + 1 }
+  }
+
+  /// What one command of a listing is counted as when deciding whether to split an ESEARCH
+  /// listing: the bytes of one round trip, about 600 per-message responses of
+  /// `UID FETCH (UID)` (27 bytes each).
+  static let bytesPerListingCommand = 16 * 1024
+
+  /// `requested` (sorted, merged) cut into consecutive pieces, one ESEARCH command each, so that
+  /// each answer's worst case fits `limit` as in
+  /// ``listsUIDsWithSearch(hasESearch:messageCount:requested:limit:)``.
+  ///
+  /// Only UIDs below `uidNext` (UIDNEXT when the mailbox was opened) can exist, so a piece is
+  /// counted by its UIDs below it; UIDs from `uidNext` on cost nothing and go into the piece
+  /// they follow. A piece that ends at `*` counts one UID more: `N:*` also matches the highest
+  /// UID when that is below N. Each piece has at most ``maximumRangesPerCommand`` ranges.
+  ///
+  /// `nil`, so that the caller lists one response per message, when `uidNext` is unknown, or
+  /// when the pieces would cost more than that listing: more commands than its bytes (27 per
+  /// message) divided by `bytesPerCommand` (for example a mailbox whose UIDs are spread over
+  /// billions).
+  static func searchPieces(
+    messageCount: Int, uidNext: UInt32?, requested: [ClosedRange<UInt32>], limit: Int,
+    bytesPerCommand: Int = bytesPerListingCommand
+  ) -> [[ClosedRange<UInt32>]]? {
+    guard let uidNext, uidNext > 1 else { return nil }
+    let perCommand = (limit - 512) / 11
+    guard perCommand > 0 else { return nil }
+    let highest = uidNext - 1
+    let worst = min(messageCount, uidCount(requested))
+    let maximumCommands = max(1, worst * 27 / max(bytesPerCommand, 1))
+    var pieces: [[ClosedRange<UInt32>]] = []
+    var current: [ClosedRange<UInt32>] = []
+    var room = perCommand
+    for range in requested {
+      // The piece holding the end of a range that ends at `*` may match one UID outside it.
+      let star = range.upperBound == UInt32.max ? 1 : 0
+      var lower = range.lowerBound
+      while true {
+        if current.count == maximumRangesPerCommand
+          || (room == 0 && (lower <= highest || star == 1))
+        {
+          pieces.append(current)
+          current = []
+          room = perCommand
+          if pieces.count >= maximumCommands { return nil }
+        }
+        // No UID from `highest + 1` on existed: the rest of the range costs nothing but `*`.
+        guard lower <= highest else {
+          current.append(lower...range.upperBound)
+          room -= star
+          break
+        }
+        let countable = Int(min(range.upperBound, highest) - lower) + 1
+        if countable + star <= room {
+          current.append(lower...range.upperBound)
+          room -= countable + star
+          break
+        }
+        // `upper` is at most `min(range.upperBound, highest)`, and below it unless the range
+        // ends at `*`, where `highest` is below `UInt32.max`: `upper + 1` cannot overflow.
+        let upper = lower + UInt32(room) - 1
+        current.append(lower...upper)
+        room = 0
+        lower = upper + 1
+      }
+    }
+    if !current.isEmpty { pieces.append(current) }
+    return pieces.count <= maximumCommands ? pieces : nil
   }
 
   /// The parts of `ranges` inside `allowed`; both sorted, merged and non-adjacent.

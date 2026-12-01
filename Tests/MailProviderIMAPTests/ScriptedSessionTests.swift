@@ -266,19 +266,20 @@ struct ScriptedSessionTests {
     try await server.result()
   }
 
-  /// A server with ESEARCH and 40,000 scattered messages: the one-line ESEARCH answer for every
-  /// UID would be about 240 KB, over the 128 KiB limit. The listing comes as one small response
-  /// per message instead, and listing and fetching work.
+  /// A server with ESEARCH and 12,001 messages (every tenth UID missing): the one-line ESEARCH
+  /// answer for every UID could be 132,523 bytes at its worst case (11 bytes per UID and 512
+  /// for the rest of the line), over the 128 KiB limit. The listing is split into ESEARCH
+  /// commands over UID pieces whose answers fit, and listing and fetching work.
   @Test func aMailboxTooLargeForAOneLineListingStillSyncs() async throws {
     let log = CommandLog()
-    let scattered = Array(stride(from: 1, through: 79_999, by: 2))
+    let existing = (1...13_334).filter { $0 % 10 != 0 }
     let server = try await ScriptedIMAPServer.start { connection in
       try await connection.signIn(capabilities: "IMAP4rev1 ESEARCH")
-      try await connection.serveInbox(uids: scattered, log: log)
+      try await connection.serveInbox(uids: existing, log: log)
     }
     let session = try await server.provider(maximumResponseSize: 0).openSession()
     let all = try await session.messageUIDs(in: "INBOX", validity: Self.validity)
-    #expect(all.count == 40_000 && all.max == 79_999)
+    #expect(all == MessageUIDSet(uids: existing.map(UInt32.init)))
     let first = try await session.fetchHeaders(
       in: "INBOX", validity: Self.validity, uids: .all,
       options: HeaderFetchOptions(order: .newestFirst, batchSize: 500, detail: .minimal)
@@ -286,24 +287,27 @@ struct ScriptedSessionTests {
       var iterator = stream.makeAsyncIterator()
       return try await iterator.next()?.map(\.uid)
     }
-    #expect(first == Array(stride(from: UInt32(79_999), through: 79_001, by: -2)))
-    // New mail: ten UIDs fit one line.
+    let newest = existing.suffix(500).map(UInt32.init)
+    #expect(first == newest.reversed())
+    // New mail: twenty UIDs fit one line.
     let above = try await session.fetchHeaders(
-      in: "INBOX", validity: Self.validity, uids: [79_981...79_999],
+      in: "INBOX", validity: Self.validity, uids: [13_315...13_334],
       options: HeaderFetchOptions(detail: .minimal)
     ) { try await $0.collect() }
-    #expect(Self.uids(above) == [Array(stride(from: UInt32(79_999), through: 79_981, by: -2))])
+    #expect(Self.uids(above) == [existing.suffix(18).reversed().map(UInt32.init)])
     #expect(session.isUsable)
     await session.close()
     try await server.result()
     let items = ScriptedConnection.minimalItems
-    #expect(
-      log.all == [
-        "EXAMINE \"INBOX\"", "UID FETCH 1:* (UID)",
-        "EXAMINE \"INBOX\"", "UID FETCH 1:* (UID)", "UID FETCH 79001:79999 \(items)",
-        "EXAMINE \"INBOX\"", "UID SEARCH RETURN (ALL) UID 79981:79999",
-        "UID FETCH 79981:79999 \(items)", "LOGOUT",
-      ])
+    // Pieces of at most (131,072 - 512) / 11 = 11,869 UIDs below UIDNEXT 13335.
+    let listing = ["1:11869", "11870:*"].map { "UID SEARCH RETURN (ALL) UID \($0)" }
+    let open = "EXAMINE \"INBOX\""
+    let uids: [String] = [open] + listing
+    let headers: [String] = [open] + listing + ["UID FETCH \(newest[0]):13334 \(items)"]
+    let newMail: [String] = [
+      open, "UID SEARCH RETURN (ALL) UID 13315:13334", "UID FETCH 13315:13334 \(items)",
+    ]
+    #expect(log.all == uids + headers + newMail + ["LOGOUT"])
   }
 
   /// Safety net: a server that answers a listing with more than it could hold (an ESEARCH line
@@ -344,13 +348,13 @@ struct ScriptedSessionTests {
     try await server.result()
   }
 
-  /// A dense mailbox of 50,000 messages, resumed after its newest batch was delivered: the
+  /// A dense mailbox of 1,000 messages, resumed after its newest batch was delivered: the
   /// listing asks for UIDs only (never for headers, which are fetched once, by the batches),
   /// and only among the requested ones: one small response per message without ESEARCH, one
   /// line with it.
   @Test func aResumedFetchListsUIDsOnly() async throws {
     let log = CommandLog()
-    let dense = Array(1...50_000)
+    let dense = Array(1...1_000)
     let plain: @Sendable (ScriptedConnection) async throws -> Void = { connection in
       try await connection.signIn()
       try await connection.serveInbox(uids: dense, log: log)
@@ -361,26 +365,83 @@ struct ScriptedSessionTests {
     }
     let server = try await ScriptedIMAPServer.start(connections: [plain, esearch])
     let provider = try await server.provider()
-    let remaining = MessageUIDSet.all.subtracting([49_501...50_000])
+    let remaining = MessageUIDSet.all.subtracting([901...1_000])
     for _ in 0..<2 {
       let session = try await provider.openSession()
       let first = try await session.fetchHeaders(
         in: "INBOX", validity: Self.validity, uids: remaining,
-        options: HeaderFetchOptions(order: .newestFirst, batchSize: 500, detail: .minimal)
+        options: HeaderFetchOptions(order: .newestFirst, batchSize: 100, detail: .minimal)
       ) { stream in
         var iterator = stream.makeAsyncIterator()
         return try await iterator.next()?.map(\.uid)
       }
-      #expect(first == Array((49_001...49_500).reversed()))
+      #expect(first == Array((801...900).reversed()))
       await session.close()
     }
     try await server.result()
-    let batch = "UID FETCH 49001:49500 \(ScriptedConnection.minimalItems)"
+    let batch = "UID FETCH 801:900 \(ScriptedConnection.minimalItems)"
     #expect(
       log.all == [
-        "EXAMINE \"INBOX\"", "UID FETCH 1:49500,50001:* (UID)", batch, "LOGOUT",
-        "EXAMINE \"INBOX\"", "UID SEARCH RETURN (ALL) UID 1:49500,50001:*", batch, "LOGOUT",
+        "EXAMINE \"INBOX\"", "UID FETCH 1:900,1001:* (UID)", batch, "LOGOUT",
+        "EXAMINE \"INBOX\"", "UID SEARCH RETURN (ALL) UID 1:900,1001:*", batch, "LOGOUT",
       ])
+  }
+
+  /// Flags with 50,000 keywords: one response element of about 340 KB, over the 128 KiB limit.
+  static let oversizedFlags = (0..<50_000).map { "$k\($0)" }.joined(separator: " ")
+
+  /// Whether `error` is a too-large response reported as `permanent` (never `messageTooLarge`,
+  /// whose recovery recipe would loop on it), ending the session and naming `operation`.
+  static func isPermanentTooLarge(_ error: any Error, during operation: String) -> Bool {
+    let error = error as? MailProviderError
+    return error?.kind == .permanent && error?.sessionEnded == true && error?.uid == nil
+      && error?.detail.hasSuffix("while \(operation)") == true
+  }
+
+  /// A response too large while opening a mailbox for its status (a FLAGS line listing 50,000
+  /// keywords) is not about a message's header: `permanent`.
+  @Test func aTooLargeStatusResponseIsPermanent() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn()
+      let tag = try await connection.expect("EXAMINE \"INBOX\"")
+      // The client closes the connection while this arrives.
+      try? await connection.send(
+        "* FLAGS (\(Self.oversizedFlags))", "* 3 EXISTS", "* OK [UIDVALIDITY 42] UIDs valid",
+        "\(tag) OK [READ-ONLY] done")
+    }
+    let session = try await server.provider(maximumResponseSize: 0).openSession()
+    await #expect {
+      try await session.status(of: "INBOX")
+    } throws: { Self.isPermanentTooLarge($0, during: "fetching the status of INBOX") }
+    #expect(!session.isUsable)
+    try await server.result()
+  }
+
+  /// A response too large in a change stream (a message's FLAGS with 50,000 keywords, in the
+  /// fallback that reads the flags of every known message) is not about a message's header:
+  /// `permanent`.
+  @Test func aTooLargeResponseInAChangeStreamIsPermanent() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.openInbox(count: 3)
+      let listing = try await connection.expect("UID FETCH 1:3 (UID)")
+      try await connection.send(
+        "* 1 FETCH (UID 1)", "* 2 FETCH (UID 2)", "* 3 FETCH (UID 3)", "\(listing) OK done")
+      let tag = try await connection.expect("UID FETCH 1:3 \(ScriptedConnection.minimalItems)")
+      try? await connection.send(
+        ScriptedConnection.minimalResponse(1, flags: Self.oversizedFlags), "\(tag) OK done")
+    }
+    let session = try await server.provider(maximumResponseSize: 0).openSession()
+    var received: [MessageChange] = []
+    await #expect {
+      try await session.fetchChanges(
+        in: "INBOX", since: SyncPoint(validity: Self.validity, cursor: nil), known: [1...3]
+      ) { stream in
+        for try await change in stream { received.append(change) }
+      }
+    } throws: { Self.isPermanentTooLarge($0, during: "fetching changes in INBOX") }
+    #expect(received == [])
+    #expect(!session.isUsable)
+    try await server.result()
   }
 
   /// `close()` while an operation runs: LOGOUT is in flight when the operation sends its next
