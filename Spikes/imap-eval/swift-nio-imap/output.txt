@@ -1,0 +1,98 @@
+== building swift-nio-imap
+Building for production...
+[0/2] Write swift-version-58A378E29CF047B.txt
+Build complete! (0.19s)
+fixtures: seeded in 0.9 s
+Sync messages=100 uidnext=101 highestmodseq=2
+Big messages=1 uidnext=2 highestmodseq=2
+INBOX messages=10000 uidnext=10001 highestmodseq=2
+### connect
+CHECK connect-plain | works | greeting * OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SA…; ClientBootstrap + IMAPClientHandler (MiniClient.swift)
+CHECK login | works | LOGIN alice OK over plaintext
+CHECK connect-tls | effort | implicit TLS via NIOSSLClientHandler with trustRoots=.certificates(per-run cert); LOGIN OK, then EXAMINE INBOX -> 10000 EXISTS. IMAPCommands' IMAPConnection only offers useTLS with .clientDefault trust (IMAPCommands/IMAPConnection.swift:513-519), so custom roots/pinning need our own bootstrap
+CHECK connect-tls-reject | works | untrusted cert rejected: handshakeFailed(NIOSSL.BoringSSLError.sslError([Error: 268435581 error:1000007d:SSL routines:OPENSSL
+CHECK auth-xoauth2 | works | AUTHENTICATE PLAIN with SASL-IR logged in; AUTHENTICATE XOAUTH2 <ir> encoded and sent, Dovecot (no oauth2 configured) answered no([ALERT] Unsupported authentication mechanism.). Codec: Command.authenticate(mechanism:initialResponse:) (NIOIMAPCore/Grammar/Command/Command.swift:275), base64 IR encoding (NIOIMAPCore/Grammar/InitialResponse.swift), challenges as Response.authenticationChallenge (Grammar/Response/Response.swift:153), replies via CommandStreamPart.continuationResponse (Grammar/Command/CommandStreamPart.swift:259); IMAPCommands.sendAuthenticate (IMAPConnection.swift:274). OAUTHBEARER: any mechanism name accepted (AuthenticationMechanism.swift:59); token acquisition is ours
+CHECK capability | works | 41 capabilities parsed into typed Capability values; missing: []
+METRIC connect.process_wall_s=0.33
+METRIC connect.peak_rss_mb=13.7
+METRIC connect.peak_footprint_mb=4.7
+EXIT connect=0
+### mailboxes
+CHECK list-special-use | works | LIST RETURN (SPECIAL-USE): Sync []; Big []; Drafts ["\\Drafts"]; Sent ["\\Sent"]; Trash ["\\Trash"]; Junk ["\\Junk"]; INBOX []
+CHECK select-status | works | SELECT INBOX (CONDSTORE): EXISTS 10000 UIDVALIDITY 1796128568 UIDNEXT 10001 HIGHESTMODSEQ 2 as typed ResponseTextCode cases
+METRIC mailboxes.process_wall_s=0.29
+METRIC mailboxes.peak_rss_mb=11.1
+METRIC mailboxes.peak_footprint_mb=3.2
+EXIT mailboxes=0
+### fetch10k
+METRIC fetch10k.fetch_s=0.564
+METRIC fetch10k.count=10000
+CHECK fetch10k | works | UID FETCH 1:* (UID FLAGS ENVELOPE BODYSTRUCTURE RFC822.SIZE INTERNALDATE): 10000 messages, 10000 envelopes, 10000 bodystructures in 0.564 s; streamed: each attribute arrives as its own Response.fetch(...) element, nothing collected by the library
+METRIC fetch10k.process_wall_s=0.84
+METRIC fetch10k.peak_rss_mb=16.7
+METRIC fetch10k.peak_footprint_mb=8.6
+EXIT fetch10k=0
+### sync
+CHECK condstore | works | after HIGHESTMODSEQ 2: UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 2) returned UIDs ["1", "2", "3", "4", "5"] (FetchModifier.changedSince, Grammar/FetchModifier.swift:45)
+CHECK qresync | works | ENABLE QRESYNC; SELECT Sync (QRESYNC (1796128570 2)): VANISHED (EARLIER) ["6:10"], 5 FETCH responses, new HIGHESTMODSEQ 4 (MessageData.vanishedEarlier, Grammar/Message/MessageData.swift:64)
+METRIC sync.process_wall_s=0.24
+METRIC sync.peak_rss_mb=14.8
+METRIC sync.peak_footprint_mb=3.7
+EXIT sync=0
+### idle
+METRIC idle.latency_s=0.619
+CHECK idle | works | IDLE on bob/INBOX: * 1 EXISTS within 0.619 s of delivery (incl. doveadm run); Response.idleStarted + CommandStreamPart.idleDone handled by IMAPClientHandler's IdleStateMachine (NIOIMAP/Client/IdleStateMachine.swift)
+METRIC idle.process_wall_s=1.73
+METRIC idle.peak_rss_mb=14.7
+METRIC idle.peak_footprint_mb=3.5
+EXIT idle=0
+### bigbody
+METRIC bigbody.bytes=21523789
+METRIC bigbody.fetch_s=0.029
+METRIC bigbody.chunks=1116
+METRIC bigbody.largest_chunk_bytes=65536
+CHECK bigbody-stream | works | BODY.PEEK[] of 21523789 bytes (declared 21523789) delivered as 1116 streamingBytes chunks (largest 65536 B); peak RSS for this process is the evidence it was not held in memory (FetchResponse.streamingBytes, Grammar/Response/Response.swift:287)
+METRIC bigbody.process_wall_s=0.09
+METRIC bigbody.peak_rss_mb=11.4
+METRIC bigbody.peak_footprint_mb=3.6
+EXIT bigbody=0
+### store-move
+CHECK store | works | UID STORE 11 +FLAGS (\Seen) -> FETCH FLAGS [\Seen]
+CHECK move | works | UID MOVE 12 Trash: ok(Move completed (0.004 + 0.000 + 0.003 secs).); COPYUID ResponseCodeCopy(destinationUIDValidity: NIOIMAPCore.UIDValidity(rawValue: 1796128571), sourceUIDs: [12], destinationUIDs: [1]); Trash EXISTS 1
+METRIC store-move.process_wall_s=0.06
+METRIC store-move.peak_rss_mb=11.3
+METRIC store-move.peak_footprint_mb=3.3
+EXIT store-move=0
+### kill
+METRIC kill.detect_s=0.125
+CHECK kill-midfetch | works | imap process SIGKILLed after message 500: client saw 2280 messages, then IMAPFailure: connection closed by peer after 0.125 s
+METRIC kill.process_wall_s=0.49
+METRIC kill.peak_rss_mb=17.0
+METRIC kill.peak_footprint_mb=8.8
+EXIT kill=0
+### timeout
+METRIC timeout.connect_s=3.003
+CHECK timeout-connect | effort | silent server (accepts TCP, no greeting): failed after 3.003 s with ReadTimeout via our IdleStateHandler(readTimeout: 3 s) + close handler; ClientBootstrap.connectTimeout covers only TCP connect
+CHECK timeout-connect-imapcommands | effort | IMAPCommands.IMAPConnection.withConnection to the silent server: no greeting timeout in Configuration (IMAPCommands/Configuration.swift); still waiting after 3 s, task cancelled -> failure(The connection failed: CancellationError()) after 3.107 s
+METRIC timeout.command_s=3.133
+CHECK timeout-command | effort | imap process SIGSTOPped after message 500: 2280 messages, then ReadTimeout: ReadTimeout() after 3.133 s (our 3 s read timeout; without it the read waits forever)
+METRIC timeout.process_wall_s=9.54
+METRIC timeout.peak_rss_mb=17.1
+METRIC timeout.peak_footprint_mb=8.8
+EXIT timeout=0
+### cancel
+METRIC cancel.stop_s=0.012
+METRIC cancel.messages_before_stop=34
+CHECK cancel | works | Task.cancel() 0.152 s into a 10k fetch: task finished 0.012 s later after 34 messages with CancellationError: CancellationError(). The inbound NIOAsyncChannel stream ends on cancellation and executeThenClose closes the channel: the connection is gone (a mid-command cancel cannot leave it reusable without draining)
+CHECK cancel-imapcommands | works | IMAPCommands: cancel 150 ms into the fetch: stopped 0.003 s later after 0 messages with returned normally WITHOUT the tagged response (stream just ended; Task.isCancelled=true)
+METRIC cancel.process_wall_s=0.40
+METRIC cancel.peak_rss_mb=14.7
+METRIC cancel.peak_footprint_mb=6.6
+EXIT cancel=0
+### gmail
+CHECK gmail-ext | works | by code: FetchAttribute.gmailMessageID/gmailThreadID/gmailLabels (NIOIMAPCore/Grammar/FetchAttribute.swift:192-208), MessageAttribute.gmailMessageID(UInt64)/gmailThreadID/gmailLabels([GmailLabel]) (Grammar/Message/MessageAttributes.swift:190-208), parsed in Parser/Grammar/GrammarParser+Message.swift:371-373, STORE +X-GM-LABELS (Grammar/Flag/StoreFlags.swift:54,196), SEARCH X-GM-RAW/X-GM-MSGID/X-GM-THRID (Parser/Grammar/GrammarParser+Search.swift:376-388), Capability.gmailExtensions (Grammar/Capability.swift:594). Not testable against Dovecot
+METRIC gmail.process_wall_s=0.10
+METRIC gmail.peak_rss_mb=6.9
+METRIC gmail.peak_footprint_mb=2.0
+EXIT gmail=0
+./run.sh swift-nio-imap connect mailboxes fetch10k sync idle bigbody  kill     3.13s user 2.28s system 27% cpu 19.354 total
