@@ -92,8 +92,25 @@ final class IMAPProviderSession: MailProviderSession {
                 uids.contains(fetched.header.uid) ? fetched.header : nil
               })
             let batchSize = options.batchSize
+            // Batches are whole (see nextBatch) and sorted; a server that sends a UID below one
+            // already delivered breaks the ascending order, which is reported, not hidden.
+            let lastDelivered = Mutex<UInt32>(0)
             return try await call(
-              body, ProviderStream { try await source.nextBatch(of: batchSize) })
+              body,
+              ProviderStream {
+                guard var batch = try await source.nextBatch(of: batchSize) else { return nil }
+                batch.sort { $0.uid < $1.uid }
+                let last = lastDelivered.withLock { $0 }
+                guard batch[0].uid > last else {
+                  throw await source.fail(
+                    with: MailProviderError(
+                      .permanent,
+                      "the server sent UID \(batch[0].uid) after UID \(last) in an ascending fetch",
+                      sessionEnded: true))
+                }
+                lastDelivered.withLock { $0 = batch[batch.count - 1].uid }
+                return batch
+              })
           }
         }
       }
@@ -283,9 +300,19 @@ final class IMAPProviderSession: MailProviderSession {
 
   /// Classifies a failure; when it ends the session, marks the session ended and closes the
   /// connection.
+  ///
+  /// When the session had already ended (``close()`` ran while an operation was in flight), the
+  /// failure is a consequence of that, whatever the IMAP layer said (for example
+  /// `commandInProgress` while LOGOUT runs), so it is reported as the session-ended error.
   func failure(_ error: any Error) async -> MailProviderError {
     let classified = ErrorClassification.classify(error)
-    if classified.sessionEnded { await end(classified.description) }
+    if classified.sessionEnded {
+      await end(classified.description)
+      return classified
+    }
+    if let reason = state.withLock({ $0.endReason }) {
+      return MailProviderError.sessionHasEnded(reason)
+    }
     return classified
   }
 
@@ -346,7 +373,6 @@ where Upstream.Element: Sendable {
   private let session: IMAPProviderSession
   private let tracker: StreamTracker
   private let prefix: Mutex<[Element]>
-  private let pendingError = Mutex<MailProviderError?>(nil)
   private let stream: Upstream
   private let transform: @Sendable (Upstream.Element) -> Element?
 
@@ -382,13 +408,10 @@ where Upstream.Element: Sendable {
     }
   }
 
-  /// Up to `size` kept elements, or `nil` at the end. When the upstream fails after some
-  /// elements, they are returned and the failure is thrown by the next call.
+  /// Up to `size` kept elements, or `nil` at the end. All or nothing: when the upstream fails
+  /// partway through a batch, the elements read for it are dropped and the failure is thrown, so
+  /// what the caller received before an error is always a sequence of whole batches.
   func nextBatch(of size: Int) async throws -> [Element]? {
-    if let error = pendingError.withLock({ $0 }) {
-      pendingError.withLock { $0 = nil }
-      throw error
-    }
     var batch: [Element] = []
     do {
       while batch.count < size {
@@ -399,11 +422,14 @@ where Upstream.Element: Sendable {
         if let kept = transform(element) { batch.append(kept) }
       }
     } catch {
-      let failure = await fail(error)
-      if batch.isEmpty { throw failure }
-      pendingError.withLock { $0 = failure }
+      throw await fail(error)
     }
     return batch.isEmpty ? nil : batch
+  }
+
+  /// Fails the stream with `error` (classified like an upstream failure).
+  func fail(with error: MailProviderError) async -> MailProviderError {
+    await fail(error as any Error)
   }
 
   private func fail(_ error: any Error) async -> MailProviderError {
@@ -417,18 +443,18 @@ where Upstream.Element: Sendable {
 
 /// Fetches newest-first header batches, one UID FETCH per batch, so nothing stays open between
 /// batches: the caller can stop after any batch without ending the session.
+///
+/// A batch is delivered whole or not at all. The server answers a batch's UID FETCH in ascending
+/// order, so the headers that arrived before a failure are the batch's *oldest*; delivering them
+/// would leave a gap above them in the newest-first order. They are dropped instead, and the
+/// failure is thrown at once.
 final class BatchedHeaderSource: Sendable {
   private let session: IMAPProviderSession
   private let connection: IMAPConnection
   private let path: String
   private let uidValidity: UInt32
   private let items: HeaderItems
-  private let state: Mutex<State>
-
-  private struct State {
-    var remaining: ArraySlice<MessageUIDSet>
-    var pendingError: MailProviderError?
-  }
+  private let remaining: Mutex<ArraySlice<MessageUIDSet>>
 
   init(
     session: IMAPProviderSession, connection: IMAPConnection, path: String, uidValidity: UInt32,
@@ -439,23 +465,12 @@ final class BatchedHeaderSource: Sendable {
     self.path = path
     self.uidValidity = uidValidity
     self.items = items
-    self.state = Mutex(State(remaining: batches[...]))
+    self.remaining = Mutex(batches[...])
   }
 
-  /// The next non-empty batch, newest first, or `nil` at the end. When a fetch fails after some
-  /// headers of a batch arrived, they are returned and the failure is thrown by the next call.
+  /// The next non-empty batch, newest first, or `nil` at the end.
   func next() async throws -> [MessageHeader]? {
-    while true {
-      let (batch, pending) = state.withLock {
-        state -> (MessageUIDSet?, MailProviderError?) in
-        if let pending = state.pendingError {
-          state.pendingError = nil
-          return (nil, pending)
-        }
-        return (state.remaining.popFirst(), nil)
-      }
-      if let pending { throw pending }
-      guard let batch else { return nil }
+    while let batch = remaining.withLock({ $0.popFirst() }) {
       let selected = await connection.selectedMailbox
       guard selected?.path == path, selected?.uidValidity == uidValidity else {
         throw await session.failure(
@@ -472,12 +487,11 @@ final class BatchedHeaderSource: Sendable {
           }
         }
       } catch {
-        let failure = await session.failure(error)
-        if collected.isEmpty { throw failure }
-        state.withLock { $0.pendingError = failure }
+        throw await session.failure(error)
       }
       // Every message of the batch may have been removed meanwhile; then try the next batch.
       if !collected.isEmpty { return collected.sorted { $0.uid > $1.uid } }
     }
+    return nil
   }
 }

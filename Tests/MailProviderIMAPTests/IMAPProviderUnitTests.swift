@@ -88,15 +88,59 @@ struct IMAPProviderUnitTests {
     #expect(ErrorClassification.classify(CredentialStoreError.failed("x")).kind == .permanent)
   }
 
-  @Test func theSecretIsRemovedFromErrorDescriptions() {
+  @Test func refusedSignInsAreClassifiedByTheServersAnswer() {
+    func no(_ code: String?) -> ServerResponse {
+      ServerResponse(status: .no, code: code, text: "refused")
+    }
+    func bad(_ code: String?) -> ServerResponse {
+      ServerResponse(status: .bad, code: code, text: "refused")
+    }
+    let expected: [(ServerResponse?, Kind)] = [
+      (nil, .authenticationRejected),
+      (no(nil), .authenticationRejected),
+      (no("AUTHENTICATIONFAILED"), .authenticationRejected),
+      (no("AUTHORIZATIONFAILED"), .authenticationRejected),
+      (no("EXPIRED"), .authenticationRejected),
+      (no("UNAVAILABLE"), .transient),
+      (no("INUSE"), .transient),
+      (no("LIMIT"), .transient),
+      (no("SERVERBUG"), .transient),
+      (bad(nil), .permanent),
+      (bad("AUTHENTICATIONFAILED"), .permanent),
+    ]
+    for (response, kind) in expected {
+      let classified = ErrorClassification.classify(IMAPError.authenticationFailed(response))
+      #expect(classified.kind == kind, "\(String(describing: response))")
+      #expect(!classified.sessionEnded)
+    }
+  }
+
+  @Test func theSecretAndItsSASLFormsAreRemovedFromErrorDescriptions() {
     let secret = "s3cr3t-Pa55"
-    let echoing = IMAPError.commandFailed(
-      command: "LOGIN",
-      response: ServerResponse(status: .bad, code: nil, text: "bad argument \(secret)"))
-    let classified = ErrorClassification.classify(echoing, removing: secret)
-    #expect(!classified.detail.contains(secret))
-    #expect(!classified.description.contains(secret))
-    #expect(classified.detail.contains("<redacted>"))
+    let forms = Redaction.forms(
+      of: secret, username: "alice@example.com", host: "imap.example.com", port: 993)
+    // What a server could echo: the secret, and the Base64 initial responses of PLAIN, XOAUTH2
+    // and OAUTHBEARER that carry it, with and without padding.
+    let plain = Data([0] + Array("alice@example.com".utf8) + [0] + Array(secret.utf8))
+      .base64EncodedString()
+    let xoauth2 = Data("user=alice@example.com\u{1}auth=Bearer \(secret)\u{1}\u{1}".utf8)
+      .base64EncodedString()
+    let oauthBearer = Data(
+      ("n,a=alice@example.com,\u{1}host=imap.example.com\u{1}port=993\u{1}auth=Bearer \(secret)"
+        + "\u{1}\u{1}").utf8
+    ).base64EncodedString()
+    var unpadded = plain
+    while unpadded.hasSuffix("=") { unpadded.removeLast() }
+    for echoed in [secret, plain, xoauth2, oauthBearer, unpadded] {
+      let error = IMAPError.commandFailed(
+        command: "AUTHENTICATE",
+        response: ServerResponse(status: .bad, code: nil, text: "bad argument \(echoed) here"))
+      let classified = ErrorClassification.classify(error, removing: forms)
+      #expect(!classified.detail.contains(echoed), "\(classified.detail)")
+      #expect(!classified.description.contains(secret))
+      #expect(classified.detail.contains("bad argument <redacted> here"))
+    }
+    #expect(Redaction.forms(of: "", username: "a", host: "h", port: 1).isEmpty)
   }
 
   // MARK: Mailboxes

@@ -105,6 +105,143 @@ struct FakeMailProviderTests {
     #expect(try await again.status(of: "INBOX").messageCount == 10)
   }
 
+  /// A too-large header in the middle of a newest-first batch: nothing of that batch arrives,
+  /// what did arrive is whole batches, and the documented recipe recovers every message.
+  @Test func aTooLargeHeaderFailsItsWholeBatchAndTheRecipeRecoversEverything() async throws {
+    let server = FakeMailServer()
+    server.appendMessages(10, to: "INBOX")
+    server.makeHeaderTooLarge(uid: 5, in: "INBOX")
+    let provider = FakeMailProvider(server: server)
+    let session = try await provider.openSession()
+    let validity = try await session.status(of: "INBOX").validity
+    var delivered: [UInt32] = []
+    var tooLarge: UInt32?
+    do {
+      try await session.fetchHeaders(
+        in: "INBOX", validity: validity, uids: .all, options: HeaderFetchOptions(batchSize: 4)
+      ) { stream in
+        for try await batch in stream { delivered += batch.map(\.uid) }
+      }
+      Issue.record("the fetch did not fail")
+    } catch let error as MailProviderError {
+      #expect(error.kind == .messageTooLarge)
+      #expect(error.sessionEnded)
+      tooLarge = error.uid
+    }
+    // Batches are [10-7], [6-3], [2-1]; the second holds UID 5.
+    #expect(delivered == [10, 9, 8, 7])
+    #expect(tooLarge == 5)
+    #expect(!session.isUsable)
+
+    let again = try await provider.openSession()
+    let remaining = try await again.messageUIDs(in: "INBOX", validity: validity)
+      .subtracting(MessageUIDSet(uids: delivered)).subtracting([5...5])
+    try await again.fetchHeaders(
+      in: "INBOX", validity: validity, uids: remaining, options: HeaderFetchOptions(batchSize: 4)
+    ) { stream in
+      for try await batch in stream { delivered += batch.map(\.uid) }
+    }
+    let minimal = try await again.fetchHeaders(
+      in: "INBOX", validity: validity, uids: [5...5],
+      options: HeaderFetchOptions(detail: .minimal)
+    ) { try await $0.collect() }
+    #expect(minimal.flatMap { $0.map(\.uid) } == [5])
+    #expect(Set(delivered + [5]) == Set(1...10))
+    #expect(again.isUsable)
+  }
+
+  /// A failure while a batch is produced (a dropped connection) delivers nothing of that batch.
+  @Test func aFailureHalfwayThroughABatchDeliversNothingOfIt() async throws {
+    for order in [HeaderFetchOptions.Order.newestFirst, .ascending] {
+      let server = FakeMailServer()
+      server.appendMessages(10, to: "INBOX")
+      server.failNext(
+        .fetchHeaders, with: MailProviderError(.transient, "dropped", sessionEnded: true),
+        afterElements: 1)
+      let session = try await FakeMailProvider(server: server).openSession()
+      let validity = try await session.status(of: "INBOX").validity
+      var delivered: [[UInt32]] = []
+      await #expect {
+        try await session.fetchHeaders(
+          in: "INBOX", validity: validity, uids: .all,
+          options: HeaderFetchOptions(order: order, batchSize: 4)
+        ) { stream in
+          for try await batch in stream { delivered.append(batch.map(\.uid)) }
+        }
+      } throws: { error in
+        (error as? MailProviderError)?.kind == .transient
+      }
+      #expect(delivered == (order == .newestFirst ? [[10, 9, 8, 7]] : [[1, 2, 3, 4]]))
+      #expect(!session.isUsable)
+    }
+  }
+
+  /// Like IMAP, leaving an ascending header, change or body stream before its end ends the
+  /// session; leaving a newest-first header fetch between batches does not.
+  @Test func leavingAStreamEarlyEndsTheSessionLikeIMAP() async throws {
+    let server = FakeMailServer()
+    server.appendMessages(10, to: "INBOX")
+    let uid = server.append(
+      FakeMailServer.sampleHeader(11), body: Data(repeating: 0x41, count: 40_000), to: "INBOX")
+    let provider = FakeMailProvider(server: server)
+
+    func firstOnly<Element>(_ stream: ProviderStream<Element>) async throws {
+      var iterator = stream.makeAsyncIterator()
+      _ = try await iterator.next()
+    }
+
+    var session = try await provider.openSession()
+    var status = try await session.status(of: "INBOX")
+    try await session.fetchHeaders(
+      in: "INBOX", validity: status.validity, uids: .all,
+      options: HeaderFetchOptions(order: .newestFirst, batchSize: 2), firstOnly)
+    #expect(session.isUsable)
+
+    try await session.fetchHeaders(
+      in: "INBOX", validity: status.validity, uids: .all,
+      options: HeaderFetchOptions(order: .ascending, batchSize: 2), firstOnly)
+    #expect(!session.isUsable)
+
+    session = try await provider.openSession()
+    server.setFlags([.seen], keywords: [], uid: 1, in: "INBOX")
+    try await session.fetchChanges(
+      in: "INBOX", since: SyncPoint(validity: status.validity, cursor: nil), known: [1...10],
+      firstOnly)
+    #expect(!session.isUsable)
+
+    session = try await provider.openSession()
+    status = try await session.status(of: "INBOX")
+    try await session.fetchBody(in: "INBOX", validity: status.validity, uid: uid, firstOnly)
+    #expect(!session.isUsable)
+
+    // Read to the end, nothing ends.
+    session = try await provider.openSession()
+    _ = try await session.fetchBody(in: "INBOX", validity: status.validity, uid: uid) {
+      try await $0.collect()
+    }
+    #expect(session.isUsable)
+  }
+
+  /// A cursor ahead of the server's (a server restored from a backup) cannot say what changed;
+  /// the full comparison runs instead.
+  @Test func aCursorAheadOfTheServerFallsBackToTheFullComparison() async throws {
+    let server = FakeMailServer()
+    server.appendMessages(5, to: "INBOX")
+    let session = try await FakeMailProvider(server: server).openSession()
+    let status = try await session.status(of: "INBOX")
+    let ahead = ChangeCursor(modSequence: try #require(status.changeCursor?.modSequence) + 1000)
+    server.remove([2...2], from: "INBOX")
+    let changes = try await session.fetchChanges(
+      in: "INBOX", since: SyncPoint(validity: status.validity, cursor: ahead), known: [1...5]
+    ) { try await $0.collect() }
+    #expect(changes.first == .removed([2...2]))
+    let flagged = changes.compactMap { change -> UInt32? in
+      if case .flags(let uid, _, _) = change { return uid }
+      return nil
+    }
+    #expect(flagged == [1, 3, 4, 5])
+  }
+
   @Test func oneOperationAtATime() async throws {
     let server = FakeMailServer()
     server.appendMessages(3, to: "INBOX")

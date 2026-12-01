@@ -139,44 +139,64 @@ struct IMAPProviderServerTests {
     await session.close()
   }
 
-  @Test func aMessageTooLargeIsNamedAfterTheHeadersBeforeIt() async throws {
+  @Test func aMessageTooLargeFailsItsBatchAndTheDocumentedRecipeRecoversEverything()
+    async throws
+  {
     let mailbox = ProviderTestServer.uniqueMailbox("Large")
     let recipients = (1...5_000).map { "\"Recipient Number \($0)\" <recipient\($0)@example.test>" }
-    try server.writeMessages(to: mailbox, of: server.alice, count: 5) { index in
+    try server.writeMessages(to: mailbox, of: server.alice, count: 7) { index in
       index == 3
         ? ProviderTestServer.message(
           index, extraHeaders: "Cc: " + recipients.joined(separator: ",\r\n ") + "\r\n")
         : ProviderTestServer.message(index)
     }
     let limit = 128 * 1024
+    // Batches of 3, newest first: [7-5], [4-2], [1]. UID 3 is in the second.
+    let options = HeaderFetchOptions(order: .newestFirst, batchSize: 3)
     let session = try await session(maximumResponseSize: limit)
-    let status = try await session.status(of: mailbox)
+    let validity = try await session.status(of: mailbox).validity
     var delivered: [UInt32] = []
-    await #expect {
+    var tooLarge: UInt32?
+    do {
       try await session.fetchHeaders(
-        in: mailbox, validity: status.validity, uids: .all, options: HeaderFetchOptions()
+        in: mailbox, validity: validity, uids: .all, options: options
       ) { stream in
         for try await batch in stream { delivered += batch.map(\.uid) }
       }
-    } throws: { error in
-      let error = error as? MailProviderError
-      return error?.kind == .messageTooLarge && error?.uid == 3 && error?.sessionEnded == true
+      Issue.record("the fetch did not fail")
+    } catch let error as MailProviderError {
+      #expect(error.kind == .messageTooLarge)
+      #expect(error.sessionEnded)
+      tooLarge = error.uid
     }
-    // The batch fetches in ascending order on the wire; what arrived before UID 3 was delivered.
-    #expect(delivered == [2, 1])
+    // The server sent UID 2 before UID 3 failed; it was not delivered (it would be the batch's
+    // oldest, ahead of 4 which never arrived). What was delivered is the first whole batch.
+    #expect(delivered == [7, 6, 5])
+    #expect(tooLarge == 3)
     #expect(!session.isUsable)
 
-    // The caller's recovery: the large message with minimal detail, the rest in full.
+    // The documented recipe, on a new session: the requested UIDs minus those delivered minus
+    // the too-large one, in full; the too-large one alone, minimal.
+    let tooLargeUID = try #require(tooLarge)
     let again = try await self.session(maximumResponseSize: limit)
+    let remaining = try await again.messageUIDs(in: mailbox, validity: validity)
+      .subtracting(MessageUIDSet(uids: delivered))
+      .subtracting(MessageUIDSet(uids: [tooLargeUID]))
+    var recovered: [MessageHeader] = []
+    try await again.fetchHeaders(
+      in: mailbox, validity: validity, uids: remaining, options: options
+    ) { stream in
+      for try await batch in stream { recovered += batch }
+    }
     let minimal = try await again.fetchHeaders(
-      in: mailbox, validity: status.validity, uids: [3...3],
+      in: mailbox, validity: validity, uids: MessageUIDSet(uids: [tooLargeUID]),
       options: HeaderFetchOptions(detail: .minimal)
     ) { try await $0.collect() }
+    #expect(recovered.map(\.uid) == [4, 2, 1])
+    #expect(recovered.allSatisfy { $0.subject != nil })
     #expect(minimal.flatMap { $0.map(\.uid) } == [3])
-    let rest = try await again.fetchHeaders(
-      in: mailbox, validity: status.validity, uids: [4...5], options: HeaderFetchOptions()
-    ) { try await $0.collect() }
-    #expect(rest.flatMap { $0.map(\.uid) } == [5, 4])
+    #expect(Set(delivered + recovered.map(\.uid) + [tooLargeUID]) == Set(1...7))
+    #expect(again.isUsable)
     await again.close()
   }
 
@@ -255,6 +275,35 @@ struct IMAPProviderServerTests {
     #expect(changes.first == .removed([5...5]))
     #expect(changes.contains(.flags(uid: 2, flags: [.seen], keywords: [])))
     #expect(changes.count == 1 + 5)
+    await session.close()
+  }
+
+  /// A stored cursor above the server's HIGHESTMODSEQ (a server restored from a backup) cannot
+  /// say what changed: every strategy falls back to the full comparison.
+  @Test(arguments: [ChangeStrategy.qresync, .condStore])
+  func aCursorAheadOfTheServerFallsBackToTheFullComparison(strategy: ChangeStrategy)
+    async throws
+  {
+    let mailbox = ProviderTestServer.uniqueMailbox("Ahead")
+    try server.writeMessages(to: mailbox, of: server.alice, count: 6) {
+      ProviderTestServer.message($0)
+    }
+    let session = try await session(changeStrategyLimit: strategy)
+    let status = try await session.status(of: mailbox)
+    let highest = try #require(status.changeCursor?.modSequence)
+    try server.doveadm([
+      "flags", "add", "-u", server.alice.name, "\\Seen", "mailbox", mailbox, "uid", "2",
+    ])
+    try server.doveadm(["expunge", "-u", server.alice.name, "mailbox", mailbox, "uid", "5"])
+    let ahead = SyncPoint(
+      validity: status.validity, cursor: ChangeCursor(modSequence: highest + 1000))
+    let changes = try await session.fetchChanges(in: mailbox, since: ahead, known: [1...6]) {
+      try await $0.collect()
+    }
+    #expect(changes.first == .removed([5...5]))
+    #expect(changes.contains(.flags(uid: 2, flags: [.seen], keywords: [])))
+    #expect(changes.count == 1 + 5, "every known message still there is compared")
+    #expect(session.isUsable)
     await session.close()
   }
 

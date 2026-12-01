@@ -106,19 +106,21 @@ public struct IMAPProvider: MailProvider {
     } catch {
       throw ErrorClassification.classify(error).endingSession()
     }
-    let sentSecret = Mapping.sentSecret(secret)
+    let secretForms = Redaction.forms(
+      of: Mapping.sentSecret(secret), username: server.username, host: server.host,
+      port: server.port)
     let connection: IMAPConnection
     do {
       connection = try await IMAPConnection.connect(configuration)
     } catch {
-      throw ErrorClassification.classify(error, removing: sentSecret).endingSession()
+      throw ErrorClassification.classify(error, removing: secretForms).endingSession()
     }
     do {
       try await connection.authenticate(
         Mapping.credentials(secret, username: server.username))
     } catch {
       await connection.close()
-      throw ErrorClassification.classify(error, removing: sentSecret).endingSession()
+      throw ErrorClassification.classify(error, removing: secretForms).endingSession()
     }
     return IMAPProviderSession(connection: connection, changeStrategyLimit: changeStrategyLimit)
   }

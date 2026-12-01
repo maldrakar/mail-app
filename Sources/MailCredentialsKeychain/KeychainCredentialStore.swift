@@ -48,10 +48,18 @@
   /// password item per account, under the configured service.
   ///
   /// Items are readable after the device's first unlock (`kSecAttrAccessibleAfterFirstUnlock`),
-  /// so background sync works while the device is locked. Lookups and removals match
-  /// synchronizable and local items alike, so changing ``KeychainConfiguration/synchronizable``
-  /// does not lose a stored secret; storing one moves it to the configured kind. Secrets are
-  /// never logged; errors carry the OSStatus and the system's message for it only.
+  /// so background sync works while the device is locked. Secrets are never logged; errors carry
+  /// the OSStatus and the system's message for it only.
+  ///
+  /// ## One kind of item
+  /// ``KeychainConfiguration/synchronizable`` is app-wide configuration, not a per-call choice.
+  /// A store reads, replaces and deletes only items of its configured kind (synchronizable or
+  /// local); items of the other kind are never touched. Deleting a synchronizable item deletes
+  /// it on every device of the user's iCloud Keychain, so it must never happen as a side effect
+  /// of writing a local one. An app that changes the setting therefore sees no stored secrets
+  /// (its users sign in again) unless it migrates them explicitly with two stores. In the
+  /// file-based login keychain (``KeychainConfiguration/useDataProtectionKeychain`` `false`)
+  /// there is only one kind.
   public struct KeychainCredentialStore: CredentialStore {
     /// Where items are kept.
     public let configuration: KeychainConfiguration
@@ -62,7 +70,7 @@
     }
 
     public func secret(for account: AccountID) async throws -> AccountSecret? {
-      var query = baseQuery(account, synchronizable: kSecAttrSynchronizableAny)
+      var query = baseQuery(account)
       query[kSecReturnData] = true
       query[kSecMatchLimit] = kSecMatchLimitOne
       var result: CFTypeRef?
@@ -80,7 +88,7 @@
 
     public func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
       let data = secret.keychainData()
-      let query = baseQuery(account, synchronizable: configuration.synchronizable as CFBoolean)
+      let query = baseQuery(account)
       var attributes: [CFString: Any] = [kSecValueData: data]
       if configuration.useDataProtectionKeychain {
         attributes[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
@@ -95,32 +103,27 @@
       } else {
         try Self.check(updated, "updating")
       }
-      // Remove the item of the other kind (synchronizable or not), if an earlier configuration
-      // stored one. Only the data protection keychain tells the kinds apart: the file-based one
-      // ignores the attribute in queries, so this would delete the item just written.
-      guard configuration.useDataProtectionKeychain else { return }
-      let other = baseQuery(account, synchronizable: (!configuration.synchronizable) as CFBoolean)
-      let removed = SecItemDelete(other as CFDictionary)
-      if removed != errSecItemNotFound { try Self.check(removed, "removing the old item") }
     }
 
+    /// Removes the account's item of the configured kind; an item of the other kind stays.
     public func deleteSecret(for account: AccountID) async throws {
-      let status = SecItemDelete(
-        baseQuery(account, synchronizable: kSecAttrSynchronizableAny) as CFDictionary)
+      let status = SecItemDelete(baseQuery(account) as CFDictionary)
       if status == errSecItemNotFound { return }
       try Self.check(status, "removing")
     }
 
-    private func baseQuery(_ account: AccountID, synchronizable: CFTypeRef) -> [CFString: Any] {
+    /// The query for the account's item of the configured kind.
+    private func baseQuery(_ account: AccountID) -> [CFString: Any] {
       var query: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword,
         kSecAttrService: configuration.service,
         kSecAttrAccount: account.description,
         kSecUseDataProtectionKeychain: configuration.useDataProtectionKeychain,
       ]
-      // The file-based keychain has no synchronizable items and ignores the attribute.
+      // The file-based keychain has no synchronizable items and ignores the attribute in
+      // queries (with it, a query for one kind would match the other).
       if configuration.useDataProtectionKeychain {
-        query[kSecAttrSynchronizable] = synchronizable
+        query[kSecAttrSynchronizable] = configuration.synchronizable
       }
       if let group = configuration.accessGroup { query[kSecAttrAccessGroup] = group }
       return query

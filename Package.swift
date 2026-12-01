@@ -125,6 +125,8 @@ let package = Package(
       name: "MailProviderIMAPTests",
       dependencies: [
         "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
       ],
       swiftSettings: strictSettings
     ),

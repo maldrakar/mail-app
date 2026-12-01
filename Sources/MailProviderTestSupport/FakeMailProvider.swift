@@ -25,6 +25,10 @@ public struct FakeMailProvider: MailProvider {
 
 /// A session on a ``FakeMailServer``. Streams read the server lazily, element by element, so a
 /// test can change the server while the code under test reads.
+///
+/// It is as strict as the IMAP provider where the contract leaves room: header batches are all
+/// or nothing, a stream left before its end ends the session (except newest-first header
+/// fetches), and a stream read after the session ended throws.
 final class FakeMailSession: MailProviderSession {
   private let server: FakeMailServer
   private let state = Mutex(SessionState())
@@ -69,6 +73,7 @@ final class FakeMailSession: MailProviderSession {
   ) async throws -> Result {
     try await performStream(
       .fetchHeaders(mailbox, uids: uids, options: options), .fetchHeaders,
+      holdsStreamOpen: options.order == .ascending,
       setUp: { () -> @Sendable () throws -> [MessageHeader]? in
         let (path, batches) = try server.withMailbox(mailbox) { box, _ in
           try Self.check(box, validity)
@@ -84,13 +89,26 @@ final class FakeMailSession: MailProviderSession {
         return {
           while let batch = remaining.withLock({ $0.popFirst() }) {
             // Messages removed since the call started are skipped, as a server does.
-            let headers = server.state.withLock { state in
-              let messages = state.mailboxes[path]?.messages ?? [:]
+            let (headers, oversized) = server.state.withLock { state in
+              let mailbox = state.mailboxes[path]
+              let messages = mailbox?.messages ?? [:]
               let order =
                 options.order == .newestFirst ? Array(batch.descending) : Array(batch.ascending)
-              return order.compactMap { uid in
-                messages[uid].map { minimal ? Self.minimal($0.header) : $0.header }
-              }
+              let present = order.filter { messages[$0] != nil }
+              // Like IMAP: the batch fails at its oldest too-large message, and nothing of it
+              // is delivered.
+              let oversized =
+                minimal ? nil : present.sorted().first { mailbox?.oversized.contains($0) == true }
+              return (
+                present.compactMap { uid in
+                  messages[uid].map { minimal ? Self.minimal($0.header) : $0.header }
+                }, oversized
+              )
+            }
+            if let oversized {
+              throw MailProviderError(
+                .messageTooLarge, "the header of UID \(oversized) is too large", uid: oversized,
+                sessionEnded: true)
             }
             if !headers.isEmpty { return headers }
           }
@@ -104,7 +122,7 @@ final class FakeMailSession: MailProviderSession {
     _ body: (ProviderStream<MessageChange>) async throws -> Result
   ) async throws -> Result {
     try await performStream(
-      .fetchChanges(mailbox, since: since, known: known), .fetchChanges,
+      .fetchChanges(mailbox, since: since, known: known), .fetchChanges, holdsStreamOpen: true,
       setUp: { () -> @Sendable () throws -> MessageChange? in
         let changes = try server.withMailbox(mailbox) { box, state in
           try Self.check(box, since.validity)
@@ -120,7 +138,7 @@ final class FakeMailSession: MailProviderSession {
     _ body: (ProviderStream<Data>) async throws -> Result
   ) async throws -> Result {
     try await performStream(
-      .fetchBody(mailbox, uid: uid), .fetchBody,
+      .fetchBody(mailbox, uid: uid), .fetchBody, holdsStreamOpen: true,
       setUp: { () -> @Sendable () throws -> Data? in
         let content = try server.withMailbox(mailbox) { box, _ in
           try Self.check(box, validity)
@@ -164,9 +182,11 @@ final class FakeMailSession: MailProviderSession {
   }
 
   /// Runs a streamed operation: `setUp` checks the request and returns the element producer;
-  /// scripted failures interrupt the stream after the scripted number of elements.
+  /// scripted failures interrupt the stream after the scripted number of elements. With
+  /// `holdsStreamOpen`, leaving `body` before the stream ended ends the session, as IMAP does
+  /// when a response is left half-read.
   private nonisolated(nonsending) func performStream<Element: Sendable, Result>(
-    _ call: FakeMailServer.Call, _ operation: FakeMailServer.Operation,
+    _ call: FakeMailServer.Call, _ operation: FakeMailServer.Operation, holdsStreamOpen: Bool,
     setUp: () throws -> @Sendable () throws -> Element?,
     _ body: (ProviderStream<Element>) async throws -> Result
   ) async throws -> Result {
@@ -181,19 +201,37 @@ final class FakeMailSession: MailProviderSession {
       throw fail(error)
     }
     let delivered = Mutex(0)
+    let finished = Mutex(false)
     let stream = ProviderStream<Element> { [self] in
-      if let failure, delivered.withLock({ $0 }) >= failure.afterElements {
-        throw fail(failure.error)
-      }
       do {
+        if let reason = state.withLock({ $0.endReason }) {
+          throw MailProviderError.sessionHasEnded(reason)
+        }
+        if let failure, delivered.withLock({ $0 }) >= failure.afterElements {
+          throw failure.error
+        }
         let element = try produce()
+        if element == nil { finished.withLock { $0 = true } }
         if element != nil { delivered.withLock { $0 += 1 } }
         return element
       } catch {
+        finished.withLock { $0 = true }
         throw fail(error)
       }
     }
-    return try await body(stream)
+    do {
+      let result = try await body(stream)
+      endIfLeftOpen(holdsStreamOpen, finished.withLock { $0 })
+      return result
+    } catch {
+      endIfLeftOpen(holdsStreamOpen, finished.withLock { $0 })
+      throw error
+    }
+  }
+
+  private func endIfLeftOpen(_ holdsStreamOpen: Bool, _ finished: Bool) {
+    guard holdsStreamOpen, !finished else { return }
+    state.withLock { $0.endReason = $0.endReason ?? "a streamed result was left before its end" }
   }
 
   private func begin() throws {

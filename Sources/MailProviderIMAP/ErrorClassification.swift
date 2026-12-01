@@ -12,7 +12,7 @@ import MailProvider
 /// | `tlsHandshakeFailed`              | `secureConnectionFailed` | yes          |
 /// | `connectTimeout`                  | `transient`              | yes          |
 /// | `inactivityTimeout`               | `transient`              | yes          |
-/// | `authenticationFailed`            | `authenticationRejected` | no (1)       |
+/// | `authenticationFailed`            | by response (4)          | no (1)       |
 /// | `noUsableAuthenticationMechanism` | `unsupported`            | no (1)       |
 /// | `commandFailed`, NO or BAD        | by response code (2)     | no           |
 /// | `protocolViolation`               | `permanent`              | yes          |
@@ -37,18 +37,22 @@ import MailProvider
 /// (3) The IMAP layer leaves the connection untouched when the task was cancelled before a
 ///     command was sent, and closes it otherwise; the provider cannot tell which, so it always
 ///     closes the session.
+/// (4) A refused sign-in: NO with `UNAVAILABLE`, `INUSE`, `LIMIT` or `SERVERBUG` is `transient`
+///     (the server's authentication backend is down or busy; the password may be right); BAD is
+///     `permanent` (the server did not understand the command, which says nothing about the
+///     password); any other NO, with or without a code, and no response at all are
+///     `authenticationRejected`. The IMAP layer reports a BAD to LOGIN as `authenticationFailed`
+///     and a BAD to AUTHENTICATE as `commandFailed`; both end up `permanent`.
 ///
 /// "Session ends" mirrors `IMAPConnection`'s concurrency contract: after these errors the
 /// connection is closed.
 enum ErrorClassification {
   /// Classifies `error` (an `IMAPError`, a `CancellationError`, or anything else), removing
-  /// `secret` from the description when it is given.
-  static func classify(_ error: any Error, removing secret: String? = nil) -> MailProviderError {
+  /// every string of `secrets` from the description.
+  static func classify(_ error: any Error, removing secrets: [String] = []) -> MailProviderError {
     if let error = error as? MailProviderError { return error }
     var classified = classifyUnredacted(error)
-    if let secret {
-      classified.detail = Redaction.remove(secret, from: classified.detail)
-    }
+    classified.detail = Redaction.remove(secrets, from: classified.detail)
     return classified
   }
 
@@ -78,8 +82,8 @@ enum ErrorClassification {
       return MailProviderError(.transient, detail, sessionEnded: true)
     case .tlsHandshakeFailed:
       return MailProviderError(.secureConnectionFailed, detail, sessionEnded: true)
-    case .authenticationFailed:
-      return MailProviderError(.authenticationRejected, detail, sessionEnded: false)
+    case .authenticationFailed(let response):
+      return MailProviderError(signInKind(of: response), detail, sessionEnded: false)
     case .noUsableAuthenticationMechanism:
       return MailProviderError(.unsupported, detail, sessionEnded: false)
     case .commandFailed(_, let response):
@@ -97,11 +101,24 @@ enum ErrorClassification {
     }
   }
 
+  /// The kind of a refused sign-in, from the server's answer (note 4 above).
+  static func signInKind(of response: ServerResponse?) -> MailProviderError.Kind {
+    guard let response else { return .authenticationRejected }
+    guard response.status == .no else { return .permanent }
+    switch codeName(response) {
+    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG": return .transient
+    default: return .authenticationRejected
+    }
+  }
+
+  private static func codeName(_ response: ServerResponse) -> String {
+    response.code?.split(separator: " ", maxSplits: 1).first.map { $0.uppercased() } ?? ""
+  }
+
   /// The kind of a NO or BAD answer, from its response code.
   static func kind(of response: ServerResponse) -> MailProviderError.Kind {
-    guard response.status == .no, let code = response.code else { return .permanent }
-    let name = code.split(separator: " ", maxSplits: 1).first.map { $0.uppercased() } ?? ""
-    switch name {
+    guard response.status == .no else { return .permanent }
+    switch codeName(response) {
     case "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED": return .authenticationRejected
     case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG": return .transient
     case "NONEXISTENT": return .mailboxNotFound
@@ -110,10 +127,38 @@ enum ErrorClassification {
   }
 }
 
-/// Removes a secret from text that may echo it (a server's error message, for example).
+/// Removes secrets from text that may echo them (a server's error message, for example).
 enum Redaction {
-  static func remove(_ secret: String, from text: String) -> String {
-    guard !secret.isEmpty else { return text }
-    return text.replacingOccurrences(of: secret, with: "<redacted>")
+  /// Replaces every occurrence of each non-empty string of `secrets` in `text`.
+  static func remove(_ secrets: [String], from text: String) -> String {
+    // Longest first, so a shorter form inside a longer one does not break the longer one up.
+    secrets.filter { !$0.isEmpty }.sorted { $0.count > $1.count }.reduce(text) {
+      $0.replacingOccurrences(of: $1, with: "<redacted>")
+    }
+  }
+
+  /// What may reveal `secret` in text: the secret itself, its Base64 form, and the Base64 forms
+  /// of the SASL initial responses that carry it (PLAIN, XOAUTH2 and OAUTHBEARER, built as the
+  /// IMAP layer builds them), each with and without padding.
+  static func forms(of secret: String, username: String, host: String, port: Int) -> [String] {
+    guard !secret.isEmpty else { return [] }
+    let escaped = username.replacingOccurrences(of: "=", with: "=3D")
+      .replacingOccurrences(of: ",", with: "=2C")
+    let payloads: [[UInt8]] = [
+      Array(secret.utf8),
+      [0] + Array(username.utf8) + [0] + Array(secret.utf8),
+      Array("user=\(username)\u{1}auth=Bearer \(secret)\u{1}\u{1}".utf8),
+      Array(
+        ("n,a=\(escaped),\u{1}host=\(host)\u{1}port=\(port)\u{1}auth=Bearer \(secret)"
+          + "\u{1}\u{1}").utf8),
+    ]
+    var forms = [secret]
+    for payload in payloads {
+      var encoded = Data(payload).base64EncodedString()
+      forms.append(encoded)
+      while encoded.hasSuffix("=") { encoded.removeLast() }
+      forms.append(encoded)
+    }
+    return forms
   }
 }

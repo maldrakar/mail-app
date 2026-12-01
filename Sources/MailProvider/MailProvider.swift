@@ -41,15 +41,32 @@ public protocol MailProvider: Sendable {
 ///   ascending order as messages arrive, and valid only together with the mailbox's
 ///   ``MailboxValidity``. Calls that take UIDs also take the validity the caller's UIDs belong
 ///   to, and throw ``MailProviderError/Kind/mailboxReset`` when the mailbox's validity is now
-///   different. (This is IMAP's model and the store's; see the design notes in the pull
-///   request for how other backends map onto it.)
+///   different.
+///
+/// This is IMAP's model, and the store's (numeric UIDs per mailbox, the path as a mailbox's
+/// identity, numeric validity and cursor columns). Decision 0005 accepts the risk that it fits
+/// IMAP best. A backend with string identifiers (Microsoft Graph, JMAP, the Gmail API) is
+/// expected to fit in like this:
+/// - message UIDs: the backend keeps a local, persistent map from its message ids to numbers it
+///   assigns in ascending order as it first sees messages; a new map is a new validity;
+/// - mailbox paths: its folder ids serve as paths (a display name separate from the id needs a
+///   model change);
+/// - validity and cursor: its tokens are strings, which the v1 store columns cannot hold
+///   (`MailboxSyncState(storing:)` returns `nil`); such a backend needs a store migration with
+///   text columns first.
 ///
 /// ## Streamed calls
 /// Header, change and body results are handed to a closure as a ``ProviderStream``, valid only
 /// inside the closure. The provider produces elements as the closure reads them
 /// (back-pressure). A stream that cannot deliver everything throws after the elements it did
-/// deliver; it never ends silently. Leaving the closure before the stream ended may end the
-/// session (IMAP closes the connection when a response is left half-read); check ``isUsable``.
+/// deliver; it never ends silently. Everything delivered before an error is a prefix of the
+/// complete result in its promised order (for headers: whole batches; see
+/// ``fetchHeaders(in:validity:uids:options:_:)``), so a caller can resume right after the last
+/// element it received.
+///
+/// Leaving the closure before the stream ended may end the session: IMAP closes the connection
+/// when a response is left half-read (ascending header fetches, changes and bodies; not
+/// newest-first header fetches, which hold nothing open between batches). Check ``isUsable``.
 /// Errors thrown by the closure itself are rethrown unchanged.
 ///
 /// ## Errors
@@ -84,8 +101,17 @@ public protocol MailProviderSession: Sendable {
   /// within and across batches. A message is delivered at most once. Messages that arrive
   /// after the call started may be left out; find them with a later call.
   ///
-  /// When one message is too large for the provider's limits, the stream delivers the batch so
-  /// far and then throws ``MailProviderError/Kind/messageTooLarge`` naming it.
+  /// Batches are all or nothing. When a fetch fails partway through a batch, nothing of that
+  /// batch is delivered and the stream throws at once; what was delivered before the error is a
+  /// whole number of batches, a prefix of the requested order. So after an error, the messages
+  /// still to fetch are exactly `uids` minus the UIDs delivered.
+  ///
+  /// When one message is too large for the provider's limits, the stream throws
+  /// ``MailProviderError/Kind/messageTooLarge`` with ``MailProviderError/uid`` naming it, and
+  /// nothing of its batch is delivered (for IMAP the session has then ended). To recover, on a
+  /// usable session: fetch `uids` minus the UIDs delivered minus that UID again, and fetch that
+  /// UID alone with ``HeaderFetchOptions/Detail/minimal``. Repeat if another message is too
+  /// large.
   ///
   /// - Parameters:
   ///   - mailbox: The mailbox's path.

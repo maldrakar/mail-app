@@ -52,6 +52,8 @@ public final class FakeMailServer: Sendable {
     var messages: [UInt32: StoredMessage] = [:]
     /// Removed UIDs with the mod-sequence of their removal.
     var removed: [(uid: UInt32, modSequence: UInt64)] = []
+    /// Messages whose full header is too large for the provider's limits.
+    var oversized: Set<UInt32> = []
 
     mutating func bump() -> UInt64 {
       highestModSequence += 1
@@ -214,6 +216,14 @@ public final class FakeMailServer: Sendable {
     }
   }
 
+  /// Makes a message's full header too large for the provider's limits, as a real server's
+  /// message with thousands of recipients is: a full-detail header fetch whose batch holds it
+  /// throws ``MailProvider/MailProviderError/Kind/messageTooLarge`` naming it, delivers nothing
+  /// of that batch, and ends the session. Minimal-detail fetches are not affected.
+  public func makeHeaderTooLarge(uid: UInt32, in path: String) {
+    state.withLock { _ = $0.mailboxes[path]?.oversized.insert(uid) }
+  }
+
   /// Turns the change history on or off for every mailbox.
   public func setSupportsChangeCursors(_ supported: Bool) {
     state.withLock { $0.supportsChangeCursors = supported }
@@ -223,8 +233,11 @@ public final class FakeMailServer: Sendable {
 
   /// Makes the next call of `operation` fail with `error`: at once when `afterElements` is 0,
   /// otherwise its stream throws after delivering that many elements (batches for headers,
-  /// changes, or body chunks). Failures are used once, in the order they were added. When
-  /// `error.sessionEnded` is set, the session ends as a real one would.
+  /// changes, or body chunks). The failure stands for anything that goes wrong while the next
+  /// element is being produced, a connection dropped halfway through a batch included: as with
+  /// the IMAP provider, nothing of that element is delivered. Failures are used once, in the
+  /// order they were added. When `error.sessionEnded` is set, the session ends as a real one
+  /// would.
   public func failNext(
     _ operation: Operation, with error: MailProviderError, afterElements: Int = 0
   ) {
