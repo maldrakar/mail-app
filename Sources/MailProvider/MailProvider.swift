@@ -59,15 +59,16 @@ public protocol MailProvider: Sendable {
 /// Header, change and body results are handed to a closure as a ``ProviderStream``, valid only
 /// inside the closure. The provider produces elements as the closure reads them
 /// (back-pressure). A stream that cannot deliver everything throws after the elements it did
-/// deliver; it never ends silently. Everything delivered before an error is a prefix of the
-/// complete result in its promised order (for headers: whole batches; see
-/// ``fetchHeaders(in:validity:uids:options:_:)``), so a caller can resume right after the last
-/// element it received.
+/// deliver; it never ends silently. What it delivered is correct but incomplete; to continue:
+/// - headers: fetch the requested UIDs minus the UIDs delivered (see
+///   ``fetchHeaders(in:validity:uids:options:_:)``);
+/// - changes: call again with the same sync point (elements replace, so repeats are harmless);
+/// - bodies: fetch the body again from its start.
 ///
 /// Leaving the closure before the stream ended may end the session: IMAP closes the connection
-/// when a response is left half-read (ascending header fetches, changes and bodies; not
-/// newest-first header fetches, which hold nothing open between batches). Check ``isUsable``.
-/// Errors thrown by the closure itself are rethrown unchanged.
+/// when a response is left half-read (changes and bodies). Header fetches, in either order, hold
+/// nothing open between batches, so leaving one early keeps the session usable. Check
+/// ``isUsable``. Errors thrown by the closure itself are rethrown unchanged.
 ///
 /// ## Errors
 /// Every error thrown is a ``MailProviderError`` (other than the closure's own errors).
@@ -97,21 +98,37 @@ public protocol MailProviderSession: Sendable {
   /// Streams the headers of the messages in `uids` that exist, in batches.
   ///
   /// UIDs that do not exist are skipped. Every batch holds between 1 and
-  /// ``HeaderFetchOptions/batchSize`` headers, in the order of ``HeaderFetchOptions/order``,
-  /// within and across batches. A message is delivered at most once. Messages that arrive
-  /// after the call started may be left out; find them with a later call.
+  /// ``HeaderFetchOptions/batchSize`` headers, sorted in the order of
+  /// ``HeaderFetchOptions/order`` within and across batches, whatever order the server answers
+  /// in. A message is delivered at most once per call. Messages that arrive after the call
+  /// started may be left out; find them with a later call. Providers may first list which of
+  /// `uids` exist; for a small set (the UIDs above the highest known) they list only that set,
+  /// not the whole mailbox.
   ///
   /// Batches are all or nothing. When a fetch fails partway through a batch, nothing of that
   /// batch is delivered and the stream throws at once; what was delivered before the error is a
-  /// whole number of batches, a prefix of the requested order. So after an error, the messages
-  /// still to fetch are exactly `uids` minus the UIDs delivered.
+  /// whole number of batches. Leaving the closure after any batch keeps the session usable.
   ///
-  /// When one message is too large for the provider's limits, the stream throws
-  /// ``MailProviderError/Kind/messageTooLarge`` with ``MailProviderError/uid`` naming it, and
-  /// nothing of its batch is delivered (for IMAP the session has then ended). To recover, on a
-  /// usable session: fetch `uids` minus the UIDs delivered minus that UID again, and fetch that
-  /// UID alone with ``HeaderFetchOptions/Detail/minimal``. Repeat if another message is too
-  /// large.
+  /// **Resuming.** After an error, or after leaving the closure early, the messages still to
+  /// fetch are exactly `uids` minus the UIDs delivered. This is the only resume rule: compute
+  /// the rest from the set of UIDs delivered, never from the last UID received.
+  ///
+  /// **A message too large.** When a message's header is too large for the provider's limits,
+  /// the stream throws ``MailProviderError/Kind/messageTooLarge`` and delivers nothing of that
+  /// message's batch (for IMAP the session has then ended). ``MailProviderError/uid`` is a UID of
+  /// that batch, or `nil` when the provider cannot tell which message of the batch it was (an
+  /// IMAP server may send the oversized data before the message's UID). With a
+  /// ``HeaderFetchOptions/batchSize`` of 1 it is never `nil`. To recover, on a usable session
+  /// (open a new one if this one ended), where `remaining` is `uids` minus every UID delivered
+  /// so far and minus every UID named too large so far:
+  /// 1. When `uid` is set: fetch `remaining` with the original options, and fetch `uid` alone
+  ///    with ``HeaderFetchOptions/Detail/minimal``.
+  /// 2. When `uid` is `nil`: fetch `remaining` with the same order and detail and a batch size
+  ///    of 1. If it fails as too large again, that error names the message: continue with
+  ///    step 1.
+  ///
+  /// Repeat for every message that is too large. Each error either names a message, which is
+  /// then left out, or leads to a fetch in batches of 1, which names one, so recovery ends.
   ///
   /// - Parameters:
   ///   - mailbox: The mailbox's path.
@@ -175,10 +192,11 @@ public protocol MailProviderSession: Sendable {
 public struct HeaderFetchOptions: Hashable, Sendable {
   /// The order of the messages.
   public enum Order: Hashable, Sendable {
-    /// Lowest UID first (oldest arrivals first). Cheapest for a few new messages.
+    /// Lowest UID first (oldest arrivals first), for new messages (the UIDs above the highest
+    /// known).
     case ascending
     /// Highest UID first (newest arrivals first), for a first synchronisation that should show
-    /// recent mail early. Providers may need to list the mailbox's UIDs first.
+    /// recent mail early.
     case newestFirst
   }
 

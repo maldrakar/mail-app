@@ -27,8 +27,9 @@ public struct FakeMailProvider: MailProvider {
 /// test can change the server while the code under test reads.
 ///
 /// It is as strict as the IMAP provider where the contract leaves room: header batches are all
-/// or nothing, a stream left before its end ends the session (except newest-first header
-/// fetches), and a stream read after the session ended throws.
+/// or nothing, a change or body stream left before its end ends the session (a header fetch
+/// holds nothing open between batches, in either order), and a stream read after the session
+/// ended throws.
 final class FakeMailSession: MailProviderSession {
   private let server: FakeMailServer
   private let state = Mutex(SessionState())
@@ -73,7 +74,7 @@ final class FakeMailSession: MailProviderSession {
   ) async throws -> Result {
     try await performStream(
       .fetchHeaders(mailbox, uids: uids, options: options), .fetchHeaders,
-      holdsStreamOpen: options.order == .ascending,
+      holdsStreamOpen: false,
       setUp: { () -> @Sendable () throws -> [MessageHeader]? in
         let (path, batches) = try server.withMailbox(mailbox) { box, _ in
           try Self.check(box, validity)
@@ -98,7 +99,11 @@ final class FakeMailSession: MailProviderSession {
               // Like IMAP: the batch fails at its oldest too-large message, and nothing of it
               // is delivered.
               let oversized =
-                minimal ? nil : present.sorted().first { mailbox?.oversized.contains($0) == true }
+                minimal
+                ? nil
+                : present.sorted().lazy.compactMap { uid in
+                  mailbox?.oversized[uid].map { (uid: uid, reportsUID: $0) }
+                }.first
               return (
                 present.compactMap { uid in
                   messages[uid].map { minimal ? Self.minimal($0.header) : $0.header }
@@ -106,9 +111,11 @@ final class FakeMailSession: MailProviderSession {
               )
             }
             if let oversized {
+              // A batch of one UID names its message even when the server would not.
+              let named = oversized.reportsUID || batch.count == 1
               throw MailProviderError(
-                .messageTooLarge, "the header of UID \(oversized) is too large", uid: oversized,
-                sessionEnded: true)
+                .messageTooLarge, "the header of a message is too large",
+                uid: named ? oversized.uid : nil, sessionEnded: true)
             }
             if !headers.isEmpty { return headers }
           }

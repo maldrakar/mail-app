@@ -200,6 +200,25 @@ struct IMAPProviderUnitTests {
     #expect(Mapping.requestRanges(short) == [1...5, 9...9])
   }
 
+  /// A header fetch lists only the requested UIDs when fewer of them lie below UIDNEXT than the
+  /// mailbox holds messages (new mail), and the whole mailbox otherwise.
+  @Test func aHeaderFetchListsOnlyASmallRequestedSet() {
+    func mailbox(_ count: Int, next: UInt32?) -> SelectedMailbox {
+      SelectedMailbox(
+        path: "INBOX", uidValidity: 1, uidNext: next, highestModSequence: nil,
+        messageCount: count)
+    }
+    let above: MessageUIDSet = [2_991...UInt32.max]
+    #expect(IMAPProviderSession.listsRequestedUIDsOnly(above, in: mailbox(3_000, next: 3_001)))
+    #expect(IMAPProviderSession.listsRequestedUIDsOnly(above, in: mailbox(3_000, next: 2_991)))
+    #expect(!IMAPProviderSession.listsRequestedUIDsOnly(.all, in: mailbox(3_000, next: 3_001)))
+    #expect(
+      !IMAPProviderSession.listsRequestedUIDsOnly([1...2_999], in: mailbox(2_000, next: 3_000)))
+    // Without UIDNEXT, every requested UID may exist.
+    #expect(!IMAPProviderSession.listsRequestedUIDsOnly(above, in: mailbox(3_000, next: nil)))
+    #expect(IMAPProviderSession.listsRequestedUIDsOnly([5...9], in: mailbox(3_000, next: nil)))
+  }
+
   // MARK: Settings and credentials
 
   @Test func secretsMapToTheIMAPSignIn() {
