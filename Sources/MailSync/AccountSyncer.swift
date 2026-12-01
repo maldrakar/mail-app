@@ -60,6 +60,11 @@ actor AccountSyncer {
   /// ``isHeldUntilNamed(_:)``): while set, no session is opened, across ``stop()`` and
   /// ``start()`` too, until the account is updated or synced by name.
   private(set) var heldIssue: SyncIssue?
+  /// How many times the account was updated (with a retry) or synced by name. A pass that ends
+  /// with a held failure holds it only when no such request arrived while it ran: a request
+  /// that arrived meanwhile (new credentials while the old ones were being refused) is served
+  /// by another pass, not lost.
+  private var namedRequests: UInt64 = 0
 
   // Waking the loop.
   private var triggered = false
@@ -125,6 +130,7 @@ actor AccountSyncer {
     provider = context.providerFactory(account)
     if retrying {
       heldIssue = nil
+      namedRequests += 1
       trigger(explicit: true)
     }
   }
@@ -135,7 +141,10 @@ actor AccountSyncer {
   /// - Parameter named: Whether the account was named (a sync of this account rather than of
   ///   every account). Only then is a held failure (``heldIssue``) retried.
   func syncNow(named: Bool) {
-    if named { heldIssue = nil }
+    if named {
+      heldIssue = nil
+      namedRequests += 1
+    }
     trigger(explicit: true)
   }
 
@@ -143,11 +152,23 @@ actor AccountSyncer {
   /// retrying with the same secret or certificate fails again, and providers lock accounts after
   /// repeated failed sign-ins, so neither a start, nor a periodic pass, nor a sync of every
   /// account retries it.
+  ///
+  /// Missing credentials are not held: the secret may arrive from another device (iCloud
+  /// Keychain, 0012) without any action of the user, and checking costs nothing on the server,
+  /// because a provider reports them before it connects (see
+  /// ``MailProvider/MailProvider/openSession()``). They are checked again on every start, sync
+  /// and periodic pass (``isRecheckedPeriodically(_:)``).
   static func isHeldUntilNamed(_ kind: MailProviderError.Kind) -> Bool {
     switch kind {
-    case .authenticationRejected, .credentialsMissing, .secureConnectionFailed: true
+    case .authenticationRejected, .secureConnectionFailed: true
     default: false
     }
+  }
+
+  /// Whether a failure that needs attention is nevertheless checked again at the periodic
+  /// interval: missing credentials, which may arrive without the user acting.
+  static func isRecheckedPeriodically(_ kind: MailProviderError.Kind) -> Bool {
+    kind == .credentialsMissing
   }
 
   /// Runs one pass and closes its session, without the loop: for tests of the sync algorithm.
@@ -178,6 +199,7 @@ actor AccountSyncer {
         continue
       }
       var response: FailureResponse?
+      let namedBeforePass = namedRequests
       do {
         passState = PassState()
         try await pass()
@@ -213,11 +235,17 @@ actor AccountSyncer {
         }
       case .attention(let issue):
         retryAttempt = 0
-        if Self.isHeldUntilNamed(issue.kind) { heldIssue = issue }
-        deadline = nil
+        // A named request during the pass (it also triggered the loop) gets another pass.
+        if Self.isHeldUntilNamed(issue.kind) && namedRequests == namedBeforePass {
+          heldIssue = issue
+        }
+        let recheck =
+          Self.isRecheckedPeriodically(issue.kind)
+          ? now.addingTimeInterval(context.policy.periodicInterval.timeInterval) : nil
+        deadline = recheck
         hub.update(id) { status in
           status.activity = .needsAttention(issue)
-          status.nextSync = nil
+          status.nextSync = recheck
           status.finishedPasses += 1
         }
       }

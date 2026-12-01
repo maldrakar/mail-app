@@ -155,12 +155,10 @@ struct LifecycleTests {
 
 @Suite(.timeLimit(.minutes(1)))
 struct HeldFailureTests {
-  /// A rejected sign-in, missing credentials or an untrusted certificate are retried neither by
-  /// a restart nor by a sync of every account (providers lock accounts after repeated failed
-  /// sign-ins), only by a sync naming the account or an update.
-  @Test(arguments: [
-    MailProviderError.Kind.authenticationRejected, .credentialsMissing, .secureConnectionFailed,
-  ])
+  /// A rejected sign-in or an untrusted certificate are retried neither by a restart nor by a
+  /// sync of every account (providers lock accounts after repeated failed sign-ins), only by a
+  /// sync naming the account or an update.
+  @Test(arguments: [MailProviderError.Kind.authenticationRejected, .secureConnectionFailed])
   func aHeldFailureSurvivesStopAndStartUntilTheAccountIsNamed(kind: MailProviderError.Kind)
     async throws
   {

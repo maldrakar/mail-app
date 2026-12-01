@@ -87,10 +87,11 @@ struct RetryTests {
   }
 
   /// A failure that the user must resolve stops the account: no timer, no retry however long
-  /// the engine runs; an explicit sync tries once more.
+  /// the engine runs; an explicit sync tries once more. (Missing credentials are checked again
+  /// periodically: see HeldFailureTests.)
   @Test(
     arguments: [
-      MailProviderError.Kind.authenticationRejected, .credentialsMissing, .secureConnectionFailed,
+      MailProviderError.Kind.authenticationRejected, .secureConnectionFailed,
       .unsupported, .permanent,
     ], [FakeMailServer.Operation.openSession, .listMailboxes])
   func accountFailuresStopTheAccountUntilToldTo(

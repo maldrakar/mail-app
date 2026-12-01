@@ -21,6 +21,9 @@ package final class LifecycleQueue: Sendable {
 
   package init() {}
 
+  /// The number of operations waiting for their turn (not counting the running one).
+  var waitingCount: Int { state.withLock { $0.waiting.count } }
+
   /// Runs `body` once every operation that asked before it has finished.
   package nonisolated(nonsending) func run<T>(
     _ body: () async throws -> T

@@ -12,6 +12,10 @@ import MailModel
 public protocol MailProvider: Sendable {
   /// Connects to the account's server and signs in.
   ///
+  /// When no credential is stored, throws ``MailProviderError/Kind/credentialsMissing`` before
+  /// making any connection: the engine checks again periodically, which must cost nothing on
+  /// the server.
+  ///
   /// - Throws: ``MailProviderError`` (``MailProviderError/Kind/credentialsMissing``,
   ///   ``MailProviderError/Kind/authenticationRejected``, ``MailProviderError/Kind/transient``,
   ///   ``MailProviderError/Kind/secureConnectionFailed``, ``MailProviderError/Kind/unsupported``,

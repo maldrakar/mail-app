@@ -36,6 +36,8 @@ public actor MailEngine {
   private let credentials: any CredentialStore
   let sync: SyncEngine
   private let lifecycle = LifecycleQueue()
+  /// Deletes an account's rows from the store; replaced by tests to make the deletion fail.
+  var deleteAccountRows: @Sendable (AccountID) async throws -> Void
 
   /// Creates an engine with a provider factory of your own (tests pass fakes).
   ///
@@ -59,6 +61,7 @@ public actor MailEngine {
   ) {
     self.database = database
     self.credentials = credentialStore
+    self.deleteAccountRows = { [database] id in try await database.deleteAccount(id) }
     self.sync = SyncEngine(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
       policy: policy, reportBug: reportBug)
@@ -147,21 +150,21 @@ public actor MailEngine {
   /// mailboxes, messages and settings from the store, then its secret from the credential
   /// store.
   ///
-  /// When deleting the rows fails, the account is kept and syncs as before, and the error is
-  /// thrown. When deleting the secret fails, the account is gone (no task, status or row) and
-  /// the error is thrown; removing it again deletes the secret.
+  /// When deleting the rows fails, the account is kept as it was (a failure that waits for
+  /// the user keeps waiting) and syncs as before, and the error is thrown. When deleting the
+  /// secret fails, the account is gone (no task, status or row) and the error is thrown;
+  /// removing it again deletes the secret.
   public func removeAccount(_ id: AccountID) async throws {
     try await lifecycle.run {
-      let stored = try await database.accounts().first { $0.id == id }
-      await sync.remove(id)
-      do {
-        try await database.deleteAccount(id)
-      } catch {
-        if let stored { await sync.add(stored) }
-        throw error
-      }
+      let deleteRows = deleteAccountRows
+      try await sync.remove(id, deletingWhileStopped: { try await deleteRows(id) })
       try await credentials.deleteSecret(for: id)
     }
+  }
+
+  /// Replaces how an account's rows are deleted, for tests.
+  func setDeleteAccountRows(_ delete: @escaping @Sendable (AccountID) async throws -> Void) {
+    deleteAccountRows = delete
   }
 
   // MARK: Sync

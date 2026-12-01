@@ -17,7 +17,9 @@ import MailStore
 /// listing the mailboxes (``AccountFailure``), and
 /// ``SyncPolicy/consecutiveMailboxFailureLimit`` mailboxes in a row failing with a transient
 /// error, which means the connection, not a mailbox, fails. So an offline device does not walk
-/// through every mailbox reconnecting.
+/// through every mailbox reconnecting. Each such failure costs a new session, so a pass also
+/// ends after ``SyncPolicy/mailboxFailuresPerPassLimit`` of them in all, in a row or not (a
+/// server refusing every other mailbox).
 extension AccountSyncer {
   /// How many times one mailbox is attempted in a pass when the server says to rebuild it,
   /// that it vanished, or that a message vanished. Bounded, so a confused server cannot keep
@@ -35,7 +37,9 @@ extension AccountSyncer {
       uniquingKeysWith: { first, _ in first })
     var firstFailure: MailProviderError?
     var failuresInARow = 0
+    var failures = 0
     let failureLimit = max(context.policy.consecutiveMailboxFailureLimit, 1)
+    let failuresPerPass = max(context.policy.mailboxFailuresPerPassLimit, 1)
     for (index, mailbox) in mailboxes.enumerated() {
       try Task.checkCancellation()
       hub.update(id) { $0.activity = .syncing(completed: index, total: mailboxes.count) }
@@ -56,7 +60,8 @@ extension AccountSyncer {
         await closeSession()
         firstFailure = firstFailure ?? error
         failuresInARow += 1
-        if failuresInARow >= failureLimit { throw error }
+        failures += 1
+        if failuresInARow >= failureLimit || failures >= failuresPerPass { throw error }
       }
     }
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }

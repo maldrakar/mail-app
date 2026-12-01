@@ -119,6 +119,27 @@ public actor SyncEngine {
     }
   }
 
+  /// Stops syncing an account, runs `deleteData` while it is stopped, and forgets the account
+  /// once `deleteData` has succeeded. When it throws, the account is kept as it was (with
+  /// whatever waits for the user, such as a rejected password), syncs again if the engine
+  /// runs, and the error is rethrown. Nothing else of the engine's lifecycle runs meanwhile.
+  package func remove(
+    _ id: AccountID, deletingWhileStopped deleteData: @Sendable () async throws -> Void
+  ) async throws {
+    try await lifecycle.run {
+      let syncer = syncers[id]
+      await syncer?.stop()
+      do {
+        try await deleteData()
+      } catch {
+        if isRunning { await syncer?.start() }
+        throw error
+      }
+      syncers[id] = nil
+      context.hub.remove(id)
+    }
+  }
+
   // MARK: Running
 
   /// Starts syncing every account the engine knows.
