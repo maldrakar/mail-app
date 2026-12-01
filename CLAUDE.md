@@ -48,6 +48,8 @@ English for code, comments, docs, commit messages and pull requests.
 - One command validates everything: `scripts/check.sh`. It runs, in order, a strict format lint (`swift format lint`), `swift build` and `swift test`, and stops at the first failure.
 - CI runs the same script, and so does the orchestrator's test gate (`.claude/test-command`). Every pull request must pass it.
 - Run a single test with `swift test --filter <name>`.
+- `scripts/integration.sh` runs the checks that need a real IMAP server; it is not part of `scripts/check.sh` and CI runs it as a separate job. It needs Homebrew Dovecot (`brew install dovecot`).
+- `scripts/mail-test-server.sh start|stop` runs a throwaway Dovecot as the current user on free localhost ports and prints its connection details as `KEY=value` lines (usage at the top of the script).
 - New validations are added to `scripts/check.sh`, not run as ad-hoc commands.
 - `scripts/check.sh` stays fast: format lint, build and unit tests only. Heavy checks (simulators, UI tests, device runs) never go into it and are not run locally by default; they run in CI or as a separate step on request.
 - The format lint covers only the paths listed in `scripts/check.sh`. When a new source folder is added (for example app targets), add it to that line in the same pull request.

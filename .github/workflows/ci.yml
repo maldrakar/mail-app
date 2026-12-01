@@ -36,3 +36,36 @@ jobs:
 
       - name: Run scripts/check.sh
         run: scripts/check.sh
+
+  integration:
+    name: Integration (local IMAP server)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Select the newest Xcode 26.x
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null \
+            | grep -viE 'beta|release_candidate' | sort -V | tail -n 1 || true)
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Install Dovecot
+        run: |
+          brew install dovecot
+          "$(brew --prefix dovecot)/sbin/dovecot" --version
+
+      - name: Run scripts/integration.sh
+        run: scripts/integration.sh
