@@ -1,8 +1,8 @@
-// For tests only, and compiled only into test builds: debug builds (what `swift build` and
-// `swift test` make) and builds made with `-Xswiftc -DMAIL_APP_TEST_CREDENTIALS` (the speed
-// measurement script). A release build (`swift build -c release`) does not contain it, so the
-// environment variable that selects it has no effect there.
-#if DEBUG || MAIL_APP_TEST_CREDENTIALS
+// For tests only, and compiled only into builds made with `-Xswiftc -DMAIL_APP_TEST_CREDENTIALS`
+// (the integration tests and the speed measurement script, each into its own build path).
+// Normal builds, debug (`swift build`, `swift test`) and release alike, do not contain it or
+// the name of the environment variable that selects it.
+#if MAIL_APP_TEST_CREDENTIALS
   import Foundation
   import MailCredentials
   import MailModel
@@ -15,6 +15,21 @@
   #elseif canImport(Musl)
     import Musl
   #endif
+
+  private func writeBytes(_ descriptor: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
+    #if canImport(Darwin)
+      Darwin.write(descriptor, bytes, count)
+    #elseif canImport(Glibc)
+      Glibc.write(descriptor, bytes, count)
+    #else
+      Musl.write(descriptor, bytes, count)
+    #endif
+  }
+
+  extension CredentialStores {
+    /// The environment variable that selects the insecure test store.
+    static let testStoreVariable = "MAIL_APP_INSECURE_TEST_CREDENTIALS_FILE"
+  }
 
   /// A credential store in a plain file, so that separate runs of the executable share secrets
   /// in tests that must not touch the user's Keychain (the integration tests against the local
@@ -70,21 +85,31 @@
       }
     }
 
+    /// Writes a new file next to the old one and renames it over it. The new file is created
+    /// owner-only (0600) by `open` itself, so its content is never readable by others, not even
+    /// for a moment; an existing leftover is removed first, as its mode may be wider.
     private func write(_ items: [String: String]) throws {
-      do {
-        let data = try JSONEncoder().encode(items)
-        let temporary = url.appendingPathExtension("tmp")
-        guard
-          FileManager.default.createFile(
-            atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600])
-        else { throw CredentialStoreError.failed("cannot write the test credential file") }
-        guard rename(temporary.path, url.path) == 0 else {
-          throw CredentialStoreError.failed("cannot write the test credential file")
+      let failure = CredentialStoreError.failed("cannot write the test credential file")
+      guard let data = try? JSONEncoder().encode(items) else { throw failure }
+      let temporary = url.path + ".tmp"
+      unlink(temporary)
+      let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+      guard descriptor >= 0 else { throw failure }
+      let written = data.withUnsafeBytes { buffer -> Bool in
+        var offset = 0
+        while offset < buffer.count {
+          let count = writeBytes(descriptor, buffer.baseAddress! + offset, buffer.count - offset)
+          if count < 0 {
+            if errno == EINTR { continue }
+            return false
+          }
+          offset += count
         }
-      } catch let error as CredentialStoreError {
-        throw error
-      } catch {
-        throw CredentialStoreError.failed("cannot write the test credential file")
+        return true
+      }
+      guard close(descriptor) == 0, written, rename(temporary, url.path) == 0 else {
+        unlink(temporary)
+        throw failure
       }
     }
   }

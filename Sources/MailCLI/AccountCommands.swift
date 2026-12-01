@@ -55,8 +55,8 @@ struct AccountAddCommand: RunnableCommand {
 
   @Option(
     help: ArgumentHelp(
-      "How the connection is secured: tls, starttls, or none (none only for a server on this "
-        + "computer).", valueName: "mode"))
+      "How the connection is secured: tls (default), or none (only for a server on this "
+        + "computer). STARTTLS is not supported yet.", valueName: "mode"))
   var security: String?
 
   @Option(help: "The user name to sign in with (default: the address).")
@@ -106,18 +106,17 @@ struct AccountAddCommand: RunnableCommand {
           + "this computer (localhost).")
     }
     let user = username ?? email
-    let outgoingHost =
-      preset?.outgoingHost
-      ?? (incomingHost.hasPrefix("imap.") ? "smtp." + incomingHost.dropFirst(5) : incomingHost)
     let account = Account(
       displayName: name ?? email, emailAddress: email,
       providerKind: preset?.kind ?? .genericIMAP,
       incoming: ServerSettings(
         host: incomingHost, port: incomingPort, security: securityMode, username: user),
-      // Not used before sending arrives (stage 3); then it becomes editable.
-      outgoing: ServerSettings(host: outgoingHost, port: 465, security: .tls, username: user))
+      // Not used before sending arrives (stage 3). A preset's documented settings, or none
+      // (an empty host) for another server: they are not guessed.
+      outgoing: preset?.outgoing(username: user) ?? ProviderPreset.notSet(username: user))
 
-    let database = try context.openDatabase()
+    let (database, lock) = try context.openDatabaseForWriting()
+    defer { withExtendedLifetime(lock) {} }
     let existing = try await database.accounts()
     if let duplicate = existing.first(where: {
       $0.emailAddress.lowercased() == email.lowercased()
@@ -136,7 +135,7 @@ struct AccountAddCommand: RunnableCommand {
     let secret = preset?.secret(password) ?? .password(password)
 
     let mailboxes = try await AccountChecks.checkSignIn(
-      account, secret: secret, password: password, preset: preset, context: context)
+      account, secret: secret, preset: preset, context: context)
     try await context.engine(database: database, store: store).addAccount(account, secret: secret)
 
     if context.json {
@@ -161,9 +160,14 @@ struct AccountAddCommand: RunnableCommand {
   static func parseSecurity(_ text: String) throws -> ConnectionSecurity {
     switch text.lowercased() {
     case "tls", "ssl": return .tls
-    case "starttls": return .startTLS
+    case "starttls":
+      // The IMAP connection does not upgrade with STARTTLS yet; storing the setting would make
+      // the account connect in plain text or fail at every sync.
+      throw CLIError.usage("STARTTLS is not supported yet; use TLS on port 993 (--security tls).")
     case "none", "plain": return .none
-    default: throw CLIError.usage("Unknown security mode \"\(text)\"; use tls, starttls or none.")
+    default:
+      throw CLIError.usage(
+        "Unknown security mode \"\(TextWidth.sanitize(text))\"; use tls or none.")
     }
   }
 
@@ -186,9 +190,10 @@ enum AccountChecks {
   }
 
   /// Signs in once with `secret` without storing it anywhere, and returns the number of
-  /// mailboxes the server lists. Failures are explained without the secret.
+  /// mailboxes the server lists. Failures are explained without the secret: the provider
+  /// removes it (and its encoded forms) from every error it reports.
   static func checkSignIn(
-    _ account: Account, secret: AccountSecret, password: String, preset: ProviderPreset?,
+    _ account: Account, secret: AccountSecret, preset: ProviderPreset?,
     context: CommandContext
   ) async throws -> Int {
     context.note("Signing in to \(account.incoming.host):\(account.incoming.port)...")
@@ -197,12 +202,9 @@ enum AccountChecks {
       let mailboxes = try await MailEngine.checkSignIn(context.provider(for: account, store: probe))
       return mailboxes.filter(\.isSelectable).count
     } catch let error as MailProviderError {
-      var failure = CLIError.provider(
+      throw CLIError.provider(
         error, server: "\(account.incoming.host):\(account.incoming.port)",
         hint: preset?.signInHint)
-      // Defence in depth: providers never put the secret in a detail, and neither may we.
-      failure.message = failure.message.replacingOccurrences(of: password, with: "<redacted>")
-      throw failure
     }
   }
 
@@ -273,7 +275,8 @@ struct AccountRemoveCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let database = try context.openDatabase()
+    let (database, lock) = try context.openDatabaseForWriting()
+    defer { withExtendedLifetime(lock) {} }
     let target = try AccountSelection.resolve(account, in: try await database.accounts())
     if !yes {
       let answer = try context.ask(
@@ -322,7 +325,8 @@ struct AccountSetPasswordCommand: RunnableCommand {
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     let store = try context.credentialStore()
-    let database = try context.openDatabase()
+    let (database, lock) = try context.openDatabaseForWriting()
+    defer { withExtendedLifetime(lock) {} }
     let target = try AccountSelection.resolve(account, in: try await database.accounts())
     let preset = AccountChecks.preset(of: target)
     let password = try PasswordInput.read(
@@ -332,7 +336,7 @@ struct AccountSetPasswordCommand: RunnableCommand {
         + "\(TextWidth.sanitize(target.emailAddress)): ")
     let secret = preset?.secret(password) ?? .password(password)
     _ = try await AccountChecks.checkSignIn(
-      target, secret: secret, password: password, preset: preset, context: context)
+      target, secret: secret, preset: preset, context: context)
     try await context.engine(database: database, store: store).updateAccount(
       target, secret: secret)
     if context.json {

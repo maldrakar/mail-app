@@ -149,8 +149,7 @@ struct MailboxesCommand: RunnableCommand {
     }
     for (index, group) in groups.enumerated() {
       if index > 0 { context.printLine() }
-      context.printLine(
-        Style.bold.apply(TextWidth.sanitize(group.account.email), enabled: context.colors))
+      context.printLine(group.account.email, style: .bold)
       guard !group.mailboxes.isEmpty else {
         context.printLine("  no mailboxes yet; run `\(AppIdentity.name) sync`")
         continue

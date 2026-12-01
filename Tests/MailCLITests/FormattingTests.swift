@@ -122,7 +122,8 @@ import Testing
   }
 }
 
-#if DEBUG || MAIL_APP_TEST_CREDENTIALS
+// Built and run only with -Xswiftc -DMAIL_APP_TEST_CREDENTIALS (scripts/integration.sh).
+#if MAIL_APP_TEST_CREDENTIALS
   @Suite struct InsecureTestCredentialStoreTests {
     @Test func secretsSurviveAcrossInstancesInAnOwnerOnlyFile() async throws {
       let path = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -138,6 +139,22 @@ import Testing
       try await reopened.deleteSecret(for: account)
       #expect(try await reopened.secret(for: account) == nil)
       #expect(throws: CLIError.self) { try InsecureTestCredentialStore(path: "relative.json") }
+    }
+
+    @Test func aLeftoverTemporaryFileWithWidePermissionsIsNotReused() async throws {
+      let path = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "creds-\(UUID().uuidString).json"
+      ).path
+      defer {
+        try? FileManager.default.removeItem(atPath: path)
+        try? FileManager.default.removeItem(atPath: path + ".tmp")
+      }
+      FileManager.default.createFile(
+        atPath: path + ".tmp", contents: Data("old".utf8),
+        attributes: [.posixPermissions: 0o644])
+      try await InsecureTestCredentialStore(path: path).setSecret(.password("pw"), for: AccountID())
+      #expect(permissions(try FileManager.default.attributesOfItem(atPath: path)) == 0o600)
+      #expect(!FileManager.default.fileExists(atPath: path + ".tmp"))
     }
 
     @Test func itIsSelectedOnlyByItsVariableAndSaysSo() throws {

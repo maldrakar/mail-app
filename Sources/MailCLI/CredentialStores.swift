@@ -7,10 +7,14 @@ import MailCredentials
 
 /// Which credential store the client uses (0012: secrets live in the Keychain only).
 enum CredentialStores {
-  /// The environment variable that selects the insecure test store. See
-  /// ``InsecureTestCredentialStore``: honoured only by debug builds and builds made with
-  /// `-Xswiftc -DMAIL_APP_TEST_CREDENTIALS`.
-  static let testStoreVariable = "MAIL_APP_INSECURE_TEST_CREDENTIALS_FILE"
+  /// How the credential store is named to people.
+  static let displayName = "the Keychain"
+
+  /// What to do when the Keychain refuses access.
+  static let accessHint =
+    "If macOS asked for access to the Keychain, choose Always Allow (a newly built "
+    + "\(AppIdentity.name) asks again). Over SSH or without a logged-in desktop session the "
+    + "Keychain cannot ask, so run the command in a Terminal on this Mac."
 
   /// The store for a real run.
   ///
@@ -22,12 +26,12 @@ enum CredentialStores {
   static func live(
     dataDirectory: URL, variables: [String: String], warn: @Sendable (String) -> Void
   ) throws -> any CredentialStore {
-    #if DEBUG || MAIL_APP_TEST_CREDENTIALS
+    #if MAIL_APP_TEST_CREDENTIALS
       if let path = variables[testStoreVariable] {
         let store = try InsecureTestCredentialStore(path: path)
         warn(
           "\(AppIdentity.name): WARNING: \(testStoreVariable) is set: secrets are kept "
-            + "unencrypted in \(store.url.path) (for tests only)\n")
+            + "unencrypted in \(TextWidth.sanitize(store.url.path)) (for tests only)\n")
         return store
       }
     #endif

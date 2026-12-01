@@ -37,6 +37,7 @@ struct CLIError: Error, Hashable, Sendable {
     case platformUnsupported
     case credentialStore
     case store
+    case busy
     case interrupted
     case failed
   }
@@ -58,11 +59,12 @@ struct CLIError: Error, Hashable, Sendable {
   private static func defaultStatus(_ code: Code) -> Int32 {
     switch code {
     case .usage: ExitStatus.usage
-    case .authenticationRejected, .credentialsMissing, .certificate, .unsupported:
+    case .authenticationRejected, .credentialsMissing, .certificate, .unsupported,
+      .credentialStore:
       ExitStatus.needsAttention
     case .interrupted: ExitStatus.interrupted
-    case .notFound, .ambiguous, .alreadyExists, .network, .server, .platformUnsupported,
-      .credentialStore, .store, .failed:
+    case .notFound, .ambiguous, .alreadyExists, .network, .server, .platformUnsupported, .store,
+      .busy, .failed:
       ExitStatus.failure
     }
   }
@@ -114,6 +116,17 @@ struct CLIError: Error, Hashable, Sendable {
     return CLIError(code, message)
   }
 
+  /// A failure of the credential store `storeName` ("the Keychain") while reading the secret
+  /// of the account with address `account`.
+  static func credentialStore(_ error: CredentialStoreError, storeName: String, account: String)
+    -> CLIError
+  {
+    CLIError(
+      .credentialStore,
+      "Could not read the password of \(account) from \(storeName): \(error). "
+        + CredentialStores.accessHint)
+  }
+
   /// Any error, explained.
   static func from(_ error: any Error) -> CLIError {
     switch error {
@@ -122,7 +135,10 @@ struct CLIError: Error, Hashable, Sendable {
     case let error as MailProviderError:
       return provider(error, server: "the server")
     case let error as CredentialStoreError:
-      return CLIError(.credentialStore, "The credential store failed: \(error).")
+      return CLIError(
+        .credentialStore,
+        "Could not use \(CredentialStores.displayName): \(error). \(CredentialStores.accessHint)"
+      )
     case let error as MailStoreError:
       return CLIError(.store, "The local store failed: \(error).")
     case is CancellationError:

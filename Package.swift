@@ -150,6 +150,8 @@ let package = Package(
       dependencies: [
         "MailCLI", "MailCredentials", "MailEngine", "MailModel", "MailProvider",
         "MailProviderTestSupport", "MailStore", "MailSync",
+        // To hold a write transaction from a second connection (concurrent use).
+        .product(name: "GRDB", package: "GRDB.swift"),
       ],
       swiftSettings: strictSettings
     ),

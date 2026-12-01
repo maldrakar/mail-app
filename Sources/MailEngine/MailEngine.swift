@@ -154,13 +154,18 @@ extension MailEngine {
   /// engine. For a command-line run that syncs one account (`sync --account`).
   ///
   /// Accounts this engine already knows (added through it, or by an earlier start) start too.
-  /// Identifiers of accounts that are not stored are ignored.
-  public func start(only accounts: Set<AccountID>) async throws {
+  /// Identifiers of accounts that are not stored (removed meanwhile, for example) are ignored.
+  ///
+  /// - Returns: The accounts of `accounts` that sync: those this engine knows after the call.
+  ///   Wait only for these; the others will never report a pass.
+  @discardableResult
+  public func start(only accounts: Set<AccountID>) async throws -> Set<AccountID> {
     let known = Set(await sync.accountIDs)
     for account in try await database.accounts()
     where accounts.contains(account.id) && !known.contains(account.id) {
       await sync.add(account)
     }
     await sync.start()
+    return accounts.intersection(await sync.accountIDs)
   }
 }

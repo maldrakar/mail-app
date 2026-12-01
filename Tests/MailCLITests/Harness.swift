@@ -88,7 +88,14 @@ struct FakeSigningInProvider: MailProvider {
     guard let server else {
       throw MailProviderError(.transient, "connection refused", sessionEnded: true)
     }
-    guard let secret = try await credentials.secret(for: accountID) else {
+    let stored: AccountSecret?
+    do {
+      stored = try await credentials.secret(for: accountID)
+    } catch let error as CredentialStoreError {
+      // As the IMAP provider classifies it: indistinguishable by kind from a network failure.
+      throw MailProviderError(.transient, "\(error)", sessionEnded: true)
+    }
+    guard let secret = stored else {
       throw MailProviderError(.credentialsMissing, "no credential", sessionEnded: true)
     }
     guard secret == .password(password) || secret == .appPassword(password) else {
@@ -97,6 +104,22 @@ struct FakeSigningInProvider: MailProvider {
         sessionEnded: true)
     }
     return try await FakeMailProvider(server: server).openSession()
+  }
+}
+
+/// A store whose reads fail; writes and deletes go to `base`.
+struct FailingReadsStore: CredentialStore {
+  let base: any CredentialStore
+  let failure: CredentialStoreError
+
+  func secret(for account: AccountID) async throws -> AccountSecret? { throw failure }
+
+  func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    try await base.setSecret(secret, for: account)
+  }
+
+  func deleteSecret(for account: AccountID) async throws {
+    try await base.deleteSecret(for: account)
   }
 }
 
@@ -120,6 +143,10 @@ final class Harness: Sendable {
   private let servers = Mutex<[String: Server]>([:])
   /// Failures to throw when opening a session, by host.
   private let hostFailures = Mutex<[String: MailProviderError]>([:])
+  /// A failure to throw when a command reads a secret from the credential store.
+  private let readFailure = Mutex<CredentialStoreError?>(nil)
+  /// Run when a command asks for the credential store (after it listed the accounts).
+  private let credentialStoreHook = Mutex<(@Sendable () -> Void)?>(nil)
   private let interruptStream: AsyncStream<Int32>
   private let interruptContinuation: AsyncStream<Int32>.Continuation
 
@@ -148,6 +175,19 @@ final class Harness: Sendable {
     hostFailures.withLock { $0[host] = error }
   }
 
+  /// Makes every read of a secret by a command fail, as a Keychain that refuses access does.
+  func failSecretReads(with error: CredentialStoreError?) {
+    readFailure.withLock { $0 = error }
+  }
+
+  /// Runs `hook` whenever a command asks for the credential store.
+  func onCredentialStore(_ hook: (@Sendable () -> Void)?) {
+    credentialStoreHook.withLock { $0 = hook }
+  }
+
+  /// The database file.
+  var databaseFile: URL { dataDirectory.appendingPathComponent(AppIdentity.databaseFileName) }
+
   /// Sends an interrupting signal to the running command.
   func interrupt() {
     interruptContinuation.yield(2)
@@ -162,7 +202,11 @@ final class Harness: Sendable {
     return CLIEnvironment(
       output: output, errorOutput: errors, input: input, terminal: terminal,
       variables: [:], homeDirectory: directory, timeZone: timeZone,
-      credentialStore: { [credentials] _ in credentials },
+      credentialStore: { [self] _ in
+        credentialStoreHook.withLock { $0 }?()
+        guard let failure = readFailure.withLock({ $0 }) else { return credentials }
+        return FailingReadsStore(base: credentials, failure: failure)
+      },
       makeProvider: { [self] account, store in
         let entry = servers.withLock { $0[account.emailAddress] }
         return FakeSigningInProvider(

@@ -50,7 +50,8 @@ enum JSONOutput {
     var email: String
     var provider: String
     var incoming: Server
-    var outgoing: Server
+    /// `null` when not set (an account on a server without a preset).
+    var outgoing: Server?
 
     init(_ account: Account) {
       id = account.id.description
@@ -58,7 +59,21 @@ enum JSONOutput {
       email = account.emailAddress
       provider = account.providerKind.rawValue
       incoming = Server(account.incoming)
-      outgoing = Server(account.outgoing)
+      outgoing = account.outgoing.host.isEmpty ? nil : Server(account.outgoing)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+      case id, name, email, provider, incoming, outgoing
+    }
+
+    func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(id, forKey: .id)
+      try container.encode(name, forKey: .name)
+      try container.encode(email, forKey: .email)
+      try container.encode(provider, forKey: .provider)
+      try container.encode(incoming, forKey: .incoming)
+      try container.encode(outgoing, forKey: .outgoing)
     }
   }
 

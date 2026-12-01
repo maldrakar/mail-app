@@ -41,10 +41,14 @@ enum TextWidth {
   /// `text` safe to print on a terminal: control characters (escape sequences, line breaks,
   /// tabs) become spaces and bidirectional overrides are removed, so a subject cannot move the
   /// cursor, change colours or reorder what is shown.
-  static func sanitize(_ text: String) -> String {
+  ///
+  /// - Parameter keepingLineBreaks: Keep line feeds (for multi-line messages); carriage
+  ///   returns still become spaces.
+  static func sanitize(_ text: String, keepingLineBreaks: Bool = false) -> String {
     var scalars = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {
       switch scalar.value {
+      case 0x0A where keepingLineBreaks: scalars.append(scalar)
       case 0x00...0x1F, 0x7F...0x9F: scalars.append(" ")
       case 0x202A...0x202E, 0x2066...0x2069: continue
       default: scalars.append(scalar)

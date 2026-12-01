@@ -74,9 +74,7 @@ struct VerifyCommand: RunnableCommand {
             result: comparison.matches ? "match" : "mismatch", error: nil,
             mailboxes: comparison.mailboxes.map(Self.result)))
       } catch let error as MailProviderError {
-        let failure = CLIError.provider(
-          error, server: "\(account.incoming.host):\(account.incoming.port)",
-          hint: AccountChecks.preset(of: account)?.signInHint)
+        let failure = store.explain(error, for: account)
         errorStatus = errorStatus ?? failure.exitStatus
         results.append(
           AccountResult(
@@ -99,12 +97,11 @@ struct VerifyCommand: RunnableCommand {
     }
     for (index, result) in results.enumerated() {
       if index > 0 { context.printLine() }
-      context.printLine(
-        Style.bold.apply(TextWidth.sanitize(result.account.email), enabled: context.colors))
+      context.printLine(result.account.email, style: .bold)
       if let error = result.error {
-        context.printLine(
+        context.print(
           "  " + Style.red.apply("error", enabled: context.colors) + ": "
-            + TextWidth.sanitize(error.message))
+            + TextWidth.sanitize(error.message) + "\n")
         continue
       }
       var columns: [Table.Column] = [
@@ -144,19 +141,14 @@ struct VerifyCommand: RunnableCommand {
     let total = results.flatMap(\.mailboxes).count
     switch overall {
     case "match":
-      context.printLine(
-        Style.green.apply("All \(total) mailboxes match the server.", enabled: context.colors))
+      context.printLine("All \(total) mailboxes match the server.", style: .green)
     case "mismatch":
-      context.printLine(
-        Style.red.apply(
-          "\(mismatched) of \(total) mailboxes do not match the server.", enabled: context.colors))
+      context.printLine("\(mismatched) of \(total) mailboxes do not match the server.", style: .red)
     default:
       let failed = results.filter { $0.result == "error" }.count
       context.printLine(
-        Style.red.apply(
-          "\(failed) of \(results.count) accounts could not be checked"
-            + (mismatched > 0 ? "; \(mismatched) mailboxes do not match." : "."),
-          enabled: context.colors))
+        "\(failed) of \(results.count) accounts could not be checked"
+          + (mismatched > 0 ? "; \(mismatched) mailboxes do not match." : "."), style: .red)
     }
     return status
   }

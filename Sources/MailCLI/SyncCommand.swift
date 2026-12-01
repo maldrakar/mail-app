@@ -35,34 +35,38 @@ struct SyncCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let database = try context.openDatabase()
-    let targets = try AccountSelection.select(account, from: try await database.accounts())
-    guard !targets.isEmpty else {
-      context.note("No accounts. Add one with `\(AppIdentity.name) account add`.")
-      if context.json {
-        context.print(
-          JSONOutput.line(SyncReporter.Summary(result: "ok", exitCode: 0, accounts: [])))
-      }
-      return ExitStatus.success
-    }
+    let (database, lock) = try context.openDatabaseForWriting()
+    defer { withExtendedLifetime(lock) {} }
+    let listed = try AccountSelection.select(account, from: try await database.accounts())
+    guard !listed.isEmpty else { return Self.noAccounts(context) }
     let store = try context.credentialStore()
     let engine = context.engine(
       database: database, store: store,
       policy: SyncPolicy(periodicInterval: .seconds(interval)))
-    let reporter = SyncReporter(
-      context: context, accounts: targets, database: database, watch: watch)
-    let ids = Set(targets.map(\.id))
-    let watch = watch
 
     // Subscribe before starting, so no change is missed.
     let updates = engine.statusUpdates()
     let interrupts = context.environment.interrupts()
-    try await engine.start(only: ids)
+    // An account removed since it was listed does not start; one pass waits only for those
+    // that did, or it would wait for ever.
+    let ids = try await engine.start(only: Set(listed.map(\.id)))
+    let targets = listed.filter { ids.contains($0.id) }
+    guard !targets.isEmpty else {
+      await engine.stop()
+      return Self.noAccounts(context)
+    }
+    let reporter = SyncReporter(
+      context: context, accounts: targets, database: database, store: store, watch: watch)
+    let watch = watch
+    if !watch, Self.passFinished(engine.status, ids) {
+      await engine.stop()
+      return await reporter.finish(engine.status, interrupted: false)
+    }
     let outcome = await withTaskGroup(of: Outcome?.self) { group in
       group.addTask {
         for await status in updates {
           await reporter.update(status)
-          if !watch, ids.allSatisfy({ (status.accounts[$0]?.finishedPasses ?? 0) >= 1 }) {
+          if !watch, Self.passFinished(status, ids) {
             return .finished(status)
           }
         }
@@ -96,6 +100,20 @@ struct SyncCommand: RunnableCommand {
     case finished(SyncStatus)
     case interrupted
   }
+
+  /// Whether every account of `ids` has finished a pass.
+  static func passFinished(_ status: SyncStatus, _ ids: Set<AccountID>) -> Bool {
+    ids.allSatisfy { (status.accounts[$0]?.finishedPasses ?? 0) >= 1 }
+  }
+
+  private static func noAccounts(_ context: CommandContext) -> Int32 {
+    context.note("No accounts. Add one with `\(AppIdentity.name) account add`.")
+    if context.json {
+      context.print(
+        JSONOutput.line(SyncReporter.Summary(result: "ok", exitCode: 0, accounts: [])))
+    }
+    return ExitStatus.success
+  }
 }
 
 /// Shows sync as it happens: a live block on a terminal, one line per event otherwise, or
@@ -108,16 +126,21 @@ actor SyncReporter {
   private let context: CommandContext
   private let accounts: [Account]
   private let database: MailDatabase
+  private let store: ObservedCredentialStore
   private let watch: Bool
   private let mode: Mode
   private var previous: [AccountID: AccountSyncStatus] = [:]
   private var liveLines = 0
   private var lastDrawn: [[Cell]] = []
 
-  init(context: CommandContext, accounts: [Account], database: MailDatabase, watch: Bool) {
+  init(
+    context: CommandContext, accounts: [Account], database: MailDatabase,
+    store: ObservedCredentialStore, watch: Bool
+  ) {
     self.context = context
     self.accounts = accounts
     self.database = database
+    self.store = store
     self.watch = watch
     if context.json {
       mode = .json
@@ -213,8 +236,7 @@ actor SyncReporter {
         ))
     case .lines:
       let what = error.map { "\(result == "failed" ? "failed" : "needs attention"): \($0.message)" }
-      context.printLine(
-        TextWidth.sanitize("\(account.emailAddress): \(mailbox.path): \(what ?? "synced")"))
+      context.printLine("\(account.emailAddress): \(mailbox.path): \(what ?? "synced")")
     case .live:
       break
     }
@@ -228,7 +250,7 @@ actor SyncReporter {
       event.type = "pass"
       context.print(JSONOutput.line(event))
     case .lines:
-      context.printLine(TextWidth.sanitize("\(account.emailAddress): \(describe(result))"))
+      context.printLine("\(account.emailAddress): \(describe(result))")
     case .live:
       break
     }
@@ -391,6 +413,8 @@ actor SyncReporter {
     }
     let summaries = (try? await database.mailboxes(of: account.id)) ?? []
     let error = issue.map { explain($0, account) }
+    // A Keychain that refuses access needs the user, whatever the provider made of it.
+    if error?.exitStatus == ExitStatus.needsAttention { result = "needsAttention" }
     return AccountResult(
       account: account.id.description, email: account.emailAddress, result: result,
       mailboxes: summaries.count, messages: summaries.reduce(0) { $0 + $1.totalCount },
@@ -399,9 +423,6 @@ actor SyncReporter {
   }
 
   private func explain(_ issue: SyncIssue, _ account: Account) -> CLIError {
-    CLIError.provider(
-      MailProviderError(issue.kind, issue.detail, sessionEnded: false),
-      server: "\(account.incoming.host):\(account.incoming.port)",
-      hint: AccountChecks.preset(of: account)?.signInHint)
+    store.explain(MailProviderError(issue.kind, issue.detail, sessionEnded: false), for: account)
   }
 }

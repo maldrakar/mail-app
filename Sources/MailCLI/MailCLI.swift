@@ -56,13 +56,19 @@ public enum MailCLI {
     return failure.exitStatus
   }
 
+  /// The one place errors are written. In human mode the message is sanitised here, so no
+  /// path can put a server's or a stranger's control characters on the terminal; in JSON mode
+  /// the encoder escapes them.
   static func report(_ error: CLIError, json: Bool, environment: CLIEnvironment) {
     if json {
       environment.errorOutput.write(JSONOutput.error(error))
-    } else if error.code == .usage {
-      environment.errorOutput.write(error.message + "\n")
+      return
+    }
+    let message = TextWidth.sanitize(error.message, keepingLineBreaks: true)
+    if error.code == .usage {
+      environment.errorOutput.write(message + "\n")
     } else {
-      environment.errorOutput.write("\(AppIdentity.name): error: \(error.message)\n")
+      environment.errorOutput.write("\(AppIdentity.name): error: \(message)\n")
     }
   }
 }
@@ -119,26 +125,39 @@ struct CommandContext: Sendable {
   /// Whether human output may use colours.
   var colors: Bool { !json && terminal.colors }
 
+  /// Writes text that is already safe as is: JSON, or tables and live views built from
+  /// sanitised cells (their only escape sequences are our own styles and cursor movement).
   func print(_ text: String) {
     environment.output.write(text)
   }
 
-  func printLine(_ text: String = "") {
-    environment.output.write(text + "\n")
+  /// Writes a line for people, sanitised, then styled when colours are on.
+  func printLine(_ text: String = "", style: Style? = nil) {
+    let safe = TextWidth.sanitize(text, keepingLineBreaks: true)
+    environment.output.write((style?.apply(safe, enabled: colors) ?? safe) + "\n")
   }
 
-  /// A note for people on standard error (never in JSON mode, where only errors go there).
+  /// A note for people on standard error, sanitised (never in JSON mode, where only errors go
+  /// there).
   func note(_ text: String) {
     guard !json else { return }
-    environment.errorOutput.write(text + "\n")
+    environment.errorOutput.write(TextWidth.sanitize(text, keepingLineBreaks: true) + "\n")
   }
 
+  /// Opens the database to read it; works while another process writes.
   func openDatabase() throws -> MailDatabase {
     try DataDirectory.openDatabase(in: dataDirectory)
   }
 
-  func credentialStore() throws -> any CredentialStore {
-    try environment.credentialStore(dataDirectory)
+  /// Opens the database to change it; fails at once when another process is changing it.
+  /// Keep the lock until the command ends.
+  func openDatabaseForWriting() throws -> (MailDatabase, DataDirectoryLock) {
+    try DataDirectory.openDatabaseForWriting(in: dataDirectory)
+  }
+
+  func credentialStore() throws -> ObservedCredentialStore {
+    ObservedCredentialStore(
+      try environment.credentialStore(dataDirectory), name: CredentialStores.displayName)
   }
 
   func provider(for account: Account, store: any CredentialStore) -> any MailProvider {
@@ -171,7 +190,7 @@ struct CommandContext: Sendable {
     guard terminal.inputIsTerminal, !json else {
       throw CLIError.usage("Missing \(option).")
     }
-    environment.errorOutput.write(question)
+    environment.errorOutput.write(TextWidth.sanitize(question))
     guard let answer = environment.input.readLine()?.trimmingCharacters(in: .whitespaces),
       !answer.isEmpty
     else { throw CLIError.usage("Missing \(option).") }
@@ -225,33 +244,46 @@ enum AccountSelection {
 /// Reading a password safely: from standard input or a no-echo prompt, never from an argument
 /// or an environment variable.
 enum PasswordInput {
+  /// The longest password the no-echo prompt reads, in bytes. A typed password this long or
+  /// longer may have been cut, so it is refused (`--password-stdin` has no limit).
+  static let maximumTypedLength = 4_095
+
   static func read(
     _ context: CommandContext, fromStandardInput: Bool, prompt: String
   ) throws -> String {
-    let password: String
+    var password: String
     if fromStandardInput {
-      var text = context.environment.input.readAll()
-      // One final line ending ("\r\n" is a single Character).
-      if let last = text.last, last == "\n" || last == "\r\n" {
-        text.removeLast()
+      password = context.environment.input.readAll()
+      // One final line ending: LF or CRLF.
+      var scalars = Array(password.unicodeScalars)
+      if scalars.last == "\n" {
+        scalars.removeLast()
+        if scalars.last == "\r" { scalars.removeLast() }
       }
-      password = text
+      password = String(String.UnicodeScalarView(scalars))
     } else {
       guard context.terminal.inputIsTerminal else {
         throw CLIError.usage(
           "No terminal to ask for the password on. Pass it on standard input with "
             + "--password-stdin.")
       }
-      guard let typed = context.environment.input.readSecret(prompt: prompt) else {
+      guard let typed = context.environment.input.readSecret(prompt: TextWidth.sanitize(prompt))
+      else {
         throw CLIError.usage(
           "Could not read the password from the terminal. Pass it on standard input with "
             + "--password-stdin.")
       }
+      guard typed.utf8.count < maximumTypedLength else {
+        throw CLIError.usage(
+          "The password is too long to type at the prompt (\(maximumTypedLength) bytes or "
+            + "more). Pass it on standard input with --password-stdin.")
+      }
       password = typed
     }
     guard !password.isEmpty else { throw CLIError.usage("The password is empty.") }
-    guard !password.contains("\n") else {
-      throw CLIError.usage("The password must be a single line.")
+    guard !password.unicodeScalars.contains(where: { ["\n", "\r", "\0"].contains($0) }) else {
+      throw CLIError.usage(
+        "The password must be a single line without carriage returns or NUL characters.")
     }
     return password
   }

@@ -117,7 +117,9 @@ struct ServerComparisonTests {
       try await facade.database.createAccount(who)
       try await facade.credentials.setSecret(.password("pw"), for: who.id)
     }
-    try await facade.engine.start(only: [bob.id])
+    // An identifier that is not stored (an account removed meanwhile) does not start.
+    let started = try await facade.engine.start(only: [bob.id, AccountID()])
+    #expect(started == [bob.id])
     await facade.waitForPasses(bob.id, 1)
     #expect(facade.engine.status.accounts[alice.id] == nil)
     #expect(try await facade.storedCount(bob.id) == 7)

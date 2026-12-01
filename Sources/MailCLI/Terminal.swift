@@ -1,6 +1,5 @@
 import Dispatch
 import Foundation
-import Synchronization
 
 #if canImport(Darwin)
   import Darwin
@@ -37,8 +36,9 @@ struct StandardInput: TextInput {
   func readSecret(prompt: String) -> String? {
     #if canImport(Darwin)
       // readpassphrase turns echo off on the terminal itself (not standard input), restores it
-      // on Ctrl-C, and writes the prompt to the terminal.
-      var buffer = [CChar](repeating: 0, count: 1_024)
+      // on Ctrl-C, and writes the prompt to the terminal. It cuts input that does not fit the
+      // buffer; PasswordInput refuses a password that fills it.
+      var buffer = [CChar](repeating: 0, count: PasswordInput.maximumTypedLength + 1)
       defer {
         for index in buffer.indices { buffer[index] = 0 }
       }
@@ -85,7 +85,7 @@ enum Signals {
   static func interrupts() -> AsyncStream<Int32> {
     let (stream, continuation) = AsyncStream<Int32>.makeStream()
     let watched: [Int32] = [SIGINT, SIGTERM]
-    let sources = SignalSources()
+    var sources: [any DispatchSourceSignal] = []
     for number in watched {
       signal(number, SIG_IGN)
       let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
@@ -96,24 +96,23 @@ enum Signals {
       source.resume()
       sources.append(source)
     }
-    continuation.onTermination = { _ in sources.cancelAll() }
+    let holder = SignalSources(sources)
+    continuation.onTermination = { _ in holder.cancelAll() }
     return stream
   }
 }
 
-/// Keeps the signal sources alive while their stream is in use.
-private final class SignalSources: Sendable {
-  private let sources = Mutex<[any DispatchSourceSignal]>([])
+/// Keeps the signal sources alive while their stream is in use. The array never changes after
+/// creation and cancelling a dispatch source is thread-safe, but swift-corelibs Dispatch does
+/// not mark its source types Sendable.
+private final class SignalSources: @unchecked Sendable {
+  private let sources: [any DispatchSourceSignal]
 
-  func append(_ source: any DispatchSourceSignal) {
-    sources.withLock { $0.append(source) }
+  init(_ sources: [any DispatchSourceSignal]) {
+    self.sources = sources
   }
 
   func cancelAll() {
-    let all = sources.withLock { sources in
-      defer { sources = [] }
-      return sources
-    }
-    for source in all { source.cancel() }
+    for source in sources { source.cancel() }
   }
 }
