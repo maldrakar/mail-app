@@ -384,16 +384,37 @@ extension IMAPConnection {
   }
 
   /// Every UID in the selected mailbox, as sorted, merged ranges: the fallback for finding
-  /// removed messages on servers without QRESYNC.
-  ///
-  /// Uses `UID SEARCH RETURN (ALL) ALL` when the server has ESEARCH (compact ranges); otherwise
-  /// streams `UID FETCH 1:* (UID)` and merges as it goes, so neither path needs a response line
-  /// that grows with the mailbox.
+  /// removed messages on servers without QRESYNC. The same as ``uids(in:)`` for every UID.
   public func allUIDs() async throws -> [ClosedRange<UInt32>] {
-    _ = try requireSelection()
+    try await uids(in: [1...UInt32.max])
+  }
+
+  /// The UIDs of the selected mailbox that lie in `ranges`, as sorted, merged ranges.
+  ///
+  /// The listing never exceeds ``IMAPConfiguration/maximumResponseSize``, however many messages
+  /// match. It is `UID SEARCH RETURN (ALL)` (ESEARCH: one response line of compact ranges) only
+  /// when the server has ESEARCH and that line cannot exceed the limit, counting 11 bytes for
+  /// each UID it could hold (at most the mailbox's message count, and at most the number of UIDs
+  /// in `ranges`). Otherwise it streams `UID FETCH <ranges> (UID)`, one small response per
+  /// message, and merges as it goes.
+  ///
+  /// Only UIDs inside `ranges` are returned (in IMAP, `N:*` also matches the highest UID when
+  /// that is below N).
+  ///
+  /// - Parameter ranges: UID ranges, starting at 1 or above; `UInt32.max` as an upper bound
+  ///   means "up to the last message". Empty `ranges` throw ``IMAPError/invalidArgument(_:)``.
+  public func uids(in ranges: [ClosedRange<UInt32>]) async throws -> [ClosedRange<UInt32>] {
+    let selected = try requireSelection()
+    let set = try Self.uidSet(ranges)
+    var requested = UIDRangeBuilder()
+    for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) { requested.insert(range) }
     var builder = UIDRangeBuilder()
-    if capabilities.contains("ESEARCH") {
-      try await run(.uidSearch(key: .all, returnOptions: [.all]), name: "UID SEARCH") {
+    if Self.listsUIDsWithSearch(
+      hasESearch: capabilities.contains("ESEARCH"), messageCount: selected.messageCount,
+      requested: requested.ranges, limit: limit)
+    {
+      let key: SearchKey = requested.ranges == [1...UInt32.max] ? .all : .uid(set)
+      try await run(.uidSearch(key: key, returnOptions: [.all]), name: "UID SEARCH") {
         response in
         if case .untagged(.mailboxData(.extendedSearch(let result))) = response,
           let set = result.matchedUIDs
@@ -402,13 +423,40 @@ extension IMAPConnection {
         }
       }
     } else {
-      try await run(.uidFetch(.set(.all), [.uid], []), name: "UID FETCH") { response in
+      try await run(.uidFetch(set, [.uid], []), name: "UID FETCH") { response in
         if case .fetch(.simpleAttribute(.uid(let uid))) = response {
           builder.insert(uid.rawValue...uid.rawValue)
         }
       }
     }
-    return builder.ranges
+    return Self.clip(builder.ranges, to: requested.ranges)
+  }
+
+  /// Whether a UID listing can use ESEARCH's single response line within `limit` bytes: at most
+  /// 11 bytes per listed UID (10 digits and a separator), for at most `messageCount` UIDs and
+  /// at most the number of UIDs `requested`, plus 512 bytes for the rest of the line.
+  static func listsUIDsWithSearch(
+    hasESearch: Bool, messageCount: Int, requested: [ClosedRange<UInt32>], limit: Int
+  ) -> Bool {
+    guard hasESearch else { return false }
+    let requestedCount = requested.reduce(0) { $0 + Int($1.upperBound - $1.lowerBound) + 1 }
+    return min(messageCount, requestedCount) * 11 + 512 <= limit
+  }
+
+  /// The parts of `ranges` inside `allowed`; both sorted, merged and non-adjacent.
+  static func clip(_ ranges: [ClosedRange<UInt32>], to allowed: [ClosedRange<UInt32>])
+    -> [ClosedRange<UInt32>]
+  {
+    var result: [ClosedRange<UInt32>] = []
+    var left = 0
+    var right = 0
+    while left < ranges.count, right < allowed.count {
+      let lower = max(ranges[left].lowerBound, allowed[right].lowerBound)
+      let upper = min(ranges[left].upperBound, allowed[right].upperBound)
+      if lower <= upper { result.append(lower...upper) }
+      if ranges[left].upperBound < allowed[right].upperBound { left += 1 } else { right += 1 }
+    }
+    return result
   }
 
   /// Streams one message's full content (`UID FETCH <uid> BODY.PEEK[]`, which does not set

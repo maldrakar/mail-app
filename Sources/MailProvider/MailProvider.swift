@@ -101,9 +101,12 @@ public protocol MailProviderSession: Sendable {
   /// ``HeaderFetchOptions/batchSize`` headers, sorted in the order of
   /// ``HeaderFetchOptions/order`` within and across batches, whatever order the server answers
   /// in. A message is delivered at most once per call. Messages that arrive after the call
-  /// started may be left out; find them with a later call. Providers may first list which of
-  /// `uids` exist; for a small set (the UIDs above the highest known) they list only that set,
-  /// not the whole mailbox.
+  /// started may be left out; find them with a later call.
+  ///
+  /// The cost follows the request, not the mailbox: a provider may first find out which of
+  /// `uids` exist, but it looks only among `uids` (for a very scattered set, among the UIDs
+  /// between its lowest and highest). Fetching the few UIDs above the highest known one is cheap
+  /// in a mailbox of any size.
   ///
   /// Batches are all or nothing. When a fetch fails partway through a batch, nothing of that
   /// batch is delivered and the stream throws at once; what was delivered before the error is a
@@ -115,20 +118,35 @@ public protocol MailProviderSession: Sendable {
   ///
   /// **A message too large.** When a message's header is too large for the provider's limits,
   /// the stream throws ``MailProviderError/Kind/messageTooLarge`` and delivers nothing of that
-  /// message's batch (for IMAP the session has then ended). ``MailProviderError/uid`` is a UID of
-  /// that batch, or `nil` when the provider cannot tell which message of the batch it was (an
-  /// IMAP server may send the oversized data before the message's UID). With a
-  /// ``HeaderFetchOptions/batchSize`` of 1 it is never `nil`. To recover, on a usable session
-  /// (open a new one if this one ended), where `remaining` is `uids` minus every UID delivered
-  /// so far and minus every UID named too large so far:
-  /// 1. When `uid` is set: fetch `remaining` with the original options, and fetch `uid` alone
-  ///    with ``HeaderFetchOptions/Detail/minimal``.
-  /// 2. When `uid` is `nil`: fetch `remaining` with the same order and detail and a batch size
-  ///    of 1. If it fails as too large again, that error names the message: continue with
-  ///    step 1.
+  /// message's batch (for IMAP the session has then ended). This kind always concerns one
+  /// message's header, never anything else. ``MailProviderError/uid`` names that message, a UID
+  /// of the failed batch, with one exception: it is `nil` when the batch holds more than one
+  /// message and the provider cannot tell which of them it was (an IMAP server may send the
+  /// oversized data before the message's UID). For a batch of one message it is never `nil`, so
+  /// never with a ``HeaderFetchOptions/batchSize`` of 1.
   ///
-  /// Repeat for every message that is too large. Each error either names a message, which is
-  /// then left out, or leads to a fetch in batches of 1, which names one, so recovery ends.
+  /// To recover, keep two sets across attempts: `delivered`, every UID that any attempt
+  /// delivered, and `tooLarge`, every UID that an error named. Each attempt runs on a usable
+  /// session (open a new one when the error ended the session) and fetches `remaining`: `uids`
+  /// minus `delivered` minus `tooLarge`.
+  /// 1. After a too-large error with `uid` set: add `uid` to `tooLarge`, then fetch `remaining`
+  ///    with the original options.
+  /// 2. After a too-large error with `uid` `nil`: fetch `remaining` with the original order and
+  ///    detail but a batch size of 1. Every batch is then one message, so a too-large error in
+  ///    this attempt names its message: continue with step 1, at the original batch size. You
+  ///    may also stop this attempt (leave the closure) as soon as it has delivered as many
+  ///    messages as the original batch size without such an error (it has passed the failed
+  ///    batch, whose too-large message may have been removed meanwhile), and continue by
+  ///    fetching `remaining` with the original options. Reading it to its end instead completes
+  ///    the fetch as well.
+  /// 3. Once an attempt ends without a too-large error, every requested message that exists has
+  ///    been delivered except those in `tooLarge`: fetch those with
+  ///    ``HeaderFetchOptions/Detail/minimal``.
+  ///
+  /// Every too-large error either names a message, which no later attempt requests, or is
+  /// followed by an attempt in batches of 1, which names a message, delivers the original batch
+  /// size of messages, or completes the fetch. So recovery ends. Other errors during recovery
+  /// are handled as usual (for example, retry later); the two sets stay valid.
   ///
   /// - Parameters:
   ///   - mailbox: The mailbox's path.

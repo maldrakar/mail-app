@@ -55,7 +55,7 @@ final class IMAPProviderSession: MailProviderSession {
     try await perform {
       let selected = try await select(mailbox, validity: validity)
       if selected.messageCount == 0 { return MessageUIDSet() }
-      return MessageUIDSet(try await connection.allUIDs())
+      return try await listUIDs(in: [1...UInt32.max])
     }
   }
 
@@ -67,52 +67,57 @@ final class IMAPProviderSession: MailProviderSession {
     try await perform {
       let selected = try await select(mailbox, validity: validity)
       if selected.messageCount == 0 || uids.isEmpty { return try await call(body, .empty) }
-      // Both orders: list the requested UIDs that exist, then fetch each batch with a UID FETCH
-      // of its own and sort it. The order never depends on the order the server answers in,
-      // and nothing stays open between batches.
-      let present = try await existingUIDs(of: uids, in: selected)
+      // Both orders: list which requested UIDs exist (only the requested ranges, so the cost
+      // follows the request, not the mailbox), then fetch each batch with UID FETCH commands of
+      // its own and sort it. The order never depends on the order the server answers in, and
+      // nothing stays open between batches.
+      let scope = Mapping.requestRanges(uids)
+      let listed = try await listUIDs(in: scope)
+      let present = listed.intersection(uids)
+      // Within the listed scope, the UIDs not listed do not exist, and never will: new messages
+      // get UIDs above every listed one. A batch's command may cover them, nothing else.
+      let absent = MessageUIDSet(scope).subtracting(listed)
+      let batches = present.batches(
+        ofAtMost: options.batchSize, newestFirst: options.order == .newestFirst
+      ).map { HeaderBatch(uids: $0, commands: Self.commands(for: $0, absent: absent)) }
       let source = HeaderBatchSource(
         session: self, connection: connection, path: selected.path,
-        uidValidity: selected.uidValidity,
-        batches: present.batches(
-          ofAtMost: options.batchSize, newestFirst: options.order == .newestFirst),
+        uidValidity: selected.uidValidity, batches: batches,
         newestFirst: options.order == .newestFirst,
         items: options.detail == .full ? .full : .minimal)
       return try await call(body, ProviderStream { try await source.next() })
     }
   }
 
-  /// The UIDs of `uids` that exist in the selected mailbox.
-  ///
-  /// Lists only the requested UIDs when ``listsRequestedUIDsOnly(_:in:)`` says so (a few new
-  /// messages: "UIDs above the highest known"), every UID of the mailbox otherwise.
-  private func existingUIDs(of uids: MessageUIDSet, in selected: SelectedMailbox) async throws
-    -> MessageUIDSet
+  /// The UID ranges of the commands that fetch `batch`: the batch's UIDs, joined across gaps
+  /// that hold only UIDs of `absent` (known not to exist), at most
+  /// ``Mapping/maximumRangesPerCommand`` ranges per command. A command never covers a UID that
+  /// might exist outside the batch, so a failure can only concern a message of the batch.
+  static func commands(for batch: MessageUIDSet, absent: MessageUIDSet)
+    -> [[ClosedRange<UInt32>]]
   {
-    guard Self.listsRequestedUIDsOnly(uids, in: selected) else {
-      return MessageUIDSet(try await connection.allUIDs()).intersection(uids)
-    }
-    // The IMAP layer has no UID SEARCH of a set; a minimal header fetch of the set lists it.
-    return try await connection.fetchHeaders(uids: Mapping.requestRanges(uids), items: .minimal) {
-      headers in
-      var present = MessageUIDSet()
-      // `N:*` also returns the last message when it is below N; the filter drops it.
-      for try await fetched in headers where uids.contains(fetched.header.uid) {
-        present.insert(fetched.header.uid)
-      }
-      return present
+    guard let span = batch.span else { return [] }
+    let ranges = batch.union(absent.intersection([span])).ranges
+    return stride(from: 0, to: ranges.count, by: Mapping.maximumRangesPerCommand).map {
+      Array(ranges[$0..<min($0 + Mapping.maximumRangesPerCommand, ranges.count)])
     }
   }
 
-  /// Whether listing the requested UIDs costs less than listing the whole mailbox: when fewer
-  /// UIDs below UIDNEXT are requested than the mailbox holds messages. Without UIDNEXT every
-  /// requested UID may exist.
-  static func listsRequestedUIDsOnly(_ uids: MessageUIDSet, in selected: SelectedMailbox) -> Bool {
-    var candidates = uids
-    if let next = selected.uidNext {
-      candidates = next > 1 ? uids.intersection([1...(next - 1)]) : MessageUIDSet()
+  /// The existing UIDs within `ranges` of the selected mailbox.
+  ///
+  /// The IMAP layer picks a form of listing whose responses fit its size limit. Should a
+  /// listing still exceed it (a server that answers with more than it was asked for), that is
+  /// ``MailProviderError/Kind/permanent``, never ``MailProviderError/Kind/messageTooLarge``:
+  /// that kind concerns one message's header, and its recovery recipe must not loop on a
+  /// listing.
+  private func listUIDs(in ranges: [ClosedRange<UInt32>]) async throws -> MessageUIDSet {
+    do {
+      return MessageUIDSet(try await connection.uids(in: ranges))
+    } catch IMAPError.responseTooLarge(let limit, _) {
+      throw MailProviderError(
+        .permanent, "the server's list of UIDs exceeds the response size limit of \(limit) bytes",
+        sessionEnded: true)
     }
-    return candidates.count < selected.messageCount
   }
 
   nonisolated(nonsending) func fetchChanges<Result>(
@@ -136,12 +141,12 @@ final class IMAPProviderSession: MailProviderSession {
         return try await streamChangedFlags(
           since: cursor, of: known, removed: MessageUIDSet(), reportVanished: true, body)
       case .condStore:
-        let present = MessageUIDSet(try await connection.allUIDs())
+        let present = try await listUIDs(in: Mapping.requestRanges(known))
         return try await streamChangedFlags(
           since: cursor ?? 0, of: known.intersection(present),
           removed: known.subtracting(present), reportVanished: false, body)
       case .fullScan:
-        let present = MessageUIDSet(try await connection.allUIDs())
+        let present = try await listUIDs(in: Mapping.requestRanges(known))
         return try await streamAllFlags(
           of: known.intersection(present), removed: known.subtracting(present), body)
       }
@@ -415,14 +420,20 @@ where Upstream.Element: Sendable {
   }
 }
 
-/// Fetches header batches, one UID FETCH per batch, in either order. Nothing stays open between
-/// batches, so the caller can stop after any batch without ending the session.
+/// One batch of a header fetch: its UIDs, and the UID ranges of the commands that fetch it.
+struct HeaderBatch: Sendable {
+  var uids: MessageUIDSet
+  var commands: [[ClosedRange<UInt32>]]
+}
+
+/// Fetches header batches, with UID FETCH commands of their own, in either order. Nothing stays
+/// open between batches, so the caller can stop after any batch without ending the session.
 ///
 /// The batches are the existing requested UIDs, split in order before the first fetch. Each
 /// batch is collected whole, then sorted, so the order is built here and never depends on the
 /// server's:
-/// - a response for a UID outside the batch is ignored (the request may be a span, and servers
-///   send unsolicited flag updates);
+/// - a response for a UID outside the batch is ignored (servers send unsolicited flag updates;
+///   the commands cover, besides the batch, only UIDs known not to exist);
 /// - a message the server sends twice counts once; its later response wins;
 /// - a UID the server does not return (removed meanwhile) is simply absent;
 /// - batches are disjoint, so no message is delivered twice in one call.
@@ -436,11 +447,11 @@ final class HeaderBatchSource: Sendable {
   private let uidValidity: UInt32
   private let newestFirst: Bool
   private let items: HeaderItems
-  private let remaining: Mutex<ArraySlice<MessageUIDSet>>
+  private let remaining: Mutex<ArraySlice<HeaderBatch>>
 
   init(
     session: IMAPProviderSession, connection: IMAPConnection, path: String, uidValidity: UInt32,
-    batches: [MessageUIDSet], newestFirst: Bool, items: HeaderItems
+    batches: [HeaderBatch], newestFirst: Bool, items: HeaderItems
   ) {
     self.session = session
     self.connection = connection
@@ -463,14 +474,15 @@ final class HeaderBatchSource: Sendable {
       }
       var collected: [UInt32: MessageHeader] = [:]
       do {
-        try await connection.fetchHeaders(uids: Mapping.requestRanges(batch), items: items) {
-          headers in
-          for try await fetched in headers where batch.contains(fetched.header.uid) {
-            collected[fetched.header.uid] = fetched.header
+        for command in batch.commands {
+          try await connection.fetchHeaders(uids: command, items: items) { headers in
+            for try await fetched in headers where batch.uids.contains(fetched.header.uid) {
+              collected[fetched.header.uid] = fetched.header
+            }
           }
         }
       } catch {
-        throw await failure(error, in: batch)
+        throw await failure(error, in: batch.uids)
       }
       // Every message of the batch may have been removed meanwhile; then try the next batch.
       if !collected.isEmpty {
@@ -483,8 +495,9 @@ final class HeaderBatchSource: Sendable {
 
   /// Classifies a failed batch. A too-large error names a UID of the batch, or none: a server may
   /// send a message's ENVELOPE or BODYSTRUCTURE before its UID, so the IMAP layer cannot always
-  /// tell which message was too large. In a batch of one UID, that UID is the message, so with a
-  /// batch size of 1 the error always names it.
+  /// tell which message was too large. The commands cover no other message that might exist, so
+  /// in a batch of one UID that UID is the message: with a batch size of 1 the error always
+  /// names it.
   private func failure(_ error: any Error, in batch: MessageUIDSet) async -> MailProviderError {
     var failure = await session.failure(error)
     if failure.kind == .messageTooLarge, failure.uid.map(batch.contains) != true {

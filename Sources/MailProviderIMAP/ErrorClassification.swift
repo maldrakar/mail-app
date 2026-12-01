@@ -45,7 +45,8 @@ import MailProvider
 ///     and a BAD to AUTHENTICATE as `commandFailed`; both end up `permanent`.
 /// (5) With the UID of the response being read when it had arrived, otherwise none (a server may
 ///     send ENVELOPE or BODYSTRUCTURE before UID). A header fetch then names the message itself
-///     when its batch holds one UID (`HeaderBatchSource`).
+///     when its batch holds one UID (`HeaderBatchSource`). A UID listing that is too large is
+///     not about a message: the session reports it as `permanent` (`listUIDs(in:)`).
 ///
 /// "Session ends" mirrors `IMAPConnection`'s concurrency contract: after these errors the
 /// connection is closed.

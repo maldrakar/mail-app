@@ -166,11 +166,11 @@ final class ScriptedConnection {
     try await answerExamine(count: count)
   }
 
-  /// Greets and accepts LOGIN alice/secret.
-  func signIn() async throws {
-    try await send("* OK [CAPABILITY IMAP4rev1] scripted server ready")
+  /// Greets and accepts LOGIN alice/secret, announcing `capabilities`.
+  func signIn(capabilities: String = "IMAP4rev1") async throws {
+    try await send("* OK [CAPABILITY \(capabilities)] scripted server ready")
     let login = try await expect("LOGIN \"alice\" \"secret\"")
-    try await send("\(login) OK [CAPABILITY IMAP4rev1] Logged in")
+    try await send("\(login) OK [CAPABILITY \(capabilities)] Logged in")
   }
 
   /// Answers EXAMINE INBOX with UIDs 1 to `count`.
@@ -225,36 +225,65 @@ final class ScriptedConnection {
     "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE "
     + "BODY.PEEK[HEADER.FIELDS (\"References\")])"
 
-  /// Serves INBOX with UIDs 1 to `count` until LOGOUT or until the client closes the
-  /// connection: answers EXAMINE, the UID listing (`UID FETCH <set> (UID)`), and minimal and
-  /// full header fetches. `answer` gives the UIDs to send for the requested ones, in that order;
-  /// it may reorder, repeat, or add UIDs that were not requested. Within one command, the first
-  /// copy of a UID is sent with no flags and later copies with `\Seen`, so a test can tell which
-  /// copy won. `full` gives a full fetch's response for a UID. Any other command fails the
-  /// script. Returns the commands received, without tags.
+  /// Serves INBOX with UIDs 1 to `count`: ``serveInbox(uids:answer:full:search:log:)``.
   @discardableResult
   func serveInbox(
     count: Int, answer: ([Int]) -> [Int] = { $0 },
     full: (Int) -> String = { ScriptedConnection.fullResponse($0) }
   ) async throws -> [String] {
+    try await serveInbox(uids: Array(1...count), answer: answer, full: full)
+  }
+
+  /// Serves INBOX holding the messages `existing` (ascending UIDs) until LOGOUT or until the
+  /// client closes the connection: answers EXAMINE, UID listings (`UID FETCH <set> (UID)`, and
+  /// `UID SEARCH RETURN (ALL) ...`, which a client sends only to a server with ESEARCH), and
+  /// minimal and full header fetches. `answer` gives the UIDs to send for the requested existing
+  /// ones, in that order; it may reorder, repeat, or add UIDs that were not requested. Within
+  /// one command, the first copy of a UID is sent with no flags and later copies with `\Seen`,
+  /// so a test can tell which copy won. `full` gives a full fetch's response for a UID.
+  /// `search` gives the set an ESEARCH answer lists (by default the matching UIDs, compacted).
+  /// Any other command fails the script. Returns the commands received, without tags, and adds
+  /// them to `log`.
+  @discardableResult
+  func serveInbox(
+    uids existing: [Int], answer: ([Int]) -> [Int] = { $0 },
+    full: (Int) -> String = { ScriptedConnection.fullResponse($0) },
+    search: ([Int]) -> String = { ScriptedConnection.compact($0) },
+    log: CommandLog? = nil
+  ) async throws -> [String] {
     var received: [String] = []
+    let highest = existing.last ?? 0
+    let searchPrefix = "UID SEARCH RETURN (ALL) "
     while let command = await nextCommand() {
       let (tag, text) = command
       received.append(text)
+      log?.append(text)
       var lines: [String] = []
       if text == "EXAMINE \"INBOX\"" {
         lines = [
-          "* \(count) EXISTS", "* OK [UIDVALIDITY 42] UIDs valid",
-          "* OK [UIDNEXT \(count + 1)] next",
+          "* \(existing.count) EXISTS", "* OK [UIDVALIDITY 42] UIDs valid",
+          "* OK [UIDNEXT \(highest + 1)] next",
         ]
       } else if text == "LOGOUT" {
         try? await send("* BYE logging out", "\(tag) OK done")
         return received
+      } else if text.hasPrefix(searchPrefix) {
+        let key = text.dropFirst(searchPrefix.count)
+        let matched: [Int]
+        if key == "ALL" {
+          matched = existing
+        } else if key.hasPrefix("UID ") {
+          matched = Self.uids(in: key.dropFirst(4), of: existing)
+        } else {
+          throw ScriptFailure(description: "unexpected \(text)")
+        }
+        let set = search(matched)
+        lines = ["* ESEARCH (TAG \"\(tag)\") UID" + (set.isEmpty ? "" : " ALL \(set)")]
       } else if text.hasPrefix("UID FETCH ") {
         let words = text.split(separator: " ", maxSplits: 3)
         guard words.count == 4 else { throw ScriptFailure(description: "unexpected \(text)") }
         var copies: [Int: Int] = [:]
-        for uid in answer(Self.uids(in: words[2], count: count)) {
+        for uid in answer(Self.uids(in: words[2], of: existing)) {
           let flags = copies[uid, default: 0] == 0 ? "" : "\\Seen"
           copies[uid, default: 0] += 1
           switch String(words[3]) {
@@ -278,16 +307,36 @@ final class ScriptedConnection {
     return received
   }
 
-  /// The UIDs from 1 to `count` in an IMAP UID set such as `1:3,7,9:*`, ascending. As in IMAP,
+  /// The UIDs of `existing` (ascending) in an IMAP UID set such as `1:3,7,9:*`. As in IMAP,
   /// `*` is the highest UID, so `N:*` holds it even when N is higher.
-  static func uids(in set: Substring, count: Int) -> [Int] {
-    var result: Set<Int> = []
-    for part in set.split(separator: ",") {
-      let bounds = part.split(separator: ":").map { $0 == "*" ? count : Int($0) ?? 0 }
-      let low = max(bounds.min() ?? 1, 1)
-      let high = min(bounds.max() ?? 0, count)
-      if low <= high { result.formUnion(low...high) }
+  static func uids(in set: Substring, of existing: [Int]) -> [Int] {
+    let highest = existing.last ?? 0
+    let parts = set.split(separator: ",").map { part -> ClosedRange<Int> in
+      let bounds = part.split(separator: ":").map { $0 == "*" ? highest : Int($0) ?? 0 }
+      return (bounds.min() ?? 0)...(bounds.max() ?? 0)
     }
-    return result.sorted()
+    return existing.filter { uid in parts.contains { $0.contains(uid) } }
   }
+
+  /// Ascending UIDs as an IMAP set: `1:3,7,9:12`.
+  static func compact(_ uids: [Int]) -> String {
+    var parts: [String] = []
+    var index = 0
+    while index < uids.count {
+      var end = index
+      while end + 1 < uids.count, uids[end + 1] == uids[end] + 1 { end += 1 }
+      parts.append(end == index ? "\(uids[index])" : "\(uids[index]):\(uids[end])")
+      index = end + 1
+    }
+    return parts.joined(separator: ",")
+  }
+}
+
+/// The commands a scripted server received over all its connections, in order.
+final class CommandLog: Sendable {
+  private let commands = Mutex<[String]>([])
+
+  func append(_ command: String) { commands.withLock { $0.append(command) } }
+
+  var all: [String] { commands.withLock { $0 } }
 }
