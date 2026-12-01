@@ -20,7 +20,8 @@ The IMAP provider (0005) needs an IMAP client library. 0004 keeps the core in Sw
 - Apache-2.0 and maintained by Apple, but 0.x and marked "not yet ready for production". API changes between releases are expected; our client layer contains them.
 - We write and test the client layer ourselves (the spike's covered the checklist in about 150 lines; a production one is much larger). 0004 already expected this.
 - swift-nio-imap's new async client (IMAPCommands) is not used yet: it lacks custom TLS trust and timeouts, and a cancelled fetch ends without an error or the final reply.
-- SwiftMail is rejected: it can only be depended on by commit, has one maintainer, and offers no way to send raw commands. It lacks custom trust roots and streamed bodies, and its QRESYNC is partial.
+- swift-nio-imap refuses response lines over 8,192 bytes by default; a 400-recipient ENVELOPE (about 18 KB) failed the spike's whole fetch. The client layer must set `IMAPClientHandler(maximumBufferSize:)` deliberately, and tests must include long ENVELOPE and BODYSTRUCTURE lines (the 10,000-message measurement used short lines only).
+- SwiftMail is rejected: no custom trust roots, no way to send raw commands, bodies collected in memory, misleading errors after a silent reconnect, and partial QRESYNC. Minor: one maintainer, and a dependency by revision until it stops pinning swift-nio-imap by revision.
 - The Rust option is rejected: it would supersede 0004 and add a second toolchain, a nightly toolchain for older Apple Watch models, and an XCFramework build step. Cancellation does not cross UniFFI, and async-imap ends a truncated fetch without an error. We would still need our own client layer.
 - Open: whether NIOSSL or Network.framework (swift-nio-transport-services) carries TLS on iOS and watchOS. Whether watchOS allows direct IMAP connections at all is unverified for every option.
 

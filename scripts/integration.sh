@@ -7,15 +7,20 @@
 #
 # Later pieces add Swift integration tests in the marked section; they read the MAIL_TEST_* variables
 # exported here (see the top of scripts/mail-test-server.sh for their meaning).
+#
+# Exit status: 0 only if every check ran and passed and the server was stopped cleanly; 1 on a
+# failure; 129, 130 or 143 when interrupted by SIGHUP, SIGINT or SIGTERM (the server is still stopped).
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 SERVER=scripts/mail-test-server.sh
 REQUIRED_CAPABILITIES="IMAP4rev1 CONDSTORE QRESYNC IDLE SPECIAL-USE UIDPLUS MOVE ENABLE"
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/integration.XXXXXX")
+WORK=""
 MAIL_TEST_SERVER_DIR=""
 FAILED=0
+COMPLETED=0
+INTERRUPTED=""
 
 log() { echo "==> $*"; }
 
@@ -39,10 +44,12 @@ leftover_processes() {
 
 cleanup() {
   local status=$? leftovers
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM HUP
   # Interrupted right after `start` finished but before its output was read: stop that server too.
-  if [ -z "$MAIL_TEST_SERVER_DIR" ] && [ -s "$WORK/server.env" ]; then
-    MAIL_TEST_SERVER_DIR=$(sed -n 's/^MAIL_TEST_SERVER_DIR=//p' "$WORK/server.env")
+  if [ -z "$MAIL_TEST_SERVER_DIR" ] && [ -n "$WORK" ] && [ -s "$WORK/server.env" ]; then
+    # shellcheck disable=SC1091
+    MAIL_TEST_SERVER_DIR=$( (source "$WORK/server.env" >/dev/null 2>&1 || true; printf '%s' "${MAIL_TEST_SERVER_DIR:-}"))
   fi
   if [ -n "$MAIL_TEST_SERVER_DIR" ]; then
     log "Stopping the server"
@@ -51,39 +58,54 @@ cleanup() {
     if [ -n "$leftovers" ]; then
       echo "FAIL: server processes left behind:" >&2
       echo "$leftovers" >&2
-      status=1
+      [ "$status" -ne 0 ] || status=1
     fi
   fi
-  rm -rf "$WORK"
-  if [ "$status" -eq 0 ] && [ "$FAILED" -eq 0 ]; then
+  [ -z "$WORK" ] || rm -rf "$WORK"
+  if [ -n "$INTERRUPTED" ]; then
+    echo "Integration checks INTERRUPTED by SIG$INTERRUPTED (exit $status); not all checks ran" >&2
+  elif [ "$status" -eq 0 ] && [ "$FAILED" -eq 0 ] && [ "$COMPLETED" -eq 1 ]; then
     log "Integration checks passed"
   else
-    echo "Integration checks FAILED (exit $status)" >&2
     [ "$status" -ne 0 ] || status=1
+    echo "Integration checks FAILED (exit $status)" >&2
   fi
   exit "$status"
 }
 trap cleanup EXIT
-trap 'echo "Interrupted" >&2; exit 130' INT TERM
+trap 'INTERRUPTED=INT; echo "Interrupted" >&2; exit 130' INT
+trap 'INTERRUPTED=TERM; echo "Terminated" >&2; exit 143' TERM
+trap 'INTERRUPTED=HUP; echo "Hangup" >&2; exit 129' HUP
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/integration.XXXXXX")
 
 find_openssl() {
   local candidate
   for candidate in "$(brew --prefix openssl@3 2>/dev/null)/bin/openssl" "$(command -v openssl || true)"; do
-    if [ -x "$candidate" ]; then
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
       echo "$candidate"
-      return
+      return 0
     fi
   done
-  fail "no openssl binary found (brew install openssl@3)"
+  return 1
 }
+
+# Prerequisites of the checks below, one message each; the server script checks its own.
+missing=0
+if ! command -v curl >/dev/null 2>&1; then
+  echo "integration: curl is required but was not found on PATH" >&2
+  missing=1
+fi
+if ! OPENSSL=$(find_openssl); then
+  echo "integration: no openssl binary found. Install it with: brew install openssl@3" >&2
+  missing=1
+fi
+[ "$missing" -eq 0 ] || fail "missing prerequisites (see above)"
 
 log "Starting the test mail server"
 "$SERVER" start >"$WORK/server.env" || fail "the test mail server did not start (diagnostics above)"
 # shellcheck disable=SC1091
-source "$WORK/server.env"
-export MAIL_TEST_SERVER_DIR MAIL_TEST_IMAP_HOST MAIL_TEST_IMAP_PORT MAIL_TEST_IMAPS_PORT MAIL_TEST_TLS_CERT \
-  MAIL_TEST_USER1 MAIL_TEST_PASSWORD1 MAIL_TEST_MAILDIR1 MAIL_TEST_USER2 MAIL_TEST_PASSWORD2 \
-  MAIL_TEST_MAILDIR2 MAIL_TEST_DOVECOT_CONF
+source "$WORK/server.env" # sets and exports the MAIL_TEST_* variables
 log "Server at $MAIL_TEST_IMAP_HOST: IMAP $MAIL_TEST_IMAP_PORT, IMAPS $MAIL_TEST_IMAPS_PORT ($MAIL_TEST_SERVER_DIR)"
 
 PLAIN_URL="imap://$MAIL_TEST_IMAP_HOST:$MAIL_TEST_IMAP_PORT"
@@ -120,7 +142,6 @@ curl -sS --max-time 10 -u "$BOB" -X 'EXAMINE INBOX' "$PLAIN_URL/" >"$WORK/bob" |
 grep -q '^\* 0 EXISTS' "$WORK/bob" || fail "bob's INBOX is not empty: $(cat "$WORK/bob")"
 
 log "Smoke: IMAPS with the per-run self-signed certificate (verified), LOGIN, then EXAMINE"
-OPENSSL=$(find_openssl)
 # Commands go in separate writes after LOGIN has completed: pipelining them all would hide a server
 # that breaks the session after LOGIN (Dovecot's own TLS on macOS does; see mail-test-server.sh).
 {
@@ -140,3 +161,4 @@ grep -q '^b OK' "$WORK/tls" || fail "EXAMINE over IMAPS failed: $(cat "$WORK/tls
 # ---- Swift integration tests go here (later pieces). ----
 
 log "All server-backed checks ran"
+COMPLETED=1

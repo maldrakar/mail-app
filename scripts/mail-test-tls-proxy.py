@@ -6,6 +6,11 @@ Listens on a free port on 127.0.0.1 (written to PORT_FILE), terminates TLS with 
 forwards the plaintext to 127.0.0.1:TARGET_PORT. It exists because Dovecot 2.4.3 from Homebrew on
 macOS drops every TLS session (implicit TLS and STARTTLS) right after login: the login process's
 TLS proxy stops passing client data to the imap process. One thread per connection; test use only.
+
+It detaches into its own session at start, so it does not die with the caller's process group; it
+is stopped by `mail-test-server.sh stop`, and exits by itself once PORT_FILE disappears (its run
+directory was removed). Clients see a clean TLS close (close_notify) even when Dovecot drops the
+connection abruptly, so abrupt connection loss over TLS is not exercised through it.
 """
 
 import os
@@ -14,6 +19,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 
 
 def relay(tls, upstream):
@@ -62,8 +68,15 @@ def handle(context, client, target_port):
     relay(tls, upstream)
 
 
+def exit_when_removed(port_file):
+    while os.path.exists(port_file):
+        time.sleep(1)
+    os._exit(0)
+
+
 def main():
     cert, key, target_port, port_file = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+    os.setsid()  # leave the caller's process group and session
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server = socket.socket()
@@ -72,6 +85,7 @@ def main():
     with open(port_file + ".tmp", "w") as handle_file:
         handle_file.write(str(server.getsockname()[1]))
     os.rename(port_file + ".tmp", port_file)
+    threading.Thread(target=exit_when_removed, args=(port_file,), daemon=True).start()
     while True:
         client, _ = server.accept()
         threading.Thread(target=handle, args=(context, client, target_port), daemon=True).start()

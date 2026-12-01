@@ -51,7 +51,7 @@ Each item is rated **works**, **effort** (works only with code we write, describ
 | Server killed mid-fetch | works: "connection closed" error 0.13 s after the kill | works, with a **misleading error**: the library reconnected silently mid-stream without re-selecting the mailbox, so the error is "BAD No mailbox selected" | **silent truncation**: the fetch ended normally with 1,570 of 10,000 results and no error. EOF at a response boundary looks like a complete response (imap_stream.rs:176-184, parse.rs:52-57). |
 | Server that accepts but never greets | **effort**: our 3 s read timeout fired at 3.0 s. The library's connect timeout covers only TCP; `IMAPCommands` waits forever. | works: greeting deadline, error after 5.0 s | **effort**: no timeouts in the library; our tokio timeout fired at 3.0 s |
 | Server frozen mid-command | **effort**: our read timeout fired at 3.1 s; without it the read waits forever | works: a deadline for the whole answer (10 s for FETCH), so it fired at 10.1 s. It is not an inactivity timeout, so large fetches on slow links need per-call deadlines. | **effort**: our per-response timeout fired at 3.1 s; the session must then be discarded |
-| Cancellation (Swift Task / async Rust) | works: `CancellationError` 0.012 s after `cancel()`; the connection is closed. `IMAPCommands` instead ends the fetch normally **without** the final tagged reply and without an error. | works: stops at once. The stream loop ends without an error, so callers must check for cancellation; the connection stays usable. | **effort**: dropping the future works, then leftover responses pile up in the side channel. **Across the bridge, cancelling the Swift Task does not cancel the Rust future** (details below). |
+| Cancellation (Swift Task / async Rust) | works with our client layer: `CancellationError` 0.012 s after `cancel()`; the connection is closed. Apple's own `IMAPCommands` client has the same defect as SwiftMail: a cancelled fetch ends like a finished one, **without** the final tagged reply and without an error. | **effort**: stops at once, but the stream ends like a finished one, without an error, so every caller must check for cancellation itself to tell a cancelled fetch from a complete one. The connection stays usable. | **effort**: dropping the future works, then leftover responses pile up in the side channel. **Across the bridge, cancelling the Swift Task does not cancel the Rust future** (details below). |
 | Gmail X-GM-LABELS / THRID / MSGID (from code) | works: fetch, parse, STORE of labels, X-GM-RAW search, capability (`FetchAttribute.swift:192-208`, `MessageAttributes.swift:190-208`, `StoreFlags.swift:54,196`, `GrammarParser+Search.swift:376-388`) | works for fetch only: `fetchGmailAttributes` (`IMAPServer+Gmail.swift:14`). No label STORE, no X-GM-RAW. | partial: labels and message ID (types/fetch.rs:236,254); thread ID is parsed but has no accessor |
 | Raw command escape hatch | yes: the full command grammar is public | **no**: the `IMAPCommand` protocol is internal; gaps need a fork or a change upstream | yes: `run_command` and raw `read_response` |
 
@@ -81,7 +81,7 @@ Sources: the GitHub API, the crates.io API and each package manifest, as of 2026
 | Release cadence | 0.1.0 in 2022, then 0.2–0.5 during 2026 (about every two months) | 36+ tags since 1.0.0 in 2026-03 (2–4 a month) | 0.11.x and 0.12 releases every 2–5 months |
 | Open issues | 19 issues, 8 pull requests | 1 | 21 issues, about 9 pull requests |
 | Maintainers | Apple (mainly one engineer); SwiftMail's author contributes | essentially one person (bus factor 1) | chatmail / Delta Chat (two maintainers) |
-| Stability | 0.x. The README says "not yet ready for use in production systems". Release 0.5.0 added `IMAPCommands`, Apple's own async client. | Pins swift-nio-imap to a **commit**, so we could not depend on it by version (SwiftPM refuses). The library changes weekly. | 0.x; used in production by Delta Chat |
+| Stability | 0.x. The README says "not yet ready for use in production systems". Release 0.5.0 added `IMAPCommands`, Apple's own async client. | Tagged releases, but the 1.18.0 manifest pins swift-nio-imap by revision, so SwiftPM refuses a version-based dependency on it. We could depend on it by revision, and it is a one-line fix upstream. The library changes weekly. | 0.x; used in production by Delta Chat |
 | Minimum OS / toolchain | Swift tools 6.2; macOS 15, iOS 18, watchOS 11 | tools 5.9; macOS 15, iOS 18, watchOS 11 | Rust 1.88 |
 | watchOS | Declared, but not built in their CI. Not verified here (see below). | Declared, but not built in their CI. Not verified here. | The common 64-bit watchOS targets have prebuilt standard libraries. `arm64_32` (older watches) is tier 3: nightly Rust and building the standard library ourselves. |
 
@@ -97,13 +97,13 @@ A minimal UniFFI bridge was built and run on macOS: `Spikes/imap-eval/rust-async
 
 ### What worked
 
-- Swift (Swift 6 mode, no warnings in the generated code) called an `async` Rust function, `capabilities()`, against the test server and got 41 items in 16 ms.
+- Swift (Swift 6 mode, no warnings in the generated code) called an `async` Rust function, `capabilities()`, against the test server and got 41 items in 14 ms.
 - A Rust error enum arrived in Swift as a generated Swift enum (`ImapError.Authentication(...)`).
 
 ### Cancellation does not cross the bridge
 
 - The generated Swift code never calls UniFFI's Rust-side cancel function (`generated/imap_bridge.swift:790-822`).
-- After the Swift Task was cancelled, the Rust fetch kept running and returned success 24.6 s later.
+- After the Swift Task was cancelled, the Rust fetch kept running and returned success 22.8 s later.
 - A wrapper of our own (a Swift cancellation handler setting a Rust cancel token) stopped it within 0.1 ms. Every async entry point would need that wrapper.
 
 ### What shipping it would take (assessed, not built for iOS/watchOS)
@@ -148,12 +148,8 @@ Build the IMAP provider on **apple/swift-nio-imap used directly**: its codec (`N
 ### Why not the others
 
 - **SwiftMail:**
-  - It is pleasant to start with but would have to be forked for things we need: custom trust roots or pinning (self-hosted servers), streamed bodies, full QRESYNC, OAUTHBEARER.
-  - It has no escape hatch for raw commands.
-  - It is 4x slower than swift-nio-imap on the 10k fetch (2.4 s against 0.56 s).
-  - It reconnects silently and fails with misleading errors.
-  - A `1:*` range given to its streaming fetch is expanded into an array of about 4 billion UIDs.
-  - Most decisive: it can only be depended on by commit, and it has one maintainer. It remains useful to read for ideas (BSD-2).
+  - It is pleasant to start with, but it would have to be forked for things we need. The rejection rests on: no custom trust roots or pinning (self-hosted servers), since verification is all or nothing; no escape hatch for raw commands, so every gap needs a fork or a change upstream; whole bodies collected in memory; misleading errors after a silent reconnect mid-fetch; and partial QRESYNC (no ENABLE, no QRESYNC EXAMINE, no `UID FETCH ... VANISHED`).
+  - Minor points: it has one maintainer; it is 4x slower than swift-nio-imap on the 10k fetch (2.4 s against 0.56 s); it has no OAUTHBEARER; a `1:*` range given to its streaming fetch is expanded into an array of about 4 billion UIDs; its 1.18.0 manifest pins swift-nio-imap by revision, so we would depend on it by revision too until that one-line fix lands upstream. It remains useful to read for ideas (BSD-2).
 - **async-imap (Rust):**
   - It is the fastest and leanest, but it does not stream bodies.
   - It ends a truncated response without an error, which is dangerous for sync correctness.
@@ -169,6 +165,11 @@ Build the IMAP provider on **apple/swift-nio-imap used directly**: its codec (`N
 - **We own the client layer:**
   - Timeouts, reconnect, cancellation (cancelling closes the connection, so the layer needs a cheap reconnect) and pipelining are ours to build and test.
   - This was already expected by 0004.
+- **Response line limit:**
+  - swift-nio-imap's parser refuses a response line longer than 8,192 bytes by default (`IMAPDefaults.swift`), and the spike used `IMAPClientHandler()` with that default unchanged.
+  - Found in review by experiment: one message with 400 recipients (an ENVELOPE line of about 18 KB) made the spike's whole fetch fail with `PayloadTooLargeError`. Real mailboxes have such messages (mailing lists, large To/Cc lists, deep MIME trees).
+  - 0.5.0 makes the limit configurable (`IMAPClientHandler(maximumBufferSize:)`). The client layer must set it deliberately, and decide what happens to a line that still exceeds it, rather than lose a whole batch.
+  - The 10,000-message measurement used short lines only. Tests must include messages with very long ENVELOPE and BODYSTRUCTURE lines.
 - **`IMAPCommands` may grow into a usable client** (custom TLS, timeouts, cancellation that reports the final reply). Re-evaluate it when it does, and consider moving onto it.
 - **TLS stack:**
   - NIOSSL (BoringSSL) was used here.
@@ -196,7 +197,12 @@ Each `run.sh` builds the candidate (Swift release build, or `cargo build --relea
 - **XOAUTH2/OAUTHBEARER against a real provider:** the local server has no OAuth. Only that the client sends the exchange and surfaces the refusal was tested.
 - **Gmail extensions:** checked only by reading code.
 - **watchOS for all three candidates:** neither the build nor networking restrictions were tested. No iOS build either, and no iOS/watchOS Rust artefacts were built (assessed only).
-- **Dovecot's own TLS:** the harness puts a small Python TLS proxy in front of Dovecot (see below). TLS results therefore show each client against Python's TLS server, not Dovecot's.
+- **What the TLS proxy does not exercise:** the harness puts a small Python TLS proxy in front of Dovecot's plaintext port (see below), so TLS results show each client against Python's TLS server. Not exercised:
+  - STARTTLS (Dovecot does not advertise it);
+  - LOGINDISABLED, and anything else that depends on Dovecot knowing the session is TLS (it sees a plaintext connection from 127.0.0.1);
+  - Dovecot's own TLS stack;
+  - abrupt connection loss over TLS: the proxy closes the TLS session cleanly (close_notify) even when Dovecot drops the connection.
+- **Dovecot 2.4.5's own TLS:** CI installs Dovecot 2.4.5; whether it still drops TLS sessions after LOGIN on macOS, as 2.4.3 does here, was not tested.
 - **Real-world network conditions:** latency, slow links and very large mailboxes beyond 10k messages were not tested.
 - **Production client-layer estimate:** the 147-line spike layer is not a production client; the size of the real one is an estimate.
 

@@ -100,7 +100,7 @@ async fn run_connect() -> Result<()> {
             check(
                 "connect-tls",
                 "fail",
-                format!("native-tls (Security.framework) rejects the harness certificate: {error}; Apple requires extendedKeyUsage=serverAuth, see tls-eku-check.sh"),
+                format!("native-tls (Security.framework) rejects the harness certificate: {error}; Apple requires extendedKeyUsage=serverAuth on the server certificate"),
             );
             return run_xoauth2().await;
         }

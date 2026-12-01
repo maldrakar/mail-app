@@ -1,5 +1,0 @@
-    Finished `release` profile [optimized] target(s) in 0.06s
-== harness certificate (no extendedKeyUsage)
-CHECK connect-tls | fail | native-tls (Security.framework) rejects the harness certificate: The extended key usage is not valid.; Apple requires extendedKeyUsage=serverAuth, see tls-eku-check.sh
-== certificate with extendedKeyUsage=serverAuth
-CHECK connect-tls | works | native-tls (Security.framework), only MAIL_TEST_TLS_CERT trusted: handshake + greeting + LOGIN ok; post-login CAPABILITY -> Ok(0) caps, LOGOUT Err("io: connection closed gracefully") (server drops TLS sessions after login, see report); default trust rejects the cert: The certificate was not trusted.
