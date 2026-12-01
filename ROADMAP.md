@@ -6,16 +6,17 @@
 - No library names, file names or implementation detail belong here. The reasons behind choices live in [docs/decisions/](docs/decisions/README.md).
 - This file is rewritten after each iteration. Finished stages collapse to one line.
 - If this file contradicts an accepted decision record, the decision record wins.
+- The working plan of the stage in progress lives in [docs/plans/](docs/plans/).
 
 ## Stages
 
-The command-line client on macOS is a first-class app, not a test tool: it grows with each stage (decision 0014).
+The command-line client on macOS is a first-class app, not a test tool: it grows with each stage (decision 0014). The shared core is kept buildable and tested on Linux from stage 1 on, so the command-line client can later run there too (decision 0017).
 
 | # | Outcome | Status |
 |---|---------|--------|
 | 0 | Foundations: decisions accepted; repository, check script and CI in place | done |
 | 1 | Sync core: IMAP accounts sync into a local store (multi-account model), proven by automated tests against a local test mail server; the command-line client is its first consumer | in progress |
-| 2 | Read mail on macOS | not started |
+| 2 | Read mail on macOS, and act on it (mark read, move, delete) | not started |
 | 3 | Compose and send | not started |
 | 4 | Smart inbox v1: built-in groups from rule-based signals | not started |
 | 5 | Sign-in for Google and Microsoft (OAuth), provider verification | not started |
@@ -25,6 +26,7 @@ The command-line client on macOS is a first-class app, not a test tool: it grows
 | 9 | Search, notifications polish | not started |
 | 10 | Apple Watch | not started |
 | 11 | Cosmetic purchases, App Store release | not started |
+| 12 | Command-line client on Linux | not started |
 
 ## Open questions
 

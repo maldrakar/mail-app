@@ -2,18 +2,18 @@
 
 A free, open-source email client for macOS, iOS, iPadOS and watchOS.
 
-Next to the graphical apps there is a command-line client for macOS, built on the same core and usable from scripts.
+Next to the graphical apps there is a command-line client for macOS, built on the same core and usable from scripts. A Linux version of the command-line client is planned, not yet available.
 
 The working name is `mail-app`; it may change.
 
 ## Status
 
-Planning, no code yet.
+Stage 1 (sync core) is in progress. There is no usable app yet.
 
 ## Principles
 
 - **Pure client.** The project runs no server that stores, processes or relays mail or credentials. The app talks only to your mail providers, plus your own iCloud account to sync settings between your devices (never mail content).
-- **Native, fast, secure.** Built for Apple platforms only; there is no web version.
+- **Native, fast, secure.** The graphical apps are built for Apple platforms only; there is no web version.
 - **Any mailbox.** Generic IMAP/SMTP, Gmail, Microsoft, iCloud, Yahoo, Fastmail, Yandex, Mail.ru.
 - **Several accounts in one unified inbox.** Combine accounts from different providers in one inbox and one set of groups, or view each account on its own.
 - **Smart inbox on device.** Mail is sorted into groups you define (for example "Newsletters", "Finance", "Family"), each with its own display and sorting settings. Classification happens entirely on your device.

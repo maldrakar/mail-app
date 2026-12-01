@@ -1,6 +1,6 @@
 # 0016. IMAP client library
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-01
 
 ## Context
@@ -23,7 +23,7 @@ The IMAP provider (0005) needs an IMAP client library. 0004 keeps the core in Sw
 - swift-nio-imap refuses response lines over 8,192 bytes by default; a 400-recipient ENVELOPE (about 18 KB) failed the spike's whole fetch. The client layer must set `IMAPClientHandler(maximumBufferSize:)` deliberately, and tests must include long ENVELOPE and BODYSTRUCTURE lines (the 10,000-message measurement used short lines only).
 - SwiftMail is rejected: no custom trust roots, no way to send raw commands, bodies collected in memory, misleading errors after a silent reconnect, and partial QRESYNC. Minor: one maintainer, and a dependency by revision until it stops pinning swift-nio-imap by revision.
 - The Rust option is rejected: it would supersede 0004 and add a second toolchain, a nightly toolchain for older Apple Watch models, and an XCFramework build step. Cancellation does not cross UniFFI, and async-imap ends a truncated fetch without an error. We would still need our own client layer.
-- Open: whether NIOSSL or Network.framework (swift-nio-transport-services) carries TLS on iOS and watchOS. Whether watchOS allows direct IMAP connections at all is unverified for every option.
+- Open: whether NIOSSL or Network.framework (swift-nio-transport-services) carries TLS on iOS and watchOS. Whether watchOS allows direct IMAP connections at all is unverified for every option. For now, 0017 sets SwiftNIO with swift-nio-ssl on all platforms.
 
 ## Revisit when
 
