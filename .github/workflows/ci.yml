@@ -40,7 +40,9 @@ jobs:
   integration:
     name: Integration (local IMAP server)
     runs-on: macos-26
-    timeout-minutes: 30
+    # integration.sh now builds and runs the Swift integration tests: a cold debug build of the
+    # package took about 9 minutes on a 14-core Mac, so a smaller runner needs more than 30.
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -84,9 +86,22 @@ jobs:
 
       - name: Install the SQLite development package
         # GRDB links the system SQLite on Linux and needs its headers.
+        # The Ubuntu archive is sometimes unreachable for a while: retry each download, and the
+        # whole update and install, before giving up.
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libsqlite3-dev
+          for attempt in 1 2 3 4 5; do
+            if apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update &&
+              apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
+                install -y --no-install-recommends libsqlite3-dev; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "apt-get failed $attempt times" >&2
+              exit 1
+            fi
+            echo "apt-get failed (attempt $attempt); retrying in $((attempt * 15)) s" >&2
+            sleep $((attempt * 15))
+          done
           dpkg-query -W libsqlite3-dev libsqlite3-0
 
       - name: Show Swift version
