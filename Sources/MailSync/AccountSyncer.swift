@@ -43,6 +43,23 @@ actor AccountSyncer {
     /// When the pass went through every mailbox (some may have failed); the background body
     /// download may follow.
     var headersFinished: Date?
+    /// Set when a header fetch ran out of its recovery budget
+    /// (``SyncPolicy/headerRecoveryLimit``) and its mailbox really advanced in this pass, just
+    /// before the fetch fails the mailbox; reset before each mailbox. The mailbox advanced when
+    /// more of its messages are stored than when the pass came to it (``mailboxStoredAtStart``)
+    /// and the pass did not delete its local copy (``mailboxWasReset``): messages the pass
+    /// deleted and stored again (a server that gives the mailbox a new validity every session,
+    /// or reports stored messages as vanished and serves them again) are no progress. A pass
+    /// whose every failure was such a fetch made progress through a flood of unreadable
+    /// headers: the next pass comes after the base retry delay instead of a growing one, within
+    /// ``SyncPolicy/headerRecoveryQuickRetriesPerDay``, so the flood is worked through at the
+    /// budget's pace.
+    var recoveryProgressed = false
+    /// How many messages of the mailbox being synchronised were stored when the pass came to it.
+    var mailboxStoredAtStart = 0
+    /// Whether the pass deleted the local copy of the mailbox being synchronised (a new
+    /// validity, or the server said to rebuild it).
+    var mailboxWasReset = false
   }
 
   let id: AccountID
@@ -62,6 +79,9 @@ actor AccountSyncer {
   /// The mailbox being synchronised and its progress, for the status.
   var progress: (path: String, stored: Int, total: Int)?
   var retryAttempt = 0
+  /// When passes that made progress through unreadable headers were last followed after the
+  /// base delay (``grantsQuickRetry()``), within the last 24 hours.
+  var quickRetries: [Date] = []
   /// A failure that only the user can resolve and that a retry makes worse (see
   /// ``isHeldUntilNamed(_:)``): while set, no session is opened, across ``stop()`` and
   /// ``start()`` too, until the account is updated or synced by name.
@@ -79,6 +99,10 @@ actor AccountSyncer {
   private var waitGeneration: UInt64 = 0
   /// Whether a wait between passes was woken without a pass being asked for (``nudge()``).
   private var nudged = false
+  /// The deadline of the wait the loop is in (while ``wakeUp`` is set), for tests.
+  private var waitDeadline: Date?
+  /// For tests: callers of ``waitUntilWaiting()``.
+  private var waitObservers: [CheckedContinuation<Date?, Never>] = []
 
   // Message bodies (see `AccountSyncer+Bodies.swift`).
   /// Whether the account's body files were reconciled with the store since the task started.
@@ -273,6 +297,11 @@ actor AccountSyncer {
         try await pass()
       } catch {
         response = respond(to: error)
+        // Progress through unreadable headers: the backoff does not grow (the base delay),
+        // a bounded number of times a day.
+        if (error as? IncompletePass)?.madeProgress == true && grantsQuickRetry() {
+          retryAttempt = 0
+        }
       }
       // A successful pass leaves its session to the body download.
       if response != nil || context.bodies == nil { await closeSession() }
@@ -335,6 +364,22 @@ actor AccountSyncer {
     // Ended (stopped, or cancelled from within): a later start begins a new task. A task
     // started after a stop is not this one.
     if generation == loopGeneration { loop = nil }
+  }
+
+  /// Whether a pass that made progress through unreadable headers
+  /// (``IncompletePass/madeProgress``) is followed after the base delay: at most
+  /// ``SyncPolicy/headerRecoveryQuickRetriesPerDay`` times in any 24 hours, counted whatever
+  /// passes come in between (a pass that succeeds or makes no progress does not reset it, so
+  /// no server can keep the account at the base delay by mixing them in). Beyond it, such a pass
+  /// backs off as any failure that may pass.
+  func grantsQuickRetry() -> Bool {
+    let now = context.clock.now
+    quickRetries.removeAll { now.timeIntervalSince($0) >= 24 * 60 * 60 }
+    guard quickRetries.count < context.policy.headerRecoveryQuickRetriesPerDay else {
+      return false
+    }
+    quickRetries.append(now)
+    return true
   }
 
   /// What to do after a pass failed with `error`.
@@ -460,12 +505,24 @@ actor AccountSyncer {
           continuation.resume()
         } else {
           wakeUp = continuation
+          waitDeadline = deadline
+          let observers = waitObservers
+          waitObservers = []
+          for observer in observers { observer.resume(returning: deadline) }
         }
       }
     } onCancel: {
       Task { await self.wake(generation) }
     }
     timer?.cancel()
+  }
+
+  /// For tests: returns once the loop waits between passes (at once when it does), with the
+  /// deadline of that wait (`nil`: only a request ends it). Never returns while the loop does
+  /// not run.
+  func waitUntilWaiting() async -> Date? {
+    if wakeUp != nil { return waitDeadline }
+    return await withCheckedContinuation { waitObservers.append($0) }
   }
 
   /// Takes the trigger: returns whether an explicit sync was requested.
@@ -546,4 +603,9 @@ struct AccountFailure: Error {
 /// delay.
 struct IncompletePass: Error {
   var error: MailProviderError
+  /// Whether every mailbox that failed did so only because a header fetch ran out of its
+  /// recovery budget while the mailbox advanced (``AccountSyncer/PassState/recoveryProgressed``):
+  /// the account then retries after the base delay, without growing the backoff, within
+  /// ``SyncPolicy/headerRecoveryQuickRetriesPerDay``.
+  var madeProgress = false
 }

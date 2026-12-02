@@ -34,13 +34,15 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
     /// One message's header cannot be taken in full: the server's response for it is too large
     /// for the provider's limits, or one the provider cannot read (data it cannot parse, such as
     /// a MIME structure of thousands of parts, or that is invalid). Only ever about one
-    /// message's header in a header fetch: other responses too large or unreadable are
+    /// message, in a header fetch or a body fetch: other responses too large or unreadable are
     /// ``permanent``. ``MailProviderError/uid`` names the message, or is `nil` when the header
     /// batch held several messages and the provider could not tell which of them it was.
     /// Recover as ``MailProviderSession/fetchHeaders(in:validity:uids:options:_:)`` describes:
     /// fetch a named message with ``HeaderFetchOptions/Detail/minimal``, and the rest again (in
     /// batches of 1 when no message was named). When even the minimal fetch reports it, the
-    /// provider cannot read anything of the message.
+    /// provider cannot read anything of the message. From
+    /// ``MailProviderSession/fetchBody(in:validity:uid:_:)`` it means the response carrying that
+    /// message's body cannot be taken (see there); asking again gets the same answer.
     case messageTooLarge
     /// The server lacks something the request needs (a sign-in mechanism for this kind of
     /// credential, a connection security mode, an extension).

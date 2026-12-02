@@ -71,7 +71,9 @@ public struct AccountSyncStatus: Hashable, Sendable {
     /// the account here: the other mailboxes are synchronised in each pass, but passes then
     /// come at the longest retry delay (``SyncPolicy/retryMaximumDelay``) rather than the
     /// periodic interval, and ``AccountSyncStatus/lastSuccessfulSync`` does not advance (each
-    /// mailbox's own ``MailboxSyncStatus/lastSuccessfulSync`` does).
+    /// mailbox's own ``MailboxSyncStatus/lastSuccessfulSync`` does). Passes that work through
+    /// many unreadable headers, storing some each time, come at the shortest retry delay
+    /// (``SyncPolicy/retryBaseDelay``), a bounded number of times a day.
     case waitingToRetry(until: Date, issue: SyncIssue)
     /// A failure the user must resolve (wrong password, missing credentials, untrusted
     /// certificate, unsupported or refused by the server). What retries it depends on the

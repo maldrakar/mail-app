@@ -104,6 +104,8 @@ struct OnDemandObserver {
 ///   which is closed when none is left.
 /// - Callers asking for the same body share one download; when every one of them was
 ///   cancelled, the download is cancelled too.
+/// - A body downloaded on demand proves that bodies can be fetched: it resets the background
+///   download's backoff, which then goes on as soon as no on-demand fetch runs.
 /// - Every failure is returned as ``BodyFetchError``: with no connection, at once, as
 ///   ``BodyFetchError/Kind/notAvailableOffline``; a full device as
 ///   ``BodyFetchError/Kind/outOfSpace``. A rejected sign-in holds the account as a pass does
@@ -188,10 +190,16 @@ extension AccountSyncer {
       }
       if let held = heldIssue { throw BodyFetchError(.needsAttention, issue: held) }
       let session = try await onDemandUsableSession()
-      return try await downloadBody(target, on: session, into: bodies, opened: true) { received in
+      let body = try await downloadBody(target, on: session, into: bodies, opened: true) {
+        received in
         self.reportProgress(
           message, generation, BodyProgress(receivedBytes: received, expectedBytes: expected))
       }
+      // A body came from the server: the path works, so the background download need not
+      // wait out its backoff (it goes on once no on-demand fetch runs, ``nudge()``).
+      bodyRetryAttempt = 0
+      bodyRetryAt = nil
+      return body
     } catch let error as BodyFetchError {
       throw error
     } catch let failure as BodyDownloadFailure {

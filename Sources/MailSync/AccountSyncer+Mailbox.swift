@@ -40,6 +40,7 @@ extension AccountSyncer {
     } else {
       // Never synchronised, or the server rebuilt the mailbox (new validity): start from
       // scratch, remembering where the server stands now.
+      if state.uidValidity != nil { passState.mailboxWasReset = true }
       state = current
       if state.uidNext == nil {
         state.uidNext = try await firstUnusedUID(mailbox, status.validity)
@@ -223,11 +224,16 @@ extension AccountSyncer {
   /// server sends unreadable data for what the server itself sets (flags, date, size), never
   /// because of what a message's sender wrote.
   ///
-  /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them, the
-  /// messages named so far are still stored minimal (one more attempt), then this throws a
-  /// ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and the next
-  /// pass goes on from what is stored. So one call ends at most `limit + 1` sessions on such
-  /// errors, whatever the server sends.
+  /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them (at
+  /// least 2), the messages named so far are still stored minimal (one more attempt), then this
+  /// throws a ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and
+  /// the next pass goes on from what is stored (after the base retry delay when the mailbox
+  /// advanced in this pass, see ``AccountSyncer/PassState/recoveryProgressed``). So one call
+  /// ends at most `limit + 1` sessions on such errors, whatever the server sends. With a budget
+  /// of at least 2, the first error is always followed through (an unnamed one by an attempt in
+  /// batches of one, which stores the messages before the culprit and names it), so a call
+  /// stores at least the first culprit when its minimal header can be read. Only then does a
+  /// pass make progress: when the minimal headers cannot be read either, it stores nothing.
   ///
   /// - Returns: The UIDs stored, and the UIDs skipped as unreadable.
   @discardableResult
@@ -236,7 +242,7 @@ extension AccountSyncer {
     validity: MailboxValidity, state: MailboxSyncState
   ) async throws -> MessageUIDSet {
     guard !wanted.isEmpty else { return MessageUIDSet() }
-    var recoveries = HeaderRecoveries(limit: max(context.policy.headerRecoveryLimit, 1))
+    var recoveries = HeaderRecoveries(limit: max(context.policy.headerRecoveryLimit, 2))
     let full = try await fetchAndStore(
       wanted, detail: .full, order: order, in: mailbox, validity: validity, state: state,
       recoveries: &recoveries)
@@ -252,6 +258,9 @@ extension AccountSyncer {
       complete = complete && minimal.complete
     }
     guard complete else {
+      // The mailbox advanced: the pass made progress, and the next one need not wait longer
+      // (``AccountSyncer/PassState/recoveryProgressed``).
+      passState.recoveryProgressed = await advancedInThisPass(mailbox)
       throw MailProviderError(
         .transient,
         "\(recoveries.used) header responses in \(mailbox.path) could not be taken in full or "
@@ -259,6 +268,17 @@ extension AccountSyncer {
         sessionEnded: false)
     }
     return delivered.union(skipped)
+  }
+
+  /// Whether `mailbox` really advanced in this pass: more of its messages are stored than when
+  /// the pass came to it, and the pass did not delete its local copy. Messages stored in this
+  /// pass alone prove nothing: they may be ones the pass deleted itself (a new validity, a
+  /// reported removal) and stored again. When the store cannot tell, it did not.
+  private func advancedInThisPass(_ mailbox: Mailbox) async -> Bool {
+    guard !passState.mailboxWasReset,
+      let ranges = try? await database.storedUIDRanges(in: mailbox.id)
+    else { return false }
+    return MessageUIDSet(ranges).count > passState.mailboxStoredAtStart
   }
 
   /// The errors about one message's header that one fetch has recovered from, and how many it

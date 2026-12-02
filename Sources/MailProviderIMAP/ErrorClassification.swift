@@ -32,9 +32,13 @@ import MailProvider
 /// (1) These happen while a session is being opened, so no session exists; ``IMAPProvider``
 ///     closes the connection.
 /// (2) The response code decides (RFC 5530): `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED` and
-///     `EXPIRED` are `authenticationRejected`; `UNAVAILABLE`, `INUSE`, `LIMIT` and `SERVERBUG`
-///     are `transient`; `NONEXISTENT` is `mailboxNotFound`; every other code, no code, and BAD
-///     are `permanent`.
+///     `EXPIRED` are `authenticationRejected`; `UNAVAILABLE`, `INUSE`, `LIMIT`, `SERVERBUG` and
+///     `EXPUNGEISSUED` are `transient`; `NONEXISTENT` is `mailboxNotFound`; every other code, no
+///     code, and BAD are `permanent`. `EXPUNGEISSUED` (RFC 2180, RFC 9051) means another client
+///     expunged messages of the mailbox while this command ran (a FETCH that covered one of
+///     them): the next attempt, after the mailbox is read again, does not meet it. A NO without
+///     a code stays `permanent` even for a FETCH: it says nothing of why, and a server that
+///     refuses a fetch for good would otherwise be retried for ever.
 /// (3) The IMAP layer leaves the connection untouched when the task was cancelled before a
 ///     command was sent, and closes it otherwise; the provider cannot tell which, so it always
 ///     closes the session.
@@ -44,15 +48,19 @@ import MailProvider
 ///     password); any other NO, with or without a code, and no response at all are
 ///     `authenticationRejected`. The IMAP layer reports a BAD to LOGIN as `authenticationFailed`
 ///     and a BAD to AUTHENTICATE as `commandFailed`; both end up `permanent`.
-/// (5) The detail says during which operation it happened. The one exception is a header batch
-///     fetch (`HeaderBatchSource`): there both are `messageTooLarge` (one message's header
-///     cannot be taken in full: too large, or its FETCH data unreadable), because the batch's
-///     commands cover no other message that might exist, so they concern the header of a
-///     message of the batch; the error names that message when the IMAP layer had its UID (a
-///     server may send ENVELOPE or BODYSTRUCTURE before UID) or when the batch holds one UID.
-///     Everywhere else (opening a mailbox, listing mailboxes or UIDs, a change stream, a body)
-///     they are not about one message's header: the recovery recipe for `messageTooLarge` must
-///     not loop on them. (The IMAP layer reports `unreadableMessageData` only for data inside a
+/// (5) The detail says during which operation it happened. Two exceptions. In a header batch
+///     fetch (`HeaderBatchSource`) both are `messageTooLarge` (one message's header cannot be
+///     taken in full: too large, or its FETCH data unreadable), because the batch's commands
+///     cover no other message that might exist, so they concern the header of a message of the
+///     batch; the error names that message when the IMAP layer had its UID (a server may send
+///     ENVELOPE or BODYSTRUCTURE before UID) or when the batch holds one UID. In a body's stream
+///     (`IMAPProviderSession.bodyFailure`) a response too large is `messageTooLarge` naming the
+///     message (its FETCH response cannot be taken; the body literal itself has no limit) only
+///     when the IMAP layer read it in a FETCH response under that message's UID, already read;
+///     with no UID yet, another UID, or outside a FETCH response it stays `permanent`.
+///     Everywhere else (opening a mailbox, listing mailboxes or UIDs, a change stream) they are
+///     not about one message: the recovery recipe for `messageTooLarge` must not loop on them.
+///     (The IMAP layer reports `unreadableMessageData` only for data inside a
 ///     FETCH response; a response the parser cannot read anywhere else is a
 ///     `protocolViolation`, `permanent` everywhere.)
 ///
@@ -181,7 +189,7 @@ enum ErrorClassification {
     guard response.status == .no else { return .permanent }
     switch codeName(response) {
     case "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED": return .authenticationRejected
-    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG": return .transient
+    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG", "EXPUNGEISSUED": return .transient
     case "NONEXISTENT": return .mailboxNotFound
     default: return .permanent
     }

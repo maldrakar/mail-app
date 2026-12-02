@@ -7,6 +7,16 @@ import Testing
 
 @testable import MailIMAP
 
+extension Trait where Self == TimeLimitTrait {
+  /// The time limit of suites that talk to a scripted server: it is there to end a hang, not to
+  /// measure speed. Swift Testing starts every test at once and counts each limit from the
+  /// test's start, so on a busy runner a test can wait for a thread for most of the run while
+  /// its limit counts. Five minutes stays far above such a wait (a whole test run takes about a
+  /// minute) and still ends a hang. Suites that only compute keep a one-minute limit, which
+  /// there also stands for "no quadratic blow-up".
+  static var hangTimeLimit: Self { .timeLimit(.minutes(5)) }
+}
+
 /// A scripted IMAP server on 127.0.0.1 that serves one connection, for unit tests of the client
 /// against exact server bytes. The script runs in its own task; ``result()`` rethrows its error,
 /// so a failed expectation in the script fails the test.

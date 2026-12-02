@@ -176,11 +176,43 @@ final class IMAPProviderSession: MailProviderSession {
           let source = UpstreamSource(
             session: self, tracker: tracker,
             upstream: chunks,
-            transform: { $0 })
+            transform: { $0 },
+            refine: { Self.bodyFailure($0, from: $1, uid: uid) })
           return try await call(body, ProviderStream { try await source.next() })
         }
       }
     }
+  }
+
+  /// Classifies a failure of a body's stream. The body itself is a streamed literal that no
+  /// size limit applies to (``MailIMAP/IMAPConfiguration/maximumResponseSize`` bounds only what
+  /// the parser holds at once), so a body of any size arrives. But the FETCH response that
+  /// carries it can still hold an element too large for the limit: a body sent as a quoted
+  /// string (which the parser must hold whole), or another attribute the server added. Such a
+  /// response is ``MailProviderError/Kind/messageTooLarge`` naming this message only when it is
+  /// known to be the body's own: the IMAP layer was reading a FETCH response whose UID it had
+  /// already read, and that UID is this one. Asking again gets the same response, so a consumer
+  /// gives the body up rather than retry it.
+  ///
+  /// Everything else stays ``MailProviderError/Kind/permanent`` with the session ended (one
+  /// attempt against the body, retried after a cool-down): a response too large outside any
+  /// FETCH response (an unsolicited `VANISHED` of many UIDs), a FETCH response under another UID,
+  /// and a FETCH response whose oversized element came before its UID (`FLAGS` before `UID`, as
+  /// a server may send them unsolicited: the IMAP layer cannot tell which message it is). The
+  /// last includes the body's own response when the server puts the oversized element before
+  /// the UID; that body is then retried rather than given up, the safe side, since giving a
+  /// body up because of another message's response would lose its background download for
+  /// good. (Data the parser cannot read in a body's response is a protocol violation,
+  /// `permanent`, as before.)
+  static func bodyFailure(_ failure: MailProviderError, from error: any Error, uid: UInt32)
+    -> MailProviderError
+  {
+    guard case IMAPError.responseTooLarge(_, let reported) = error else { return failure }
+    guard failure.sessionEnded, reported == uid else { return failure }
+    var refined = failure
+    refined.kind = .messageTooLarge
+    refined.uid = uid
+    return refined
   }
 
   func close() async {
@@ -397,16 +429,21 @@ where Upstream.Element: Sendable {
   private let prefix: Mutex<[Element]>
   private let stream: Upstream
   private let transform: @Sendable (Upstream.Element) -> Element?
+  private let refine: (@Sendable (MailProviderError, any Error) -> MailProviderError)?
 
+  /// - Parameter refine: Adjusts the classification of an upstream failure (given with the
+  ///   error it came from) for what the stream carries.
   init(
     session: IMAPProviderSession, tracker: StreamTracker, prefix: [Element] = [],
-    upstream: Upstream, transform: @escaping @Sendable (Upstream.Element) -> Element?
+    upstream: Upstream, transform: @escaping @Sendable (Upstream.Element) -> Element?,
+    refine: (@Sendable (MailProviderError, any Error) -> MailProviderError)? = nil
   ) {
     self.session = session
     self.tracker = tracker
     self.prefix = Mutex(prefix)
     self.stream = upstream
     self.transform = transform
+    self.refine = refine
   }
 
   /// Reads the next upstream element. IMAP streams' iterators hold no state of their own (only
@@ -431,7 +468,8 @@ where Upstream.Element: Sendable {
   }
 
   private func fail(_ error: any Error) async -> MailProviderError {
-    let failure = await session.failure(error)
+    var failure = await session.failure(error)
+    if let refine { failure = refine(failure, error) }
     // The IMAP layer ended the stream (and the command) on every failure except a refused
     // concurrent read, which leaves it running.
     if failure.kind != .invalidRequest { tracker.finished() }

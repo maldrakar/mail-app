@@ -451,6 +451,55 @@ struct BodySchedulingTests {
     #expect(downloaded["INBOX"] == [1, 3])
   }
 
+  /// A body whose response the provider cannot take (`messageTooLarge`, for IMAP an element of
+  /// the FETCH response over its size limit): asking again gets the same answer, so it is given
+  /// up for good at once, and the run goes on with the next body on a new session; later runs
+  /// never ask for it again (it used to be retried every cool-down, for ever). On demand still
+  /// tries it.
+  ///
+  /// This pins the engine's side only: the fake injects `messageTooLarge` directly, so the test
+  /// passes whatever the IMAP provider reports. That the provider maps a response too large to
+  /// `messageTooLarge` only when it is the body's own is proven in `BodyFetchTests`
+  /// (`MailProviderIMAPTests`): `aQuotedBodyOverTheLimitIsTooLargeForThatMessage` and
+  /// `anOversizedElementInTheBodysResponseIsTooLargeForThatMessage` for the mapping, and the
+  /// tests of oversized responses not known to be the body's (another message's, a `VANISHED`,
+  /// an element before the body's own UID), which stay `permanent`.
+  @Test func aBodyWhoseResponseCannotBeTakenIsGivenUpAtOnce() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 3)
+    // UID 1 cannot be taken by the background download, then is served (on demand).
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, uid, attempt in
+      uid == 1 && attempt == 1
+        ? MailProviderError(.messageTooLarge, "response too large", uid: 1, sessionEnded: true)
+        : nil
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    let first = await harness.waitForBodies(account, runs: 1)
+    #expect(provider.fetches(uid: 1) == 1)
+    #expect(first.bodies.downloadedCount == 2)
+    #expect(first.bodies.failedCount == 1)
+    let id = try await messageID(harness.database, account.id, 1)
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == "messageTooLarge")
+    // Past the cool-down, and over later runs: never asked for again in the background.
+    harness.clock.advance(by: SyncPolicy.testing.bodyCoolDown + .seconds(1))
+    for runs in 2...3 {
+      await harness.engine.syncNow(account.id)
+      await harness.waitForBodies(account, runs: runs)
+    }
+    #expect(provider.fetches(uid: 1) == 1)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.failedCount == 1)
+    let body = try await harness.engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: 1, in: "INBOX"))
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == nil)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+    await harness.engine.stop()
+  }
+
   /// A body the server refuses for the message itself (the mailbox serves the others): set
   /// aside at first, with its mailbox skipped for the run; refused again after the mailbox
   /// served another body, it is given up for good, and later passes do not ask for it. On
@@ -749,6 +798,116 @@ struct BodySchedulingTests {
     #expect(provider.fetchTimes(uid: uid) == [start + 8_100, start + 8_105])
     let last = try #require(harness.engine.status.accounts[account.id])
     #expect(last.bodies.downloadedCount == 2)
+    await harness.engine.stop()
+  }
+
+  /// A server that accepts sign-ins and drops every body fetch before its first byte, with the
+  /// default delays and the shortest jitter: each run loses five sessions, and the runs back
+  /// off to the body download's own maximum (4 hours, less half for the jitter), not the
+  /// pass's 15 minutes. So the first day costs 23 runs (115 sessions) and the next 12 (60),
+  /// where it used to cost about 200 runs (nearly 1,000 sessions) every day.
+  @Test func bodiesFailingWithoutProgressCostFewSessionsADay() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let defaults = SyncPolicy()
+    var policy = SyncPolicy.testing
+    policy.retryMaximumDelay = defaults.retryMaximumDelay
+    policy.bodyRetryMaximumDelay = defaults.bodyRetryMaximumDelay
+    let harness = try Harness(
+      policy: policy, random: 0.999_999, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 400)
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, _, _ in
+      MailProviderError(.transient, "connection reset", sessionEnded: true)
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 2 * 86_400 - 1)
+    let fetches = provider.fetchTimes()
+    let day = 86_400.0
+    let firstDay = fetches.filter { $0 < start + day }.count
+    let secondDay = fetches.filter { $0 >= start + day }.count
+    #expect(firstDay == 23 * 5)
+    #expect(secondDay == 12 * 5)
+    let status = try #require(harness.engine.status.accounts[account.id])
+    #expect(status.finishedPasses == 2 * 288)
+    #expect(status.bodies.downloadedCount == 0)
+    // Every fetch lost its session; only the first run started on a pass's session.
+    #expect(server.sessionCount == status.finishedPasses + fetches.count - 1)
+    await harness.engine.stop()
+  }
+
+  /// Every body fetch hangs for two minutes before the connection drops (a server that stops
+  /// answering, until the inactivity timeout), so a run reaches the next pass before it loses
+  /// its five sessions and gives way. That is no progress either: it backs off, and the first
+  /// day costs at most the 115 sessions above, not two or three every five minutes (about 700).
+  @Test func runsThatGiveWayWithoutProgressBackOffToo() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let defaults = SyncPolicy()
+    var policy = SyncPolicy.testing
+    policy.retryMaximumDelay = defaults.retryMaximumDelay
+    policy.bodyRetryMaximumDelay = defaults.bodyRetryMaximumDelay
+    let harness = try Harness(
+      policy: policy, random: 0.999_999, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 400)
+    let clock = harness.clock
+    let provider = FailingBodyProvider(server: server, clock: clock) { _, _, _ in
+      clock.advance(by: .seconds(120))
+      return MailProviderError(.transient, "timed out", sessionEnded: true)
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 86_400)
+    let fetches = provider.fetchTimes().filter { $0 < start + 86_400 }
+    #expect(fetches.count > 0)
+    #expect(fetches.count <= 23 * 5)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == 0)
+    await harness.engine.stop()
+  }
+
+  /// Every body fetch drops the connection before its first byte until the download's backoff
+  /// is hours long; then the server recovers, and a body opened on demand arrives. That proves
+  /// bodies can be fetched: the backoff is reset and the background download goes on at once,
+  /// without the clock moving, instead of waiting out the hours left (up to the 4-hour maximum).
+  @Test func aBodyFetchedOnDemandEndsTheDownloadsBackoff() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    var policy = SyncPolicy.testing
+    policy.bodyRetryMaximumDelay = SyncPolicy().bodyRetryMaximumDelay
+    // No body is set aside meanwhile: every one is wanted when the server recovers.
+    policy.bodyNoByteFailureLimit = 1_000
+    let harness = try Harness(policy: policy, random: 0.999_999, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let count = 20
+    let server = server(now: start, count: count)
+    let recovered = Flag()
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, _, _ in
+      recovered.isSet
+        ? nil : MailProviderError(.transient, "connection reset", sessionEnded: true)
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 4 * 3_600)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    let retryAt = try #require(await syncer.bodyRetryAt)
+    #expect(await syncer.bodyRetryAttempt >= 10, "the backoff is long")
+    #expect(retryAt.timeIntervalSince(harness.clock.now) > 1_800)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == 0)
+
+    recovered.set()
+    let now = harness.clock.now
+    let id = try await messageID(harness.database, account.id, 1)
+    let body = try await harness.engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: 1, in: "INBOX"))
+    #expect(await syncer.bodyRetryAt == nil)
+    // The on-demand fetch woke the task: it downloads the rest, then waits again.
+    _ = await syncer.waitUntilWaiting()
+    #expect(harness.clock.now == now)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == count)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == Set(1...UInt32(count)))
     await harness.engine.stop()
   }
 

@@ -51,7 +51,9 @@ public actor IMAPConnection {
   /// carries this text and means the server ended the session, not the network. For the
   /// provider, which words the two differently.
   package private(set) var serverBye: String?
-  /// The UID of the FETCH response being read, for error reports.
+  /// The UID of the FETCH response being read (in a header, change or body stream), for error
+  /// reports: set once the response's UID has been read, `nil` before it and between responses.
+  /// So an error that names a UID happened inside a FETCH response of that message.
   private var currentUID: UInt32?
   /// Whether a FETCH response of a header or change stream is being read (it started and has
   /// not finished): a response the parser cannot read then concerns that message's data.
@@ -727,11 +729,14 @@ public actor IMAPConnection {
       case .start:
         body.responseUID = nil
         body.responseHasBody = false
+        currentUID = nil
       case .startUID(let uid):
         body.responseUID = uid.rawValue
         body.responseHasBody = false
+        currentUID = uid.rawValue
       case .simpleAttribute(.uid(let uid)):
         body.responseUID = uid.rawValue
+        currentUID = uid.rawValue
         try Self.checkBodyUID(body)
       case .streamingBegin(let kind, _):
         if case .body(let section, _) = kind, section == SectionSpecifier() {
@@ -751,6 +756,7 @@ public actor IMAPConnection {
           body.sawBody = true
         }
       case .finish:
+        currentUID = nil
         if body.responseHasBody, body.responseUID == nil {
           throw IMAPError.protocolViolation(
             "the server sent BODY[] without the message's UID (asked for UID \(body.uid))")

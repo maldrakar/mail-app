@@ -34,8 +34,30 @@ public struct SyncPolicy: Hashable, Sendable {
   /// the session, so this caps the sessions they cost: a server that sends unreadable data for
   /// every message costs at most this many, plus one, per fetch. Beyond it, the messages named
   /// so far are stored with minimal headers and the mailbox fails for this pass with a transient
-  /// error; the next pass goes on from what is stored. Values below 1 count as 1.
+  /// error; the next pass goes on from what is stored. Such a fetch stores at least one more
+  /// message when the culprit's minimal header can be read (not when the server sends
+  /// unreadable data even for that). When the pass went through every mailbox, and every
+  /// mailbox that failed did so this way while it advanced (more of its messages stored than
+  /// when the pass came to it, its local copy not deleted in the pass), the next pass comes
+  /// after ``retryBaseDelay`` without growing the backoff, so a flood of such headers is worked
+  /// through at this many per pass; at most ``headerRecoveryQuickRetriesPerDay`` times in 24
+  /// hours. Any other such pass backs off as any failure that may pass: one where a mailbox
+  /// stored nothing more, failed otherwise, or was rebuilt, and one that
+  /// ``consecutiveMailboxFailureLimit`` or ``mailboxFailuresPerPassLimit`` ended early. Values
+  /// below 2 count as 2: an error that does not name its message (a server may send the
+  /// oversized data before the UID) is followed by an attempt in batches of one, which names
+  /// it, and that attempt must fit in the budget, or a pass would store nothing and every pass
+  /// fail at the same batch.
   public var headerRecoveryLimit = 20
+  /// How many passes, in any 24 hours, that made progress through unreadable headers (see
+  /// ``headerRecoveryLimit``) are followed after ``retryBaseDelay`` rather than a growing
+  /// delay. Passes in between, successful or not, do not reset the count, so no server keeps
+  /// an account at the base delay for long, whatever it sends; beyond it such passes back off
+  /// as any failure that may pass. 200 by default: with the default budget of 20, a flood of
+  /// 4,000 unreadable headers in a mailbox (2,000 when the server does not name them, each
+  /// then costing two errors) is worked through in under an hour; a larger one goes on at the
+  /// backed-off pace. Values below 0 count as 0.
+  package var headerRecoveryQuickRetriesPerDay = 200
   /// The largest message, by the size its header declares, whose body the background download
   /// fetches (0015 leaves open whether large attachments follow the retention period; in stage
   /// 1 they do not). Larger bodies are fetched only on demand, and the status counts them
@@ -64,6 +86,12 @@ public struct SyncPolicy: Hashable, Sendable {
   /// tries it at once. A body set aside counts in ``BodyDownloadStatus/failedCount``. 24 hours by
   /// default.
   public var bodyCoolDown: Duration = .seconds(24 * 60 * 60)
+  /// The longest wait between runs of the background body download that made no progress (see
+  /// ``bodyRetryDelay(attempt:random:)``). Longer than ``retryMaximumDelay``: such a run can
+  /// open several sessions (up to ``mailboxFailuresPerPassLimit``), and a server that accepts
+  /// sign-ins but fails every body would otherwise cost hundreds of them a day. Values below
+  /// ``retryMaximumDelay`` count as it. 4 hours by default.
+  package var bodyRetryMaximumDelay: Duration = .seconds(4 * 60 * 60)
 
   /// Creates a policy.
   public init(
@@ -85,9 +113,20 @@ public struct SyncPolicy: Hashable, Sendable {
   /// - Parameter random: A value in `0..<1` from the engine's random source; values outside
   ///   are clamped.
   public func retryDelay(attempt: Int, random: Double) -> TimeInterval {
+    delay(attempt: attempt, random: random, maximum: retryMaximumDelay)
+  }
+
+  /// The wait before the background body download runs again after `attempt` runs in a row
+  /// that made no progress: as ``retryDelay(attempt:random:)``, but up to
+  /// ``bodyRetryMaximumDelay``.
+  package func bodyRetryDelay(attempt: Int, random: Double) -> TimeInterval {
+    delay(attempt: attempt, random: random, maximum: max(bodyRetryMaximumDelay, retryMaximumDelay))
+  }
+
+  private func delay(attempt: Int, random: Double, maximum: Duration) -> TimeInterval {
     let base = retryBaseDelay.timeInterval
     let exponent = Double(min(max(attempt, 1) - 1, 40))
-    let nominal = min(base * pow(2, exponent), retryMaximumDelay.timeInterval)
+    let nominal = min(base * pow(2, exponent), maximum.timeInterval)
     let fraction = min(max(random, 0), 1)
     return nominal * (1 - retryJitter * fraction)
   }

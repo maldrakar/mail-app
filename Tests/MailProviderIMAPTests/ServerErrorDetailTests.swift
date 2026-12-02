@@ -7,7 +7,7 @@ import Testing
 /// The detail of a failure says whether the server reported an error (NO, BAD, BYE), with its
 /// text, or the connection failed, so a consumer can word it: a server error is not "could not
 /// reach the host". The kinds stay as classified (a server error may be `transient`).
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.hangTimeLimit)
 struct ServerErrorDetailTests {
   static let prefix = "the server reported an error"
 

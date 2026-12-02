@@ -11,7 +11,16 @@ import MailStore
 /// only that operation or session: the mailbox is marked failed for this pass and the pass goes
 /// on with the next mailbox, on a new session. A mailbox that always fails thus never keeps the
 /// ones after it from syncing. A pass with such a failure ends as failed (``IncompletePass``):
-/// the account waits with the usual backoff, and the next pass tries every mailbox again.
+/// the account waits with the usual backoff, and the next pass tries every mailbox again. One
+/// exception: when the pass went through every mailbox and every such failure was a header
+/// fetch that ran out of its recovery budget (``SyncPolicy/headerRecoveryLimit``) while its
+/// mailbox advanced (more messages stored than when the pass came to it, its local copy not
+/// deleted in the pass), the pass made progress, and the next comes after the base retry delay
+/// without growing the backoff, at most ``SyncPolicy/headerRecoveryQuickRetriesPerDay`` times
+/// in 24 hours. A flood of unreadable headers is then worked through a budget per pass at that
+/// pace, instead of over hours of growing delays, while a server that sends nothing readable,
+/// or whose mailbox loses what each pass stored, still backs off. A pass that the limits below
+/// end early is not such a pass, whatever its failures were: it backs off as usual.
 ///
 /// Failures of the account as a whole end the pass at once: opening a session or signing in,
 /// listing the mailboxes (``AccountFailure``), and
@@ -36,6 +45,7 @@ extension AccountSyncer {
       try await database.mailboxes(of: id).map { ($0.id, $0.totalCount) },
       uniquingKeysWith: { first, _ in first })
     var firstFailure: MailProviderError?
+    var everyFailureProgressed = true
     var failuresInARow = 0
     var failures = 0
     let failureLimit = max(context.policy.consecutiveMailboxFailureLimit, 1)
@@ -49,12 +59,16 @@ extension AccountSyncer {
         hub.updateMailbox(id, mailbox.path) { $0.activity = .needsAttention(issue) }
         continue
       }
+      passState.recoveryProgressed = false
+      passState.mailboxStoredAtStart = storedCounts[mailbox.id] ?? 0
+      passState.mailboxWasReset = false
       do {
         try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
         failuresInARow = 0
       } catch let error as MailProviderError
         where Self.endsOnlyTheMailbox(error) && !Task.isCancelled
       {
+        if !passState.recoveryProgressed { everyFailureProgressed = false }
         markFailed(mailbox, SyncIssue(kind: error.kind, detail: error.detail))
         // The next mailbox starts on a new session.
         await closeSession()
@@ -66,7 +80,9 @@ extension AccountSyncer {
     }
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
     passState.headersFinished = context.clock.now
-    if let firstFailure { throw IncompletePass(error: firstFailure) }
+    if let firstFailure {
+      throw IncompletePass(error: firstFailure, madeProgress: everyFailureProgressed)
+    }
   }
 
   /// Whether a failure while working on one mailbox ends only what was being done for it (an
@@ -181,6 +197,7 @@ extension AccountSyncer {
         case .mailboxReset:
           // The local copy is invalid: delete it and synchronise from scratch.
           try await database.resetMailbox(mailbox.id)
+          passState.mailboxWasReset = true
           if again { continue }
           markFailed(mailbox, issue)
           return

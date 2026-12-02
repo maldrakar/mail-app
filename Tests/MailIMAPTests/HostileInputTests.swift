@@ -39,7 +39,7 @@ private func fetchThree(_ responses: String) async throws -> [MessageHeader] {
 /// Input that any sender (a `Date:` header, an encoded-word) or any server (a mailbox name, a
 /// BODYSTRUCTURE) controls must never crash the process: a trap there would stop every sync of
 /// every account, on every run.
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.hangTimeLimit)
 struct HostileInputTests {
   static let received = Date(timeIntervalSince1970: 1_779_969_600)
 
@@ -424,14 +424,14 @@ struct LargeHeaderTests {
 
 // MARK: Hostile structures
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.hangTimeLimit)
 struct HostileStructureTests {
   /// A message nested 300 levels deep and one with 1,000 parts: the first is beyond the
   /// parser's depth limit and arrives without a structure, the second with every part; the
   /// batch is delivered either way, and the structure's mapping and encoding (recursive) cope.
   ///
-  /// (Around 7,000 parts, swift-nio-imap no longer parses the BODYSTRUCTURE, and its fallback
-  /// for unreadable ones gives up beyond 200,000 bytes: see
+  /// (Beyond about 6,700 such parts, swift-nio-imap no longer parses the BODYSTRUCTURE, and its
+  /// fallback for unreadable ones gives up beyond 200,000 bytes: see
   /// ``aBodyStructureOfThousandsOfPartsIsUnreadableDataOfThatMessage()``.)
   @Test func deepAndWideBodyStructuresDoNotStopTheBatch() async throws {
     let leaf = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)"
@@ -450,10 +450,13 @@ struct HostileStructureTests {
     #expect(headers[2].bodyStructure != nil)
   }
 
-  /// A multipart BODYSTRUCTURE of 8,000 parts (about 330 KB, within the 1 MiB limit), as any
-  /// sender can produce. Beyond 200,000 bytes swift-nio-imap gives up on it.
+  /// A multipart BODYSTRUCTURE of 7,000 parts (273,010 bytes, within the 1 MiB limit), as any
+  /// sender can produce. swift-nio-imap stops parsing such a structure at about 256 KiB (6,710
+  /// of these parts are parsed, 6,720 are not), and its fallback gives up beyond 200,000 bytes;
+  /// 7,000 parts is just past that, with a margin of about 11 KB. Built once; parsing it is
+  /// most of the cost of the test that uses it, so it is no larger than it needs to be.
   static let thousandsOfParts =
-    "(" + String(repeating: "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)", count: 8_000)
+    "(" + String(repeating: "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)", count: 7_000)
     + " \"MIXED\")"
 
   /// Serves `responses` to one header fetch of UIDs 1 to 3 (the client may close the connection

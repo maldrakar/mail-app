@@ -6,7 +6,7 @@ import Testing
 
 /// The IMAP provider against exact server behaviour, without a real server. No wall-clock
 /// waits: scripts and tests hand over with signals.
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.hangTimeLimit)
 struct ScriptedSessionTests {
   /// Drops the connection after two of the five messages of a newest-first batch arrived. The
   /// server answers a batch in ascending order, so those two are the batch's oldest: delivering
@@ -66,6 +66,39 @@ struct ScriptedSessionTests {
     }
     #expect(delivered == [[1, 2]])
     #expect(!session.isUsable)
+    try await server.result()
+  }
+
+  /// Another client expunged a message while a header batch was fetched, and the server
+  /// refuses the fetch with `NO [EXPUNGEISSUED]` (RFC 2180, RFC 9051), as Dovecot does: a
+  /// failure that may pass (the next pass lists the UIDs again), not a permanent one that would
+  /// stop the mailbox. Nothing of the batch is delivered, and the session goes on.
+  @Test func aFetchRefusedAfterAnotherClientExpungedIsTransient() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.openInbox(count: 3)
+      try await connection.answerUIDListing(count: 3)
+      let tag = try await connection.expect("UID FETCH 1:3 (UID FLAGS INTERNALDATE RFC822.SIZE)")
+      try await connection.sendMinimal(1)
+      try await connection.send(
+        "\(tag) NO [EXPUNGEISSUED] Some of the requested messages no longer exist")
+      _ = await connection.nextCommand()  // LOGOUT
+    }
+    let session = try await server.provider().openSession()
+    var delivered: [[UInt32]] = []
+    await #expect {
+      try await session.fetchHeaders(
+        in: "INBOX", validity: Self.validity, uids: .all,
+        options: HeaderFetchOptions(order: .ascending, batchSize: 5, detail: .minimal)
+      ) { stream in
+        for try await batch in stream { delivered.append(batch.map(\.uid)) }
+      }
+    } throws: { error in
+      let error = error as? MailProviderError
+      return error?.kind == .transient && error?.sessionEnded == false
+    }
+    #expect(delivered == [])
+    #expect(session.isUsable)
+    await session.close()
     try await server.result()
   }
 
@@ -167,9 +200,10 @@ struct ScriptedSessionTests {
     try await server.result()
   }
 
-  /// UID 2's ENVELOPE (about 270 KB, over the 128 KiB limit) comes before its UID, as RFC 9051
-  /// allows, so the IMAP layer cannot say which message was too large. The documented recipe,
-  /// run as the sync engine will run it, still finds it and recovers every other message.
+  /// UID 2's ENVELOPE (over the 128 KiB limit: ``ScriptedConnection/oversizedEnvelope``) comes
+  /// before its UID, as RFC 9051 allows, so the IMAP layer cannot say which message was too
+  /// large. The documented recipe, run as the sync engine will run it, still finds it and
+  /// recovers every other message.
   @Test func aTooLargeHeaderWithoutItsUIDIsFoundByTheRecipe() async throws {
     let script: @Sendable (ScriptedConnection) async throws -> Void = { connection in
       try await connection.signIn()
@@ -177,7 +211,8 @@ struct ScriptedSessionTests {
         count: 3,
         full: { uid in
           ScriptedConnection.fullResponse(
-            uid, recipients: uid == 2 ? 6_000 : 1, envelopeFirst: true)
+            uid, envelopeFirst: true,
+            envelope: uid == 2 ? ScriptedConnection.oversizedEnvelope : nil)
         })
     }
     let server = try await ScriptedIMAPServer.start(connections: [script, script, script])
@@ -250,7 +285,10 @@ struct ScriptedSessionTests {
       try await connection.signIn()
       try await connection.serveInbox(
         uids: odd,
-        full: { uid in ScriptedConnection.fullResponse(uid, recipients: uid == 5 ? 6_000 : 1) },
+        full: { uid in
+          ScriptedConnection.fullResponse(
+            uid, envelope: uid == 5 ? ScriptedConnection.oversizedEnvelope : nil)
+        },
         log: log)
     }
     let server = try await ScriptedIMAPServer.start(connections: [script, script])
@@ -310,23 +348,27 @@ struct ScriptedSessionTests {
     #expect(log.all == uids + headers + newMail + ["LOGOUT"])
   }
 
-  /// Safety net: a server that answers a listing with more than it could hold (an ESEARCH line
-  /// of about 240 KB for a mailbox of 3 messages) fails the listing as `permanent`, never as
-  /// `messageTooLarge`, whatever the batch size: the recovery recipe must not loop on it. The
-  /// same for every call that lists UIDs.
+  /// Safety net: a server that answers a listing with more than the limit (an ESEARCH answer
+  /// for a mailbox of 3 messages, here with a correlator literal over the 128 KiB limit) fails
+  /// the listing as `permanent`, never as `messageTooLarge`, whatever the batch size: the
+  /// recovery recipe must not loop on it. The same for every call that lists UIDs. (A UID list
+  /// over the limit takes the same path, the IMAP layer's `responseTooLarge` naming no message,
+  /// but costs a debug build about 0.7 s of CPU per listing to parse up to the limit.)
   @Test func aListingTooLargeIsPermanentNotATooLargeMessage() async throws {
     let script: @Sendable (ScriptedConnection) async throws -> Void = { connection in
       try await connection.signIn(capabilities: "IMAP4rev1 ESEARCH")
-      try await connection.serveInbox(
-        uids: [1, 2, 3],
-        search: { _ in ScriptedConnection.compact(Array(stride(from: 1, through: 79_999, by: 2))) }
-      )
+      try await connection.answerExamine(count: 3)
+      let tag = try await connection.expect("UID SEARCH RETURN (ALL) ")
+      // The client closes the connection while this arrives.
+      try? await connection.send(
+        "* ESEARCH (TAG \(ScriptedConnection.oversizedLiteral)) UID ALL 1:3", "\(tag) OK done")
     }
     let server = try await ScriptedIMAPServer.start(connections: [script, script, script])
     let provider = try await server.provider(maximumResponseSize: 0)
     func isPermanent(_ error: any Error) -> Bool {
       let error = error as? MailProviderError
       return error?.kind == .permanent && error?.sessionEnded == true && error?.uid == nil
+        && error?.detail.contains("list of UIDs exceeds the response size limit") == true
     }
     let headers = try await provider.openSession()
     await #expect {
@@ -387,9 +429,6 @@ struct ScriptedSessionTests {
       ])
   }
 
-  /// Flags with 50,000 keywords: one response element of about 340 KB, over the 128 KiB limit.
-  static let oversizedFlags = (0..<50_000).map { "$k\($0)" }.joined(separator: " ")
-
   /// Whether `error` is a too-large response reported as `permanent` (never `messageTooLarge`,
   /// whose recovery recipe would loop on it), ending the session and naming `operation`.
   static func isPermanentTooLarge(_ error: any Error, during operation: String) -> Bool {
@@ -398,15 +437,16 @@ struct ScriptedSessionTests {
       && error?.detail.hasSuffix("while \(operation)") == true
   }
 
-  /// A response too large while opening a mailbox for its status (a FLAGS line listing 50,000
-  /// keywords) is not about a message's header: `permanent`.
+  /// A response too large while opening a mailbox for its status (a FLAGS line listing
+  /// ``ScriptedConnection/oversizedFlags``) is not about a message's header: `permanent`.
   @Test func aTooLargeStatusResponseIsPermanent() async throws {
     let server = try await ScriptedIMAPServer.start { connection in
       try await connection.signIn()
       let tag = try await connection.expect("EXAMINE \"INBOX\"")
       // The client closes the connection while this arrives.
       try? await connection.send(
-        "* FLAGS (\(Self.oversizedFlags))", "* 3 EXISTS", "* OK [UIDVALIDITY 42] UIDs valid",
+        "* FLAGS (\(ScriptedConnection.oversizedFlags))", "* 3 EXISTS",
+        "* OK [UIDVALIDITY 42] UIDs valid",
         "\(tag) OK [READ-ONLY] done")
     }
     let session = try await server.provider(maximumResponseSize: 0).openSession()
@@ -417,9 +457,9 @@ struct ScriptedSessionTests {
     try await server.result()
   }
 
-  /// A response too large in a change stream (a message's FLAGS with 50,000 keywords, in the
-  /// fallback that reads the flags of every known message) is not about a message's header:
-  /// `permanent`.
+  /// A response too large in a change stream (a message's FLAGS listing
+  /// ``ScriptedConnection/oversizedFlags``, in the fallback that reads the flags of every known
+  /// message) is not about a message's header: `permanent`.
   @Test func aTooLargeResponseInAChangeStreamIsPermanent() async throws {
     let server = try await ScriptedIMAPServer.start { connection in
       try await connection.openInbox(count: 3)
@@ -428,7 +468,8 @@ struct ScriptedSessionTests {
         "* 1 FETCH (UID 1)", "* 2 FETCH (UID 2)", "* 3 FETCH (UID 3)", "\(listing) OK done")
       let tag = try await connection.expect("UID FETCH 1:3 \(ScriptedConnection.minimalItems)")
       try? await connection.send(
-        ScriptedConnection.minimalResponse(1, flags: Self.oversizedFlags), "\(tag) OK done")
+        ScriptedConnection.minimalResponse(1, flags: ScriptedConnection.oversizedFlags),
+        "\(tag) OK done")
     }
     let session = try await server.provider(maximumResponseSize: 0).openSession()
     var received: [MessageChange] = []

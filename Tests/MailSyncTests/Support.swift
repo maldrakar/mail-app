@@ -8,11 +8,16 @@ import Testing
 
 @testable import MailSync
 
-/// The policy of the unit tests: small batches so a few dozen messages make several of them.
+/// The policy of the unit tests: small batches so a few dozen messages make several of them,
+/// and short retry delays (the body download's too; tests of its own maximum set it).
 extension SyncPolicy {
-  static let testing = SyncPolicy(
-    batchSize: 10, retryBaseDelay: .seconds(5), retryMaximumDelay: .seconds(60),
-    retryJitter: 0.5, periodicInterval: .seconds(300))
+  static let testing: SyncPolicy = {
+    var policy = SyncPolicy(
+      batchSize: 10, retryBaseDelay: .seconds(5), retryMaximumDelay: .seconds(60),
+      retryJitter: 0.5, periodicInterval: .seconds(300))
+    policy.bodyRetryMaximumDelay = .seconds(60)
+    return policy
+  }()
 }
 
 func makeAccount(_ name: String) -> Account {
@@ -397,16 +402,24 @@ final class Flag: Sendable {
   var isSet: Bool { value.withLock { $0 } }
 }
 
-/// Lets other tasks run until `condition` holds, at most `limit` times; returns whether it held.
+/// Nothing happens however far the clock moves: the account's task is stopped, or waits for a
+/// request only (no timer on the clock), so no session is opened and no pass ends.
 ///
-/// For a call that must wait for another (it cannot be seen waiting): the call gets every chance
-/// to run first, which it takes when it does not wait, and the test then checks the outcome.
-/// Never waits for wall-clock time.
-@discardableResult
-func yieldUntil(limit: Int = 2_000, _ condition: () async -> Bool) async -> Bool {
-  for _ in 0..<limit {
-    if await condition() { return true }
-    await Task.yield()
+/// Deterministic: it waits until the task waits (``SyncEngine/waitsForARequestOnly(_:)``), never
+/// for time, and a clock without sleepers wakes nothing.
+func expectNoActivity(
+  _ harness: Harness, _ server: FakeMailServer, sessions: Int, passes: Int, _ account: Account,
+  sourceLocation: SourceLocation = #_sourceLocation
+) async {
+  if await harness.engine.syncer(account.id)?.isRunning == true {
+    #expect(
+      await harness.engine.waitsForARequestOnly(account.id), "a timer is set",
+      sourceLocation: sourceLocation)
   }
-  return await condition()
+  #expect(harness.clock.sleeperDeadlines.isEmpty, sourceLocation: sourceLocation)
+  harness.clock.advance(by: .seconds(20 * 3_600))
+  #expect(server.sessionCount == sessions, sourceLocation: sourceLocation)
+  #expect(
+    harness.engine.status.accounts[account.id]?.finishedPasses == passes,
+    sourceLocation: sourceLocation)
 }

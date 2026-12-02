@@ -19,9 +19,10 @@ enum Schema {
   ///   `downloaded`.
   /// - `message.bodyDownloadedAt`, `message.bodyOpenedAt`: integer milliseconds since 1970; when
   ///   the body was stored, and when it was last opened (on demand).
-  /// - `message.bodyFailure`: why the background download stopped trying this body for good
-  ///   (the server refused it); `NULL` while it is still wanted. An on-demand fetch still tries
-  ///   it.
+  /// - `message.bodyFailure`: why the background download stopped trying this body for good:
+  ///   `permanent` (the server refused it again after its mailbox served another body) or
+  ///   `messageTooLarge` (the provider cannot take the response that carries it); `NULL` while
+  ///   it is still wanted. An on-demand fetch still tries it.
   /// - `message.bodyAttempts`: failures that may pass or may not be about the body (a dropped
   ///   connection while the body was arriving, a broken session), counted towards the policy's
   ///   limit.

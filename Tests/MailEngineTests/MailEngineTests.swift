@@ -124,13 +124,19 @@ final class Flag: Sendable {
   var isSet: Bool { value.withLock { $0 } }
 }
 
-/// Lets other tasks run until `condition` holds, at most `limit` times (for a call that must
-/// wait for another and cannot be seen waiting). Never waits for wall-clock time.
-func yieldUntil(limit: Int = 2_000, _ condition: () async -> Bool) async {
-  for _ in 0..<limit {
-    if await condition() { return }
-    await Task.yield()
-  }
+/// Nothing happens however far the clock moves: the account's task waits for a request only
+/// (no timer on the clock), so it signs in no more. Deterministic: it waits until the task
+/// waits, never for time, and a clock without sleepers wakes nothing.
+func expectNoSignIn(
+  _ facade: Facade, _ id: AccountID, signIns: Int,
+  sourceLocation: SourceLocation = #_sourceLocation
+) async {
+  #expect(
+    await facade.engine.sync.waitsForARequestOnly(id), "a timer is set",
+    sourceLocation: sourceLocation)
+  #expect(facade.clock.sleeperDeadlines.isEmpty, sourceLocation: sourceLocation)
+  facade.clock.advance(by: .seconds(20 * 3_600))
+  #expect(facade.accounts.signIns(id) == signIns, sourceLocation: sourceLocation)
 }
 
 /// A facade on an in-memory store with fake servers behind a sign-in check.
@@ -197,12 +203,7 @@ struct MailEngineTests {
           SyncIssue(kind: .authenticationRejected, detail: "the server rejected the credentials")))
     #expect(!String(describing: facade.engine.status).contains("wrong-pw-1234"))
     #expect(!String(describing: facade.engine.status).contains("right-pw-5678"))
-    #expect(facade.clock.sleeperDeadlines.isEmpty)
-    for _ in 0..<20 {
-      facade.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
-    #expect(facade.accounts.signIns(account.id) == 1)
+    await expectNoSignIn(facade, account.id, signIns: 1)
 
     try await facade.engine.updateAccount(account, secret: .password("right-pw-5678"))
     let synced = await facade.waitForPasses(account.id, 2)
@@ -325,11 +326,7 @@ struct AccountLifecycleTests {
     }
     #expect(try await facade.engine.accounts() == [renamed])
     #expect(try await facade.credentials.secret(for: account.id) == .password("wrong"))
-    for _ in 0..<20 {
-      facade.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
-    #expect(facade.accounts.signIns(account.id) == 1)
+    await expectNoSignIn(facade, account.id, signIns: 1)
 
     facade.credentials.failSetting(false)
     try await facade.engine.updateAccount(renamed, secret: .password("right"))
@@ -384,8 +381,9 @@ struct AccountLifecycleTests {
       try await facade.engine.start()
       started.set()
     }
-    // The start waits for the removal; it cannot be seen waiting, so it gets every chance to run.
-    await yieldUntil { started.isSet }
+    // The start waits for the removal, its turn in the engine's lifecycle queue.
+    await facade.engine.lifecycle.waitUntilWaiting(1)
+    #expect(!started.isSet)
     server.releaseCloses()
     try await removing.value
     try await starting.value
@@ -395,11 +393,10 @@ struct AccountLifecycleTests {
     #expect(try await facade.engine.accounts().isEmpty)
     #expect(try await facade.database.mailboxes(of: doomed.id).isEmpty)
     #expect(try await facade.credentials.secret(for: doomed.id) == nil)
+    // No task of the account is left, and no timer: the clock wakes nothing.
+    #expect(facade.clock.sleeperDeadlines.isEmpty)
     let signIns = facade.accounts.signIns(doomed.id)
-    for _ in 0..<20 {
-      facade.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
+    facade.clock.advance(by: .seconds(20 * 3_600))
     #expect(facade.accounts.signIns(doomed.id) == signIns)
     await facade.engine.stop()
   }
@@ -420,8 +417,9 @@ struct AccountLifecycleTests {
         if case .needsAttention = $0.accounts[account.id]?.activity { return true }
         return false
       }
+      // Woken by the sync of every account, the task waits for a request again.
       await facade.engine.syncNow()
-      for _ in 0..<20 { await Task.yield() }
+      #expect(await facade.engine.sync.waitsForARequestOnly(account.id))
     }
     #expect(facade.accounts.signIns(account.id) == 1)
     await facade.engine.syncNow(account.id)

@@ -50,7 +50,8 @@ public actor SyncEngine {
   private let context: SyncContext
   private var syncers: [AccountID: AccountSyncer] = [:]
   private var isRunning = false
-  private let lifecycle = LifecycleQueue()
+  /// Internal for tests (``LifecycleQueue/waitUntilWaiting(_:)``).
+  let lifecycle = LifecycleQueue()
 
   /// Creates an engine. It does nothing until ``start()``.
   ///
@@ -273,6 +274,15 @@ public actor SyncEngine {
 
   /// The syncer of an account, for tests of the sync algorithm.
   func syncer(_ id: AccountID) -> AccountSyncer? { syncers[id] }
+
+  /// For tests: returns once the account's task waits between passes, and whether only a
+  /// request (sync now, an update, a stop) ends that wait: it has no deadline, so no timer is
+  /// on the clock, and nothing happens however far the clock moves. `false` at once for an
+  /// account the engine does not sync, or whose task does not run.
+  package func waitsForARequestOnly(_ id: AccountID) async -> Bool {
+    guard let syncer = syncers[id], await syncer.isRunning else { return false }
+    return await syncer.waitUntilWaiting() == nil
+  }
 
   /// The store of body files, for tests.
   var bodyStore: BodyStore? { context.bodies }

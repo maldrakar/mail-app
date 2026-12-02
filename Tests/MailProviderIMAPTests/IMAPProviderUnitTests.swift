@@ -67,7 +67,8 @@ struct IMAPProviderUnitTests {
     #expect(
       ErrorClassification.classify(IMAPError.connectionClosed(nil), serverBye: "x").detail
         == "the connection was closed")
-    // Too large is `messageTooLarge` only in a header batch, which re-maps it there.
+    // Too large is `messageTooLarge` only in a header batch or a body fetch, which re-map it
+    // there.
     let tooLarge = ErrorClassification.classify(
       IMAPError.responseTooLarge(limit: 1, uid: 9), during: "fetching changes in INBOX")
     #expect(tooLarge.uid == nil)
@@ -90,6 +91,7 @@ struct IMAPProviderUnitTests {
       ("INUSE", .no, .transient),
       ("LIMIT", .no, .transient),
       ("SERVERBUG", .no, .transient),
+      ("EXPUNGEISSUED", .no, .transient),
       ("NONEXISTENT", .no, .mailboxNotFound),
       ("nonexistent", .no, .mailboxNotFound),
       ("NOPERM", .no, .permanent),

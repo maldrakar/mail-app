@@ -7,7 +7,7 @@ import Testing
 
 /// Server identity checks against a TLS server on 127.0.0.1 with certificates made for the
 /// tests (see TestCertificates.swift).
-@Suite(.timeLimit(.minutes(1))) struct TLSIdentityTests {
+@Suite(.hangTimeLimit) struct TLSIdentityTests {
   struct Case: Sendable, CustomTestStringConvertible {
     var certificate: String
     var certificateName: String

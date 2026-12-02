@@ -7,21 +7,6 @@ import Testing
 
 @testable import MailSync
 
-/// Nothing happens however far the clock moves: no session is opened and no pass ends.
-private func expectNoActivity(
-  _ harness: Harness, _ server: FakeMailServer, sessions: Int, passes: Int, _ account: Account,
-  sourceLocation: SourceLocation = #_sourceLocation
-) async {
-  for _ in 0..<20 {
-    harness.clock.advance(by: .seconds(3_600))
-    await Task.yield()
-  }
-  #expect(server.sessionCount == sessions, sourceLocation: sourceLocation)
-  #expect(
-    harness.engine.status.accounts[account.id]?.finishedPasses == passes,
-    sourceLocation: sourceLocation)
-}
-
 // MARK: - Lifecycle operations overlapping
 
 /// Lifecycle operations take effect one at a time, in call order, even while one of them waits
@@ -50,8 +35,9 @@ struct LifecycleTests {
       await harness.engine.start()
       started.set()
     }
-    // The start waits for the stop; it cannot be seen waiting, so it gets every chance to run.
-    await yieldUntil { started.isSet }
+    // The start waits for the stop, its turn in the engine's lifecycle queue.
+    await harness.engine.lifecycle.waitUntilWaiting(1)
+    #expect(!started.isSet)
     server.releaseCloses()
     await stopping.value
     await starting.value
@@ -74,13 +60,14 @@ struct LifecycleTests {
       await harness.engine.start()
       started.set()
     }
-    await yieldUntil { started.isSet }
+    await harness.engine.lifecycle.waitUntilWaiting(1)
     let stopped = Flag()
     let secondStop = Task {
       await harness.engine.stop()
       stopped.set()
     }
-    await yieldUntil { stopped.isSet }
+    await harness.engine.lifecycle.waitUntilWaiting(2)
+    #expect(!started.isSet && !stopped.isSet)
     server.releaseCloses()
     await firstStop.value
     await starting.value
@@ -109,8 +96,10 @@ struct LifecycleTests {
       await harness.engine.add(account)
       added.set()
     }
-    // Without ordering, the add runs now and its pass reaches the hanging sign-in.
-    await yieldUntil { added.isSet && server.hangingCalls == 1 }
+    // Without ordering, the add would run now and its pass reach the hanging sign-in; it waits
+    // for its turn instead.
+    await harness.engine.lifecycle.waitUntilWaiting(1)
+    #expect(!added.isSet)
     server.releaseCloses()
     await removing.value
     await adding.value
@@ -134,18 +123,18 @@ struct LifecycleTests {
       await harness.engine.start()
       started.set()
     }
-    await yieldUntil { started.isSet }
+    await harness.engine.lifecycle.waitUntilWaiting(1)
+    #expect(!started.isSet)
     server.releaseCloses()
     await removing.value
     await starting.value
 
     #expect(await harness.engine.accountIDs.isEmpty)
     #expect(harness.engine.status.accounts[account.id] == nil)
+    // No task of the account is left, and no timer: the clock wakes nothing.
+    #expect(harness.clock.sleeperDeadlines.isEmpty)
     let sessions = server.sessionCount
-    for _ in 0..<20 {
-      harness.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
+    harness.clock.advance(by: .seconds(20 * 3_600))
     #expect(server.sessionCount == sessions)
     await harness.engine.stop()
   }
