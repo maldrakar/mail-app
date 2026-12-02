@@ -660,6 +660,10 @@ struct ConcurrentUseTests {
 
   /// Holds a write transaction on `file` from another connection, as a sync in another process
   /// does while it stores a batch, until `finish` is signalled.
+  ///
+  /// The write-ahead log is emptied first, as a checkpoint does: opening the database then
+  /// needs the write lock (GRDB writes to an empty log when it opens a pool), so a command that
+  /// opens it meanwhile finds it locked. With a non-empty log, opening needs no lock at all.
   private func holdWriteTransaction(on file: URL, until finish: DispatchSemaphore) async throws
     -> DatabaseQueue
   {
@@ -670,6 +674,11 @@ struct ConcurrentUseTests {
       Thread {
         do {
           try writer.inDatabase { db in
+            // The first column is 1 when the checkpoint could not finish.
+            guard try Int.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)") == 0 else {
+              continuation.resume(returning: false)
+              return
+            }
             try db.execute(sql: "BEGIN IMMEDIATE")
             try db.execute(sql: "UPDATE account SET displayName = 'changing'")
             continuation.resume(returning: true)

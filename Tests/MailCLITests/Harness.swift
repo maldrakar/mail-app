@@ -3,6 +3,7 @@ import MailCredentials
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import MailStore
 import MailSync
 import Synchronization
 import Testing
@@ -131,6 +132,13 @@ struct FailingReadsStore: CredentialStore {
 
 /// A command-line client wired to fake servers (by email address), an in-memory credential
 /// store, a temporary data directory, a manual clock and scripted signals.
+///
+/// The harness keeps a connection to its database open from its first command on, as a
+/// long-running app would. Commands run one after another in this process, and the sync engine
+/// may release a command's database a moment after the command has returned (a task of its own
+/// ends after `stop()`); without another connection open, that release closes the last one,
+/// and SQLite then locks the file for its final checkpoint while the next command opens it.
+/// That command would wait on the manual clock, which nothing advances.
 final class Harness: Sendable {
   struct Result {
     var status: Int32
@@ -155,14 +163,21 @@ final class Harness: Sendable {
   private let credentialStoreHook = Mutex<(@Sendable () -> Void)?>(nil)
   private let interruptStream: AsyncStream<Int32>
   private let interruptContinuation: AsyncStream<Int32>.Continuation
+  /// Whether the harness keeps its database open (see the type's documentation).
+  private let keepsDatabaseOpen: Bool
+  private let keptDatabase = Mutex<MailDatabase?>(nil)
 
-  init() throws {
+  /// - Parameter keepsDatabaseOpen: Pass `false` when the first command must find no data
+  ///   directory (it is then created by the command, not by the harness).
+  init(keepsDatabaseOpen: Bool = true) throws {
     directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       "mail-cli-tests-\(UUID().uuidString)", isDirectory: true)
     (interruptStream, interruptContinuation) = AsyncStream<Int32>.makeStream()
+    self.keepsDatabaseOpen = keepsDatabaseOpen
   }
 
   deinit {
+    keptDatabase.withLock { $0 = nil }
     try? FileManager.default.removeItem(at: directory)
   }
 
@@ -233,6 +248,15 @@ final class Harness: Sendable {
     let environment = environment(
       terminal: terminal, input: input ?? ScriptedInput(all: stdin), output: output,
       errors: errors)
+    if dataDirectoryOption, keepsDatabaseOpen, keptDatabase.withLock({ $0 }) == nil {
+      // Before the first command, so no other connection is open (or closing) yet.
+      do {
+        let database = try await DataDirectory.openDatabase(in: dataDirectory, clock: clock)
+        keptDatabase.withLock { $0 = database }
+      } catch {
+        Issue.record("the harness could not open its database: \(error)")
+      }
+    }
     let status = await MailCLI.run(
       arguments + (dataDirectoryOption ? ["--data-dir", dataDirectory.path] : []),
       environment: environment)

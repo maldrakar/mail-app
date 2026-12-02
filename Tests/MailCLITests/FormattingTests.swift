@@ -102,7 +102,7 @@ import Testing
 
 @Suite struct DataDirectoryTests {
   @Test func theDatabaseAndItsDirectoryAreOwnerOnly() async throws {
-    let harness = try Harness()
+    let harness = try Harness(keepsDatabaseOpen: false)
     let result = await harness.run(["account", "list"])
     #expect(result.status == 0)
     let manager = FileManager.default
