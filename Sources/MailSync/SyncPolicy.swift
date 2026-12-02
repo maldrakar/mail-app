@@ -28,6 +28,34 @@ public struct SyncPolicy: Hashable, Sendable {
   /// the sessions one pass opens (for example against a server that refuses every other
   /// mailbox); the account then retries after a backoff delay. Values below 1 count as 1.
   public var mailboxFailuresPerPassLimit = 5
+  /// The largest message, by the size its header declares, whose body the background download
+  /// fetches (0015 leaves open whether large attachments follow the retention period; in stage
+  /// 1 they do not). Larger bodies are fetched only on demand, and the status counts them
+  /// (``BodyDownloadStatus/skippedLargeCount``). 25 MB by default.
+  public var backgroundBodySizeLimit: Int64 = 25 * 1024 * 1024
+  /// How long a body opened on demand is kept after it was last opened, even when its message
+  /// is outside the account's retention period. 30 days by default.
+  public var openedBodyGracePeriod: Duration = .seconds(30 * 24 * 60 * 60)
+  /// How many failed attempts at a body the background download counts before it sets the body
+  /// aside for ``bodyCoolDown``: the connection dropped after part of the body had arrived, the
+  /// server broke the session (a protocol violation), or lacks something the request needs.
+  /// Failures before the first byte count separately (``bodyNoByteFailureLimit``); a failure
+  /// while opening a session never counts against a body. Values below 1 count as 1.
+  public var bodyAttemptLimit = 3
+  /// How many failures before the first byte of a body (the connection dropped, or the server
+  /// stopped answering, before the body started) the background download counts against the
+  /// body before it sets it aside for ``bodyCoolDown``. Such a failure counts only with evidence
+  /// that the connection works: the pass just before the download succeeded (for the first
+  /// run after it only), or another body was downloaded in the same run; in an outage nothing
+  /// counts. Counted in a row, from zero again once the body is stored. Values below 1 count as
+  /// 1.
+  public var bodyNoByteFailureLimit = 5
+  /// How long the background download leaves a body alone after ``bodyAttemptLimit`` failed
+  /// attempts, after ``bodyNoByteFailureLimit`` failures before its first byte, or after the
+  /// server refused it (perhaps for its mailbox) before it tries the body again; on demand still
+  /// tries it at once. A body set aside counts in ``BodyDownloadStatus/failedCount``. 24 hours by
+  /// default.
+  public var bodyCoolDown: Duration = .seconds(24 * 60 * 60)
 
   /// Creates a policy.
   public init(

@@ -65,7 +65,7 @@ extension AccountSyncer {
       }
     }
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
-    try await downloadBodies()
+    passState.headersFinished = context.clock.now
     if let firstFailure { throw IncompletePass(error: firstFailure) }
   }
 
@@ -75,12 +75,6 @@ extension AccountSyncer {
   static func endsOnlyTheMailbox(_ error: MailProviderError) -> Bool {
     error.kind == .transient || error.kind == .cancelled
   }
-
-  /// The place where message bodies will be downloaded (0015: the last 90 days by default, in
-  /// the background; older ones on demand). Bodies come in a later piece of stage 1; headers
-  /// of every mailbox are complete when this runs, and the pass's session is usable through
-  /// ``usableSession()``.
-  func downloadBodies() async throws {}
 
   // MARK: Mailbox list
 

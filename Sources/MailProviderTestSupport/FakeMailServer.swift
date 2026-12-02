@@ -456,6 +456,12 @@ public final class FakeMailServer: Sendable {
     state.withLock { $0.mailboxes[path]?.messages[uid]?.header }
   }
 
+  /// A message's raw content, as ``MailProvider/MailProviderSession/fetchBody(in:validity:uid:_:)``
+  /// streams it, or `nil`.
+  public func body(uid: UInt32, in path: String) -> Data? {
+    state.withLock { $0.mailboxes[path]?.messages[uid]?.body }
+  }
+
   /// The status a session would report for a mailbox, or `nil` when it does not exist.
   public func status(of path: String) -> MailboxStatus? {
     state.withLock { state in state.mailboxes[path].map { Self.status($0, state) } }

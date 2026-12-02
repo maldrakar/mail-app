@@ -1,0 +1,471 @@
+import Foundation
+import GRDB
+import MailModel
+
+/// A stored message whose body can be fetched: where it lives on the server, and what its header
+/// says about it.
+package struct BodyTarget: Hashable, Sendable {
+  package var messageID: MessageID
+  package var accountID: AccountID
+  package var mailboxID: MailboxID
+  /// The mailbox's path on the server.
+  package var mailboxPath: String
+  /// The validity the message's UID belongs to; `nil` when the mailbox was never synchronised.
+  package var uidValidity: UInt32?
+  package var uid: UInt32
+  /// The size the header declares (the server's own count), if known.
+  package var declaredSize: Int64?
+  package var receivedDate: Date
+}
+
+/// What the store records about one message's body.
+package struct BodyRecord: Hashable, Sendable {
+  package var target: BodyTarget
+  package var state: BodyState
+  /// The size of the body file, while ``state`` is `downloaded`.
+  package var size: Int64?
+  package var downloadedAt: Date?
+  package var openedAt: Date?
+  /// Why the background download stopped trying the body, or `nil`.
+  package var failure: String?
+}
+
+/// Which bodies the background download wants at ``now``: those of messages received at or
+/// after ``notBefore`` (every message when `nil`) whose declared size is at most ``sizeLimit``
+/// (or unknown), and that are not set aside after repeated failures until after ``now``.
+package struct BodyWindow: Hashable, Sendable {
+  package var notBefore: Date?
+  package var sizeLimit: Int64
+  package var now: Date
+
+  package init(notBefore: Date?, sizeLimit: Int64, now: Date) {
+    self.notBefore = notBefore
+    self.sizeLimit = sizeLimit
+    self.now = now
+  }
+
+  /// The lower bound in store units; the smallest value when every message is in the window.
+  var lowerBound: Int64 { notBefore.map(Rows.millis) ?? Int64.min }
+  var nowMillis: Int64 { Rows.millis(now) }
+}
+
+/// Counts of one account's bodies, for the sync status.
+package struct BodyCounts: Hashable, Sendable {
+  /// Bodies the background download still wants.
+  package var queued = 0
+  /// Their declared sizes added up (a body of unknown size counts as 0).
+  package var queuedBytes: Int64 = 0
+  /// Bodies stored on the device.
+  package var downloaded = 0
+  /// Their sizes on disk added up.
+  package var downloadedBytes: Int64 = 0
+  /// Bodies in the window that the background download leaves for on demand because they are
+  /// larger than the window's size limit.
+  package var large = 0
+  /// Bodies in the window that the background download stopped trying: for good (the server
+  /// refused them), or for now (set aside after repeated failures).
+  package var failed = 0
+
+  package init() {}
+}
+
+/// One body file waiting to be deleted.
+package struct BodyGarbage: Hashable, Sendable {
+  package var sequence: Int64
+  package var messageID: MessageID
+}
+
+/// The body records of the store, for the sync engine. Body files themselves live outside the
+/// database (see `BodyStore`); every method here changes only rows.
+extension MailDatabase {
+  private static let targetSelection = """
+    SELECT message.id, message.mailboxId, message.uid, message.size, message.receivedDate,
+      message.bodyState, message.bodySize, message.bodyDownloadedAt, message.bodyOpenedAt,
+      message.bodyFailure, mailbox.path, mailbox.uidValidity, mailbox.accountId
+    FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+    """
+
+  private static func target(_ row: Row) throws -> BodyTarget {
+    let uid: Int64 = row["uid"]
+    let validity: Int64? = row["uidValidity"]
+    return BodyTarget(
+      messageID: MessageID(rawValue: row["id"]),
+      accountID: try Rows.accountID(row["accountId"]),
+      mailboxID: MailboxID(rawValue: row["mailboxId"]),
+      mailboxPath: row["path"],
+      uidValidity: validity.map { UInt32(truncatingIfNeeded: $0) },
+      uid: UInt32(truncatingIfNeeded: uid),
+      declaredSize: row["size"],
+      receivedDate: Rows.date(millis: row["receivedDate"]))
+  }
+
+  private static func record(_ row: Row) throws -> BodyRecord {
+    let stateText: String = row["bodyState"]
+    guard let state = BodyState(rawValue: stateText) else {
+      throw MailStoreError.corruptValue(column: "bodyState", value: stateText)
+    }
+    let downloadedAt: Int64? = row["bodyDownloadedAt"]
+    let openedAt: Int64? = row["bodyOpenedAt"]
+    return BodyRecord(
+      target: try target(row), state: state, size: row["bodySize"],
+      downloadedAt: downloadedAt.map(Rows.date(millis:)),
+      openedAt: openedAt.map(Rows.date(millis:)), failure: row["bodyFailure"])
+  }
+
+  /// The order of the background download: the inbox first, then every other mailbox, and the
+  /// junk, trash and all-mail mailboxes last; newest first within each group, across its
+  /// mailboxes.
+  private static let queueOrder = """
+    CASE WHEN mailbox.path = 'INBOX' OR mailbox.role = 'inbox' THEN 0
+      WHEN mailbox.role IN ('junk', 'trash', 'allMail') THEN 2 ELSE 1 END,
+    message.receivedDate DESC, message.id DESC
+    """
+
+  /// What the store records about a message's body, or `nil` when the message is not stored.
+  package func bodyRecord(of message: MessageID) async throws -> BodyRecord? {
+    try await writer.read { db in
+      try Row.fetchOne(
+        db, sql: "\(Self.targetSelection) WHERE message.id = ?", arguments: [message.rawValue]
+      ).map(Self.record)
+    }
+  }
+
+  /// The next bodies the background download wants for an account, in its order: not
+  /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, in a
+  /// mailbox that was synchronised and is not in `excludedMailboxes`.
+  package func bodyQueue(
+    of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
+    excludingMessages excludedMessages: Set<MessageID> = [], limit: Int
+  ) async throws -> [BodyTarget] {
+    try await writer.read { db in
+      var arguments: StatementArguments = [
+        account.rawValue.uuidString, window.lowerBound, window.sizeLimit, window.nowMillis,
+      ]
+      var exclusion = ""
+      if !excludedMailboxes.isEmpty {
+        exclusion =
+          "AND message.mailboxId NOT IN (\(Array(repeating: "?", count: excludedMailboxes.count).joined(separator: ", ")))"
+        arguments += StatementArguments(excludedMailboxes.map(\.rawValue))
+      }
+      if !excludedMessages.isEmpty {
+        exclusion +=
+          " AND message.id NOT IN (\(Array(repeating: "?", count: excludedMessages.count).joined(separator: ", ")))"
+        arguments += StatementArguments(excludedMessages.map(\.rawValue))
+      }
+      arguments += [max(limit, 0)]
+      return try Row.fetchAll(
+        db,
+        sql: """
+          \(Self.targetSelection)
+          WHERE mailbox.accountId = ? AND message.bodyState = 'notDownloaded'
+            AND message.bodyFailure IS NULL AND message.receivedDate >= ?
+            AND (message.size IS NULL OR message.size <= ?)
+            AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= ?)
+            AND mailbox.uidValidity IS NOT NULL \(exclusion)
+          ORDER BY \(Self.queueOrder)
+          LIMIT ?
+          """,
+        arguments: arguments
+      ).map(Self.target)
+    }
+  }
+
+  /// Counts an account's bodies for the status (see ``BodyCounts``).
+  package func bodyCounts(of account: AccountID, window: BodyWindow) async throws -> BodyCounts {
+    try await writer.read { db in
+      let row = try Row.fetchOne(
+        db,
+        sql: """
+          SELECT
+            TOTAL(message.bodyState = 'downloaded') AS downloaded,
+            TOTAL(CASE WHEN message.bodyState = 'downloaded' THEN message.bodySize END)
+              AS downloadedBytes,
+            TOTAL(wanted AND (message.size IS NULL OR message.size <= :limit)) AS queued,
+            TOTAL(CASE WHEN wanted AND (message.size IS NULL OR message.size <= :limit)
+              THEN message.size END) AS queuedBytes,
+            TOTAL(wanted AND message.size > :limit) AS large,
+            TOTAL(message.bodyState = 'notDownloaded' AND message.receivedDate >= :from
+              AND (message.bodyFailure IS NOT NULL OR message.bodyRetryAfter > :now)) AS failed
+          FROM (
+            SELECT message.*, (message.bodyState = 'notDownloaded'
+              AND message.bodyFailure IS NULL AND message.receivedDate >= :from
+              AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= :now)
+              AND mailbox.uidValidity IS NOT NULL) AS wanted
+            FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+            WHERE mailbox.accountId = :account
+          ) AS message
+          """,
+        arguments: [
+          "account": account.rawValue.uuidString, "from": window.lowerBound,
+          "limit": window.sizeLimit, "now": window.nowMillis,
+        ])
+      var counts = BodyCounts()
+      guard let row else { return counts }
+      func value(_ column: String) -> Int64 { Int64((row[column] as Double?) ?? 0) }
+      counts.downloaded = Int(value("downloaded"))
+      counts.downloadedBytes = value("downloadedBytes")
+      counts.queued = Int(value("queued"))
+      counts.queuedBytes = value("queuedBytes")
+      counts.large = Int(value("large"))
+      counts.failed = Int(value("failed"))
+      return counts
+    }
+  }
+
+  /// Records a body as stored: its file holds `size` bytes, written at `downloadedAt`; with
+  /// `openedAt`, it was also opened then. Forgets earlier failures. The mailbox served a body,
+  /// so bodies of the same mailbox it refused (``recordBodyRefused(_:setAsideUntil:)``) are no
+  /// longer set aside, and a refusal again gives them up for good.
+  ///
+  /// - Returns: Whether the message is still stored (when not, nothing changed and the file
+  ///   must be deleted).
+  package func recordBodyStored(
+    _ message: MessageID, size: Int64, downloadedAt: Date, openedAt: Date?
+  ) async throws -> Bool {
+    try await writer.write { db in
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyState = 'downloaded', bodySize = ?, bodyDownloadedAt = ?,
+            bodyOpenedAt = COALESCE(?, bodyOpenedAt), bodyFailure = NULL, bodyAttempts = 0,
+            bodyNoByteFailures = 0, bodyRefused = 0, bodyRetryAfter = NULL
+          WHERE id = ?
+          """,
+        arguments: [size, Rows.millis(downloadedAt), openedAt.map(Rows.millis), message.rawValue])
+      guard db.changesCount > 0 else { return false }
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyRefused = 2, bodyRetryAfter = NULL
+          WHERE bodyRefused = 1 AND bodyState = 'notDownloaded'
+            AND mailboxId = (SELECT mailboxId FROM message WHERE id = ?)
+          """,
+        arguments: [message.rawValue])
+      return true
+    }
+  }
+
+  /// Records that the server refused a body on a session that went on. When the body's mailbox
+  /// served another body since an earlier refusal of it, the body is given up for good (the
+  /// refusal is about the message); otherwise it is set aside until `setAsideUntil` (the
+  /// mailbox may be what refuses).
+  ///
+  /// - Returns: Whether the body was given up for good.
+  @discardableResult
+  package func recordBodyRefused(_ message: MessageID, setAsideUntil: Date) async throws -> Bool {
+    try await writer.write { db in
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyFailure = 'permanent', bodyRefused = 0
+          WHERE id = ? AND bodyState = 'notDownloaded' AND bodyRefused = 2
+          """,
+        arguments: [message.rawValue])
+      if db.changesCount > 0 { return true }
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyRefused = 1, bodyRetryAfter = ?
+          WHERE id = ? AND bodyState = 'notDownloaded'
+          """,
+        arguments: [Rows.millis(setAsideUntil), message.rawValue])
+      return false
+    }
+  }
+
+  /// Counts a failure before the first byte against each of `messages` (there was evidence
+  /// that the connection worked); a body that reaches `limit` of them is set aside until
+  /// `setAsideUntil`, and counts again from zero then.
+  package func recordBodyNoByteFailures(
+    _ messages: [MessageID], limit: Int, setAsideUntil: Date
+  ) async throws {
+    try await writer.write { db in
+      let limit = max(limit, 1)
+      for message in messages {
+        try db.execute(
+          sql: """
+            UPDATE message SET
+              bodyRetryAfter = CASE WHEN bodyNoByteFailures + 1 >= ? THEN ? ELSE bodyRetryAfter END,
+              bodyNoByteFailures =
+                CASE WHEN bodyNoByteFailures + 1 >= ? THEN 0 ELSE bodyNoByteFailures + 1 END
+            WHERE id = ? AND bodyState = 'notDownloaded'
+            """,
+          arguments: [limit, Rows.millis(setAsideUntil), limit, message.rawValue])
+      }
+    }
+  }
+
+  /// Records that a stored body was opened at `date`.
+  package func recordBodyOpened(_ message: MessageID, at date: Date) async throws {
+    try await writer.write { db in
+      try db.execute(
+        sql: "UPDATE message SET bodyOpenedAt = ? WHERE id = ?",
+        arguments: [Rows.millis(date), message.rawValue])
+    }
+  }
+
+  /// Makes the background download stop trying a body for good, for `reason` (the server
+  /// refused it).
+  package func recordBodyUnavailable(_ message: MessageID, reason: String) async throws {
+    try await writer.write { db in
+      try db.execute(
+        sql: "UPDATE message SET bodyFailure = ? WHERE id = ? AND bodyState = 'notDownloaded'",
+        arguments: [reason, message.rawValue])
+    }
+  }
+
+  /// Counts a failure that may pass for a body; once `limit` are counted, the background
+  /// download sets the body aside until `setAsideUntil` (and counts again from zero then).
+  ///
+  /// - Returns: Whether the body was set aside now.
+  @discardableResult
+  package func recordBodyAttemptFailed(_ message: MessageID, limit: Int, setAsideUntil: Date)
+    async throws -> Bool
+  {
+    try await writer.write { db in
+      let limit = max(limit, 1)
+      try db.execute(
+        sql: """
+          UPDATE message SET
+            bodyRetryAfter = CASE WHEN bodyAttempts + 1 >= ? THEN ? ELSE bodyRetryAfter END,
+            bodyAttempts = CASE WHEN bodyAttempts + 1 >= ? THEN 0 ELSE bodyAttempts + 1 END
+          WHERE id = ? AND bodyState = 'notDownloaded'
+          """,
+        arguments: [limit, Rows.millis(setAsideUntil), limit, message.rawValue])
+      guard db.changesCount > 0 else { return false }
+      return try Int.fetchOne(
+        db, sql: "SELECT bodyAttempts FROM message WHERE id = ?", arguments: [message.rawValue])
+        == 0
+    }
+  }
+
+  /// Evicts an account's stored bodies of messages received before `receivedBefore`, except
+  /// those opened at or after `openedBefore`. Headers stay; each evicted body's file is listed
+  /// for deletion.
+  ///
+  /// - Returns: The number of bodies evicted.
+  @discardableResult
+  package func evictBodies(
+    of account: AccountID, receivedBefore: Date, keepingOpenedSince openedSince: Date
+  ) async throws -> Int {
+    try await writer.write { db in
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyState = 'notDownloaded', bodySize = NULL, bodyDownloadedAt = NULL
+          WHERE bodyState = 'downloaded' AND receivedDate < ?
+            AND (bodyOpenedAt IS NULL OR bodyOpenedAt < ?)
+            AND mailboxId IN (SELECT id FROM mailbox WHERE accountId = ?)
+          """,
+        arguments: [
+          Rows.millis(receivedBefore), Rows.millis(openedSince), account.rawValue.uuidString,
+        ])
+      return db.changesCount
+    }
+  }
+
+  /// The bodies of an account recorded as stored, with their sizes.
+  package func storedBodies(of account: AccountID) async throws -> [MessageID: Int64?] {
+    try await writer.read { db in
+      let rows = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT message.id, message.bodySize FROM message
+          JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE mailbox.accountId = ? AND message.bodyState = 'downloaded'
+          """,
+        arguments: [account.rawValue.uuidString])
+      var stored: [MessageID: Int64?] = [:]
+      for row in rows { stored[MessageID(rawValue: row["id"])] = row["bodySize"] as Int64? }
+      return stored
+    }
+  }
+
+  /// Records bodies as not stored (their files are missing or damaged).
+  package func forgetStoredBodies(_ messages: [MessageID]) async throws {
+    try await writer.write { db in
+      for chunk in Self.chunks(messages) {
+        try db.execute(
+          sql: """
+            UPDATE message SET bodyState = 'notDownloaded', bodySize = NULL, bodyDownloadedAt = NULL
+            WHERE bodyState = 'downloaded'
+            AND id IN (\(Array(repeating: "?", count: chunk.count).joined(separator: ", ")))
+            """,
+          arguments: StatementArguments(chunk.map(\.rawValue)))
+      }
+    }
+  }
+
+  /// The body files of an account waiting to be deleted, oldest first.
+  package func bodyGarbage(of account: AccountID) async throws -> [BodyGarbage] {
+    try await writer.read { db in
+      try Row.fetchAll(
+        db, sql: "SELECT id, messageId FROM bodyGarbage WHERE accountId = ? ORDER BY id",
+        arguments: [account.rawValue.uuidString]
+      ).map { row in
+        BodyGarbage(sequence: row["id"], messageID: MessageID(rawValue: row["messageId"]))
+      }
+    }
+  }
+
+  /// Forgets body files that were deleted (or need no deletion any more).
+  package func removeBodyGarbage(_ sequences: [Int64]) async throws {
+    try await writer.write { db in
+      for chunk in stride(from: 0, to: sequences.count, by: 500).map({
+        sequences[$0..<min($0 + 500, sequences.count)]
+      }) {
+        try db.execute(
+          sql: """
+            DELETE FROM bodyGarbage
+            WHERE id IN (\(Array(repeating: "?", count: chunk.count).joined(separator: ", ")))
+            """,
+          arguments: StatementArguments(Array(chunk)))
+      }
+    }
+  }
+
+  /// Forgets every body file of an account waiting to be deleted (its whole body directory is
+  /// deleted instead).
+  package func removeBodyGarbage(of account: AccountID) async throws {
+    try await writer.write { db in
+      try db.execute(
+        sql: "DELETE FROM bodyGarbage WHERE accountId = ?",
+        arguments: [account.rawValue.uuidString])
+    }
+  }
+
+  /// Deletes one message (the server says it no longer exists). By identifier rather than UID,
+  /// so a message stored since with the same UID (after a mailbox reset) is never touched.
+  package func removeMessage(_ message: MessageID) async throws {
+    try await writer.write { db in
+      try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message.rawValue])
+    }
+  }
+
+  /// The stored account with this identifier, or `nil`.
+  package func account(_ id: AccountID) async throws -> Account? {
+    try await writer.read { db in
+      try Row.fetchOne(
+        db, sql: "SELECT * FROM account WHERE id = ?", arguments: [id.rawValue.uuidString]
+      ).map(Rows.account)
+    }
+  }
+
+  /// Changes only how long an account's bodies are kept.
+  ///
+  /// - Throws: ``MailStoreError/accountNotFound(_:)`` if the account is not stored.
+  package func setBodyRetention(_ retention: BodyRetention, for account: AccountID) async throws {
+    let days: Int?
+    switch retention {
+    case .days(let value): days = max(value, 1)
+    case .keepEverything: days = nil
+    }
+    try await writer.write { db in
+      try db.execute(
+        sql: "UPDATE account SET bodyRetentionDays = ? WHERE id = ?",
+        arguments: [days, account.rawValue.uuidString])
+      if db.changesCount == 0 { throw MailStoreError.accountNotFound(account) }
+    }
+  }
+
+  private static func chunks(_ messages: [MessageID]) -> [ArraySlice<MessageID>] {
+    stride(from: 0, to: messages.count, by: 500).map {
+      messages[$0..<min($0 + 500, messages.count)]
+    }
+  }
+}
