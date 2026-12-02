@@ -30,7 +30,7 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct StreamMisuseTests {
+@Suite(.hangTimeLimit) struct StreamMisuseTests {
   /// Two tasks reading one stream used to trap inside swift-nio ("only allow a single
   /// Iterator"); the second is now refused and the first finishes normally.
   @Test func aSecondReaderOfOneStreamIsRefused() async throws {
@@ -69,7 +69,7 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct RefusedCallsChangeNothingTests {
+@Suite(.hangTimeLimit) struct RefusedCallsChangeNothingTests {
   @Test func anExamineRefusedDuringAStreamKeepsTheSelection() async throws {
     let server = try await ScriptedServer.start { session in
       try await prelude(session)
@@ -143,7 +143,7 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct ArgumentTests {
+@Suite(.hangTimeLimit) struct ArgumentTests {
   @Test func aModSequenceAboveInt64MaxIsRefused() async throws {
     let server = try await ScriptedServer.start { session in
       try await qresyncPrelude(session)
@@ -237,7 +237,7 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct SplitFetchResponseTests {
+@Suite(.hangTimeLimit) struct SplitFetchResponseTests {
   private func fetch(_ responses: String) async throws -> [MessageHeader] {
     let server = try await ScriptedServer.start { session in
       try await prelude(session)

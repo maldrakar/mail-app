@@ -8,6 +8,15 @@ import Testing
 
 @testable import MailProviderIMAP
 
+extension Trait where Self == TimeLimitTrait {
+  /// The time limit of suites that talk to a scripted server: it is there to end a hang, not to
+  /// measure speed. Swift Testing starts every test at once and counts each limit from the
+  /// test's start, so on a busy runner a test can wait for a thread for most of the run while
+  /// its limit counts. Five minutes stays far above such a wait (a whole test run takes about a
+  /// minute) and still ends a hang. The same as `MailIMAPTests`' own.
+  static var hangTimeLimit: Self { .timeLimit(.minutes(5)) }
+}
+
 /// A scripted IMAP server on 127.0.0.1 that serves one connection, so the provider can be tested
 /// against exact server behaviour (a connection dropped halfway through a batch, a LOGOUT left
 /// unanswered). A trimmed copy of `Tests/MailIMAPTests/ScriptedServer.swift`, which this test
@@ -198,18 +207,19 @@ final class ScriptedConnection {
       + "RFC822.SIZE 100)"
   }
 
-  /// One FETCH response of a full header fetch: subject "Message `uid`" and `recipients` To
-  /// addresses (about 45 bytes each). With `envelopeFirst`, ENVELOPE and BODYSTRUCTURE precede
-  /// UID, as RFC 9051 allows: the IMAP layer then cannot name a message whose ENVELOPE or
-  /// BODYSTRUCTURE it cannot take. `structure` replaces the one-part BODYSTRUCTURE.
+  /// One FETCH response of a full header fetch: subject "Message `uid`" and one To address.
+  /// With `envelopeFirst`, ENVELOPE and BODYSTRUCTURE precede UID, as RFC 9051 allows: the IMAP
+  /// layer then cannot name a message whose ENVELOPE or BODYSTRUCTURE it cannot take.
+  /// `envelope` replaces the ENVELOPE (``oversizedEnvelope``, ``unreadableEnvelope``), and
+  /// `structure` the one-part BODYSTRUCTURE.
   static func fullResponse(
-    _ uid: Int, recipients: Int = 1, envelopeFirst: Bool = false, structure: String? = nil
+    _ uid: Int, envelopeFirst: Bool = false, envelope: String? = nil, structure: String? = nil
   ) -> String {
-    let to = (0..<recipients).map { "(\"Recipient \($0)\" NIL \"r\($0)\" \"example.test\")" }
-      .joined()
     let envelope =
-      "ENVELOPE (\"Thu, 28 May 2026 12:00:00 +0000\" \"Message \(uid)\" "
-      + "((NIL NIL \"a\" \"x.test\")) NIL NIL (\(to)) NIL NIL NIL \"<m\(uid)@x.test>\")"
+      "ENVELOPE "
+      + (envelope
+        ?? "(\"Thu, 28 May 2026 12:00:00 +0000\" \"Message \(uid)\" ((NIL NIL \"a\" \"x.test\")) "
+        + "NIL NIL ((\"Recipient 0\" NIL \"r0\" \"example.test\")) NIL NIL NIL \"<m\(uid)@x.test>\")")
     let attributes =
       "UID \(uid) FLAGS () INTERNALDATE \"28-May-2026 12:00:00 +0000\" RFC822.SIZE 100"
     let body =
@@ -221,6 +231,38 @@ final class ScriptedConnection {
       ? "\(envelope) \(body) \(attributes)" : "\(attributes) \(envelope) \(body)"
     return "* \(uid) FETCH (\(items) \(tail)"
   }
+
+  // MARK: Oversized and unreadable data
+  //
+  // The IMAP layer refuses a literal over its response size limit at the literal's `{N}`
+  // header, before buffering or parsing any of it, so a literal is the cheapest element over the
+  // limit; tests that need only that use one. An element that cannot be a literal (a flag or UID
+  // list) is buffered and parsed again after each network read until it crosses the limit, at
+  // a cost (in a debug build) that grows with its number of items: tests that need such an
+  // element keep it as short as that allows, with few, long items.
+
+  /// The smallest length of an element that is not a literal (a response line, or one
+  /// attribute of a FETCH response) and is always over the smallest response size limit,
+  /// 128 KiB. The IMAP layer checks the limit after each network read, which brings up to
+  /// 64 KiB, so an element up to one read longer than the limit can still arrive whole.
+  static let overTheSmallestLimit = 128 * 1024 + 64 * 1024 + 1
+
+  /// A literal one byte over the smallest response size limit (128 KiB), with its content, so
+  /// that an IMAP layer that took it would read on rather than wait for it.
+  static let oversizedLiteral =
+    "{\(128 * 1024 + 1)}\r\n" + String(repeating: "x", count: 128 * 1024 + 1)
+
+  /// An ENVELOPE whose subject is ``oversizedLiteral``: too large for the smallest limit.
+  static let oversizedEnvelope = "(NIL \(oversizedLiteral) NIL NIL NIL NIL NIL NIL NIL NIL)"
+
+  /// An ENVELOPE the IMAP parser cannot read: inside a message's FETCH response, it makes the
+  /// IMAP layer report that message's data as unreadable, at once and in a few bytes.
+  static let unreadableEnvelope = "(garbage)"
+
+  /// Flags with 3,025 keywords of 64 bytes (196,624 bytes): one element over the smallest limit.
+  static let oversizedFlags = (0..<(overTheSmallestLimit / 65 + 1))
+    .map { "$" + String(repeating: "k", count: 57) + "\(100_000 + $0)" }
+    .joined(separator: " ")
 
   /// The items of a minimal and of a full header fetch, as the provider sends them (the server
   /// has no CONDSTORE, so no MODSEQ).

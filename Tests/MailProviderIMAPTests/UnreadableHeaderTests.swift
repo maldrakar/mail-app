@@ -8,37 +8,43 @@ import Testing
 /// structure of thousands of parts) is reported as one message's header that cannot be taken in
 /// full, like a header too large, so the documented recipe recovers every other message and
 /// stores that one with a minimal header. No wall-clock waits.
-@Suite(.timeLimit(.minutes(1)))
+///
+/// ``anUnparseableHeaderEndsTheSessionAndNamesItsMessage()`` reproduces this with the real
+/// shape, ``thousandsOfParts``; the other tests need only data the parser cannot read inside a
+/// message's FETCH response, which takes the same path, and use the cheapest such data,
+/// ``ScriptedConnection/unreadableEnvelope``.
+@Suite(.hangTimeLimit)
 struct UnreadableHeaderTests {
   static let validity = MailboxValidity(uidValidity: 42)
 
-  /// A multipart BODYSTRUCTURE of 8,000 parts (about 330 KB, within the 1 MiB limit), which
-  /// swift-nio-imap gives up on beyond 200,000 bytes.
+  /// A multipart BODYSTRUCTURE of 7,000 parts (273,010 bytes, within the 1 MiB limit), which
+  /// swift-nio-imap cannot parse: as `MailIMAPTests`' `HostileStructureTests.thousandsOfParts`,
+  /// just past the size where it stops.
   static let thousandsOfParts =
-    "(" + String(repeating: "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)", count: 8_000)
+    "(" + String(repeating: "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)", count: 7_000)
     + " \"MIXED\")"
 
-  /// UID 3 of five, in one batch of five. With `structureFirst`, its BODYSTRUCTURE comes before
-  /// its UID, so the first error cannot name it; in batches of one, the next does.
+  /// UID 3 of five, in one batch of five. With `envelopeFirst`, its unreadable ENVELOPE comes
+  /// before its UID, so the first error cannot name it; in batches of one, the next does.
   @Test(arguments: [false, true])
-  func anUnparseableHeaderInABatchIsRecoveredByTheRecipe(structureFirst: Bool) async throws {
+  func anUnparseableHeaderInABatchIsRecoveredByTheRecipe(envelopeFirst: Bool) async throws {
     let script: @Sendable (ScriptedConnection) async throws -> Void = { connection in
       try await connection.signIn()
       try await connection.serveInbox(
         count: 5,
         full: { uid in
           ScriptedConnection.fullResponse(
-            uid, envelopeFirst: structureFirst,
-            structure: uid == 3 ? Self.thousandsOfParts : nil)
+            uid, envelopeFirst: envelopeFirst,
+            envelope: uid == 3 ? ScriptedConnection.unreadableEnvelope : nil)
         })
     }
     // One connection per session the recipe opens: the first error ends one, and so does the
     // second when the first could not name the message.
     let server = try await ScriptedIMAPServer.start(
-      connections: Array(repeating: script, count: structureFirst ? 3 : 2))
+      connections: Array(repeating: script, count: envelopeFirst ? 3 : 2))
     let recovery = try await ScriptedSessionTests.recover(
       try await server.provider(), batchSize: 5)
-    #expect(recovery.reported == (structureFirst ? [nil, 3] : [3]))
+    #expect(recovery.reported == (envelopeFirst ? [nil, 3] : [3]))
     #expect(recovery.delivered == [1, 2, 4, 5])
     #expect(recovery.minimal == [3])
     try await server.result()
@@ -86,7 +92,9 @@ struct UnreadableHeaderTests {
       try await connection.signIn()
       try await connection.serveInbox(
         uids: [1, 2, 3],
-        full: { uid in ScriptedConnection.fullResponse(uid, structure: Self.thousandsOfParts) },
+        full: { uid in
+          ScriptedConnection.fullResponse(uid, envelope: ScriptedConnection.unreadableEnvelope)
+        },
         minimal: { uid in
           "* \(uid) FETCH (UID \(uid) FLAGS () INTERNALDATE \"garbage\" RFC822.SIZE 100)"
         })
