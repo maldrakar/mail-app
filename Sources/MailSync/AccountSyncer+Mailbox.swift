@@ -226,8 +226,9 @@ extension AccountSyncer {
   /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them (at
   /// least 2), the messages named so far are still stored minimal (one more attempt), then this
   /// throws a ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and
-  /// the next pass goes on from what is stored. So one call ends at most `limit + 1` sessions on
-  /// such errors, whatever the server sends. With a budget of at least 2, the first error is
+  /// the next pass goes on from what is stored (after the base retry delay when this call stored
+  /// something, see ``AccountSyncer/PassState/recoveryProgressed``). So one call ends at most
+  /// `limit + 1` sessions on such errors, whatever the server sends. With a budget of at least 2, the first error is
   /// always followed through (an unnamed one by an attempt in batches of one, which stores the
   /// messages before the culprit and names it), so a call stores something whenever the
   /// culprit's minimal header can be read: every pass makes progress.
@@ -255,6 +256,9 @@ extension AccountSyncer {
       complete = complete && minimal.complete
     }
     guard complete else {
+      // Stored something: the pass made progress, and the next one need not wait longer
+      // (``AccountSyncer/PassState/recoveryProgressed``).
+      passState.recoveryProgressed = !delivered.isEmpty
       throw MailProviderError(
         .transient,
         "\(recoveries.used) header responses in \(mailbox.path) could not be taken in full or "

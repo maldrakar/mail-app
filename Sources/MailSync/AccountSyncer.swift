@@ -43,6 +43,12 @@ actor AccountSyncer {
     /// When the pass went through every mailbox (some may have failed); the background body
     /// download may follow.
     var headersFinished: Date?
+    /// Set when a header fetch ran out of its recovery budget
+    /// (``SyncPolicy/headerRecoveryLimit``) after storing messages, just before it fails its
+    /// mailbox; reset before each mailbox. A pass whose every failure was such a fetch made
+    /// progress through a flood of unreadable headers: the next pass comes after the base retry
+    /// delay instead of a growing one, so the flood is worked through at the budget's pace.
+    var recoveryProgressed = false
   }
 
   let id: AccountID
@@ -273,6 +279,8 @@ actor AccountSyncer {
         try await pass()
       } catch {
         response = respond(to: error)
+        // Progress through unreadable headers: the backoff does not grow (the base delay).
+        if (error as? IncompletePass)?.madeProgress == true { retryAttempt = 0 }
       }
       // A successful pass leaves its session to the body download.
       if response != nil || context.bodies == nil { await closeSession() }
@@ -546,4 +554,8 @@ struct AccountFailure: Error {
 /// delay.
 struct IncompletePass: Error {
   var error: MailProviderError
+  /// Whether every mailbox that failed did so only because a header fetch ran out of its
+  /// recovery budget after storing messages (``AccountSyncer/PassState/recoveryProgressed``):
+  /// the account then retries after the base delay, without growing the backoff.
+  var madeProgress = false
 }

@@ -142,3 +142,72 @@ struct UnreadableHeaderTests {
     #expect(harness.engine.status.accounts[account.id]?.mailbox("INBOX")?.activity == .idle)
   }
 }
+
+/// A flood of unreadable headers is worked through at the recovery budget per pass, with passes
+/// the base retry delay apart: the backoff grows only for passes that store nothing.
+@Suite(.timeLimit(.minutes(1)))
+struct UnreadableHeaderFloodTests {
+  static let limit = 3
+  static let rounds = 4
+
+  /// A mailbox whose every message has an unreadable (named) full header.
+  static func floodedServer(evenMinimal: Bool) -> FakeMailServer {
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    for uid in server.appendMessages(limit * rounds, to: "INBOX") {
+      server.makeHeaderUnreadable(uid: uid, in: "INBOX", evenMinimal: evenMinimal)
+    }
+    return server
+  }
+
+  /// Runs the engine's loop for `passes` passes and returns, for each, how many messages were
+  /// stored after it and how long the account then waited before the next pass.
+  static func run(_ harness: Harness, _ account: Account, passes: Int) async throws
+    -> [(stored: Int, wait: TimeInterval?)]
+  {
+    var results: [(stored: Int, wait: TimeInterval?)] = []
+    await harness.engine.start()
+    for pass in 1...passes {
+      let status = await harness.waitForPasses(account, pass)
+      let stored = try await storedUIDs(harness.database, account.id)["INBOX"]?.count ?? 0
+      let wait = status.nextSync?.timeIntervalSince(harness.clock.now)
+      results.append((stored, wait))
+      guard pass < passes, let wait else { break }
+      await harness.clock.waitForSleepers()
+      harness.clock.advance(by: .seconds(wait))
+    }
+    await harness.engine.stop()
+    return results
+  }
+
+  /// Twelve unreadable headers, a budget of 3: each pass stores 3 (minimal) and the next pass
+  /// comes after the base delay (5 s), not 5, 10, 20, 40 s; the fifth pass completes the
+  /// mailbox and the account waits for the periodic sync.
+  @Test func eachPassThatStoresSomethingIsFollowedAfterTheBaseDelay() async throws {
+    var policy = SyncPolicy.testing
+    policy.headerRecoveryLimit = Self.limit
+    let harness = try Harness(policy: policy)
+    let server = Self.floodedServer(evenMinimal: false)
+    let account = try await harness.addAccount(server: server)
+    let results = try await Self.run(harness, account, passes: Self.rounds + 1)
+    #expect(results.map(\.stored) == [3, 6, 9, 12, 12])
+    #expect(results.map(\.wait) == [5, 5, 5, 5, 300])
+    try await expectInSync(
+      harness.database, account.id, server, minimal: ["INBOX": Set(1...12)])
+    #expect(harness.engine.status.accounts[account.id]?.mailbox("INBOX")?.activity == .idle)
+  }
+
+  /// A server whose every header is unreadable even minimally: no pass stores anything, so the
+  /// backoff grows as for any failure that may pass (5, 10, 20, 40, then the 60 s maximum).
+  @Test func passesThatStoreNothingStillBackOff() async throws {
+    var policy = SyncPolicy.testing
+    policy.headerRecoveryLimit = Self.limit
+    let harness = try Harness(policy: policy)
+    let server = Self.floodedServer(evenMinimal: true)
+    let account = try await harness.addAccount(server: server)
+    let results = try await Self.run(harness, account, passes: 6)
+    #expect(results.map(\.stored) == [0, 0, 0, 0, 0, 0])
+    #expect(results.map(\.wait) == [5, 10, 20, 40, 60, 60])
+    // The per-fetch bound on sessions holds: the budget plus one per pass.
+    #expect(server.sessionCount == 6 * (Self.limit + 1))
+  }
+}

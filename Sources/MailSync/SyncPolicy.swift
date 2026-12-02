@@ -34,7 +34,10 @@ public struct SyncPolicy: Hashable, Sendable {
   /// the session, so this caps the sessions they cost: a server that sends unreadable data for
   /// every message costs at most this many, plus one, per fetch. Beyond it, the messages named
   /// so far are stored with minimal headers and the mailbox fails for this pass with a transient
-  /// error; the next pass goes on from what is stored. Values below 2 count as 2: an error that
+  /// error; the next pass goes on from what is stored. When the fetch stored messages, that
+  /// next pass comes after ``retryBaseDelay`` without growing the backoff (so a flood of such
+  /// headers is worked through at this many per pass); a fetch that stored nothing backs off as
+  /// any failure that may pass. Values below 2 count as 2: an error that
   /// does not name its message (a server may send the oversized data before the UID) is
   /// followed by an attempt in batches of one, which names it, and that attempt must fit in the
   /// budget, or a pass would store nothing and every pass fail at the same batch.
