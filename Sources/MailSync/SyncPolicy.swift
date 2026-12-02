@@ -70,6 +70,12 @@ public struct SyncPolicy: Hashable, Sendable {
   /// tries it at once. A body set aside counts in ``BodyDownloadStatus/failedCount``. 24 hours by
   /// default.
   public var bodyCoolDown: Duration = .seconds(24 * 60 * 60)
+  /// The longest wait between runs of the background body download that made no progress (see
+  /// ``bodyRetryDelay(attempt:random:)``). Longer than ``retryMaximumDelay``: such a run can
+  /// open several sessions (up to ``mailboxFailuresPerPassLimit``), and a server that accepts
+  /// sign-ins but fails every body would otherwise cost hundreds of them a day. Values below
+  /// ``retryMaximumDelay`` count as it. 4 hours by default.
+  package var bodyRetryMaximumDelay: Duration = .seconds(4 * 60 * 60)
 
   /// Creates a policy.
   public init(
@@ -91,9 +97,20 @@ public struct SyncPolicy: Hashable, Sendable {
   /// - Parameter random: A value in `0..<1` from the engine's random source; values outside
   ///   are clamped.
   public func retryDelay(attempt: Int, random: Double) -> TimeInterval {
+    delay(attempt: attempt, random: random, maximum: retryMaximumDelay)
+  }
+
+  /// The wait before the background body download runs again after `attempt` runs in a row
+  /// that made no progress: as ``retryDelay(attempt:random:)``, but up to
+  /// ``bodyRetryMaximumDelay``.
+  package func bodyRetryDelay(attempt: Int, random: Double) -> TimeInterval {
+    delay(attempt: attempt, random: random, maximum: max(bodyRetryMaximumDelay, retryMaximumDelay))
+  }
+
+  private func delay(attempt: Int, random: Double, maximum: Duration) -> TimeInterval {
     let base = retryBaseDelay.timeInterval
     let exponent = Double(min(max(attempt, 1) - 1, 40))
-    let nominal = min(base * pow(2, exponent), retryMaximumDelay.timeInterval)
+    let nominal = min(base * pow(2, exponent), maximum.timeInterval)
     let fraction = min(max(random, 0), 1)
     return nominal * (1 - retryJitter * fraction)
   }

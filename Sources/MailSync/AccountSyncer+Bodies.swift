@@ -61,25 +61,31 @@ import MailStore
 ///   backoff.
 ///
 /// A body is given up for good only when the provider cannot take its response, or it is
-/// refused again after its mailbox served another body; on demand still tries it. A body set aside counts in
-/// ``BodyDownloadStatus/failedCount`` until its cool-down ends.
+/// refused again after its mailbox served another body; on demand still tries it. A body set
+/// aside counts in ``BodyDownloadStatus/failedCount`` until its cool-down ends.
 ///
 /// ## Sessions and backoff
 /// - A run uses the pass's session, and opens a new one after each session it loses. After
 ///   ``SyncPolicy/mailboxFailuresPerPassLimit`` lost sessions it ends as failed, so a run opens
 ///   at most that many sessions (and fails to open at most one more).
-/// - A run that ends failed, or that downloads nothing after a body failed, is followed by a
-///   backoff: ``SyncPolicy/retryDelay(attempt:random:)`` of the number of such runs in a row,
-///   growing to ``SyncPolicy/retryMaximumDelay``, and carried across passes (a pass due
-///   meanwhile syncs headers; its download waits for the backoff). A body downloaded resets it,
-///   and so does an explicit request (start, sync now, an update of the account). A header
-///   pass alone does not: headers coming says nothing about bodies failing.
-/// - So, without progress, runs come at most every ``SyncPolicy/retryMaximumDelay`` from the
-///   ninth failed run in a row on: with the defaults (5 s doubling to 15 min), at most about
-///   105 runs a day, each opening at most 5 sessions, besides the passes' own sessions (one per
-///   pass, 288 a day at 5 minutes). A run that downloads a body resets the backoff, so it can
-///   come sooner only while there are bodies to download; a run stopped (settings, a bug) waits
-///   for the next pass.
+/// - A run that ends failed, or that downloads nothing after a body failed (whether it
+///   finished the queue or gave way to a pass or an on-demand fetch), made no progress and is
+///   followed by a backoff: ``SyncPolicy/bodyRetryDelay(attempt:random:)`` of the number of
+///   such runs in a row, doubling from ``SyncPolicy/retryBaseDelay`` to
+///   ``SyncPolicy/bodyRetryMaximumDelay``, and carried across passes (a pass due meanwhile
+///   syncs headers; its download waits for the backoff). A body downloaded resets it, and so
+///   does an explicit request (start, sync now, an update of the account). A header pass alone
+///   does not: headers coming says nothing about bodies failing.
+/// - So, without progress, runs come at most every ``SyncPolicy/bodyRetryMaximumDelay`` from
+///   the thirteenth such run in a row on, less the jitter (``SyncPolicy/retryJitter``, at most
+///   half): with the defaults (5 s doubling to 4 hours), at most 12 runs a day (8 on average),
+///   each opening at most 5 sessions, so at most 60 sessions a day (40 on average), besides
+///   the passes' own sessions (one per pass, 288 a day at 5 minutes). The doubling up to the
+///   maximum takes 12 runs over 2.8 to 5.7 hours, so the first day of such a failure has at
+///   most 23 runs (115 sessions). (With the pass's maximum of 15 minutes as before, it
+///   was 96 to 192 runs a day, 480 to 960 sessions.) A run that downloads a body resets the
+///   backoff, so it can come sooner only while there are bodies to download; a run stopped
+///   (settings, a bug) waits for the next pass.
 ///
 /// ## Tidying
 /// Local work, without a connection, at every pass and every periodic interval in between (also
@@ -265,16 +271,18 @@ extension AccountSyncer {
       bodyRetryAttempt = 0
       bodyRetryAt = nil
     }
+    // No progress: failed, or a body failed and none came (also when the run gave way: a
+    // server whose every body fetch hangs until a timeout reaches the next pass first).
     let failedRun: Bool
     switch end {
     case .failed: failedRun = true
-    case .finished: failedRun = run.hadFailure && run.downloaded == 0
-    case .interrupted, .stopped, .held: failedRun = false
+    case .finished, .interrupted: failedRun = run.hadFailure && run.downloaded == 0
+    case .stopped, .held: failedRun = false
     }
     if failedRun {
       bodyRetryAttempt += 1
       bodyRetryAt = now.addingTimeInterval(
-        context.policy.retryDelay(attempt: bodyRetryAttempt, random: context.random()))
+        context.policy.bodyRetryDelay(attempt: bodyRetryAttempt, random: context.random()))
     }
     return end
   }

@@ -8,11 +8,16 @@ import Testing
 
 @testable import MailSync
 
-/// The policy of the unit tests: small batches so a few dozen messages make several of them.
+/// The policy of the unit tests: small batches so a few dozen messages make several of them,
+/// and short retry delays (the body download's too; tests of its own maximum set it).
 extension SyncPolicy {
-  static let testing = SyncPolicy(
-    batchSize: 10, retryBaseDelay: .seconds(5), retryMaximumDelay: .seconds(60),
-    retryJitter: 0.5, periodicInterval: .seconds(300))
+  static let testing: SyncPolicy = {
+    var policy = SyncPolicy(
+      batchSize: 10, retryBaseDelay: .seconds(5), retryMaximumDelay: .seconds(60),
+      retryJitter: 0.5, periodicInterval: .seconds(300))
+    policy.bodyRetryMaximumDelay = .seconds(60)
+    return policy
+  }()
 }
 
 func makeAccount(_ name: String) -> Account {

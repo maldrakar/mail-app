@@ -793,6 +793,72 @@ struct BodySchedulingTests {
     await harness.engine.stop()
   }
 
+  /// A server that accepts sign-ins and drops every body fetch before its first byte, with the
+  /// default delays and the shortest jitter: each run loses five sessions, and the runs back
+  /// off to the body download's own maximum (4 hours, less half for the jitter), not the
+  /// pass's 15 minutes. So the first day costs 23 runs (115 sessions) and the next 12 (60),
+  /// where it used to cost about 200 runs (nearly 1,000 sessions) every day.
+  @Test func bodiesFailingWithoutProgressCostFewSessionsADay() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let defaults = SyncPolicy()
+    var policy = SyncPolicy.testing
+    policy.retryMaximumDelay = defaults.retryMaximumDelay
+    policy.bodyRetryMaximumDelay = defaults.bodyRetryMaximumDelay
+    let harness = try Harness(
+      policy: policy, random: 0.999_999, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 400)
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, _, _ in
+      MailProviderError(.transient, "connection reset", sessionEnded: true)
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 2 * 86_400 - 1)
+    let fetches = provider.fetchTimes()
+    let day = 86_400.0
+    let firstDay = fetches.filter { $0 < start + day }.count
+    let secondDay = fetches.filter { $0 >= start + day }.count
+    #expect(firstDay == 23 * 5)
+    #expect(secondDay == 12 * 5)
+    let status = try #require(harness.engine.status.accounts[account.id])
+    #expect(status.finishedPasses == 2 * 288)
+    #expect(status.bodies.downloadedCount == 0)
+    // Every fetch lost its session; only the first run started on a pass's session.
+    #expect(server.sessionCount == status.finishedPasses + fetches.count - 1)
+    await harness.engine.stop()
+  }
+
+  /// Every body fetch hangs for two minutes before the connection drops (a server that stops
+  /// answering, until the inactivity timeout), so a run reaches the next pass before it loses
+  /// its five sessions and gives way. That is no progress either: it backs off, and the first
+  /// day costs at most the 115 sessions above, not two or three every five minutes (about 700).
+  @Test func runsThatGiveWayWithoutProgressBackOffToo() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let defaults = SyncPolicy()
+    var policy = SyncPolicy.testing
+    policy.retryMaximumDelay = defaults.retryMaximumDelay
+    policy.bodyRetryMaximumDelay = defaults.bodyRetryMaximumDelay
+    let harness = try Harness(
+      policy: policy, random: 0.999_999, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 400)
+    let clock = harness.clock
+    let provider = FailingBodyProvider(server: server, clock: clock) { _, _, _ in
+      clock.advance(by: .seconds(120))
+      return MailProviderError(.transient, "timed out", sessionEnded: true)
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 86_400)
+    let fetches = provider.fetchTimes().filter { $0 < start + 86_400 }
+    #expect(fetches.count > 0)
+    #expect(fetches.count <= 23 * 5)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == 0)
+    await harness.engine.stop()
+  }
+
   /// A server that ends the session on every body (a protocol violation): the download stops
   /// for the pass after a few sessions, so it never reconnects in a loop; each body is asked
   /// for at most once per pass, and none is given up for good.
