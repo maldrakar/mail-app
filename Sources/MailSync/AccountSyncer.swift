@@ -12,6 +12,8 @@ struct SyncContext: Sendable {
   var policy: SyncPolicy
   var hub: SyncStatusHub
   var reportBug: @Sendable (String) -> Void
+  /// Where message bodies are stored; `nil` when the engine keeps no bodies.
+  var bodies: BodyStore?
 }
 
 /// Synchronises one account: one task, one session at a time, independent of every other
@@ -37,6 +39,11 @@ actor AccountSyncer {
     var relisted = false
     /// The paths of the mailboxes stored for the account after the last listing.
     var listed: Set<String> = []
+    /// When the headers of every mailbox were brought up to date (the body download follows).
+    var headersFinished: Date?
+    /// Whether the body download ran until the next pass was due (or one was asked for), so
+    /// the next pass starts without waiting.
+    var bodiesReachedDeadline = false
   }
 
   let id: AccountID
@@ -55,11 +62,11 @@ actor AccountSyncer {
   var stoppedMailboxes: [String: SyncIssue] = [:]
   /// The mailbox being synchronised and its progress, for the status.
   var progress: (path: String, stored: Int, total: Int)?
-  private var retryAttempt = 0
+  var retryAttempt = 0
   /// A failure that only the user can resolve and that a retry makes worse (see
   /// ``isHeldUntilNamed(_:)``): while set, no session is opened, across ``stop()`` and
   /// ``start()`` too, until the account is updated or synced by name.
-  private(set) var heldIssue: SyncIssue?
+  var heldIssue: SyncIssue?
   /// How many times the account was updated (with a retry) or synced by name. A pass that ends
   /// with a held failure holds it only when no such request arrived while it ran: a request
   /// that arrived meanwhile (new credentials while the old ones were being refused) is served
@@ -67,10 +74,24 @@ actor AccountSyncer {
   private var namedRequests: UInt64 = 0
 
   // Waking the loop.
-  private var triggered = false
+  private(set) var triggered = false
   private var explicitRequested = false
   private var wakeUp: CheckedContinuation<Void, Never>?
   private var waitGeneration: UInt64 = 0
+
+  // Message bodies (see `AccountSyncer+Bodies.swift`).
+  /// Whether the account's body files were reconciled with the store since the task started.
+  var bodiesReconciled = false
+  /// The background download, paused while on-demand fetches run.
+  var bodyPause: CheckedContinuation<Void, Never>?
+  /// On-demand fetches by message, with the callers waiting for them.
+  var onDemand: [MessageID: OnDemandFetch] = [:]
+  var onDemandGeneration: UInt64 = 0
+  /// On-demand fetches running or waiting to run.
+  var onDemandRunning = 0
+  /// Runs on-demand fetches one at a time, on their own session.
+  let onDemandQueue = LifecycleQueue()
+  var onDemandSession: (any MailProviderSession)?
 
   init(account: Account, context: SyncContext) {
     self.id = account.id
@@ -116,6 +137,7 @@ actor AccountSyncer {
       loop.cancel()
       ending = loop
     }
+    await cancelOnDemandFetches()
     guard let ending else { return }
     await ending.value
     if self.ending == ending { self.ending = nil }
@@ -146,6 +168,12 @@ actor AccountSyncer {
       namedRequests += 1
     }
     trigger(explicit: true)
+  }
+
+  /// Runs a pass soon (the account's settings changed), without retrying what waits for the
+  /// user.
+  func requestPass() {
+    trigger(explicit: false)
   }
 
   /// Whether a failure of this kind holds the account until it is updated or synced by name:
@@ -188,6 +216,7 @@ actor AccountSyncer {
   private func run(_ generation: UInt64) async {
     // A start is an explicit sync, except for a held failure.
     var explicit = true
+    bodiesReconciled = false
     loop: while !Task.isCancelled {
       if explicit { stoppedMailboxes = [:] }
       if let held = heldIssue {
@@ -213,11 +242,14 @@ actor AccountSyncer {
       switch response {
       case nil:
         retryAttempt = 0
-        let next = now.addingTimeInterval(context.policy.periodicInterval.timeInterval)
+        // Counted from the end of the header sync: a long body download does not delay the
+        // next header sync (it stops when that is due).
+        let finished = passState.headersFinished ?? now
+        let next = finished.addingTimeInterval(context.policy.periodicInterval.timeInterval)
         deadline = next
         hub.update(id) { status in
           status.activity = .idle
-          status.lastSuccessfulSync = now
+          status.lastSuccessfulSync = finished
           status.nextSync = next
           status.finishedPasses += 1
         }
@@ -226,7 +258,8 @@ actor AccountSyncer {
       case .retry(let issue):
         retryAttempt += 1
         let delay = context.policy.retryDelay(attempt: retryAttempt, random: context.random())
-        let until = now.addingTimeInterval(delay)
+        // The body download already waited out the delay.
+        let until = passState.bodiesReachedDeadline ? now : now.addingTimeInterval(delay)
         deadline = until
         hub.update(id) { status in
           status.activity = .waitingToRetry(until: until, issue: issue)
@@ -340,13 +373,15 @@ actor AccountSyncer {
     wakeUp.resume()
   }
 
-  private func trigger(explicit: Bool) {
+  func trigger(explicit: Bool) {
     triggered = true
     if explicit { explicitRequested = true }
     if let wakeUp {
       self.wakeUp = nil
       wakeUp.resume()
     }
+    // A background body download paused for an on-demand fetch gives way to the pass.
+    resumeBodyDownload()
   }
 
   // MARK: Sessions

@@ -8,7 +8,75 @@ enum Schema {
   static var migrator: DatabaseMigrator {
     var migrator = DatabaseMigrator()
     migrator.registerMigration("v1", migrate: v1)
+    migrator.registerMigration("v2", migrate: v2)
     return migrator
+  }
+
+  /// Message bodies stored as files (0006, 0015): what the database records about each body,
+  /// and a list of body files waiting to be deleted.
+  ///
+  /// - `message.bodySize`: the size of the body file in bytes, while `bodyState` is
+  ///   `downloaded`.
+  /// - `message.bodyDownloadedAt`, `message.bodyOpenedAt`: integer milliseconds since 1970; when
+  ///   the body was stored, and when it was last opened (on demand).
+  /// - `message.bodyFailure`: why the background download stopped trying this body (the server
+  ///   refused it, or it failed too often); `NULL` while it is still wanted. An on-demand fetch
+  ///   still tries it.
+  /// - `message.bodyAttempts`: failures that may pass, counted towards that limit.
+  /// - `bodyGarbage`: body files to delete, one row per message whose stored body stopped
+  ///   being valid (the message or its mailbox was deleted, or the body evicted). Triggers add
+  ///   the rows in the same transaction as the change, so a crash never loses one; the files
+  ///   are deleted afterwards, then the rows. It has no foreign keys: its rows outlive the
+  ///   messages they name.
+  ///
+  /// No body was ever stored before this migration, so a `downloaded` state from v1 is reset.
+  private static func v2(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        UPDATE message SET bodyState = 'notDownloaded' WHERE bodyState <> 'notDownloaded';
+
+        ALTER TABLE message ADD COLUMN bodySize INTEGER;
+        ALTER TABLE message ADD COLUMN bodyDownloadedAt INTEGER;
+        ALTER TABLE message ADD COLUMN bodyOpenedAt INTEGER;
+        ALTER TABLE message ADD COLUMN bodyFailure TEXT;
+        ALTER TABLE message ADD COLUMN bodyAttempts INTEGER NOT NULL DEFAULT 0;
+
+        CREATE INDEX message_body_wanted ON message(receivedDate)
+          WHERE bodyState = 'notDownloaded' AND bodyFailure IS NULL;
+        CREATE INDEX message_body_stored ON message(mailboxId, receivedDate)
+          WHERE bodyState = 'downloaded';
+
+        CREATE TABLE bodyGarbage (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL,
+          messageId INTEGER NOT NULL
+        );
+        CREATE INDEX bodyGarbage_account ON bodyGarbage(accountId);
+
+        CREATE TRIGGER message_body_deleted AFTER DELETE ON message
+          WHEN old.bodyState = 'downloaded'
+          BEGIN
+            INSERT INTO bodyGarbage (accountId, messageId)
+            SELECT accountId, old.id FROM mailbox WHERE id = old.mailboxId;
+          END;
+
+        CREATE TRIGGER message_body_evicted AFTER UPDATE OF bodyState ON message
+          WHEN old.bodyState = 'downloaded' AND new.bodyState <> 'downloaded'
+          BEGIN
+            INSERT INTO bodyGarbage (accountId, messageId)
+            SELECT accountId, old.id FROM mailbox WHERE id = old.mailboxId;
+          END;
+
+        -- A mailbox deleted directly or with its account: its messages are deleted by the
+        -- foreign key after the mailbox row is gone, so the trigger above cannot name the
+        -- account any more.
+        CREATE TRIGGER mailbox_bodies_deleted BEFORE DELETE ON mailbox
+          BEGIN
+            INSERT INTO bodyGarbage (accountId, messageId)
+            SELECT old.accountId, id FROM message
+            WHERE mailboxId = old.id AND bodyState = 'downloaded';
+          END;
+        """)
   }
 
   /// The first schema: accounts, mailboxes with their sync state, and message headers.

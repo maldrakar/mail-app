@@ -35,7 +35,7 @@ public actor MailEngine {
   public nonisolated let database: MailDatabase
   private let credentials: any CredentialStore
   let sync: SyncEngine
-  private let lifecycle = LifecycleQueue()
+  let lifecycle = LifecycleQueue()
   /// Deletes an account's rows from the store; replaced by tests to make the deletion fail.
   var deleteAccountRows: @Sendable (AccountID) async throws -> Void
 
@@ -50,6 +50,9 @@ public actor MailEngine {
   ///   - random: Returns values in `0..<1` for the jitter of retry delays.
   ///   - policy: Batch size, retry delays and the periodic interval.
   ///   - reportBug: Called when the engine finds a bug of its own.
+  ///   - bodiesDirectory: Where message bodies are stored as files (0015): a directory next to
+  ///     the database that holds nothing else, created owner-only when needed. With `nil`, no
+  ///     bodies are downloaded or returned.
   public init(
     database: MailDatabase,
     credentialStore: any CredentialStore,
@@ -57,30 +60,35 @@ public actor MailEngine {
     clock: any SyncClock = SystemSyncClock(),
     random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
     policy: SyncPolicy = SyncPolicy(),
-    reportBug: @escaping @Sendable (String) -> Void = SyncEngine.defaultBugReporter
+    reportBug: @escaping @Sendable (String) -> Void = SyncEngine.defaultBugReporter,
+    bodiesDirectory: URL? = nil
   ) {
     self.database = database
     self.credentials = credentialStore
     self.deleteAccountRows = { [database] id in try await database.deleteAccount(id) }
     self.sync = SyncEngine(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
-      policy: policy, reportBug: reportBug)
+      policy: policy, reportBug: reportBug, bodiesDirectory: bodiesDirectory)
   }
 
   /// Creates an engine that reaches accounts over IMAP.
   ///
-  /// - Parameter imapOptions: Connection limits and TLS trust for every account.
+  /// - Parameters:
+  ///   - imapOptions: Connection limits and TLS trust for every account.
+  ///   - bodiesDirectory: Where message bodies are stored as files; see
+  ///     ``init(database:credentialStore:providerFactory:clock:random:policy:reportBug:bodiesDirectory:)``.
   public init(
     database: MailDatabase,
     credentialStore: any CredentialStore,
     imapOptions: IMAPProvider.Options = IMAPProvider.Options(),
-    policy: SyncPolicy = SyncPolicy()
+    policy: SyncPolicy = SyncPolicy(),
+    bodiesDirectory: URL? = nil
   ) {
     self.init(
       database: database, credentialStore: credentialStore,
       providerFactory: Self.imapProviderFactory(
         credentialStore: credentialStore, options: imapOptions),
-      policy: policy)
+      policy: policy, bodiesDirectory: bodiesDirectory)
   }
 
   /// A provider factory that reaches each account's incoming server over IMAP, signing in with
