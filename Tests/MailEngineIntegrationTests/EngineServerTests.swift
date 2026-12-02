@@ -305,4 +305,42 @@ struct EngineServerTests {
     try await expectMatchesServer(setup.engine, bob.id, server.bob)
     await setup.engine.stop()
   }
+
+  /// A message whose `Date:` header has a 15-digit year used to crash the process on every
+  /// sync (an arithmetic overflow), stopping every account. It is stored without a sent date,
+  /// with its neighbours, and the other account syncs as usual.
+  @Test func aMessageWithAHostileDateIsStoredAndTheOtherAccountSyncs() async throws {
+    let aliceBox = EngineTestServer.uniqueMailbox("EngineHostile")
+    let bobBox = EngineTestServer.uniqueMailbox("EngineHostile")
+    var messages = (1...5).map { EngineTestServer.message($0, subject: "\(aliceBox) \($0)") }
+    messages[2] = Array(
+      ("From: Mallory <mallory@example.test>\r\nTo: Alice <alice@example.test>\r\n"
+        + "Subject: Hostile date\r\nDate: Mon, 1 Jan 100000000000000 00:00:00 +0000\r\n"
+        + "Message-ID: <hostile-\(UUID().uuidString)@example.test>\r\n\r\nBody.\r\n").utf8)
+    try server.writeMessages(to: aliceBox, of: server.alice, contents: messages)
+    try server.writeMessages(to: bobBox, of: server.bob, count: 3)
+    let alice = server.account(server.alice)
+    let bob = server.account(server.bob)
+    let setup = try await setUp([(alice, server.alice.password), (bob, server.bob.password)])
+    try await setup.engine.start()
+    let status = await waitUntil(setup.engine) {
+      ($0.accounts[alice.id]?.finishedPasses ?? 0) >= 1
+        && ($0.accounts[bob.id]?.finishedPasses ?? 0) >= 1
+    }
+    #expect(status.accounts[alice.id]?.activity == .idle)
+    #expect(status.accounts[bob.id]?.activity == .idle)
+    try await expectMatchesServer(setup.engine, alice.id, server.alice, withFlags: [aliceBox])
+    try await expectMatchesServer(setup.engine, bob.id, server.bob, withFlags: [bobBox])
+    let summary = try #require(
+      try await setup.engine.database.mailboxes(of: alice.id).first { $0.mailbox.path == aliceBox })
+    let stored = try await setup.engine.database.messages(in: summary.id, limit: 100).messages
+      .map(\.header)
+    #expect(stored.count == 5)
+    let hostile = try #require(stored.first { $0.uid == 3 })
+    #expect(hostile.subject == "Hostile date")
+    #expect(hostile.sentDate == nil)
+    #expect(hostile.from.map(\.address) == ["mallory@example.test"])
+    #expect(stored.filter { $0.uid != 3 }.allSatisfy { $0.sentDate != nil })
+    await setup.engine.stop()
+  }
 }

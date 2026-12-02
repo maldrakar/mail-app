@@ -55,7 +55,7 @@ final class FakeMailSession: MailProviderSession {
   var isUsable: Bool { state.withLock { $0.endReason == nil } }
 
   func listMailboxes() async throws -> [ProviderMailbox] {
-    try await perform(.listMailboxes, .listMailboxes) { server.mailboxList }
+    try await perform(.listMailboxes, .listMailboxes) { server.listing }
   }
 
   func status(of mailbox: String) async throws -> MailboxStatus {

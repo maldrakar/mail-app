@@ -57,14 +57,22 @@ struct EngineTestServer: Sendable {
   /// Writes `count` small messages straight into a new Maildir++ folder of `user`, before the
   /// server first opens it. Message `i` (1-based) gets UID `i`.
   func writeMessages(to mailbox: String, of user: User, count: Int) throws {
+    try writeMessages(
+      to: mailbox, of: user,
+      contents: (1...count).map { Self.message($0, subject: "\(mailbox) \($0)") })
+  }
+
+  /// Writes the given messages straight into a new Maildir++ folder of `user`, before the
+  /// server first opens it. Message `i` (1-based) gets UID `i`.
+  func writeMessages(to mailbox: String, of user: User, contents: [[UInt8]]) throws {
     let folder = (user.maildir as NSString).appendingPathComponent(".\(mailbox)")
     for sub in ["cur", "new", "tmp"] {
       try FileManager.default.createDirectory(
         atPath: (folder as NSString).appendingPathComponent(sub), withIntermediateDirectories: true)
     }
     let base = 1_780_000_000
-    for index in 1...count {
-      let bytes = Self.message(index, subject: "\(mailbox) \(index)")
+    for (offset, bytes) in contents.enumerated() {
+      let index = offset + 1
       let name =
         "\(base + index).M\(index)P\(ProcessInfo.processInfo.processIdentifier).engine,S=\(bytes.count):2,"
       let path = (folder as NSString).appendingPathComponent("cur/\(name)")
