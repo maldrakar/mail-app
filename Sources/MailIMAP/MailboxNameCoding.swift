@@ -71,7 +71,8 @@ enum ModifiedUTF7 {
   }
 
   /// A mailbox name as received: modified UTF-7 when valid, otherwise UTF-8 (servers with UTF-8
-  /// names), otherwise ISO-8859-1.
+  /// names), otherwise ISO-8859-1. The decoded name can contain control characters, line
+  /// feeds included (`&AAo-` decodes to U+000A), so it must be sanitised before it is shown.
   static func decodeLeniently(_ bytes: [UInt8]) -> String {
     decode(bytes) ?? HeaderText.plainText(bytes)
   }

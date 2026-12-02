@@ -1,0 +1,454 @@
+import Foundation
+import Synchronization
+import Testing
+
+/// The built command-line client, run as a subprocess against the local test server, as a
+/// person or a script would run it. Run by `scripts/integration.sh`, which builds the
+/// executable and exports `MAIL_APP_CLI` with its path; skipped without it and the
+/// `MAIL_TEST_*` variables.
+///
+/// The client keeps its secrets in a test credential file (selected by
+/// `MAIL_APP_INSECURE_TEST_CREDENTIALS_FILE`, honoured only by debug and test builds), never
+/// in the user's Keychain.
+@Suite(
+  .serialized, .timeLimit(.minutes(5)),
+  .enabled(if: CLITestServer.current != nil, "needs MAIL_APP_CLI and the MAIL_TEST_* environment"))
+struct CLIServerTests {
+  private var server: CLITestServer { CLITestServer.current! }
+
+  @Test func twoAccountsSyncListAndVerifyThenFollowServerChanges() async throws {
+    let client = try CLIClient(server)
+    defer { client.cleanUp() }
+    let marker = UUID().uuidString.prefix(8)
+    try server.deliver(to: "INBOX", of: server.alice, subject: "Привет из теста \(marker)")
+    try server.deliver(to: "INBOX", of: server.bob, subject: "bob \(marker)")
+
+    for user in [server.alice, server.bob] {
+      let added = try client.run(
+        [
+          "account", "add", "--email", "\(user.name)@example.test", "--host", server.host,
+          "--port", String(server.plainPort), "--security", "none", "--username", user.name,
+          "--password-stdin", "--json",
+        ], stdin: user.password + "\n")
+      #expect(added.status == 0, "\(added.errors)")
+      #expect(!added.output.contains(user.password) && !added.errors.contains(user.password))
+    }
+
+    let sync = try client.run(["sync", "--json"])
+    #expect(sync.status == 0, "\(sync.output)\(sync.errors)")
+    let summary = try #require(try jsonLines(sync.output).last)
+    #expect(summary["type"] as? String == "summary")
+    #expect(summary["result"] as? String == "ok")
+
+    let mailboxes = try json(try client.run(["mailboxes", "--json"]).output)
+    let groups = try #require(mailboxes["accounts"] as? [[String: Any]])
+    #expect(groups.count == 2)
+    for group in groups {
+      let list = try #require(group["mailboxes"] as? [[String: Any]])
+      let inbox = try #require(list.first { $0["path"] as? String == "INBOX" })
+      #expect(inbox["role"] as? String == "inbox")
+      let email = try #require((group["account"] as? [String: Any])?["email"] as? String)
+      let user = email.hasPrefix(server.alice.name) ? server.alice : server.bob
+      #expect(inbox["messages"] as? Int == (try server.messageCount("INBOX", of: user)))
+    }
+
+    let unified = try json(try client.run(["messages", "--limit", "1000", "--json"]).output)
+    let subjects = (unified["messages"] as? [[String: Any]] ?? []).compactMap {
+      $0["subject"] as? String
+    }
+    #expect(subjects.contains("Привет из теста \(marker)"))
+    #expect(subjects.contains("bob \(marker)"))
+    let human = try client.run(["messages", "--limit", "5"])
+    #expect(human.status == 0)
+    #expect(human.output.hasPrefix("DATE"))
+
+    try expectVerified(client)
+
+    // The server changes: new mail, a flag, an expunge.
+    for index in 1...2 {
+      try server.deliver(to: "INBOX", of: server.alice, subject: "new \(index) \(marker)")
+    }
+    let bobUID = try #require(try server.uids("INBOX", of: server.bob).last)
+    let aliceFirst = try #require(try server.uids("INBOX", of: server.alice).first)
+    try server.doveadm([
+      "flags", "add", "-u", server.bob.name, "\\Flagged", "mailbox", "INBOX", "uid", String(bobUID),
+    ])
+    try server.doveadm([
+      "expunge", "-u", server.alice.name, "mailbox", "INBOX", "uid", String(aliceFirst),
+    ])
+    let stale = try client.run(["verify", "--account", "alice@example.test"])
+    #expect(stale.status == 3, "\(stale.output)")
+    #expect(stale.output.contains("mismatch"))
+
+    let again = try client.run(["sync"])
+    #expect(again.status == 0, "\(again.output)\(again.errors)")
+    try expectVerified(client)
+    let bobInbox = try json(
+      try client.run(["messages", "--account", "bob@example.test", "--limit", "1000", "--json"])
+        .output)
+    let flagged = (bobInbox["messages"] as? [[String: Any]] ?? []).first {
+      $0["uid"] as? Int == Int(bobUID)
+    }
+    #expect((flagged?["flags"] as? [String])?.contains("flagged") == true)
+
+    // The secret is in the credential file only.
+    let bytes = try client.dataBytes()
+    #expect(bytes.range(of: Data(server.alice.password.utf8)) == nil)
+    #expect(bytes.range(of: Data(server.bob.password.utf8)) == nil)
+  }
+
+  @Test func wrongPasswordAndUnreachableServerAreClassified() throws {
+    let client = try CLIClient(server)
+    defer { client.cleanUp() }
+    let wrong = try client.run(
+      [
+        "account", "add", "--email", "alice@example.test", "--host", server.host, "--port",
+        String(server.plainPort), "--security", "none", "--username", server.alice.name,
+        "--password-stdin", "--json",
+      ], stdin: "not-the-password-42\n")
+    #expect(wrong.status == 2)
+    let error = try #require(try lastJSONLine(wrong.errors)["error"] as? [String: Any])
+    #expect(error["code"] as? String == "authenticationRejected")
+    #expect(!wrong.errors.contains("not-the-password-42"))
+    #expect(!wrong.output.contains("not-the-password-42"))
+    let human = try client.run(
+      [
+        "account", "add", "--email", "alice@example.test", "--host", server.host, "--port",
+        String(server.plainPort), "--security", "none", "--username", server.alice.name,
+        "--password-stdin",
+      ], stdin: "not-the-password-42\n")
+    #expect(human.status == 2)
+    #expect(human.errors.contains("rejected the user name or password"))
+
+    // Nothing listens on port 1 of localhost.
+    let unreachable = try client.run(
+      [
+        "account", "add", "--email", "alice@example.test", "--host", "127.0.0.1", "--port", "1",
+        "--security", "none", "--password-stdin", "--json",
+      ], stdin: server.alice.password + "\n")
+    #expect(unreachable.status == 1)
+    let networkError = try #require(try lastJSONLine(unreachable.errors)["error"] as? [String: Any])
+    #expect(networkError["code"] as? String == "network")
+
+    let accounts = try json(try client.run(["account", "list", "--json"]).output)
+    #expect((accounts["accounts"] as? [Any])?.isEmpty == true)
+  }
+
+  @Test func interruptingWatchStopsCleanlyAndTheNextSyncResumes() async throws {
+    let client = try CLIClient(server)
+    defer { client.cleanUp() }
+    let bulk = "CLIBulk-\(UUID().uuidString.prefix(8))"
+    try server.writeMessages(to: bulk, of: server.bob, count: 6_000)
+    let added = try client.run(
+      [
+        "account", "add", "--email", "bob@example.test", "--host", server.host, "--port",
+        String(server.plainPort), "--security", "none", "--username", server.bob.name,
+        "--password-stdin",
+      ], stdin: server.bob.password + "\n")
+    try #require(added.status == 0, "\(added.errors)")
+
+    // SIGINT while the first pass runs (as soon as the first mailbox is done).
+    let watch = try client.start(["sync", "--watch", "--json"])
+    try await watch.waitForOutput("\"type\":\"mailbox\"")
+    watch.process.interrupt()
+    let watched = await watch.finish()
+    #expect(watched.status == 0, "\(watched.output)\(watched.errors)")
+    #expect(watched.output.hasSuffix("{\"type\":\"stopped\"}\n"))
+
+    // SIGTERM during a one-pass sync: interrupted (130), or done if it was faster.
+    let once = try client.start(["sync", "--json"])
+    try await once.waitForOutput("\"type\":\"mailbox\"")
+    once.process.terminate()
+    let terminated = await once.finish()
+    #expect([0, 130].contains(terminated.status), "\(terminated.output)\(terminated.errors)")
+
+    let resumed = try client.run(["sync"])
+    #expect(resumed.status == 0, "\(resumed.output)\(resumed.errors)")
+    try expectVerified(client)
+    let status = try json(try client.run(["status", "--json"]).output)
+    #expect(
+      ((status["accounts"] as? [[String: Any]])?.first)?["state"] as? String == "synced")
+  }
+
+  private func expectVerified(
+    _ client: CLIClient, sourceLocation: SourceLocation = #_sourceLocation
+  )
+    throws
+  {
+    let verify = try client.run(["verify", "--deep", "--json"])
+    #expect(verify.status == 0, "\(verify.output)\(verify.errors)", sourceLocation: sourceLocation)
+    let document = try json(verify.output)
+    #expect(document["result"] as? String == "match", sourceLocation: sourceLocation)
+    for account in document["accounts"] as? [[String: Any]] ?? [] {
+      for mailbox in account["mailboxes"] as? [[String: Any]] ?? [] {
+        #expect(
+          mailbox["result"] as? String == "match", "\(mailbox)", sourceLocation: sourceLocation)
+      }
+    }
+  }
+}
+
+// MARK: - Running the client
+
+/// The client in a data directory and credential file of its own.
+struct CLIClient {
+  struct Result {
+    var status: Int32
+    var output: String
+    var errors: String
+  }
+
+  let executable: String
+  let directory: URL
+
+  init(_ server: CLITestServer) throws {
+    executable = server.executable
+    directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "mail-cli-integration-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  }
+
+  func cleanUp() {
+    try? FileManager.default.removeItem(at: directory)
+  }
+
+  private var dataDirectory: String { directory.appendingPathComponent("data").path }
+
+  private func makeProcess(_ arguments: [String]) -> Process {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments + ["--data-dir", dataDirectory]
+    var environment = ProcessInfo.processInfo.environment
+    environment["MAIL_APP_INSECURE_TEST_CREDENTIALS_FILE"] =
+      directory.appendingPathComponent("credentials.json").path
+    environment["NO_COLOR"] = "1"
+    process.environment = environment
+    return process
+  }
+
+  /// Runs the client to completion.
+  func run(_ arguments: [String], stdin: String = "") throws -> Result {
+    let process = makeProcess(arguments)
+    let input = Pipe()
+    let output = Pipe()
+    let errors = Pipe()
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = errors
+    let collectedErrors = Collected()
+    errors.fileHandleForReading.readabilityHandler = { handle in
+      collectedErrors.append(handle.availableData)
+    }
+    try process.run()
+    input.fileHandleForWriting.write(Data(stdin.utf8))
+    try input.fileHandleForWriting.close()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    errors.fileHandleForReading.readabilityHandler = nil
+    collectedErrors.append(errors.fileHandleForReading.readDataToEndOfFile())
+    return Result(
+      status: process.terminationStatus, output: String(decoding: data, as: UTF8.self),
+      errors: collectedErrors.text)
+  }
+
+  /// Starts the client and returns while it runs.
+  func start(_ arguments: [String]) throws -> Running {
+    let process = makeProcess(arguments)
+    let output = Pipe()
+    let errors = Pipe()
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = errors
+    let running = Running(process: process)
+    output.fileHandleForReading.readabilityHandler = { running.output.append($0.availableData) }
+    errors.fileHandleForReading.readabilityHandler = { running.errors.append($0.availableData) }
+    try process.run()
+    return running
+  }
+
+  /// Every byte of the data directory's files.
+  func dataBytes() throws -> Data {
+    var data = Data()
+    for name in try FileManager.default.contentsOfDirectory(atPath: dataDirectory) {
+      data += try Data(contentsOf: URL(fileURLWithPath: dataDirectory).appendingPathComponent(name))
+    }
+    return data
+  }
+
+  // Process is not Sendable; it is only started, signalled and read.
+  final class Running: @unchecked Sendable {
+    let process: Process
+    let output = Collected()
+    let errors = Collected()
+
+    init(process: Process) {
+      self.process = process
+    }
+
+    func waitForOutput(_ needle: String) async throws {
+      for _ in 0..<600 {
+        if output.text.contains(needle) { return }
+        if !process.isRunning { break }
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      Issue.record("no \(needle) in \(output.text) \(errors.text)")
+    }
+
+    func finish() async -> Result {
+      while process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
+      // Let the readability handlers drain.
+      try? await Task.sleep(for: .milliseconds(200))
+      return Result(status: process.terminationStatus, output: output.text, errors: errors.text)
+    }
+  }
+}
+
+/// Bytes collected from a pipe.
+final class Collected: Sendable {
+  private let data = Mutex(Data())
+
+  func append(_ more: Data) {
+    data.withLock { $0.append(more) }
+  }
+
+  var text: String { data.withLock { String(decoding: $0, as: UTF8.self) } }
+}
+
+func json(_ text: String) throws -> [String: Any] {
+  let object = try JSONSerialization.jsonObject(with: Data(text.utf8))
+  return try #require(object as? [String: Any])
+}
+
+func jsonLines(_ text: String) throws -> [[String: Any]] {
+  try text.split(separator: "\n").map { try json(String($0)) }
+}
+
+/// The JSON error document on standard error. It follows the test credential store's warning,
+/// which this build prints on every run.
+func lastJSONLine(_ text: String) throws -> [String: Any] {
+  try json(String(try #require(text.split(separator: "\n").last)))
+}
+
+// MARK: - The test server
+
+/// The test server started by `scripts/integration.sh`, and the client it built.
+struct CLITestServer: Sendable {
+  struct User: Sendable {
+    var name: String
+    var password: String
+    var maildir: String
+  }
+
+  var executable: String
+  var directory: String
+  var host: String
+  var plainPort: Int
+  var alice: User
+  var bob: User
+
+  static let current: CLITestServer? = {
+    let environment = ProcessInfo.processInfo.environment
+    guard let executable = environment["MAIL_APP_CLI"],
+      FileManager.default.isExecutableFile(atPath: executable),
+      let directory = environment["MAIL_TEST_SERVER_DIR"],
+      let host = environment["MAIL_TEST_IMAP_HOST"],
+      let plainPort = environment["MAIL_TEST_IMAP_PORT"].flatMap(Int.init),
+      let user1 = environment["MAIL_TEST_USER1"],
+      let password1 = environment["MAIL_TEST_PASSWORD1"],
+      let maildir1 = environment["MAIL_TEST_MAILDIR1"],
+      let user2 = environment["MAIL_TEST_USER2"],
+      let password2 = environment["MAIL_TEST_PASSWORD2"],
+      let maildir2 = environment["MAIL_TEST_MAILDIR2"]
+    else { return nil }
+    return CLITestServer(
+      executable: executable, directory: directory, host: host, plainPort: plainPort,
+      alice: User(name: user1, password: password1, maildir: maildir1),
+      bob: User(name: user2, password: password2, maildir: maildir2))
+  }()
+
+  /// Delivers one message to `mailbox` of `user` through the server.
+  func deliver(to mailbox: String, of user: User, subject: String) throws {
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "cli-\(UUID().uuidString).eml")
+    let encoded = "=?UTF-8?B?\(Data(subject.utf8).base64EncodedString())?="
+    let text =
+      "From: Sender <sender@example.test>\r\nTo: \(user.name)@example.test\r\n"
+      + "Subject: \(encoded)\r\nDate: Tue, 01 Dec 2026 12:00:00 +0000\r\n"
+      + "Message-ID: <cli-\(UUID().uuidString)@example.test>\r\n"
+      + "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello.\r\n"
+    try Data(text.utf8).write(to: path)
+    defer { try? FileManager.default.removeItem(at: path) }
+    try doveadm(["save", "-u", user.name, "-m", mailbox, path.path])
+  }
+
+  /// Writes `count` small messages straight into a new Maildir++ folder of `user`, before the
+  /// server first opens it.
+  func writeMessages(to mailbox: String, of user: User, count: Int) throws {
+    let folder = URL(fileURLWithPath: user.maildir).appendingPathComponent(".\(mailbox)")
+    for sub in ["cur", "new", "tmp"] {
+      try FileManager.default.createDirectory(
+        at: folder.appendingPathComponent(sub), withIntermediateDirectories: true)
+    }
+    let base = 1_780_000_000
+    for index in 1...count {
+      let text =
+        "From: Bulk <bulk@example.test>\r\nTo: \(user.name)@example.test\r\n"
+        + "Subject: bulk \(index)\r\nDate: Thu, 28 May 2026 12:00:00 +0000\r\n"
+        + "Message-ID: <bulk-\(index)-\(UUID().uuidString)@example.test>\r\n\r\nBody \(index).\r\n"
+      let data = Data(text.utf8)
+      let name =
+        "\(base + index).M\(index)P\(ProcessInfo.processInfo.processIdentifier).cli,S=\(data.count):2,"
+      try data.write(to: folder.appendingPathComponent("cur/\(name)"))
+    }
+  }
+
+  /// The number of messages in `mailbox` of `user`.
+  func messageCount(_ mailbox: String, of user: User) throws -> Int {
+    let output = try doveadm([
+      "-f", "flow", "mailbox", "status", "-u", user.name, "messages", mailbox,
+    ])
+    guard
+      let value = output.split(separator: "=").last.flatMap({
+        Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
+      })
+    else { throw FixtureError("no count in \(output)") }
+    return value
+  }
+
+  /// The UIDs in `mailbox` of `user`, ascending.
+  func uids(_ mailbox: String, of user: User) throws -> [UInt32] {
+    let output = try doveadm([
+      "-f", "flow", "fetch", "-u", user.name, "uid", "mailbox", mailbox, "all",
+    ])
+    let uids = output.split(separator: "\n").compactMap { line in
+      line.split(separator: "=").last.flatMap { UInt32($0.trimmingCharacters(in: .whitespaces)) }
+    }
+    return uids.sorted()
+  }
+
+  @discardableResult
+  func doveadm(_ arguments: [String]) throws -> String {
+    let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("scripts/mail-test-server.sh").path
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+    process.arguments = [script, "doveadm", directory] + arguments
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = output
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    let text = String(decoding: data, as: UTF8.self)
+    guard process.terminationStatus == 0 else {
+      throw FixtureError("doveadm \(arguments.joined(separator: " ")) failed: \(text)")
+    }
+    return text
+  }
+}
+
+struct FixtureError: Error, CustomStringConvertible {
+  var description: String
+  init(_ description: String) { self.description = description }
+}

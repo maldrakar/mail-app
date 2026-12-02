@@ -192,5 +192,28 @@ if grep -q 'skipped' "$WORK/swift-engine.log"; then
   fail "MailEngineIntegrationTests were skipped although the server is running"
 fi
 
+# The command-line client as a subprocess, after the engine suite. It runs a build of the
+# executable made with -DMAIL_APP_TEST_CREDENTIALS, in a build path of its own: normal builds,
+# debug and release, do not contain the test credential store. With that flag the executable keeps
+# secrets in a test credential file in a temporary directory, never in the Keychain (see
+# Sources/MailCLI/InsecureTestCredentialStore.swift). The store's unit tests exist only in that
+# build, so they run here too.
+log "Swift: the test credential store and MailCLIIntegrationTests (the built executable)"
+TEST_BUILD=(--build-path .build/test-credentials -Xswiftc -DMAIL_APP_TEST_CREDENTIALS)
+swift build "${TEST_BUILD[@]}" --product mail-app ||
+  fail "building the mail-app executable with the test credential store failed"
+MAIL_APP_CLI="$(swift build "${TEST_BUILD[@]}" --show-bin-path)/mail-app"
+export MAIL_APP_CLI
+swift test "${TEST_BUILD[@]}" --filter 'InsecureTestCredentialStoreTests|MailCLIIntegrationTests' \
+  2>&1 | tee "$WORK/swift-cli.log" ||
+  fail "MailCLIIntegrationTests or the test credential store tests failed (output above)"
+grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-cli.log" | grep -q '^✔' ||
+  fail "MailCLIIntegrationTests did not report a passing run"
+grep -q 'InsecureTestCredentialStoreTests' "$WORK/swift-cli.log" ||
+  fail "the test credential store tests did not run"
+if grep -q 'skipped' "$WORK/swift-cli.log"; then
+  fail "MailCLIIntegrationTests were skipped although the server is running"
+fi
+
 log "All server-backed checks ran"
 COMPLETED=1

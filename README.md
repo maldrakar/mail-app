@@ -10,6 +10,32 @@ The working name is `mail-app`; it may change.
 
 Stage 1, the sync core, is in progress: there is no user interface and no usable app yet. See [ROADMAP.md](ROADMAP.md) for the stages and what comes next.
 
+## Command-line client
+
+Early and for testing the sync core: it adds IMAP accounts, syncs them into a local store, lists mailboxes and messages, and checks that the local copy matches the server. It does not show message bodies or send mail yet. It runs on macOS; passwords are kept in the macOS login keychain only.
+
+Gmail currently needs an [app password](https://myaccount.google.com/apppasswords) (2-Step Verification must be on); signing in with your Google account comes in a later stage. iCloud, Yandex, Mail.ru and Fastmail also need app passwords.
+
+```sh
+swift build -c release
+BIN=$(swift build -c release --show-bin-path)/mail-app
+
+$BIN account add --email you@gmail.com   # asks for the app password without echoing it
+$BIN sync                                # one pass over every account; --watch keeps going
+$BIN mailboxes                           # mailboxes with roles and message counts
+$BIN messages --limit 20                 # the unified inbox, newest first
+$BIN verify --deep                       # does every mailbox match the server right now?
+```
+
+Every command takes `--help`, `--json` (machine-readable output) and `--data-dir`. The commands, JSON shapes and exit statuses are described in [docs/cli.md](docs/cli.md).
+
+Things to know:
+
+- After each new build, macOS asks whether `mail-app` may use its Keychain items (a local build has no stable signature); choose **Always Allow**. Over SSH the Keychain cannot ask and refuses access: run the command once in a Terminal on the Mac.
+- `--password-stdin` is for pipes and files; typed on a terminal, standard input echoes the password. Leave the flag out to get a prompt that does not echo.
+- IMAP servers are reached over TLS (port 993); STARTTLS is not supported yet.
+- `sync --watch` and other commands that change the data can't run twice at once on the same data directory; reading commands work alongside them.
+
 ## Principles
 
 - **Pure client.** The project runs no server that stores, processes or relays mail or credentials. The app talks only to your mail providers, plus your own iCloud account to sync settings between your devices (never mail content).
