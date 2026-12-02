@@ -86,6 +86,8 @@ final class ResponseBridge: ChannelDuplexHandler {
   private var deferredRead = false
   private var watch: Watch?
   private var watchStarted: NIODeadline
+  /// Since when the bridge waits for bytes (a read is outstanding, or NIO is about to ask for
+  /// one); `nil` while back-pressure stops reading.
   private var readOutstandingSince: NIODeadline?
   private var timer: Scheduled<Void>?
 
@@ -114,8 +116,14 @@ final class ResponseBridge: ChannelDuplexHandler {
   }
 
   func channelReadComplete(context: ChannelHandlerContext) {
-    readOutstandingSince = nil
+    // The silence after these bytes starts now, before the responses are handed over. NIO asks
+    // for the next read only after this returns, and by then the consumer may already have acted
+    // on them (and a test may have moved its clock): timed from that read, the timeout would
+    // depend on how the event loop is scheduled. When back-pressure stops reading, nothing is
+    // timed until reading resumes.
+    let completed = clock.now()
     deliver()
+    readOutstandingSince = producing ? completed : nil
     context.fireChannelReadComplete()
   }
 

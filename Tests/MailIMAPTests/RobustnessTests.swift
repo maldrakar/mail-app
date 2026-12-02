@@ -54,7 +54,7 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
           return count
         }
         // Wait until the first reader is waiting for the server, which has sent nothing yet.
-        while !(await connection.isReadingStream) { try await Task.sleep(for: .milliseconds(1)) }
+        await connection.untilReadingStream()
         await #expect(throws: IMAPError.streamReadConcurrently) {
           for try await _ in stream {}
         }
