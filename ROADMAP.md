@@ -6,7 +6,7 @@
 - No library names, file names or implementation detail belong here. The reasons behind choices live in [docs/decisions/](docs/decisions/README.md).
 - This file is rewritten after each iteration. Finished stages collapse to one line.
 - If this file contradicts an accepted decision record, the decision record wins.
-- The working plan of the stage in progress lives in [docs/plans/](docs/plans/).
+- The working plan of a stage is written when the stage starts and deleted when it ends (see CLAUDE.md).
 
 ## Stages
 
@@ -15,7 +15,7 @@ The command-line client on macOS is a first-class app, not a test tool: it grows
 | # | Outcome | Status |
 |---|---------|--------|
 | 0 | Foundations: decisions accepted; repository, check script and CI in place | done |
-| 1 | Sync core: IMAP accounts sync into a local store (multi-account model), proven by automated tests against a local test mail server; the command-line client is its first consumer | in progress |
+| 1 | Sync core: several IMAP accounts and their message bodies sync into a local store, checked against the server through the command-line client | done |
 | 2 | Read mail on macOS, and act on it: marking read, moving and deleting are sent to the server | not started |
 | 3 | Compose and send | not started |
 | 4 | Smart inbox v1: built-in groups from rule-based signals | not started |
@@ -27,8 +27,6 @@ The command-line client on macOS is a first-class app, not a test tool: it grows
 | 10 | Apple Watch | not started |
 | 11 | Cosmetic purchases, App Store release | not started |
 | 12 | Command-line client on Linux | not started |
-
-The detailed plan of stage 1 is [docs/plans/stage-1.md](docs/plans/stage-1.md).
 
 ## Open questions
 
