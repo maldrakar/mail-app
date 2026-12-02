@@ -630,25 +630,37 @@ struct BodySchedulingTests {
 
   /// Opening a session for the body download fails for a reason that is about no body (here,
   /// a permanent failure): the download stops for the pass, and the body it was about to fetch
-  /// is left as it was.
-  @Test func aSessionThatCannotBeOpenedSaysNothingAboutTheBody() async throws {
+  /// is left as it was: neither given up nor counted an attempt (with one attempt allowed, an
+  /// attempt would set it aside).
+  @Test(arguments: [true, false])
+  func aSessionThatCannotBeOpenedSaysNothingAboutTheBody(_ sessionEnded: Bool) async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
-    let harness = try Harness(bodiesDirectory: folder.url)
+    var policy = SyncPolicy.testing
+    policy.bodyAttemptLimit = 1
+    let harness = try Harness(policy: policy, bodiesDirectory: folder.url)
     let server = server(now: harness.clock.now, count: 2)
+    // The first body: the connection drops before it starts (counts nothing); the download
+    // waits for the retry delay, then cannot open a session.
+    server.failNext(.fetchBody, with: transient(), afterElements: 0)
     server.failNext(
-      .fetchBody, with: MailProviderError(.permanent, "protocol error", sessionEnded: true))
-    server.failNext(
-      .openSession, with: MailProviderError(.permanent, "invalid settings", sessionEnded: true),
+      .openSession,
+      with: MailProviderError(.permanent, "invalid settings", sessionEnded: sessionEnded),
       skippingCalls: 1)
     let account = try await addAccount(harness, "alice", server: server)
+    let start = harness.clock.now
     await harness.engine.start()
-    let first = await harness.waitUntil {
-      $0.accounts[account.id]?.bodies.isDownloading == false && server.bodyFetches.count == 1
-    }
-    #expect(first.accounts[account.id]?.bodies.failedCount == 0)
-    #expect(first.accounts[account.id]?.bodies.completedRuns == 0)
-    let id = try await messageID(harness.database, account.id, 2)
+    await harness.clock.waitForSleepers(1)
+    #expect(harness.clock.sleeperDeadlines == [start + 5], "the retry delay")
+    harness.clock.advance(by: .seconds(5))
+    await harness.clock.waitForSleepers(1)
+    #expect(harness.clock.sleeperDeadlines == [start + 300], "the next pass")
+    let first = try #require(harness.engine.status.accounts[account.id])
+    #expect(first.bodies.isDownloading == false)
+    #expect(first.bodies.failedCount == 0)
+    #expect(first.bodies.completedRuns == 0)
+    #expect(server.bodyFetches.count == 1)
+    let id = try await messageID(harness.database, account.id, 1)
     #expect(try await harness.database.bodyRecord(of: id)?.failure == nil)
     await harness.engine.syncNow(account.id)
     let done = await harness.waitForBodies(account, runs: 1)
