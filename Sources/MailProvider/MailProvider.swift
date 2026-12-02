@@ -120,14 +120,16 @@ public protocol MailProviderSession: Sendable {
   /// fetch are exactly `uids` minus the UIDs delivered. This is the only resume rule: compute
   /// the rest from the set of UIDs delivered, never from the last UID received.
   ///
-  /// **A message too large.** When a message's header is too large for the provider's limits,
+  /// **A message too large or unreadable.** When a message's header cannot be taken in full
+  /// (the server's response for it is too large for the provider's limits, or one the provider
+  /// cannot read, such as a MIME structure of thousands of parts that any sender can produce),
   /// the stream throws ``MailProviderError/Kind/messageTooLarge`` and delivers nothing of that
   /// message's batch (for IMAP the session has then ended). This kind always concerns one
   /// message's header, never anything else. ``MailProviderError/uid`` names that message, a UID
   /// of the failed batch, with one exception: it is `nil` when the batch holds more than one
   /// message and the provider cannot tell which of them it was (an IMAP server may send the
   /// oversized data before the message's UID). For a batch of one message it is never `nil`, so
-  /// never with a ``HeaderFetchOptions/batchSize`` of 1.
+  /// never with a ``HeaderFetchOptions/batchSize`` of 1. Below, "too large" means either.
   ///
   /// To recover, keep two sets across attempts: `delivered`, every UID that any attempt
   /// delivered, and `tooLarge`, every UID that an error named. Each attempt runs on a usable
@@ -150,12 +152,18 @@ public protocol MailProviderSession: Sendable {
   ///    handled by step 1 or 2 again).
   /// 3. Once an attempt ends without a too-large error, every requested message that exists has
   ///    been delivered except those in `tooLarge`: fetch those with
-  ///    ``HeaderFetchOptions/Detail/minimal``.
+  ///    ``HeaderFetchOptions/Detail/minimal``, which asks for nothing whose size or form the
+  ///    message's sender controls. A too-large error there means the provider cannot read
+  ///    anything of the message (a server that sends unreadable data): the same steps apply,
+  ///    with the messages it names left out (they cannot be fetched).
   ///
   /// Every too-large error either names a message, which no later attempt requests, or is
   /// followed by an attempt in batches of 1, which names a message, adds the original batch
-  /// size of messages to `delivered`, or completes the fetch. So recovery ends. Other errors
-  /// during recovery are handled as usual (for example, retry later); the two sets stay valid.
+  /// size of messages to `delivered`, or completes the fetch. So recovery ends. But every such
+  /// error ends the session, and a server that sends unreadable data for every message names
+  /// each of them in turn, so callers should cap the errors they recover from in one fetch and
+  /// try the rest later. Other errors during recovery are handled as usual (for example, retry
+  /// later); the two sets stay valid.
   ///
   /// - Parameters:
   ///   - mailbox: The mailbox's path.
@@ -231,8 +239,10 @@ public struct HeaderFetchOptions: Hashable, Sendable {
   public enum Detail: Hashable, Sendable {
     /// Everything ``MailModel/MessageHeader`` holds.
     case full
-    /// UID, flags, keywords, received date and size only: for a message whose full header is
-    /// too large (``MailProviderError/Kind/messageTooLarge``), so it can still be stored.
+    /// UID, flags, keywords, received date and size only: for a message whose full header
+    /// cannot be taken (``MailProviderError/Kind/messageTooLarge``), so it can still be stored.
+    /// The server sets all of these, so their size and form do not depend on the message's
+    /// sender.
     case minimal
   }
 

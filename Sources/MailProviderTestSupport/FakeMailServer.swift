@@ -52,9 +52,8 @@ public final class FakeMailServer: Sendable {
     var messages: [UInt32: StoredMessage] = [:]
     /// Removed UIDs with the mod-sequence of their removal.
     var removed: [(uid: UInt32, modSequence: UInt64)] = []
-    /// Messages whose full header is too large for the provider's limits, with whether the
-    /// error names them in a batch of several messages.
-    var oversized: [UInt32: Bool] = [:]
+    /// Messages whose full header cannot be taken (too large, or unreadable), with how.
+    var oversized: [UInt32: Unreadable] = [:]
 
     mutating func bump() -> UInt64 {
       highestModSequence += 1
@@ -76,6 +75,16 @@ public final class FakeMailServer: Sendable {
     /// No change cursor (``MailProvider/MailboxStatus/changeCursor`` is `nil`): every known
     /// message's flags are reported, and removals are found by comparing every UID.
     case comparison
+  }
+
+  /// How a message's header cannot be taken (see ``makeHeaderUnreadable(uid:in:reportsUID:evenMinimal:)``).
+  struct Unreadable: Sendable {
+    /// Whether the error names the message in a batch of several messages.
+    var reportsUID: Bool
+    /// Whether minimal-detail fetches fail too.
+    var evenMinimal: Bool
+    /// The error's detail.
+    var detail: String
   }
 
   /// What a scripted event does to the call it applies to.
@@ -262,7 +271,32 @@ public final class FakeMailServer: Sendable {
   ///   the batch holds that one message, and is `nil` otherwise, as with an IMAP server that
   ///   sends the oversized data before the message's UID.
   public func makeHeaderTooLarge(uid: UInt32, in path: String, reportsUID: Bool = true) {
-    state.withLock { $0.mailboxes[path]?.oversized[uid] = reportsUID }
+    state.withLock {
+      $0.mailboxes[path]?.oversized[uid] = Unreadable(
+        reportsUID: reportsUID, evenMinimal: false, detail: "the header of a message is too large")
+    }
+  }
+
+  /// Makes a message's full header unreadable for the provider, as a real server's response is
+  /// when the IMAP parser cannot read it (a MIME structure of thousands of parts): like
+  /// ``makeHeaderTooLarge(uid:in:reportsUID:)``, a full-detail header fetch whose batch holds it
+  /// throws ``MailProvider/MailProviderError/Kind/messageTooLarge``, delivers nothing of that
+  /// batch, and ends the session.
+  ///
+  /// - Parameters:
+  ///   - reportsUID: Whether the error names the message in a batch of several messages (see
+  ///     ``makeHeaderTooLarge(uid:in:reportsUID:)``).
+  ///   - evenMinimal: Whether minimal-detail fetches fail the same way, as with a server that
+  ///     sends unreadable data even for a message's UID, flags, date and size. Without it they
+  ///     are not affected.
+  public func makeHeaderUnreadable(
+    uid: UInt32, in path: String, reportsUID: Bool = true, evenMinimal: Bool = false
+  ) {
+    state.withLock {
+      $0.mailboxes[path]?.oversized[uid] = Unreadable(
+        reportsUID: reportsUID, evenMinimal: evenMinimal,
+        detail: "the server's data for a message cannot be read")
+    }
   }
 
   /// Turns the change history on (``ChangeDetection/history``) or off
