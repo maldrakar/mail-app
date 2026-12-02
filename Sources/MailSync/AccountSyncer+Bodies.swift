@@ -44,7 +44,12 @@ import MailStore
 ///   refused fetch per mailbox. When a body of the same mailbox is stored afterwards (the mailbox
 ///   works), the refused bodies of that mailbox are tried again at once, and a body refused
 ///   again then is given up for good. A mailbox that refuses everything never gives a body up.
-/// - The body is too large for the provider: given up for good.
+/// - The provider cannot take the response that carries the body
+///   (``MailProvider/MailProviderError/Kind/messageTooLarge``: for IMAP an element of the FETCH
+///   response over its response size limit, such as a body sent as a quoted string; the body
+///   literal itself is streamed and has no limit, so a large body never fails this way): given
+///   up for good (`bodyFailure` `messageTooLarge`), and the run goes on with the next body, on
+///   a new session. Asking again would get the same answer, every cool-down, for ever.
 /// - The message is gone: it is deleted locally; the mailbox was reset: its local copy is
 ///   deleted (the next pass synchronises it again); the mailbox is gone: it is skipped until
 ///   the next pass lists the mailboxes again.
@@ -55,8 +60,8 @@ import MailStore
 /// - Local storage (a full disk): reported in the status; the run ends, tried again after the
 ///   backoff.
 ///
-/// A body is given up for good only when it is too large for the provider, or refused again
-/// after its mailbox served another body; on demand still tries it. A body set aside counts in
+/// A body is given up for good only when the provider cannot take its response, or it is
+/// refused again after its mailbox served another body; on demand still tries it. A body set aside counts in
 /// ``BodyDownloadStatus/failedCount`` until its cool-down ends.
 ///
 /// ## Sessions and backoff
@@ -309,6 +314,8 @@ extension AccountSyncer {
         try await database.recordBodyRefused(target.messageID, setAsideUntil: coolDownEnd)
         return nil
       case .messageTooLarge:
+        // The response carrying this body cannot be taken (see the type's documentation):
+        // the same every time, so given up for good; on demand still tries it.
         run.hadFailure = true
         try await database.recordBodyUnavailable(target.messageID, reason: error.kind.rawValue)
         return nil

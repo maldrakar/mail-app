@@ -212,7 +212,12 @@ public protocol MailProviderSession: Sendable {
   /// as read.
   ///
   /// The stream throws ``MailProviderError/Kind/messageNotFound`` when the message does not
-  /// exist (any more).
+  /// exist (any more). The body has no size limit: it is streamed, whatever its size (and
+  /// whatever size its header declared). It throws ``MailProviderError/Kind/messageTooLarge``,
+  /// naming the message, when the response that carries the body cannot be taken (for IMAP, an
+  /// element of it is over the provider's response size limit, such as a body the server sends
+  /// as a quoted string rather than a literal); the session has then ended, and asking again
+  /// gets the same answer.
   nonisolated(nonsending) func fetchBody<Result>(
     in mailbox: String, validity: MailboxValidity, uid: UInt32,
     _ body: (ProviderStream<Data>) async throws -> Result

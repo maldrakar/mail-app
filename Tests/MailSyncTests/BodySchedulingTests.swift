@@ -451,6 +451,47 @@ struct BodySchedulingTests {
     #expect(downloaded["INBOX"] == [1, 3])
   }
 
+  /// A body whose response the provider cannot take (`messageTooLarge`, for IMAP an element of
+  /// the FETCH response over its size limit): asking again gets the same answer, so it is given
+  /// up for good at once, and the run goes on with the next body on a new session; later runs
+  /// never ask for it again (it used to be retried every cool-down, for ever). On demand still
+  /// tries it.
+  @Test func aBodyWhoseResponseCannotBeTakenIsGivenUpAtOnce() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 3)
+    // UID 1 cannot be taken by the background download, then is served (on demand).
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, uid, attempt in
+      uid == 1 && attempt == 1
+        ? MailProviderError(.messageTooLarge, "response too large", uid: 1, sessionEnded: true)
+        : nil
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    let first = await harness.waitForBodies(account, runs: 1)
+    #expect(provider.fetches(uid: 1) == 1)
+    #expect(first.bodies.downloadedCount == 2)
+    #expect(first.bodies.failedCount == 1)
+    let id = try await messageID(harness.database, account.id, 1)
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == "messageTooLarge")
+    // Past the cool-down, and over later runs: never asked for again in the background.
+    harness.clock.advance(by: SyncPolicy.testing.bodyCoolDown + .seconds(1))
+    for runs in 2...3 {
+      await harness.engine.syncNow(account.id)
+      await harness.waitForBodies(account, runs: runs)
+    }
+    #expect(provider.fetches(uid: 1) == 1)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.failedCount == 1)
+    let body = try await harness.engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: 1, in: "INBOX"))
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == nil)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+    await harness.engine.stop()
+  }
+
   /// A body the server refuses for the message itself (the mailbox serves the others): set
   /// aside at first, with its mailbox skipped for the run; refused again after the mailbox
   /// served another body, it is given up for good, and later passes do not ask for it. On
