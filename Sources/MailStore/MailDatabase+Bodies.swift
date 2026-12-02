@@ -213,7 +213,9 @@ extension MailDatabase {
   }
 
   /// Records a body as stored: its file holds `size` bytes, written at `downloadedAt`; with
-  /// `openedAt`, it was also opened then. Forgets earlier failures.
+  /// `openedAt`, it was also opened then. Forgets earlier failures. The mailbox served a body,
+  /// so bodies of the same mailbox it refused (``recordBodyRefused(_:setAsideUntil:)``) are no
+  /// longer set aside, and a refusal again gives them up for good.
   ///
   /// - Returns: Whether the message is still stored (when not, nothing changed and the file
   ///   must be deleted).
@@ -225,11 +227,67 @@ extension MailDatabase {
         sql: """
           UPDATE message SET bodyState = 'downloaded', bodySize = ?, bodyDownloadedAt = ?,
             bodyOpenedAt = COALESCE(?, bodyOpenedAt), bodyFailure = NULL, bodyAttempts = 0,
-            bodyRetryAfter = NULL
+            bodyNoByteFailures = 0, bodyRefused = 0, bodyRetryAfter = NULL
           WHERE id = ?
           """,
         arguments: [size, Rows.millis(downloadedAt), openedAt.map(Rows.millis), message.rawValue])
-      return db.changesCount > 0
+      guard db.changesCount > 0 else { return false }
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyRefused = 2, bodyRetryAfter = NULL
+          WHERE bodyRefused = 1 AND bodyState = 'notDownloaded'
+            AND mailboxId = (SELECT mailboxId FROM message WHERE id = ?)
+          """,
+        arguments: [message.rawValue])
+      return true
+    }
+  }
+
+  /// Records that the server refused a body on a session that went on. When the body's mailbox
+  /// served another body since an earlier refusal of it, the body is given up for good (the
+  /// refusal is about the message); otherwise it is set aside until `setAsideUntil` (the
+  /// mailbox may be what refuses).
+  ///
+  /// - Returns: Whether the body was given up for good.
+  @discardableResult
+  package func recordBodyRefused(_ message: MessageID, setAsideUntil: Date) async throws -> Bool {
+    try await writer.write { db in
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyFailure = 'permanent', bodyRefused = 0
+          WHERE id = ? AND bodyState = 'notDownloaded' AND bodyRefused = 2
+          """,
+        arguments: [message.rawValue])
+      if db.changesCount > 0 { return true }
+      try db.execute(
+        sql: """
+          UPDATE message SET bodyRefused = 1, bodyRetryAfter = ?
+          WHERE id = ? AND bodyState = 'notDownloaded'
+          """,
+        arguments: [Rows.millis(setAsideUntil), message.rawValue])
+      return false
+    }
+  }
+
+  /// Counts a failure before the first byte against each of `messages` (there was evidence
+  /// that the connection worked); a body that reaches `limit` of them is set aside until
+  /// `setAsideUntil`, and counts again from zero then.
+  package func recordBodyNoByteFailures(
+    _ messages: [MessageID], limit: Int, setAsideUntil: Date
+  ) async throws {
+    try await writer.write { db in
+      let limit = max(limit, 1)
+      for message in messages {
+        try db.execute(
+          sql: """
+            UPDATE message SET
+              bodyRetryAfter = CASE WHEN bodyNoByteFailures + 1 >= ? THEN ? ELSE bodyRetryAfter END,
+              bodyNoByteFailures =
+                CASE WHEN bodyNoByteFailures + 1 >= ? THEN 0 ELSE bodyNoByteFailures + 1 END
+            WHERE id = ? AND bodyState = 'notDownloaded'
+            """,
+          arguments: [limit, Rows.millis(setAsideUntil), limit, message.rawValue])
+      }
     }
   }
 

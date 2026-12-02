@@ -114,7 +114,8 @@ import Testing
       try Row.fetchAll(
         db,
         sql: """
-          SELECT bodySize, bodyDownloadedAt, bodyOpenedAt, bodyFailure, bodyAttempts
+          SELECT bodySize, bodyDownloadedAt, bodyOpenedAt, bodyFailure, bodyAttempts,
+            bodyNoByteFailures, bodyRefused, bodyRetryAfter
           FROM message
           """)
     }
@@ -124,6 +125,9 @@ import Testing
       #expect(row["bodyOpenedAt"] as Int64? == nil)
       #expect(row["bodyFailure"] as String? == nil)
       #expect(row["bodyAttempts"] as Int64 == 0)
+      #expect(row["bodyNoByteFailures"] as Int64 == 0)
+      #expect(row["bodyRefused"] as Int64 == 0)
+      #expect(row["bodyRetryAfter"] as Int64? == nil)
     }
     #expect(try await Self.garbage(store) == [])
     let record = try #require(await store.bodyRecord(of: page.messages[0].id))

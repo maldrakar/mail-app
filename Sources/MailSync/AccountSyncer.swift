@@ -83,6 +83,11 @@ actor AccountSyncer {
   // Message bodies (see `AccountSyncer+Bodies.swift`).
   /// Whether the account's body files were reconciled with the store since the task started.
   var bodiesReconciled = false
+  /// Runs of the background download that failed in a row (see `AccountSyncer+Bodies.swift`):
+  /// carried across passes, reset by a body downloaded or an explicit request.
+  var bodyRetryAttempt = 0
+  /// No background download before this, after a failed run.
+  var bodyRetryAt: Date?
   /// For tests: callers waiting for a condition on the on-demand fetches.
   var onDemandObservers: [OnDemandObserver] = []
   /// On-demand fetches by message, with the callers waiting for them.
@@ -229,7 +234,7 @@ actor AccountSyncer {
     }
     let end: BodyDownloadEnd
     do {
-      end = try await downloadQueuedBodies(until: nil)
+      end = try await downloadQueuedBodies(until: nil, afterSuccessfulPass: true)
     } catch {
       await closeSession()
       throw error
@@ -245,7 +250,12 @@ actor AccountSyncer {
     var explicit = true
     bodiesReconciled = false
     loop: while !Task.isCancelled {
-      if explicit { stoppedMailboxes = [:] }
+      if explicit {
+        stoppedMailboxes = [:]
+        // Asked for: the body download does not wait for its backoff either.
+        bodyRetryAttempt = 0
+        bodyRetryAt = nil
+      }
       // Local work only, so it is done whether the server can be reached or not.
       await tidyBodies()
       if let held = heldIssue {
@@ -308,7 +318,8 @@ actor AccountSyncer {
       }
       // Bodies only after a pass that went through the mailboxes.
       explicit = await waitBetweenPasses(
-        until: deadline, downloading: passState.headersFinished != nil)
+        until: deadline, downloading: passState.headersFinished != nil,
+        afterSuccessfulPass: response == nil)
     }
     await closeSession()
     progress = nil
@@ -365,20 +376,27 @@ actor AccountSyncer {
   /// body files from time to time (every periodic interval, also while the account waits for
   /// the user), and returns at `deadline` (never when `nil`), on a trigger, or on
   /// cancellation. The download gives way to all three between two bodies, and pauses while
-  /// on-demand fetches run; a pass never waits for an on-demand fetch.
+  /// on-demand fetches run; a pass never waits for an on-demand fetch. After a failed run it
+  /// waits for its backoff (``bodyRetryAt``), which outlasts this period.
   ///
+  /// - Parameter afterSuccessfulPass: Whether the pass before this period succeeded: evidence
+  ///   that the connection works, for counting failures against bodies. It is used by the first
+  ///   run of the period only, so a pass counts at most one failure against each body.
   /// - Returns: Whether an explicit sync was requested.
-  private func waitBetweenPasses(until deadline: Date?, downloading wanted: Bool) async -> Bool {
+  private func waitBetweenPasses(
+    until deadline: Date?, downloading wanted: Bool, afterSuccessfulPass: Bool = false
+  ) async -> Bool {
     var downloading = wanted && context.bodies != nil
-    var retryAt: Date?
-    var attempt = 0
+    var passSucceeded = afterSuccessfulPass
     while !Task.isCancelled && !triggered {
       let now = context.clock.now
       if let deadline, now >= deadline { break }
-      if downloading && onDemandRunning == 0 && retryAt.map({ now >= $0 }) ?? true {
+      if downloading && onDemandRunning == 0 && bodyRetryAt.map({ now >= $0 }) ?? true {
         let end: BodyDownloadEnd
         do {
-          end = try await downloadQueuedBodies(until: deadline)
+          end = try await downloadQueuedBodies(
+            until: deadline, afterSuccessfulPass: passSucceeded)
+          passSucceeded = false
         } catch {
           downloading = false
           continue
@@ -386,14 +404,10 @@ actor AccountSyncer {
         switch end {
         case .finished, .stopped:
           downloading = false
-        case .interrupted:
+        case .interrupted, .failed:
+          // Interrupted: goes on when it can. Failed: after its backoff (never a
+          // reconnection loop); the next pass does not start it afresh.
           break
-        case .retryLater:
-          // A failure that may pass: the download waits with the usual backoff (never a
-          // reconnection loop), and the next pass starts afresh.
-          attempt += 1
-          retryAt = context.clock.now.addingTimeInterval(
-            context.policy.retryDelay(attempt: attempt, random: context.random()))
         case .held:
           await closeSession()
           return consumeTrigger()
@@ -403,7 +417,7 @@ actor AccountSyncer {
       // No connection is held while waiting.
       await closeSession()
       var wake = deadline
-      if downloading, let retryAt { wake = min(wake ?? retryAt, retryAt) }
+      if downloading, let retryAt = bodyRetryAt { wake = min(wake ?? retryAt, retryAt) }
       var tidyAt: Date?
       if context.bodies != nil {
         let at = now.addingTimeInterval(context.policy.periodicInterval.timeInterval)

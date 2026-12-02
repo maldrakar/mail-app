@@ -283,6 +283,100 @@ final class GatedSignInProvider: MailProvider {
   }
 }
 
+/// A provider whose body fetches fail, before any byte, as `failure` decides from the mailbox
+/// path, the UID and how many times that body was asked for (from 1); a failure that ends the
+/// session leaves it unusable. `statusFailure` can fail the status of a mailbox (a pass that
+/// does not complete). Records when each body fetch was asked for, on `clock`.
+final class FailingBodyProvider: MailProvider {
+  typealias Failure =
+    @Sendable (_ path: String, _ uid: UInt32, _ attempt: Int) -> MailProviderError?
+
+  let base: FakeMailProvider
+  private let clock: ManualSyncClock
+  fileprivate let failure: Failure
+  fileprivate let statusFailure: @Sendable (String) -> MailProviderError?
+  private let state = Mutex<(attempts: [String: Int], times: [(uid: UInt32, at: Date)])>(([:], []))
+
+  init(
+    server: FakeMailServer, clock: ManualSyncClock, failure: @escaping Failure,
+    statusFailure: @escaping @Sendable (String) -> MailProviderError? = { _ in nil }
+  ) {
+    base = FakeMailProvider(server: server)
+    self.clock = clock
+    self.failure = failure
+    self.statusFailure = statusFailure
+  }
+
+  func openSession() async throws -> any MailProviderSession {
+    FailingBodySession(base: try await base.openSession(), owner: self)
+  }
+
+  /// How many times the body of `uid` in `path` was asked for.
+  func fetches(uid: UInt32, in path: String = "INBOX") -> Int {
+    state.withLock { $0.attempts["\(path) \(uid)"] ?? 0 }
+  }
+
+  /// When each body fetch was asked for (the clock's time then), of `uid` or of every body.
+  func fetchTimes(uid: UInt32? = nil) -> [Date] {
+    state.withLock { $0.times.filter { uid == nil || $0.uid == uid }.map(\.at) }
+  }
+
+  fileprivate func recordFetch(_ path: String, _ uid: UInt32) -> Int {
+    let now = clock.now
+    return state.withLock { state in
+      state.times.append((uid, now))
+      state.attempts["\(path) \(uid)", default: 0] += 1
+      return state.attempts["\(path) \(uid)"]!
+    }
+  }
+}
+
+private final class FailingBodySession: MailProviderSession {
+  let base: any MailProviderSession
+  let owner: FailingBodyProvider
+  private let broken = Mutex(false)
+
+  init(base: any MailProviderSession, owner: FailingBodyProvider) {
+    self.base = base
+    self.owner = owner
+  }
+
+  var isUsable: Bool { !broken.withLock { $0 } && base.isUsable }
+  func listMailboxes() async throws -> [ProviderMailbox] { try await base.listMailboxes() }
+  func status(of mailbox: String) async throws -> MailboxStatus {
+    if let error = owner.statusFailure(mailbox) { throw error }
+    return try await base.status(of: mailbox)
+  }
+  func messageUIDs(in mailbox: String, validity: MailboxValidity) async throws -> MessageUIDSet {
+    try await base.messageUIDs(in: mailbox, validity: validity)
+  }
+  nonisolated(nonsending) func fetchHeaders<Result>(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet,
+    options: HeaderFetchOptions,
+    _ body: (ProviderStream<[MessageHeader]>) async throws -> Result
+  ) async throws -> Result {
+    try await base.fetchHeaders(in: mailbox, validity: validity, uids: uids, options: options, body)
+  }
+  nonisolated(nonsending) func fetchChanges<Result>(
+    in mailbox: String, since: SyncPoint, known: MessageUIDSet,
+    _ body: (ProviderStream<MessageChange>) async throws -> Result
+  ) async throws -> Result {
+    try await base.fetchChanges(in: mailbox, since: since, known: known, body)
+  }
+  nonisolated(nonsending) func fetchBody<Result>(
+    in mailbox: String, validity: MailboxValidity, uid: UInt32,
+    _ body: (ProviderStream<Data>) async throws -> Result
+  ) async throws -> Result {
+    let attempt = owner.recordFetch(mailbox, uid)
+    if let error = owner.failure(mailbox, uid, attempt) {
+      if error.sessionEnded { broken.withLock { $0 = true } }
+      throw error
+    }
+    return try await base.fetchBody(in: mailbox, validity: validity, uid: uid, body)
+  }
+  func close() async { await base.close() }
+}
+
 /// Collects progress reports.
 final class ProgressLog: Sendable {
   private let values = Mutex<[BodyProgress]>([])

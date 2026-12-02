@@ -451,29 +451,97 @@ struct BodySchedulingTests {
     #expect(downloaded["INBOX"] == [1, 3])
   }
 
-  /// A body the server refuses is given up on (no retry by later passes); on demand still
-  /// tries it.
-  @Test func aRefusedBodyIsAskedForOnceInTheBackground() async throws {
+  /// A body the server refuses for the message itself (the mailbox serves the others): set
+  /// aside at first, with its mailbox skipped for the run; refused again after the mailbox
+  /// served another body, it is given up for good, and later passes do not ask for it. On
+  /// demand still tries it.
+  @Test func aBodyRefusedForTheMessageIsGivenUpAfterTheMailboxServedAnother() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
     let harness = try Harness(bodiesDirectory: folder.url)
     let server = server(now: harness.clock.now, count: 3)
-    server.failNext(
-      .fetchBody, with: MailProviderError(.permanent, "refused", sessionEnded: false))
-    let account = try await addAccount(harness, "alice", server: server)
+    // UID 1 is refused by the background download (twice), then served (on demand).
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, uid, attempt in
+      uid == 1 && attempt <= 2
+        ? MailProviderError(.permanent, "NO refused", sessionEnded: false) : nil
+    }
+    let account = try await gatedAccount(harness, provider)
     await harness.engine.start()
+    // The first run: UID 1 refused, its mailbox skipped for the rest of the run.
     let first = await harness.waitForBodies(account, runs: 1)
-    #expect(first.activity == .idle)
-    #expect(first.bodies.failedCount == 1)
-    #expect(first.bodies.downloadedCount == 2)
-    for runs in 2...3 {
+    #expect(provider.fetches(uid: 1) == 1)
+    #expect(provider.fetches(uid: 2) == 0)
+    #expect(first.bodies.downloadedCount == 0)
+    #expect(first.bodies.failedCount == 1, "set aside")
+    let refused = try await messageID(harness.database, account.id, 1)
+    #expect(try await harness.database.bodyRecord(of: refused)?.failure == nil, "not for good")
+
+    // The next run: UID 2 comes, so the mailbox works; UID 1 is asked for again and refused
+    // again: given up for good (the mailbox skipped again).
+    await harness.engine.syncNow(account.id)
+    let second = await harness.waitForBodies(account, runs: 2)
+    #expect(provider.fetches(uid: 1) == 2)
+    #expect(provider.fetches(uid: 3) == 0)
+    #expect(second.bodies.downloadedCount == 1)
+    #expect(second.bodies.failedCount == 1)
+    #expect(try await harness.database.bodyRecord(of: refused)?.failure == "permanent")
+    for runs in 3...4 {
       await harness.engine.syncNow(account.id)
       await harness.waitForBodies(account, runs: runs)
     }
-    #expect(server.bodyFetchCount(uid: 1) == 1)
-    #expect(server.sessionCount == 3)
-    let id = try await messageID(harness.database, account.id, 1)
-    _ = try await harness.engine.body(of: id)
+    #expect(provider.fetches(uid: 1) == 2, "never asked for again in the background")
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == 2)
+    let body = try await harness.engine.body(of: refused)
+    #expect(try body.mappedData() == server.body(uid: 1, in: "INBOX"))
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+    await harness.engine.stop()
+  }
+
+  /// A mailbox that refuses every body (locked, say): one refused fetch per run, the other
+  /// mailboxes go on, and no body is given up for good; once the mailbox works again (after
+  /// the cool-down), its bodies all come.
+  @Test func aMailboxRefusingEveryBodyNeverGivesOneUp() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 3)
+    server.appendBody(7, received: start - 3_600, to: "Archive")
+    server.appendBody(8, received: start - 7_200, to: "Archive")
+    let locked = Flag()
+    locked.set()
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { path, _, _ in
+      path == "INBOX" && locked.isSet
+        ? MailProviderError(.permanent, "NO Mailbox is locked", sessionEnded: false) : nil
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    var status = await harness.waitForBodies(account, runs: 1)
+    #expect(status.bodies.downloadedCount == 2, "the other mailbox goes on")
+    for runs in 2...5 {
+      // One refused fetch per run, until every body of the mailbox is set aside.
+      #expect(provider.fetchTimes().count == 2 + min(runs - 1, 3), "before run \(runs)")
+      await harness.engine.syncNow(account.id)
+      status = await harness.waitForBodies(account, runs: runs)
+    }
+    #expect((1...3).map { provider.fetches(uid: $0) } == [1, 1, 1])
+    #expect(status.bodies.failedCount == 3)
+    for uid in UInt32(1)...3 {
+      let id = try await messageID(harness.database, account.id, uid)
+      #expect(try await harness.database.bodyRecord(of: id)?.failure == nil, "UID \(uid)")
+    }
+
+    // Unlocked; after the cool-down, the first body comes, which brings the others back.
+    locked.clear()
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(to: start + 86_400 + 300)
+    status = await harness.waitUntil {
+      $0.accounts[account.id]?.bodies.downloadedCount == 5
+        && $0.accounts[account.id]?.bodies.isDownloading == false
+    }.accounts[account.id]!
+    #expect(status.bodies.failedCount == 0)
+    #expect((1...3).map { provider.fetches(uid: $0) } == [2, 2, 2])
     let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
     #expect(downloaded["INBOX"] == [1, 2, 3])
     await harness.engine.stop()
@@ -529,27 +597,149 @@ struct BodySchedulingTests {
     await harness.engine.stop()
   }
 
-  /// A connection that fails before any byte of a body arrived (no network) says nothing about
-  /// the body: however often it happens, the body is not set aside.
-  @Test func aConnectionFailingBeforeTheBodyStartsDoesNotCountAgainstIt() async throws {
+  /// Advances the clock from sleeper to sleeper (the account's waits) up to `end`.
+  private func runClock(_ harness: Harness, until end: Date) async {
+    while true {
+      await harness.clock.waitForSleepers(1)
+      guard let next = harness.clock.sleeperDeadlines.min(), next <= end else { return }
+      harness.clock.advance(to: next)
+    }
+  }
+
+  /// A body on which the server always drops the connection before any byte (the reviewer's
+  /// scenario), over six hours: it never blocks the others, which all come in the first run;
+  /// it is asked for once per pass, set aside after the policy's five failures (each counted
+  /// because the pass before had succeeded), tried again after the cool-down, and the download
+  /// opens one session of its own in all.
+  @Test func aBodyAlwaysDroppingTheConnectionDoesNotBlockTheOthers() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    var policy = SyncPolicy.testing
+    policy.bodyCoolDown = .seconds(7_200)
+    let harness = try Harness(policy: policy, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 4)
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, uid, _ in
+      uid == 1 ? MailProviderError(.transient, "connection reset", sessionEnded: true) : nil
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    let first = await harness.waitForBodies(account, runs: 1)
+    #expect(first.bodies.downloadedCount == 3, "the others, in the first run")
+    #expect(first.bodies.failedCount == 0)
+    #expect(provider.fetches(uid: 1) == 1)
+
+    await runClock(harness, until: start + 6 * 3_600)
+    let status = try #require(harness.engine.status.accounts[account.id])
+    // Five passes, set aside for two hours, five more, and so on.
+    let periods: [Double] = [0, 28, 56].flatMap { first in
+      (first..<first + 5).map { Double($0) * 300 }
+    }
+    #expect(provider.fetchTimes(uid: 1) == periods.map { start + $0 })
+    #expect(status.finishedPasses == 73)
+    #expect(status.bodies.downloadedCount == 3)
+    #expect(status.bodies.failedCount == 1, "set aside since 5 hours")
+    #expect(server.sessionCount == status.finishedPasses + 1, "one for the download")
+    let id = try await messageID(harness.database, account.id, 1)
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == nil, "not for good")
+    await harness.engine.stop()
+  }
+
+  /// An outage (no pass succeeds, no body comes) sets no body aside, however long: the
+  /// failures before the first byte count only with evidence that the connection works.
+  @Test func anOutageSetsNoBodyAside() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
     let harness = try Harness(bodiesDirectory: folder.url)
-    let server = server(now: harness.clock.now, count: 2)
-    for _ in 0..<5 { server.failNext(.fetchBody, with: transient(), afterElements: 0) }
-    let account = try await addAccount(harness, "alice", server: server)
+    let start = harness.clock.now
+    let server = server(now: start, count: 2)
+    let down = Flag()
+    down.set()
+    let dropped = MailProviderError(.transient, "connection reset", sessionEnded: true)
+    // The headers mostly come (a pass gets through the mailboxes but fails one): the download
+    // runs after each pass, and every body fails before its first byte.
+    let provider = FailingBodyProvider(
+      server: server, clock: harness.clock, failure: { _, _, _ in down.isSet ? dropped : nil },
+      statusFailure: { path in path == "Sent" && down.isSet ? dropped : nil })
+    let account = try await gatedAccount(harness, provider)
     await harness.engine.start()
-    var now = harness.clock.now
-    for delay in [5.0, 10, 20, 40, 60] {
-      await harness.clock.waitForSleepers(1)
-      #expect(harness.engine.status.accounts[account.id]?.bodies.failedCount == 0)
-      now += delay
-      harness.clock.advance(to: now)
+    await runClock(harness, until: start + 3_600)
+    var status = try #require(harness.engine.status.accounts[account.id])
+    #expect(status.finishedPasses > 20)
+    #expect(provider.fetches(uid: 1) == status.finishedPasses)
+    #expect(provider.fetches(uid: 2) == status.finishedPasses)
+    #expect(status.bodies.failedCount == 0)
+    #expect(status.bodies.downloadedCount == 0)
+
+    down.clear()
+    await runClock(harness, until: start + 3_600 + 120)
+    status = await harness.waitForBodies(account, runs: 1)
+    #expect(status.bodies.downloadedCount == 2)
+    #expect(status.bodies.failedCount == 0)
+    await harness.engine.stop()
+  }
+
+  /// Every body drops the connection before its first byte, so runs end failed and are tried
+  /// again within the period: the successful pass before counts one failure against each body,
+  /// not one per run, so the bodies are set aside only after five passes.
+  @Test func aPassVouchesForOneFailurePerBody() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 6)
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, _, _ in
+      MailProviderError(.transient, "connection reset", sessionEnded: true)
     }
-    let done = await harness.waitForBodies(account, runs: 1)
-    #expect(done.bodies.failedCount == 0)
-    #expect(done.bodies.downloadedCount == 2)
-    #expect(server.bodyFetchCount(uid: 1) == 6)
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 299)
+    var status = try #require(harness.engine.status.accounts[account.id])
+    // Runs at 0, 5, 15, 35, 75, 135, 195 and 255 s, each losing five sessions.
+    #expect(provider.fetchTimes(uid: 1).count == 8)
+    #expect(provider.fetchTimes().count == 40)
+    #expect(status.bodies.failedCount == 0)
+    await runClock(harness, until: start + 4 * 300 - 1)
+    status = try #require(harness.engine.status.accounts[account.id])
+    #expect(status.finishedPasses == 4)
+    #expect(status.bodies.failedCount == 0)
+    // The fifth pass's run (after the backoff, under a minute).
+    await runClock(harness, until: start + 4 * 300 + 59)
+    status = try #require(harness.engine.status.accounts[account.id])
+    #expect(status.bodies.failedCount == 5, "the fifth pass; the sixth body was never asked for")
+    #expect(provider.fetches(uid: 6) == 0)
+    await harness.engine.stop()
+  }
+
+  /// A body download that keeps failing backs off across passes: the delay goes on growing to
+  /// the policy's maximum instead of starting again at every pass (every 300 s here), so
+  /// sessions stay few; the body coming at last ends it.
+  @Test func theBodyBackoffGrowsAcrossPasses() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    var policy = SyncPolicy.testing
+    policy.retryMaximumDelay = .seconds(900)
+    policy.bodyAttemptLimit = 1_000
+    let harness = try Harness(policy: policy, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 1)
+    // The connection drops after part of the body, 15 times.
+    for _ in 0..<15 { server.failNext(.fetchBody, with: transient(), afterElements: 1) }
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, _, _ in nil }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 8_000)
+    let status = try #require(harness.engine.status.accounts[account.id])
+    // Delays 5, 10, 20, ... up to 900, across the passes; the 16th run gets the body.
+    let offsets: [Double] = [
+      0, 5, 15, 35, 75, 155, 315, 635, 1_275, 2_175, 3_075, 3_975, 4_875, 5_775, 6_675, 7_575,
+    ]
+    #expect(provider.fetchTimes(uid: 1) == offsets.map { start + $0 })
+    #expect(status.bodies.downloadedCount == 1)
+    #expect(status.finishedPasses == 27)
+    // Each pass opens a session; each run after the first (on the first pass's session) one
+    // more.
+    #expect(server.sessionCount == status.finishedPasses + offsets.count - 1)
     await harness.engine.stop()
   }
 
@@ -640,8 +830,8 @@ struct BodySchedulingTests {
     policy.bodyAttemptLimit = 1
     let harness = try Harness(policy: policy, bodiesDirectory: folder.url)
     let server = server(now: harness.clock.now, count: 2)
-    // The first body: the connection drops before it starts (counts nothing); the download
-    // waits for the retry delay, then cannot open a session.
+    // The first body: the connection drops before it starts (not an attempt); the download
+    // goes on with the second body, and cannot open a session for it.
     server.failNext(.fetchBody, with: transient(), afterElements: 0)
     server.failNext(
       .openSession,
@@ -651,17 +841,17 @@ struct BodySchedulingTests {
     let start = harness.clock.now
     await harness.engine.start()
     await harness.clock.waitForSleepers(1)
-    #expect(harness.clock.sleeperDeadlines == [start + 5], "the retry delay")
-    harness.clock.advance(by: .seconds(5))
-    await harness.clock.waitForSleepers(1)
-    #expect(harness.clock.sleeperDeadlines == [start + 300], "the next pass")
+    #expect(harness.clock.sleeperDeadlines == [start + 300], "stopped until the next pass")
     let first = try #require(harness.engine.status.accounts[account.id])
     #expect(first.bodies.isDownloading == false)
     #expect(first.bodies.failedCount == 0)
     #expect(first.bodies.completedRuns == 0)
     #expect(server.bodyFetches.count == 1)
-    let id = try await messageID(harness.database, account.id, 1)
-    #expect(try await harness.database.bodyRecord(of: id)?.failure == nil)
+    #expect(server.sessionCount == 2)
+    for uid in UInt32(1)...2 {
+      let id = try await messageID(harness.database, account.id, uid)
+      #expect(try await harness.database.bodyRecord(of: id)?.failure == nil)
+    }
     await harness.engine.syncNow(account.id)
     let done = await harness.waitForBodies(account, runs: 1)
     #expect(done.bodies.downloadedCount == 2)

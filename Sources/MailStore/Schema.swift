@@ -25,8 +25,14 @@ enum Schema {
   /// - `message.bodyAttempts`: failures that may pass or may not be about the body (a dropped
   ///   connection while the body was arriving, a broken session), counted towards the policy's
   ///   limit.
-  /// - `message.bodyRetryAfter`: integer milliseconds since 1970; after that many failures the
-  ///   background download sets the body aside until then, and tries it again afterwards.
+  /// - `message.bodyNoByteFailures`: failures before the body's first byte that counted (with
+  ///   evidence that the connection worked), in a row; counted towards the policy's own limit.
+  /// - `message.bodyRefused`: 1 when the server refused the body on a session that went on
+  ///   (perhaps for the mailbox, not the message); 2 when, since then, the mailbox served another
+  ///   body, so a refusal again gives the body up for good; 0 otherwise.
+  /// - `message.bodyRetryAfter`: integer milliseconds since 1970; after that many failures, or a
+  ///   refusal, the background download sets the body aside until then, and tries it again
+  ///   afterwards.
   /// - `bodyGarbage`: body files to delete, one row per message whose stored body stopped
   ///   being valid (the message or its mailbox was deleted, or the body evicted). Triggers add
   ///   the rows in the same transaction as the change, so a crash never loses one; the files
@@ -45,6 +51,8 @@ enum Schema {
         ALTER TABLE message ADD COLUMN bodyFailure TEXT;
         ALTER TABLE message ADD COLUMN bodyAttempts INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE message ADD COLUMN bodyRetryAfter INTEGER;
+        ALTER TABLE message ADD COLUMN bodyNoByteFailures INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE message ADD COLUMN bodyRefused INTEGER NOT NULL DEFAULT 0;
 
         CREATE INDEX message_body_wanted ON message(receivedDate)
           WHERE bodyState = 'notDownloaded' AND bodyFailure IS NULL;

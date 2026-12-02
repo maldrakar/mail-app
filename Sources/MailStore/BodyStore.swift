@@ -88,7 +88,10 @@ import Synchronization
 ///   (microseconds), another process can rename a new body into place under that name. That
 ///   body is then lost: its record says stored, its file is missing, so it is not served; an
 ///   on-demand request fetches it again, and the next start's reconciliation records it as not
-///   stored. Within one process, renames and deletions are serialised, so this cannot happen.
+///   stored. Within one `BodyStore` instance, renames and deletions are serialised (the lock
+///   belongs to the instance), so this cannot happen between them. Two instances on one
+///   directory in one process (two engines, say) are not serialised: they have the same window
+///   as two processes.
 /// - Two started engines on one store are not supported: each would tidy as if it were alone.
 ///   Nothing prevents it; the outcome is the case above, more often, and duplicate downloads.
 /// - A body returned to a reader may be deleted by the syncing process at any time (evicted,

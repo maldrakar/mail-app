@@ -110,7 +110,10 @@ extension EngineServerTests {
     defer { setup.remove() }
     try await setup.engine.start()
     for await status in setup.engine.statusUpdates() {
-      if let account = status.accounts[setup.account.id], account.finishedPasses >= 1 { break }
+      // The background download after the pass is done too, so only the fetch is measured.
+      if let account = status.accounts[setup.account.id], account.bodies.completedRuns >= 1 {
+        break
+      }
     }
     let id = try await setup.messageID(uid: 1, in: mailbox)
 
@@ -131,7 +134,7 @@ extension EngineServerTests {
           + String(
             format: "%.1f MB: footprint %.1f MB before, peak %.1f MB (+%.1f MB)", size,
             peak.baseline, peak.peak, peak.peak - peak.baseline))
-      #expect(peak.peak - peak.baseline < 16, "a body is streamed, never held in memory")
+      #expect(peak.peak - peak.baseline < 8, "a body is streamed, never held in memory")
     }
     #expect(body.size == (try fileSize(fixtures[0])))
     #expect(try hash == fnv1a(Data(contentsOf: fixtures[0], options: .alwaysMapped)))

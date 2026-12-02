@@ -19,30 +19,62 @@ import MailStore
 /// empty. The pass is reported finished before (``AccountSyncStatus/finishedPasses``); the
 /// download reports itself in ``AccountSyncStatus/bodies``. It gives way, between two bodies,
 /// to the next pass when that is due or asked for (sync now, new settings), so new mail waits
-/// for at most one body, and to on-demand fetches, until they are done.
+/// for at most one body, and to on-demand fetches, until they are done. After a run that failed,
+/// it waits for its backoff (below), across passes.
 ///
-/// ## Failures
-/// - a failure that may pass (a dropped connection): the download waits with the usual backoff
-///   and tries again; the body counts a failed attempt only if part of it had arrived, and after
-///   ``SyncPolicy/bodyAttemptLimit`` of them it is set aside for ``SyncPolicy/bodyCoolDown``;
-/// - the message is gone: it is deleted locally; the mailbox was reset: its local copy is
+/// ## Failures of one body
+/// - The connection dropped, or the server stopped answering, before any byte of the body: this
+///   says nothing certain about the body. The run goes on with the next body (on a new
+///   session) and does not ask for this one again. The failure counts against the body
+///   (separately from the attempts below) only with evidence that the connection works: the
+///   pass just before succeeded (the first run after it only, so a pass vouches for one failure
+///   per body), or another body was downloaded in the same run. After ``SyncPolicy/bodyNoByteFailureLimit`` counted failures
+///   in a row (from zero again once the body is stored) the body is set aside for
+///   ``SyncPolicy/bodyCoolDown``. In an outage (no pass succeeded and nothing was downloaded)
+///   nothing counts, and nothing is set aside.
+/// - The connection dropped after part of the body arrived: an attempt against the body; the
+///   run ends and is tried again after the backoff, this body first. After
+///   ``SyncPolicy/bodyAttemptLimit`` attempts the body is set aside for the cool-down.
+/// - The server broke the session (a protocol violation): an attempt against the body; the run
+///   goes on with the next body. The server lacks something the request needs: an attempt
+///   against the body, and the run ends (tried again after the backoff).
+/// - The server refused the body on a session that goes on (`NO`, `BAD`): perhaps the mailbox
+///   (locked, say) or the request rather than the message. The body is set aside for the
+///   cool-down and its mailbox is skipped for the rest of the run, so a run makes at most one
+///   refused fetch per mailbox. When a body of the same mailbox is stored afterwards (the mailbox
+///   works), the refused bodies of that mailbox are tried again at once, and a body refused
+///   again then is given up for good. A mailbox that refuses everything never gives a body up.
+/// - The body is too large for the provider: given up for good.
+/// - The message is gone: it is deleted locally; the mailbox was reset: its local copy is
 ///   deleted (the next pass synchronises it again); the mailbox is gone: it is skipped until
-///   the next pass lists the mailboxes again;
-/// - the server refused the body (a permanent failure on a session that goes on, or the body
-///   too large for the provider): the download stops trying that body for good (on demand still
-///   tries); only failures about the body itself do that;
-/// - the server broke the session with a protocol violation, or lacks something the request
-///   needs: a failed attempt for the body (set aside after the policy's attempts, as above); for
-///   the latter the download stops until the next pass;
-/// - opening the session failed for any reason but a sign-in or the network: the download stops
-///   until the next pass, and the body is left as it was;
-/// - sign-in failures: held as a pass holds them (``AccountSyncer/hold(_:namedSince:)``);
-/// - local storage (a full disk): reported in the status, and tried again with backoff.
+///   the next pass lists the mailboxes again.
+/// - Opening a session failed: never about the body, which is left as it is. A failure that
+///   may pass ends the run (tried again after the backoff); a sign-in failure holds the account
+///   as a pass does (``AccountSyncer/hold(_:namedSince:)``); anything else stops the download
+///   until the next pass.
+/// - Local storage (a full disk): reported in the status; the run ends, tried again after the
+///   backoff.
 ///
-/// Every failure that ends the session counts; after ``SyncPolicy/mailboxFailuresPerPassLimit``
-/// of them the download stops until the next pass, so a server failing every body is not
-/// reconnected to in a loop. A body whose download failed is not asked for again in the same
-/// run, so one body never takes every attempt of a run.
+/// A body is given up for good only when it is too large for the provider, or refused again
+/// after its mailbox served another body; on demand still tries it. A body set aside counts in
+/// ``BodyDownloadStatus/failedCount`` until its cool-down ends.
+///
+/// ## Sessions and backoff
+/// - A run uses the pass's session, and opens a new one after each session it loses. After
+///   ``SyncPolicy/mailboxFailuresPerPassLimit`` lost sessions it ends as failed, so a run opens
+///   at most that many sessions (and fails to open at most one more).
+/// - A run that ends failed, or that downloads nothing after a body failed, is followed by a
+///   backoff: ``SyncPolicy/retryDelay(attempt:random:)`` of the number of such runs in a row,
+///   growing to ``SyncPolicy/retryMaximumDelay``, and carried across passes (a pass due
+///   meanwhile syncs headers; its download waits for the backoff). A body downloaded resets it,
+///   and so does an explicit request (start, sync now, an update of the account). A header
+///   pass alone does not: headers coming says nothing about bodies failing.
+/// - So, without progress, runs come at most every ``SyncPolicy/retryMaximumDelay`` from the
+///   ninth failed run in a row on: with the defaults (5 s doubling to 15 min), at most about
+///   105 runs a day, each opening at most 5 sessions, besides the passes' own sessions (one per
+///   pass, 288 a day at 5 minutes). A run that downloads a body resets the backoff, so it can
+///   come sooner only while there are bodies to download; a run stopped (settings, a bug) waits
+///   for the next pass.
 ///
 /// ## Tidying
 /// Local work, without a connection, at every pass and every periodic interval in between (also
@@ -97,18 +129,32 @@ extension AccountSyncer {
 
   // MARK: Downloading
 
+  /// What one run of the download has seen.
+  private struct BodyRun {
+    var skippedMailboxes = Set<MailboxID>()
+    /// Bodies not asked for again in this run (their download failed).
+    var skippedMessages = Set<MessageID>()
+    /// Bodies whose download failed before their first byte, in this run.
+    var failedBeforeAnyByte = Set<MessageID>()
+    var sessionsLost = 0
+    var downloaded = 0
+    /// Whether a body's download failed (a refusal, a dropped connection, ...).
+    var hadFailure = false
+  }
+
   /// Downloads queued bodies until the queue is empty, the next pass is due at `deadline` or
-  /// asked for, an on-demand fetch waits, or a failure stops it.
+  /// asked for, an on-demand fetch waits, or a failure ends the run (see the type's
+  /// documentation). Settles what the run saw: failures before the first byte, and the backoff.
   ///
+  /// - Parameter afterSuccessfulPass: Whether the pass before this run succeeded, and no run
+  ///   since it counted that as evidence.
   /// - Throws: Only `CancellationError` (or a simulated crash in tests).
-  func downloadQueuedBodies(until deadline: Date?) async throws -> BodyDownloadEnd {
+  func downloadQueuedBodies(until deadline: Date?, afterSuccessfulPass: Bool) async throws
+    -> BodyDownloadEnd
+  {
     guard let bodies = context.bodies else { return .finished }
     let namedBefore = namedRequests
-    var skippedMailboxes = Set<MailboxID>()
-    // Bodies whose download failed in this run: tried again, if at all, by a later run, so one
-    // body never takes every session of a run.
-    var skippedMessages = Set<MessageID>()
-    var sessionsLost = 0
+    var run = BodyRun()
     let sessionLimit = max(context.policy.mailboxFailuresPerPassLimit, 1)
     var counts = (try? await publishBodyCounts(downloading: true)) ?? BodyCounts()
     var end = BodyDownloadEnd.finished
@@ -129,7 +175,8 @@ extension AccountSyncer {
       do {
         target = try await database.bodyQueue(
           of: id, window: bodyWindow(at: context.clock.now),
-          excludingMailboxes: skippedMailboxes, excludingMessages: skippedMessages, limit: 1
+          excludingMailboxes: run.skippedMailboxes, excludingMessages: run.skippedMessages,
+          limit: 1
         ).first
       } catch {
         end = reportStorage(error)
@@ -147,6 +194,7 @@ extension AccountSyncer {
       do {
         let body = try await downloadBody(
           target, on: try await usableSession(), into: bodies, opened: false, progress: nil)
+        run.downloaded += 1
         counts.queued = max(counts.queued - 1, 0)
         counts.queuedBytes = max(counts.queuedBytes - (target.declaredSize ?? 0), 0)
         counts.downloaded += 1
@@ -157,28 +205,24 @@ extension AccountSyncer {
       } catch is BodyRowGone {
         // Deleted while it was downloaded (its file is deleted too).
       } catch let failure as BodyDownloadFailure where !Task.isCancelled {
-        skippedMessages.insert(target.messageID)
+        run.skippedMessages.insert(target.messageID)
         if let decided = await handleBodyFailure(
-          failure.error, received: failure.received, target, &skippedMailboxes, namedBefore,
-          fetching: true)
+          failure.error, received: failure.received, target, &run, namedBefore)
         {
           end = decided
           break loop
         }
         if failure.error.sessionEnded {
           await closeSession()
-          sessionsLost += 1
+          run.sessionsLost += 1
         }
-        if sessionsLost >= sessionLimit {
-          end = .stopped(nil)
+        if run.sessionsLost >= sessionLimit {
+          end = .failed(failure.error)
           break loop
         }
       } catch let failure as AccountFailure where !Task.isCancelled {
-        // Opening the session failed: nothing of the body arrived.
-        end =
-          await handleBodyFailure(
-            failure.error, received: 0, target, &skippedMailboxes, namedBefore, fetching: false)
-          ?? .stopped(failure.error)
+        // Opening the session failed: nothing about the body.
+        end = await handleSessionFailure(failure.error, namedBefore)
         break loop
       } catch {
         if Task.isCancelled || error is CancellationError || error is SimulatedCrash {
@@ -193,6 +237,7 @@ extension AccountSyncer {
         ?? counts
       publish(counts, downloading: true)
     }
+    end = await settle(run, end, afterSuccessfulPass: afterSuccessfulPass)
     counts =
       (try? await database.bodyCounts(of: id, window: bodyWindow(at: context.clock.now)))
       ?? counts
@@ -200,43 +245,88 @@ extension AccountSyncer {
     return end
   }
 
-  /// Handles a provider failure of one body's download (see the type's documentation).
+  /// Counts the run's failures before the first byte when there is evidence that the
+  /// connection works, and sets the backoff (see the type's documentation).
+  private func settle(_ run: BodyRun, _ end: BodyDownloadEnd, afterSuccessfulPass: Bool) async
+    -> BodyDownloadEnd
+  {
+    var end = end
+    let now = context.clock.now
+    if !run.failedBeforeAnyByte.isEmpty && (afterSuccessfulPass || run.downloaded > 0) {
+      do {
+        try await database.recordBodyNoByteFailures(
+          Array(run.failedBeforeAnyByte), limit: context.policy.bodyNoByteFailureLimit,
+          setAsideUntil: now.addingTimeInterval(context.policy.bodyCoolDown.timeInterval))
+      } catch {
+        let stored = reportStorage(error)
+        if case .finished = end { end = stored }
+      }
+    }
+    if run.downloaded > 0 {
+      bodyRetryAttempt = 0
+      bodyRetryAt = nil
+    }
+    let failedRun: Bool
+    switch end {
+    case .failed: failedRun = true
+    case .finished: failedRun = run.hadFailure && run.downloaded == 0
+    case .interrupted, .stopped, .held: failedRun = false
+    }
+    if failedRun {
+      bodyRetryAttempt += 1
+      bodyRetryAt = now.addingTimeInterval(
+        context.policy.retryDelay(attempt: bodyRetryAttempt, random: context.random()))
+    }
+    return end
+  }
+
+  /// Handles a provider failure of one body's fetch (see the type's documentation).
   ///
-  /// - Parameters:
-  ///   - received: The bytes of the body that had arrived.
-  ///   - fetching: Whether the body was being fetched (`false`: opening the session failed, so
-  ///     the failure says nothing about the body, which is left as it is).
-  /// - Returns: How the download ends, or `nil` when it goes on with the next body.
+  /// - Parameter received: The bytes of the body that had arrived.
+  /// - Returns: How the run ends, or `nil` when it goes on with the next body.
   private func handleBodyFailure(
-    _ error: MailProviderError, received: Int64, _ target: BodyTarget,
-    _ skippedMailboxes: inout Set<MailboxID>, _ namedBefore: UInt64, fetching: Bool
+    _ error: MailProviderError, received: Int64, _ target: BodyTarget, _ run: inout BodyRun,
+    _ namedBefore: UInt64
   ) async -> BodyDownloadEnd? {
     let issue = SyncIssue(kind: error.kind, detail: error.detail)
-    let aboutTheSession: Set<MailProviderError.Kind> = [
-      .authenticationRejected, .credentialsMissing, .secureConnectionFailed, .transient,
-      .cancelled, .invalidRequest,
-    ]
-    if !fetching && !aboutTheSession.contains(error.kind) {
-      // The session could not be opened: nothing about the body.
-      await closeSession()
-      return .stopped(error)
-    }
+    let coolDownEnd = context.clock.now.addingTimeInterval(
+      context.policy.bodyCoolDown.timeInterval)
     do {
       switch error.kind {
-      case .permanent where !error.sessionEnded, .messageTooLarge:
-        // The server refused this message's body (the session is fine): asking again will not
-        // change that. On demand still asks.
+      case .transient, .cancelled:
+        run.hadFailure = true
+        guard received > 0 else {
+          // Nothing certain about the body: the run goes on with the next one; this one
+          // counts only with evidence that the connection works (``settle``).
+          run.failedBeforeAnyByte.insert(target.messageID)
+          return nil
+        }
+        // Part of it arrived, so the connection worked: an attempt against the body, and the
+        // run is tried again after the backoff, this body first.
+        await closeSession()
+        try await recordAttemptFailed(target)
+        return .failed(error)
+      case .permanent where !error.sessionEnded:
+        // Refused (`NO`, `BAD`): perhaps by the mailbox rather than for the message. Given up
+        // for good only when refused again after the mailbox served another body.
+        run.hadFailure = true
+        // At most one refused fetch per mailbox per run.
+        run.skippedMailboxes.insert(target.mailboxID)
+        try await database.recordBodyRefused(target.messageID, setAsideUntil: coolDownEnd)
+        return nil
+      case .messageTooLarge:
+        run.hadFailure = true
         try await database.recordBodyUnavailable(target.messageID, reason: error.kind.rawValue)
         return nil
       case .permanent, .unsupported:
         // The server broke the session (a protocol violation), or lacks something the request
-        // needs: perhaps not about this body, so it counts as an attempt, and after the
-        // policy's attempts the body is set aside for the cool-down, never given up for good.
-        // A server lacking something fails every body: the download stops for the pass.
+        // needs: perhaps not about this body; an attempt against it. A server lacking
+        // something fails every body: the run ends.
+        run.hadFailure = true
         try await recordAttemptFailed(target)
         if error.kind == .unsupported {
           await closeSession()
-          return .stopped(error)
+          return .failed(error)
         }
         return nil
       case .messageNotFound:
@@ -244,32 +334,51 @@ extension AccountSyncer {
         return nil
       case .mailboxReset:
         try await database.resetMailbox(target.mailboxID)
-        skippedMailboxes.insert(target.mailboxID)
+        run.skippedMailboxes.insert(target.mailboxID)
         return nil
       case .mailboxNotFound:
-        skippedMailboxes.insert(target.mailboxID)
+        run.skippedMailboxes.insert(target.mailboxID)
         return nil
       case .invalidRequest:
         context.reportBug("the engine used a session wrongly while downloading a body: \(issue)")
         await closeSession()
         return .stopped(nil)
-      case .transient, .cancelled:
-        await closeSession()
-        // A connection that fails before the body starts (no network) says nothing about it.
-        if received > 0 { try await recordAttemptFailed(target) }
-        return .retryLater(error)
       case .authenticationRejected, .credentialsMissing, .secureConnectionFailed:
-        await closeSession()
-        guard hold(issue, namedSince: namedBefore) else { return .stopped(error) }
-        hub.update(id) { status in
-          status.activity = .needsAttention(issue)
-          status.nextSync = nil
-        }
-        return .held(error)
+        return await holdForBodies(error, namedBefore)
       }
     } catch {
       return reportStorage(error)
     }
+  }
+
+  /// Handles a failure to open a session for the download: never about a body.
+  private func handleSessionFailure(_ error: MailProviderError, _ namedBefore: UInt64) async
+    -> BodyDownloadEnd
+  {
+    await closeSession()
+    switch error.kind {
+    case .transient, .cancelled:
+      return .failed(error)
+    case .authenticationRejected, .credentialsMissing, .secureConnectionFailed:
+      return await holdForBodies(error, namedBefore)
+    default:
+      // Settings or a server that cannot work now: the next pass reports it.
+      return .stopped(error)
+    }
+  }
+
+  /// A sign-in failure during the download: held as a pass holds it.
+  private func holdForBodies(_ error: MailProviderError, _ namedBefore: UInt64) async
+    -> BodyDownloadEnd
+  {
+    await closeSession()
+    let issue = SyncIssue(kind: error.kind, detail: error.detail)
+    guard hold(issue, namedSince: namedBefore) else { return .stopped(error) }
+    hub.update(id) { status in
+      status.activity = .needsAttention(issue)
+      status.nextSync = nil
+    }
+    return .held(error)
   }
 
   /// Counts a failed attempt at a body; after the policy's attempts, it is set aside for the
@@ -359,18 +468,18 @@ extension AccountSyncer {
     {
       return .stopped(error)
     }
-    return .retryLater(error)
+    return .failed(error)
   }
 }
 
 /// How a run of the background download ended.
 enum BodyDownloadEnd {
-  /// The queue is empty.
+  /// The queue is empty (bodies that failed in the run were left for a later run).
   case finished
   /// It gave way: to a pass, an on-demand fetch, or cancellation.
   case interrupted
-  /// A failure that may pass: tried again after a delay.
-  case retryLater(any Error)
+  /// A failure ended it: tried again after the backoff (``AccountSyncer/bodyRetryAt``).
+  case failed(any Error)
   /// Stopped until the next pass.
   case stopped((any Error)?)
   /// The account is held (a rejected sign-in).
@@ -385,7 +494,7 @@ enum BodyDownloadEnd {
   var error: (any Error)? {
     switch self {
     case .finished, .interrupted: nil
-    case .retryLater(let error): error
+    case .failed(let error): error
     case .stopped(let error): error
     case .held(let error): error
     }
