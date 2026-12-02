@@ -17,17 +17,20 @@ enum HeaderText {
     let bytes = unfold(raw)
     var output = ""
     var pendingText: [UInt8] = []  // raw bytes not yet appended
-    var pendingWord: (charset: String, bytes: [UInt8], raw: [UInt8])?
+    // Adjacent words in one charset are collected here, appended in place (never copied), so
+    // decoding stays linear however many words a header joins.
+    var pendingWord: PendingWord?
     var whitespaceAfterWord: [UInt8] = []
+    var scan = TextScan()
 
     func flushWord() {
       guard let word = pendingWord else { return }
+      pendingWord = nil
       if let charset = Charset(name: word.charset), let text = charset.decode(word.bytes) {
         output += text
       } else {
         output += plainText(word.raw)
       }
-      pendingWord = nil
     }
     func flushText() {
       if !pendingText.isEmpty {
@@ -38,20 +41,23 @@ enum HeaderText {
 
     var index = 0
     while index < bytes.count {
-      if bytes[index] == UInt8(ascii: "="), let word = encodedWord(in: bytes, at: index) {
+      if bytes[index] == UInt8(ascii: "="), let word = encodedWord(in: bytes, at: index, &scan) {
         flushText()
         if let decoded = word.decoded {
           // White space between two encoded-words is dropped.
           whitespaceAfterWord.removeAll()
-          if let pending = pendingWord, pending.charset.lowercased() == word.charset.lowercased() {
-            pendingWord = (pending.charset, pending.bytes + decoded, pending.raw + word.raw)
+          if pendingWord?.charsetKey == word.charset.lowercased() {
+            pendingWord?.bytes.append(contentsOf: decoded)
+            pendingWord?.raw.append(contentsOf: bytes[word.start..<word.end])
           } else {
             flushWord()
-            pendingWord = (word.charset, decoded, word.raw)
+            pendingWord = PendingWord(
+              charset: word.charset, charsetKey: word.charset.lowercased(), bytes: decoded,
+              raw: Array(bytes[word.start..<word.end]))
           }
         } else {
           flushWord()
-          output += plainText(whitespaceAfterWord + word.raw)
+          output += plainText(whitespaceAfterWord + bytes[word.start..<word.end])
           whitespaceAfterWord.removeAll()
         }
         index = word.end
@@ -76,6 +82,25 @@ enum HeaderText {
     return output
   }
 
+  /// Adjacent encoded-words in one charset, joined.
+  private struct PendingWord {
+    var charset: String
+    /// `charset` in lower case, for comparing.
+    var charsetKey: String
+    var bytes: [UInt8]
+    var raw: [UInt8]
+  }
+
+  /// Where the last search for an encoded-word's end stopped, so that a search starting inside
+  /// the stretch it already covered jumps to the same stop instead of scanning the stretch
+  /// again. Without it, text such as `=?a?q?x` repeated many times without a `?=` would be
+  /// scanned from every `=?` to the end: quadratic in the header's length.
+  private struct TextScan {
+    /// The stretch `from..<stop` holds no `?=` and only bytes allowed in encoded text.
+    var from = 0
+    var stop = -1
+  }
+
   /// Raw bytes outside encoded-words: UTF-8 when valid, otherwise ISO-8859-1.
   static func plainText(_ bytes: [UInt8]) -> String {
     String(validating: bytes, as: UTF8.self) ?? Charset.latin1.decode(bytes) ?? ""
@@ -95,13 +120,16 @@ enum HeaderText {
   private struct EncodedWord {
     var charset: String
     var decoded: [UInt8]?
-    var raw: [UInt8]
+    /// The word is `bytes[start..<end]`.
+    var start: Int
     var end: Int
   }
 
   /// Parses `=?charset?encoding?text?=` starting at `start`, or returns `nil` when there is no
   /// well-formed encoded-word there. `decoded` is `nil` when the encoding or its text is invalid.
-  private static func encodedWord(in bytes: [UInt8], at start: Int) -> EncodedWord? {
+  private static func encodedWord(in bytes: [UInt8], at start: Int, _ scan: inout TextScan)
+    -> EncodedWord?
+  {
     let question = UInt8(ascii: "?")
     guard start + 1 < bytes.count, bytes[start + 1] == question else { return nil }
     // charset
@@ -120,14 +148,16 @@ enum HeaderText {
     index += 2
     // text, up to "?="
     let textStart = index
+    if scan.from <= index, index < scan.stop { index = scan.stop }
     while index + 1 < bytes.count,
       !(bytes[index] == question && bytes[index + 1] == UInt8(ascii: "="))
     {
       let byte = bytes[index]
-      guard byte > 0x20, byte < 0x7F else { return nil }
+      guard byte > 0x20, byte < 0x7F else { break }
       index += 1
     }
-    guard index + 1 < bytes.count else { return nil }
+    scan = TextScan(from: textStart, stop: index)
+    guard index + 1 < bytes.count, bytes[index] == question else { return nil }
     let text = Array(bytes[textStart..<index])
     let end = index + 2
     // A word in an unknown charset counts as malformed: it stays raw.
@@ -137,7 +167,7 @@ enum HeaderText {
       case UInt8(ascii: "q"): decodeQ(text)
       default: nil
       }
-    return EncodedWord(charset: charset, decoded: decoded, raw: Array(bytes[start..<end]), end: end)
+    return EncodedWord(charset: charset, decoded: decoded, start: start, end: end)
   }
 
   private static func isTokenByte(_ byte: UInt8) -> Bool {

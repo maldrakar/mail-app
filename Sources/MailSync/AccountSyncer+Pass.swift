@@ -92,10 +92,16 @@ extension AccountSyncer {
       throw AccountFailure(error: error)
     }
     // The contract lists the inbox exactly once; a listing without it is broken, and taking it
-    // at its word would delete the local copy of every mailbox.
+    // at its word would delete the local copy of every mailbox. Nothing is changed, and the
+    // pass ends as a failure of the account that may pass: a server in the middle of
+    // maintenance, or whose storage is briefly unavailable, can return an odd or empty listing
+    // and a correct one later. So the account retries with the usual growing delays (up to
+    // ``SyncPolicy/retryMaximumDelay``, so a server that keeps listing no inbox is asked rarely)
+    // and recovers without the user, instead of waiting for them as a permanent failure would.
     guard listing.contains(where: { $0.path == "INBOX" }) else {
-      throw MailProviderError(
-        .permanent, "the server's mailbox list has no inbox", sessionEnded: false)
+      throw AccountFailure(
+        error: MailProviderError(
+          .transient, Self.listingWithoutInbox(listing), sessionEnded: false))
     }
     var seen = Set<String>()
     let descriptors = listing.filter { $0.isSelectable && seen.insert($0.path).inserted }
@@ -114,6 +120,14 @@ extension AccountSyncer {
       }
     }
     return stored
+  }
+
+  /// The description of a mailbox listing without an inbox.
+  static func listingWithoutInbox(_ listing: [ProviderMailbox]) -> String {
+    listing.isEmpty
+      ? "the server listed no mailboxes; nothing was changed locally"
+      : "the server's mailbox list (\(listing.count) mailboxes) has no inbox; nothing was "
+        + "changed locally"
   }
 
   /// The inbox first, then the mailboxes people look at most, then the rest by path, and the
