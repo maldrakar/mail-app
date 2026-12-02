@@ -77,6 +77,18 @@ import MailStore
 ///   for the next pass.
 ///
 /// ## Tidying
+extension SyncPolicy {
+  /// Which bodies the background download wants at `now` for an account with `retention`.
+  package func bodyWindow(for retention: BodyRetention, at now: Date) -> BodyWindow {
+    let notBefore: Date?
+    switch retention {
+    case .days(let days): notBefore = now.addingTimeInterval(-Double(max(days, 1)) * 86_400)
+    case .keepEverything: notBefore = nil
+    }
+    return BodyWindow(notBefore: notBefore, sizeLimit: max(backgroundBodySizeLimit, 0), now: now)
+  }
+}
+
 /// Local work, without a connection, at every pass and every periodic interval in between (also
 /// while the account waits for the user or is offline): files and records are reconciled once
 /// per run of the account's task, bodies of messages now outside the retention period are
@@ -86,13 +98,7 @@ import MailStore
 extension AccountSyncer {
   /// Which bodies the background download wants at `now`.
   func bodyWindow(at now: Date) -> BodyWindow {
-    let notBefore: Date?
-    switch account.bodyRetention {
-    case .days(let days): notBefore = now.addingTimeInterval(-Double(max(days, 1)) * 86_400)
-    case .keepEverything: notBefore = nil
-    }
-    return BodyWindow(
-      notBefore: notBefore, sizeLimit: max(context.policy.backgroundBodySizeLimit, 0), now: now)
+    context.policy.bodyWindow(for: account.bodyRetention, at: now)
   }
 
   // MARK: Tidying

@@ -69,6 +69,21 @@ package struct BodyCounts: Hashable, Sendable {
   package init() {}
 }
 
+/// Message bodies stored on the device, counted (see
+/// ``MailDatabase/storedBodyTotals(of:)``).
+public struct StoredBodyTotals: Hashable, Sendable {
+  /// The number of stored bodies.
+  public var count: Int
+  /// Their sizes on disk added up, in bytes.
+  public var bytes: Int64
+
+  /// Creates a value.
+  public init(count: Int = 0, bytes: Int64 = 0) {
+    self.count = count
+    self.bytes = bytes
+  }
+}
+
 /// One body file waiting to be deleted.
 package struct BodyGarbage: Hashable, Sendable {
   package var sequence: Int64
@@ -373,6 +388,30 @@ extension MailDatabase {
       var stored: [MessageID: Int64?] = [:]
       for row in rows { stored[MessageID(rawValue: row["id"])] = row["bodySize"] as Int64? }
       return stored
+    }
+  }
+
+  /// The message bodies stored on the device for each mailbox of an account, counted and with
+  /// their sizes on disk added up (0015). Mailboxes without a stored body are left out.
+  public func storedBodyTotals(of account: AccountID) async throws
+    -> [MailboxID: StoredBodyTotals]
+  {
+    try await writer.read { db in
+      let rows = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT message.mailboxId, COUNT(*) AS count, TOTAL(message.bodySize) AS bytes
+          FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE mailbox.accountId = ? AND message.bodyState = 'downloaded'
+          GROUP BY message.mailboxId
+          """,
+        arguments: [account.rawValue.uuidString])
+      var totals: [MailboxID: StoredBodyTotals] = [:]
+      for row in rows {
+        totals[MailboxID(rawValue: row["mailboxId"])] = StoredBodyTotals(
+          count: row["count"], bytes: Int64((row["bytes"] as Double?) ?? 0))
+      }
+      return totals
     }
   }
 

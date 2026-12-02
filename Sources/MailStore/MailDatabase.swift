@@ -542,6 +542,23 @@ public final class MailDatabase: Sendable {
     }
   }
 
+  /// The stored message with this local identifier, or `nil` when it is not stored (it was
+  /// never stored, or deleted since). Local identifiers are never reused, so an identifier
+  /// kept from an earlier read names this message or none.
+  public func message(_ id: MessageID) async throws -> Message? {
+    try await writer.read { db in
+      try Row.fetchOne(
+        db,
+        sql: """
+          SELECT \(Rows.messageSelection)
+          FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE message.id = ?
+          """,
+        arguments: [id.rawValue]
+      ).map { try Rows.message($0, JSONDecoder()) }
+    }
+  }
+
   private enum PageFilter {
     case mailbox(MailboxID)
     case role(MailboxRole)
