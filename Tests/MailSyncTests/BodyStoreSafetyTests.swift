@@ -337,6 +337,10 @@ struct BodyStoreSafetyTests {
     try await addAccount(reader, "alice", server: server, id: account.id)
     let body = try await reader.engine.body(of: two)
     #expect(try body.mappedData() == server.body(uid: 2, in: "INBOX"))
+    // The evicted one, fetched on demand.
+    let fetched = try await reader.engine.body(of: one)
+    #expect(try fetched.mappedData() == server.body(uid: 1, in: "INBOX"))
+    #expect(server.bodyFetchCount(uid: 1) == 2)
     #expect(Self.read(stray) == "stray")
     #expect(FileManager.default.fileExists(atPath: folder.file(account.id, one).path))
     #expect(try await database.bodyGarbage(of: account.id).count == 1)
