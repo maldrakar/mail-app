@@ -20,13 +20,13 @@ func prelude(_ session: ServerSession, capabilities: String = "IMAP4rev1 LITERAL
 /// when the test advances it.
 func openInbox(
   _ server: ScriptedServer, clock: ManualClock = ManualClock(), inactivity: Duration = .seconds(30),
-  maximumResponseSize: Int = 1 << 20
+  maximumResponseSize: Int = 1 << 20, transport: some IMAPTransport = PosixTransport()
 )
   async throws -> IMAPConnection
 {
   let connection = try await IMAPConnection.connect(
     server.configuration(inactivity: inactivity, maximumResponseSize: maximumResponseSize),
-    transport: PosixTransport(), clock: clock.timeoutClock)
+    transport: transport, clock: clock.timeoutClock)
   try await connection.authenticate(.password(username: "alice", password: "secret"))
   _ = try await connection.examine("INBOX")
   return connection
