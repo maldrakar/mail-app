@@ -32,7 +32,7 @@ func openInbox(
   return connection
 }
 
-@Suite(.timeLimit(.minutes(1))) struct GreetingAndAuthenticationTests {
+@Suite(.hangTimeLimit) struct GreetingAndAuthenticationTests {
   @Test func greetingCapabilitiesAreRead() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.greet("IMAP4rev1 LITERAL+ AUTH=PLAIN SASL-IR")
@@ -223,7 +223,7 @@ func openInbox(
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct MailboxTests {
+@Suite(.hangTimeLimit) struct MailboxTests {
   @Test func listMapsSpecialUseOddNamesAndModifiedUTF7() async throws {
     let server = try await ScriptedServer.start { session in
       try await session.greet("IMAP4rev1 LITERAL+ SPECIAL-USE LIST-EXTENDED")

@@ -24,7 +24,7 @@ let headerTail =
   "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL) "
   + "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n"
 
-@Suite(.timeLimit(.minutes(1))) struct HeaderFetchTests {
+@Suite(.hangTimeLimit) struct HeaderFetchTests {
   @Test func headersAreMappedIncludingNILGroupsLiteralsAndStructure() async throws {
     let first =
       "* 1 FETCH (UID 7 FLAGS (\\Seen $Forwarded \\Recent \\Flagged) "
@@ -292,7 +292,7 @@ let headerTail =
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct TimeoutAndCancellationTests {
+@Suite(.hangTimeLimit) struct TimeoutAndCancellationTests {
   /// The inactivity timeout runs on a hand-advanced clock: it fires exactly when the test moves
   /// the clock past it, never because the machine was slow.
   @Test func aSilentServerTimesOutDuringACommand() async throws {
@@ -467,7 +467,7 @@ let headerTail =
   }
 
   /// SwiftNIO's connect ignores task cancellation; `connect` must not wait for it.
-  @Test(.timeLimit(.minutes(1))) func cancellingAConnectReturnsAtOnce() async throws {
+  @Test(.hangTimeLimit) func cancellingAConnectReturnsAtOnce() async throws {
     let transport = StuckTransport()
     let configuration = IMAPConfiguration(
       host: "127.0.0.1", port: 1, security: .plaintextLoopbackOnlyForTesting)
@@ -546,7 +546,7 @@ struct StuckTransport: IMAPTransport {
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct BodyAndBackPressureTests {
+@Suite(.hangTimeLimit) struct BodyAndBackPressureTests {
   @Test func aBodyIsStreamedInChunks() async throws {
     let content = String(repeating: "0123456789abcdef", count: 40_000)  // 640,000 bytes
     let server = try await ScriptedServer.start { session in
@@ -638,7 +638,7 @@ struct StuckTransport: IMAPTransport {
   }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct ChangeTests {
+@Suite(.hangTimeLimit) struct ChangeTests {
   static let capabilities = "IMAP4rev1 LITERAL+ ENABLE CONDSTORE QRESYNC ESEARCH"
 
   private func preludeWithQResync(_ session: ServerSession) async throws {

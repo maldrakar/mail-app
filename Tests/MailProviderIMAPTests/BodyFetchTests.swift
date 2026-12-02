@@ -7,7 +7,7 @@ import Testing
 
 /// What a body fetch delivers, and how it fails, against the IMAP layer's response size limit.
 /// No wall-clock waits.
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.hangTimeLimit)
 struct BodyFetchTests {
   static let validity = MailboxValidity(uidValidity: 42)
   /// The smallest response size limit (128 KiB), which the tests use unless they say otherwise.
@@ -16,7 +16,7 @@ struct BodyFetchTests {
   /// Fetches the body of UID 5 from a server that answers its `UID FETCH` with `response` (the
   /// lines up to the tagged answer, which follows when `completes`).
   static func fetchBody(
-    answering response: [String], completes: Bool, maximumResponseSize: Int = 0
+    answering response: [String], completes: Bool
   ) async throws -> (
     body: Data?, error: MailProviderError?, usable: Bool
   ) {
@@ -28,8 +28,7 @@ struct BodyFetchTests {
       try await connection.send("\(tag) OK done")
       _ = await connection.nextCommand()  // LOGOUT
     }
-    let session = try await server.provider(maximumResponseSize: maximumResponseSize)
-      .openSession()
+    let session = try await server.provider(maximumResponseSize: 0).openSession()
     var body: Data?
     var failure: MailProviderError?
     do {
@@ -59,11 +58,12 @@ struct BodyFetchTests {
     #expect(result.usable)
   }
 
-  /// A body sent as a quoted string (which the parser must hold whole) larger than the limit:
-  /// the message's body cannot be taken, `messageTooLarge` naming it, and the session ends.
-  /// Asking again gets the same answer, so a consumer gives the body up rather than retry it.
+  /// A body sent as a quoted string (which the parser must hold whole) larger than the limit
+  /// (by ``ScriptedConnection/overTheSmallestLimit``): the message's body cannot be taken,
+  /// `messageTooLarge` naming it, and the session ends. Asking again gets the same answer, so a
+  /// consumer gives the body up rather than retry it.
   @Test func aQuotedBodyOverTheLimitIsTooLargeForThatMessage() async throws {
-    let quoted = String(repeating: "x", count: 4 * Self.limit)
+    let quoted = String(repeating: "x", count: ScriptedConnection.overTheSmallestLimit)
     let result = try await Self.fetchBody(
       answering: ["* 5 FETCH (UID 5 BODY[] \"\(quoted)\")"], completes: false)
     #expect(result.body == nil)
@@ -74,12 +74,13 @@ struct BodyFetchTests {
     #expect(!result.usable)
   }
 
-  /// Another element of the body's FETCH response over the limit (a BODYSTRUCTURE of about
-  /// 330 KB the server added): the same, `messageTooLarge` naming the message.
+  /// Another element of the body's FETCH response over the limit, after its UID (an ENVELOPE
+  /// the server added, whose subject is a literal over the limit): the same, `messageTooLarge`
+  /// naming the message.
   @Test func anOversizedElementInTheBodysResponseIsTooLargeForThatMessage() async throws {
-    let structure = UnreadableHeaderTests.thousandsOfParts
+    let envelope = ScriptedConnection.oversizedEnvelope
     let result = try await Self.fetchBody(
-      answering: ["* 5 FETCH (UID 5 BODYSTRUCTURE \(structure) BODY[] {5}", "hello)"],
+      answering: ["* 5 FETCH (UID 5 ENVELOPE \(envelope) BODY[] {5}\r\nhello)"],
       completes: false)
     #expect(result.error?.kind == .messageTooLarge)
     #expect(result.error?.uid == 5)
@@ -90,12 +91,10 @@ struct BodyFetchTests {
   /// An oversized element in an unsolicited FETCH response of another message: not about this
   /// body, so `permanent` as before.
   @Test func anOversizedElementOfAnotherMessageIsNotAboutTheBody() async throws {
-    let structure = UnreadableHeaderTests.thousandsOfParts
+    let envelope = ScriptedConnection.oversizedEnvelope
     let result = try await Self.fetchBody(
-      answering: ["* 2 FETCH (UID 2 BODYSTRUCTURE \(structure))"], completes: false)
-    #expect(result.error?.kind == .permanent)
-    #expect(result.error?.uid == nil)
-    #expect(result.error?.sessionEnded == true)
+      answering: ["* 2 FETCH (UID 2 ENVELOPE \(envelope))"], completes: false)
+    Self.expectNotBlamedOnTheBody(result)
   }
 
   /// A response over the limit that is not known to be the body's own: `permanent` naming no
@@ -115,19 +114,21 @@ struct BodyFetchTests {
   }
 
   /// An unsolicited FETCH response of another message whose oversized element (a keyword list
-  /// over the limit) comes before its UID: the IMAP layer cannot tell whose it is, so it is not
-  /// blamed on the body: `permanent` with the session ended, retried later, never given up.
+  /// over the limit, which cannot be a literal) comes before its UID: the IMAP layer cannot tell
+  /// whose it is, so it is not blamed on the body: `permanent` with the session ended, retried
+  /// later, never given up.
   @Test func anOversizedElementBeforeAnotherMessagesUIDIsNotAboutTheBody() async throws {
-    let keywords = (1...(Self.limit / 4)).map { "$kw\($0)" }.joined(separator: " ")
+    let keywords = ScriptedConnection.oversizedFlags
     let result = try await Self.fetchBody(
       answering: ["* 2 FETCH (FLAGS (\(keywords)) UID 2)"], completes: false)
     Self.expectNotBlamedOnTheBody(result)
   }
 
-  /// An unsolicited `VANISHED` over the limit (about 900 KB), outside any FETCH response: not
-  /// about the body either.
+  /// An unsolicited `VANISHED` over the limit (8,937 ranges of ten-digit UIDs, 196,613 bytes),
+  /// outside any FETCH response: not about the body either.
   @Test func anOversizedResponseOutsideAFetchIsNotAboutTheBody() async throws {
-    let uids = stride(from: 101, to: 101 + 2 * Self.limit, by: 2).map(String.init)
+    let count = ScriptedConnection.overTheSmallestLimit / 22 + 1
+    let uids = (0..<count).map { "\(1_000_000_001 + 3 * $0):\(1_000_000_002 + 3 * $0)" }
       .joined(separator: ",")
     let result = try await Self.fetchBody(answering: ["* VANISHED \(uids)"], completes: false)
     Self.expectNotBlamedOnTheBody(result)
@@ -138,20 +139,20 @@ struct BodyFetchTests {
   /// but retried (`permanent`, one attempt): the safe side. With the UID first it is given up
   /// (``anOversizedElementInTheBodysResponseIsTooLargeForThatMessage()``).
   @Test func anOversizedElementBeforeTheBodysOwnUIDIsRetried() async throws {
-    let structure = UnreadableHeaderTests.thousandsOfParts
+    let envelope = ScriptedConnection.oversizedEnvelope
     let result = try await Self.fetchBody(
-      answering: ["* 5 FETCH (BODYSTRUCTURE \(structure) UID 5 BODY[] {5}", "hello)"],
+      answering: ["* 5 FETCH (ENVELOPE \(envelope) UID 5 BODY[] {5}\r\nhello)"],
       completes: false)
     Self.expectNotBlamedOnTheBody(result)
   }
 
-  /// Data the parser cannot read in the body's response (within the limit, here 1 MiB): a
-  /// protocol violation, `permanent`, as before; only a response too large gives the body up.
+  /// Data the parser cannot read in the body's response (within the limit): a protocol
+  /// violation, `permanent`, as before; only a response too large gives the body up.
   @Test func unreadableDataInTheBodysResponseStaysAProtocolViolation() async throws {
-    let structure = UnreadableHeaderTests.thousandsOfParts
+    let envelope = ScriptedConnection.unreadableEnvelope
     let result = try await Self.fetchBody(
-      answering: ["* 5 FETCH (UID 5 BODYSTRUCTURE \(structure) BODY[] {5}", "hello)"],
-      completes: false, maximumResponseSize: 1024 * 1024)
+      answering: ["* 5 FETCH (UID 5 ENVELOPE \(envelope) BODY[] {5}\r\nhello)"],
+      completes: false)
     #expect(result.error?.kind == .permanent)
     #expect(result.error?.detail.contains("unparseable") == true)
     #expect(result.error?.sessionEnded == true)
