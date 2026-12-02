@@ -338,6 +338,52 @@ let headerTail =
     try await server.result()
   }
 
+  /// The silence is timed from when the last bytes were handed over, not from when the event
+  /// loop gets round to asking for the next read. Here that request is held back until the test
+  /// has received the message and moved its clock, as happens on a loaded machine; the timeout
+  /// still comes 30 seconds after the bytes. (Timed from the late request, it came 29 seconds
+  /// late, and `aSilentServerTimesOutDuringACommand` hung under load.)
+  @Test func aLateReadRequestDoesNotPostponeTheTimeout() async throws {
+    let second = headerResponse(sequence: 2, uid: 2, envelope: envelope(recipients: 1))
+    let sendSecond = Gate()
+    let server = try await ScriptedServer.start { session in
+      try await prelude(session)
+      _ = try await session.expect("UID FETCH 1:* ", prefix: true)
+      try await session.send(headerResponse(sequence: 1, uid: 1, envelope: envelope(recipients: 1)))
+      await sendSecond.wait()
+      try await session.send(second)
+      try await session.drain()  // and never answer
+    }
+    let clock = ManualClock()
+    let transport = ObservedTransport()
+    let connection = try await openInbox(
+      server, clock: clock, inactivity: .seconds(30), transport: transport)
+    await #expect(throws: IMAPError.inactivityTimeout) {
+      try await connection.fetchHeaders(uids: [1...UInt32.max]) { stream in
+        var iterator = stream.makeAsyncIterator()
+        _ = try #require(try await iterator.next())
+        // The read request that follows the second message is held back.
+        transport.holdRead(afterBytes: connection.bytesReceived + second.utf8.count)
+        sendSecond.open()
+        _ = try #require(try await iterator.next())
+        clock.advance(by: .seconds(29))
+        await transport.readHeld.wait()
+        await transport.releaseRead()
+        await connection.checkTimeout()
+        #expect(await transport.isActive(), "timed out after 29 seconds of silence")
+        clock.advance(by: .seconds(2))
+        await connection.checkTimeout()
+        if await transport.isActive() {
+          Issue.record("no timeout 31 seconds after the last bytes")
+          await connection.close()  // ends the stream instead of leaving it to the time limit
+        }
+        _ = try await iterator.next()
+        Issue.record("the stream went on after the timeout")
+      }
+    }
+    try await server.result()
+  }
+
   @Test func anIdleConnectionDoesNotTimeOut() async throws {
     let server = try await ScriptedServer.start { session in
       try await prelude(session)
@@ -373,16 +419,42 @@ let headerTail =
   /// (Before, the greeting was under an inactivity timeout that every byte reset, so this
   /// connect ended only when the server gave up and closed.)
   @Test func aTricklingGreetingDoesNotExtendTheConnectDeadline() async throws {
+    let greeting = Array("* OK [CAPABILITY IMAP4rev1] slow".utf8)  // never finished
+    let sendRest = Gate()
     let server = try await ScriptedServer.start { session in
-      for byte in Array("* OK [CAPABILITY IMAP4rev1] slow".utf8).cycled(times: 20) {
-        guard (try? await session.send([byte])) != nil else { return }
-        try? await Task.sleep(for: .milliseconds(100))
-      }
+      try await session.send(Array(greeting[..<10]))
+      await sendRest.wait()
+      try await session.send(Array(greeting[10...]))
+      try await session.drain()
     }
-    await #expect(throws: IMAPError.connectTimeout) {
-      try await IMAPConnection.connect(server.configuration(connect: .seconds(1)))
+    let clock = ManualClock()
+    let transport = ObservedTransport()
+    let firstBytes = transport.arrival(ofBytes: 10)
+    let allBytes = transport.arrival(ofBytes: greeting.count)
+    let connecting = Task {
+      try await IMAPConnection.connect(
+        server.configuration(connect: .seconds(60)), transport: transport,
+        clock: clock.timeoutClock)
     }
-    server.stop()
+    await firstBytes.wait()
+    clock.advance(by: .seconds(40))
+    await transport.checkTimeout()
+    guard await transport.isActive() else {
+      Issue.record("timed out after 40 of 60 seconds")
+      server.stop()
+      return
+    }
+    sendRest.open()
+    await allBytes.wait()
+    // 70 seconds after the start, 30 after the last byte.
+    clock.advance(by: .seconds(30))
+    await transport.checkTimeout()
+    if await transport.isActive() {
+      Issue.record("still connecting after the deadline")
+      server.stop()  // ends the connect instead of leaving it to the time limit
+    }
+    await #expect(throws: IMAPError.connectTimeout) { try await connecting.value }
+    try await server.result()
   }
 
   @Test func aRefusedConnectionIsAConnectError() async throws {
@@ -404,7 +476,13 @@ let headerTail =
     }
     await transport.started.wait()
     task.cancel()
-    await #expect(throws: CancellationError.self) { try await task.value }
+    // A `connect` that waited for the transport would never return. The time limit cancels the
+    // test then, and that releases the transport, so the test fails instead of hanging.
+    _ = await withTaskCancellationHandler {
+      await #expect(throws: CancellationError.self) { try await task.value }
+    } onCancel: {
+      transport.release.open()
+    }
     transport.release.open()
   }
 
@@ -461,24 +539,10 @@ struct StuckTransport: IMAPTransport {
     installPipeline: @escaping @Sendable (any Channel) throws -> PipelineHandles
   ) async throws -> PipelineHandles {
     started.open()
-    // An unstructured task does not inherit cancellation. It ends when the test releases it,
-    // or after 20 s, so that a `connect` that waits for it fails instead of hanging.
-    await Task { [release] in
-      await withTaskGroup(of: Void.self) { group in
-        group.addTask { await release.wait() }
-        group.addTask { try? await Task.sleep(for: .seconds(20)) }
-        await group.next()
-        group.cancelAll()
-      }
-    }.value
+    // An unstructured task does not inherit cancellation: it ends only when the test releases
+    // it.
+    await Task { [release] in await release.wait() }.value
     throw IMAPError.connectFailed("the stuck connect ended")
-  }
-}
-
-extension Array {
-  /// The elements repeated `times` times.
-  func cycled(times: Int) -> [Element] {
-    (0..<times).flatMap { _ in self }
   }
 }
 
@@ -526,15 +590,17 @@ extension Array {
       try await session.drain()
     }
     let clock = ManualClock()
-    let connection = try await openInbox(server, clock: clock, inactivity: .seconds(30))
+    let transport = ObservedTransport()
+    let connection = try await openInbox(
+      server, clock: clock, inactivity: .seconds(30), transport: transport)
     let received = try await connection.fetchBody(uid: 1) { stream in
       var iterator = stream.makeAsyncIterator()
       var received = try await iterator.next()?.count ?? 0
       // Stop reading. The client's buffer fills to its high watermark and it stops reading the
-      // socket; wait for that (however long the machine takes), plus some time for anything
-      // that should not happen to show.
-      while !(await connection.isReadingPaused()) { try await Task.sleep(for: .milliseconds(10)) }
-      try await Task.sleep(for: .milliseconds(300))
+      // socket; wait for that, however long the machine takes. While paused it has no read
+      // request outstanding, so it cannot read another byte until this consumer takes elements
+      // again: what it has read now is all it will read.
+      await transport.untilReadingPaused()
       // Time paused by back-pressure does not count against the inactivity timeout.
       clock.advance(by: .seconds(3_600))
       await connection.checkTimeout()
@@ -542,6 +608,7 @@ extension Array {
       // what was in flight). The scripted server's own writer is not checked: on a loaded
       // machine swift-nio's async writer queues writes before it learns that the socket is full,
       // so its count says nothing about the client.
+      #expect(await connection.isReadingPaused())
       let clientBytes = connection.bytesReceived
       #expect(clientBytes < 4 * 1024 * 1024, "client read \(clientBytes) bytes while paused")
       while let next = try await iterator.next() { received += next.count }

@@ -39,3 +39,4 @@ This folder holds the project's architectural and key product decisions, one per
 | [0015](0015-offline-depth.md) | Offline depth | Accepted |
 | [0016](0016-imap-client-library.md) | IMAP client library | Accepted |
 | [0017](0017-portable-core-linux.md) | Portable core, command-line client on Linux later | Accepted |
+| [0018](0018-body-download-defaults.md) | Body download defaults | Proposed |
