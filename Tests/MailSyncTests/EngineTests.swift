@@ -105,7 +105,7 @@ struct RetryTests {
     let status = await harness.waitForPasses(account, 1)
     #expect(status.activity == .needsAttention(SyncIssue(kind: kind, detail: "refused")))
     #expect(status.nextSync == nil)
-    try await expectNoActivity(harness, server, sessions: 1, passes: 1, account)
+    await expectNoActivity(harness, server, sessions: 1, passes: 1, account)
 
     await harness.engine.syncNow(account.id)
     let after = await harness.waitForPasses(account, 2)
@@ -125,7 +125,7 @@ struct RetryTests {
     let status = await harness.waitForPasses(account, 1)
     #expect(status.activity == .needsAttention(SyncIssue(kind: .invalidRequest, detail: "busy")))
     #expect(harness.bugs.count == 1)
-    try await expectNoActivity(harness, server, sessions: 1, passes: 1, account)
+    await expectNoActivity(harness, server, sessions: 1, passes: 1, account)
     await harness.engine.stop()
   }
 
@@ -164,23 +164,6 @@ struct RetryTests {
     #expect(third.mailbox("Sent")?.activity == .idle)
     try await expectInSync(harness.database, account.id, server)
     await harness.engine.stop()
-  }
-
-  /// Nothing happens however far the clock moves: no timer is set, no session is opened, no
-  /// pass ends.
-  private func expectNoActivity(
-    _ harness: Harness, _ server: FakeMailServer, sessions: Int, passes: Int, _ account: Account,
-    sourceLocation: SourceLocation = #_sourceLocation
-  ) async throws {
-    #expect(harness.clock.sleeperDeadlines.isEmpty, sourceLocation: sourceLocation)
-    for _ in 0..<20 {
-      harness.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
-    #expect(server.sessionCount == sessions, sourceLocation: sourceLocation)
-    #expect(
-      harness.engine.status.accounts[account.id]?.finishedPasses == passes,
-      sourceLocation: sourceLocation)
   }
 }
 

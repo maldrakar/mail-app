@@ -85,6 +85,10 @@ actor AccountSyncer {
   private var waitGeneration: UInt64 = 0
   /// Whether a wait between passes was woken without a pass being asked for (``nudge()``).
   private var nudged = false
+  /// The deadline of the wait the loop is in (while ``wakeUp`` is set), for tests.
+  private var waitDeadline: Date?
+  /// For tests: callers of ``waitUntilWaiting()``.
+  private var waitObservers: [CheckedContinuation<Date?, Never>] = []
 
   // Message bodies (see `AccountSyncer+Bodies.swift`).
   /// Whether the account's body files were reconciled with the store since the task started.
@@ -468,12 +472,24 @@ actor AccountSyncer {
           continuation.resume()
         } else {
           wakeUp = continuation
+          waitDeadline = deadline
+          let observers = waitObservers
+          waitObservers = []
+          for observer in observers { observer.resume(returning: deadline) }
         }
       }
     } onCancel: {
       Task { await self.wake(generation) }
     }
     timer?.cancel()
+  }
+
+  /// For tests: returns once the loop waits between passes (at once when it does), with the
+  /// deadline of that wait (`nil`: only a request ends it). Never returns while the loop does
+  /// not run.
+  func waitUntilWaiting() async -> Date? {
+    if wakeUp != nil { return waitDeadline }
+    return await withCheckedContinuation { waitObservers.append($0) }
   }
 
   /// Takes the trigger: returns whether an explicit sync was requested.

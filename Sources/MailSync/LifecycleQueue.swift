@@ -15,6 +15,16 @@ package final class LifecycleQueue: Sendable {
   private struct State {
     var busy = false
     var waiting: [CheckedContinuation<Void, Never>] = []
+    /// For tests: callers of ``waitUntilWaiting(_:)``, with the count each waits for.
+    var observers: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    /// Removes and returns the observers that the number of waiting operations satisfies.
+    mutating func readyObservers() -> [CheckedContinuation<Void, Never>] {
+      let count = waiting.count
+      let ready = observers.filter { $0.count <= count }.map(\.continuation)
+      observers.removeAll { $0.count <= count }
+      return ready
+    }
   }
 
   private let state = Mutex(State())
@@ -23,6 +33,19 @@ package final class LifecycleQueue: Sendable {
 
   /// The number of operations waiting for their turn (not counting the running one).
   var waitingCount: Int { state.withLock { $0.waiting.count } }
+
+  /// For tests: returns once at least `count` operations wait for their turn at the same time,
+  /// so a test can tell that a call it made waits behind another without waiting for time.
+  package func waitUntilWaiting(_ count: Int) async {
+    await withCheckedContinuation { continuation in
+      let ready = state.withLock { state -> Bool in
+        if state.waiting.count >= count { return true }
+        state.observers.append((count, continuation))
+        return false
+      }
+      if ready { continuation.resume() }
+    }
+  }
 
   /// Runs `body` once every operation that asked before it has finished.
   package nonisolated(nonsending) func run<T>(
@@ -41,14 +64,16 @@ package final class LifecycleQueue: Sendable {
     }
     if acquired { return }
     await withCheckedContinuation { continuation in
-      let acquiredNow = state.withLock { state -> Bool in
+      let (acquiredNow, observers) = state.withLock {
+        state -> (Bool, [CheckedContinuation<Void, Never>]) in
         guard state.busy else {
           state.busy = true
-          return true
+          return (true, [])
         }
         state.waiting.append(continuation)
-        return false
+        return (false, state.readyObservers())
       }
+      for observer in observers { observer.resume() }
       if acquiredNow { continuation.resume() }
     }
   }

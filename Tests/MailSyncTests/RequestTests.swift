@@ -61,12 +61,7 @@ struct NamedRequestTests {
     #expect(
       status.activity
         == .needsAttention(SyncIssue(kind: .authenticationRejected, detail: "old password")))
-    for _ in 0..<20 {
-      harness.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
-    #expect(server.sessionCount == 0)
-    #expect(harness.engine.status.accounts[account.id]?.finishedPasses == 1)
+    await expectNoActivity(harness, server, sessions: 0, passes: 1, account)
     await harness.engine.stop()
   }
 }
@@ -189,7 +184,7 @@ struct LifecycleQueueTests {
         if throwing { throw CancellationError() }
       }
     }
-    await yieldUntil { queue.waitingCount == waitingBefore + 1 }
+    await queue.waitUntilWaiting(waitingBefore + 1)
     return task
   }
 

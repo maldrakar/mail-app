@@ -46,11 +46,7 @@ struct AccountRecoveryTests {
     #expect(await facade.engine.sync.accountIDs == [alice.id])
     #expect(try await facade.credentials.secret(for: alice.id) == .password("wrong"))
     _ = await facade.waitUntil { $0.accounts[alice.id]?.activity == failed.activity }
-    for _ in 0..<20 {
-      facade.clock.advance(by: .seconds(3_600))
-      await Task.yield()
-    }
-    #expect(facade.accounts.signIns(alice.id) == 1)
+    await expectNoSignIn(facade, alice.id, signIns: 1)
     #expect(facade.engine.status.accounts[alice.id]?.activity == failed.activity)
 
     // The store works again: the removal completes.
