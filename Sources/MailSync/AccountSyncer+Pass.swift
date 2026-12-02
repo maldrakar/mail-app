@@ -66,7 +66,6 @@ extension AccountSyncer {
     }
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
     passState.headersFinished = context.clock.now
-    try await downloadBodies(incomplete: firstFailure != nil)
     if let firstFailure { throw IncompletePass(error: firstFailure) }
   }
 

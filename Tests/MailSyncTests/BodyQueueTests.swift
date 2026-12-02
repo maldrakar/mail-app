@@ -33,7 +33,7 @@ struct BodyQueueTests {
       status
         == BodyDownloadStatus(
           isDownloading: false, queuedCount: 0, queuedBytes: 0, downloadedCount: 2,
-          downloadedBytes: 600, skippedLargeCount: 0, failedCount: 0))
+          downloadedBytes: 600, skippedLargeCount: 0, failedCount: 0, completedRuns: 1))
   }
 
   @Test func eachAccountHasItsOwnRetentionPeriodUpToKeepingEverything() async throws {
@@ -168,7 +168,7 @@ struct BodyQueueTests {
     let oldest = server.appendBody(3, received: now - 60 * day)
     var account = try await addAccount(harness, "alice", server: server)
     await harness.engine.start()
-    await harness.waitForPasses(account, 1)
+    await harness.waitForBodies(account, runs: 1)
     var downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
     #expect(downloaded["INBOX"] == [recent, older, oldest])
 
@@ -178,7 +178,7 @@ struct BodyQueueTests {
     account.bodyRetention = .days(10)
     try await harness.database.updateAccount(account)
     await harness.engine.apply(account)
-    await harness.waitForPasses(account, 2)
+    await harness.waitForBodies(account, runs: 2)
     downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
     #expect(downloaded["INBOX"] == [recent, oldest])
     #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == [1...3])
@@ -186,13 +186,13 @@ struct BodyQueueTests {
     // 29 days later (periodic passes in between): the recent one is now 34 days old, and the
     // opened one is still inside its grace period.
     harness.clock.advance(by: .seconds(29 * day))
-    await harness.waitForPasses(account, 3)
+    await harness.waitForBodies(account, runs: 3)
     downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
     #expect(downloaded["INBOX"] == [oldest])
 
     // Past the grace period.
     harness.clock.advance(by: .seconds(2 * day))
-    await harness.waitForPasses(account, 4)
+    await harness.waitForBodies(account, runs: 4)
     downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
     #expect(downloaded["INBOX"] == nil)
     #expect(folder.files.isEmpty)
@@ -202,7 +202,7 @@ struct BodyQueueTests {
     account.bodyRetention = .keepEverything
     try await harness.database.updateAccount(account)
     await harness.engine.apply(account)
-    await harness.waitForPasses(account, 5)
+    await harness.waitForBodies(account, runs: 5)
     downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
     #expect(downloaded["INBOX"] == [recent, older, oldest])
     await harness.engine.stop()
@@ -227,7 +227,7 @@ struct BodyQueueTests {
     let second = try await addAccount(harness, "second", server: working)
     await harness.engine.start()
     await hanging.waitForHangingCalls(1)
-    await harness.waitForPasses(second, 1)
+    await harness.waitForBodies(second, runs: 1)
     let downloaded = try await expectBodiesConsistent(harness.database, second, working, folder)
     #expect(downloaded["INBOX"] == [1, 2, 3])
     #expect(harness.engine.status.accounts[first.id]?.bodies.isDownloading == true)

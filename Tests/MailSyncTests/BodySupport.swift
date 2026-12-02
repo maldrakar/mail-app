@@ -16,25 +16,29 @@ struct BodiesFolder {
   let container: URL
   /// The bodies directory given to the engine.
   let url: URL
+  /// The store's own directory inside it.
+  let store: URL
 
   init() {
     container = FileManager.default.temporaryDirectory.appendingPathComponent(
       "MailSyncBodies-\(UUID().uuidString)", isDirectory: true)
     url = container.appendingPathComponent("Bodies", isDirectory: true)
+    store = url.appendingPathComponent(BodyStore.storeDirectoryName, isDirectory: true)
   }
 
   func remove() { try? FileManager.default.removeItem(at: container) }
 
-  /// Every file and directory below the bodies directory, by relative path.
+  /// Every file and directory below the store's directory but its marker, by relative path.
   var entries: [String] {
-    (try? FileManager.default.subpathsOfDirectory(atPath: url.path))?.sorted() ?? []
+    let paths = (try? FileManager.default.subpathsOfDirectory(atPath: store.path)) ?? []
+    return paths.filter { $0 != BodyStore.markerName }.sorted()
   }
 
-  /// The regular files below the bodies directory, by relative path.
+  /// The regular files below the store's directory but its marker, by relative path.
   var files: [String] {
     entries.filter { path in
       let attributes = try? FileManager.default.attributesOfItem(
-        atPath: url.appendingPathComponent(path).path)
+        atPath: store.appendingPathComponent(path).path)
       return attributes?[.type] as? FileAttributeType == .typeRegular
     }
   }
@@ -42,13 +46,21 @@ struct BodiesFolder {
   /// The temporary files of writes.
   var temporaryFiles: [String] { files.filter { $0.hasSuffix(".tmp") } }
 
-  func file(_ account: AccountID, _ message: MessageID) -> URL {
-    url.appendingPathComponent(account.rawValue.uuidString.lowercased())
-      .appendingPathComponent("\(message.rawValue).eml")
+  func accountFolder(_ account: AccountID) -> URL {
+    store.appendingPathComponent(account.rawValue.uuidString.lowercased(), isDirectory: true)
   }
 
+  func file(_ account: AccountID, _ message: MessageID) -> URL {
+    accountFolder(account).appendingPathComponent("\(message.rawValue).eml")
+  }
+
+  /// The permissions of a path relative to the store's directory (the directory itself for "").
   func permissions(_ relativePath: String) -> Int? {
-    let path = relativePath.isEmpty ? url.path : url.appendingPathComponent(relativePath).path
+    let path = relativePath.isEmpty ? store.path : store.appendingPathComponent(relativePath).path
+    return Self.permissions(of: path)
+  }
+
+  static func permissions(of path: String) -> Int? {
     let attributes = try? FileManager.default.attributesOfItem(atPath: path)
     return (attributes?[.posixPermissions] as? NSNumber)?.intValue
   }
@@ -89,6 +101,16 @@ extension FakeMailServer {
 
   func bodyFetchCount(uid: UInt32, in path: String = "INBOX") -> Int {
     bodyFetches.filter { $0.path == path && $0.uid == uid }.count
+  }
+}
+
+extension Harness {
+  /// Waits until the background download of an account went through its whole queue `count`
+  /// times.
+  @discardableResult
+  func waitForBodies(_ account: Account, runs count: Int) async -> AccountSyncStatus {
+    let status = await waitUntil { ($0.accounts[account.id]?.bodies.completedRuns ?? 0) >= count }
+    return status.accounts[account.id] ?? AccountSyncStatus()
   }
 }
 
@@ -225,6 +247,36 @@ private struct GatedSession: MailProviderSession {
     return try await base.fetchBody(in: mailbox, validity: validity, uid: uid, body)
   }
   func close() async { await base.close() }
+}
+
+/// A provider whose session openings can be held at a gate and rejected: the `n`th opening
+/// (counted from 1) waits at `gates[n]`, and the openings in `rejecting` fail with a rejected
+/// password.
+final class GatedSignInProvider: MailProvider {
+  let base: FakeMailProvider
+  let gates: [Int: Gate]
+  private let rejecting: Set<Int>
+  private let count = Mutex(0)
+
+  init(server: FakeMailServer, gating: [Int], rejecting: Set<Int>) {
+    base = FakeMailProvider(server: server)
+    gates = Dictionary(uniqueKeysWithValues: gating.map { ($0, Gate()) })
+    self.rejecting = rejecting
+  }
+
+  var openings: Int { count.withLock { $0 } }
+
+  func openSession() async throws -> any MailProviderSession {
+    let number = count.withLock { count in
+      count += 1
+      return count
+    }
+    if let gate = gates[number] { await gate.enter() }
+    if rejecting.contains(number) {
+      throw MailProviderError(.authenticationRejected, "wrong password", sessionEnded: true)
+    }
+    return try await base.openSession()
+  }
 }
 
 /// Collects progress reports.

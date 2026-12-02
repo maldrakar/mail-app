@@ -154,6 +154,13 @@ public actor SyncEngine {
   // MARK: Running
 
   /// Starts syncing every account the engine knows.
+  ///
+  /// With a bodies directory, the started engine is the one that tidies it: it deletes the
+  /// body files of deleted accounts, reconciles files with the store, evicts and deletes body
+  /// files, and downloads bodies in the background. Start one engine per bodies directory at a
+  /// time (the process that syncs); other processes may only read bodies and fetch them on
+  /// demand (``body(of:progress:)`` on an engine that is not started), which never deletes
+  /// anything.
   public func start() async {
     await lifecycle.run {
       if let bodies = context.bodies, let accounts = try? await context.database.accounts() {
@@ -218,18 +225,25 @@ public actor SyncEngine {
   /// the download stops when no caller waits any more. The account must be known to the engine
   /// (``add(_:)``), running or not.
   ///
+  /// Works in a process that does not sync (an engine never started): it reads the stored body
+  /// or fetches it, and deletes nothing (see ``start()``).
+  ///
   /// - Parameter progress: Called as the body arrives, when it is fetched.
   /// - Throws: ``BodyFetchError``, or `CancellationError`.
   public func body(
     of message: MessageID, progress: (@Sendable (BodyProgress) -> Void)? = nil
   ) async throws -> MessageBody {
     guard let bodies = context.bodies else { throw BodyFetchError(.notConfigured) }
-    if let stored = try await bodies.storedBody(message, openedAt: context.clock.now) {
-      return stored
+    let record: BodyRecord?
+    do {
+      if let stored = try await bodies.storedBody(message, openedAt: context.clock.now) {
+        return stored
+      }
+      record = try await context.database.bodyRecord(of: message)
+    } catch {
+      throw BodyFetchError.storage(error)
     }
-    guard let record = try await context.database.bodyRecord(of: message) else {
-      throw BodyFetchError(.messageNotFound)
-    }
+    guard let record else { throw BodyFetchError(.messageNotFound) }
     guard let syncer = syncers[record.target.accountID] else {
       throw BodyFetchError(.accountUnknown)
     }

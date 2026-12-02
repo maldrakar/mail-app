@@ -50,9 +50,18 @@ public actor MailEngine {
   ///   - random: Returns values in `0..<1` for the jitter of retry delays.
   ///   - policy: Batch size, retry delays and the periodic interval.
   ///   - reportBug: Called when the engine finds a bug of its own.
-  ///   - bodiesDirectory: Where message bodies are stored as files (0015): a directory next to
-  ///     the database that holds nothing else, created owner-only when needed. With `nil`, no
-  ///     bodies are downloaded or returned.
+  ///   - bodiesDirectory: Where message bodies are stored as files (0015), normally next to the
+  ///     database. The engine keeps them in a directory of its own inside it
+  ///     (`MailBodies`, owner-only, marked as the engine's) and touches nothing else there; a
+  ///     missing `bodiesDirectory` is created owner-only, an existing one is left as it is.
+  ///     With `nil`, no bodies are downloaded or returned.
+  ///
+  /// ## Several processes
+  /// One process syncs a store: the one that calls ``start()``. Only it deletes body files
+  /// (eviction, deleted messages and accounts, repairs after a crash) and downloads bodies in
+  /// the background. Another process on the same store and bodies directory may read bodies
+  /// and fetch them on demand with ``body(of:progress:)`` without starting its engine; it then
+  /// deletes nothing. See `BodyStore` for what this guarantees.
   public init(
     database: MailDatabase,
     credentialStore: any CredentialStore,

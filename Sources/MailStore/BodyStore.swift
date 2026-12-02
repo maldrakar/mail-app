@@ -15,22 +15,38 @@ import Synchronization
 ///
 /// ## Layout
 /// ```
-/// <directory>/                      0700
-///   <account UUID, lower case>/     0700
-///     <message id>.eml              0600  a stored body: the raw message, as the server sent it
-///     <message id>.<random>.tmp     0600  a body being written
+/// <directory>/                          the caller's; created 0700 only when missing, never
+///                                       changed otherwise
+///   MailBodies/                         0700  the store's own, created by the store
+///     .mail-bodies-store                0600  marker: fixed name and content, written when
+///                                             the store created the directory
+///     <account UUID, lower case>/       0700
+///       <message id>.eml                0600  a stored body: the raw message as the server sent it
+///       <message id>.<32 hex>.tmp       0600  a body being written
 /// ```
 /// Every name is made of the store's own identifiers (the account's UUID and the message's
 /// database identifier, which is never reused), never of anything a server sent, so no server
 /// text can reach a path. A message stored again after its mailbox was reset (UIDs reused) gets
 /// a new identifier, so a body file can never be taken for another message's.
 ///
+/// ## Touching only what is ours
+/// The store deletes, and changes the mode of, nothing it did not create:
+/// - everything lives in `MailBodies`, which the store creates itself and marks; clean-up
+///   (``reconcile(account:)``, ``collectGarbage(account:)``, ``removeAccount(_:)``,
+///   ``removeAccounts(notIn:)``) works only inside a `MailBodies` that carries the marker, and
+///   otherwise does nothing and throws ``BodyFileError`` (``BodyFileError/Problem/notOurs``);
+/// - inside it, only entries named exactly as above are touched, anything else is left alone;
+/// - symbolic links are never followed: a link where the store expects its directory or an
+///   account's is refused (``BodyFileError/Problem/unsafePath``), and a link with a body's name
+///   is deleted itself, never what it points to.
+///
 /// ## Writing a body
-/// 1. The temporary file is created owner-only from its first byte, and the chunks are written
-///    to it as they arrive (never collected in memory).
+/// 1. The temporary file is created owner-only from its first byte and locked (`flock`), and
+///    the chunks are written to it as they arrive (never collected in memory).
 /// 2. It is flushed to disk (`fsync`), and its size is checked against the bytes received.
 /// 3. It is renamed to its final name (atomic in one directory), and the directory is flushed.
 /// 4. The database records the body as stored, with its size.
+/// 5. The file is unlocked.
 ///
 /// A crash before step 4 leaves a temporary file or a final file that the database does not
 /// record; ``reconcile(account:)`` deletes both. So there is always either no body or a complete
@@ -39,36 +55,57 @@ import Synchronization
 /// ## Deleting
 /// The database lists the files to delete (`bodyGarbage`) in the same transaction as the change
 /// that invalidates them (a message or mailbox deleted, a body evicted); ``collectGarbage(account:)``
-/// deletes the files, then the list entries. Body files are deleted only when no write of the
-/// same message is in flight, and never when the database records them as stored.
+/// deletes the files, then the list entries. Before deleting a body file, clean-up locks it and
+/// reads its record again: a file locked by a write in flight (in this process or another), or
+/// recorded as stored meanwhile, is kept.
+///
+/// ## Several processes
+/// One process syncs (the one that started an engine): only it reconciles, collects garbage,
+/// sweeps deleted accounts and downloads in the background. Other processes may read stored
+/// bodies and fetch bodies on demand; such a fetch writes a temporary file of its own (unique
+/// name), renames it to the body's name and records it, and never deletes anything else. The
+/// locks and the record read again keep clean-up in the syncing process from deleting another
+/// process's write. One window remains: between clean-up checking that a body file is the one it
+/// locked and deleting it (microseconds), another process can rename a new body into place;
+/// that body is then lost, and the next start's reconciliation records it as not stored, so it
+/// is downloaded again. Nothing is ever served damaged: a body is served only when its file has
+/// exactly the recorded size.
 package final class BodyStore: Sendable {
   /// What happens at a step of writing a body; a test hook can fail there.
-  package enum WritePoint: Hashable, Sendable {
+  package enum WritePoint: Hashable, Sendable, CaseIterable {
     case temporaryCreated
+    /// Before each chunk is written.
+    case writing
+    case beforeFlush
     case beforeRename
     case afterRename
+    /// After the database recorded the body, before the write returns.
+    case afterRecord
   }
 
-  private struct Registry {
-    /// Writes in flight, by message: from before their temporary file is created until after
-    /// their database update.
-    var writing: [MessageID: Int] = [:]
-    /// For each running clean-up, the messages whose body was recorded as stored since it
-    /// started: their database state may be newer than what the clean-up read.
-    var watchers: [UInt64: Set<MessageID>] = [:]
-    var nextWatcher: UInt64 = 0
-  }
+  /// The name of the store's own directory inside the caller's.
+  package static let storeDirectoryName = "MailBodies"
+  /// The name and content of the marker that makes a directory the store's own.
+  package static let markerName = ".mail-bodies-store"
+  static let markerContent = Data("mail-app message bodies\nformat 1\n".utf8)
 
-  /// The directory holding every account's body directory.
+  typealias Hook = @Sendable (WritePoint, URL) throws -> Void
+
+  /// The caller's directory, holding the store's own.
   package let directory: URL
+  /// The store's own directory (``storeDirectoryName``).
+  package let root: URL
   private let database: MailDatabase
-  private let registry = Mutex(Registry())
-  private let hook = Mutex<(@Sendable (WritePoint, URL) throws -> Void)?>(nil)
+  /// Serialises renames into place with deletions in this process.
+  private let fileOperations = Mutex(())
+  private let hook = Mutex<Hook?>(nil)
+  private let cleanupHook = Mutex<(@Sendable (MessageID) async -> Void)?>(nil)
 
   /// A store of bodies in `directory`, recorded in `database`. Nothing is created until the
   /// first body is written.
   package init(directory: URL, database: MailDatabase) {
     self.directory = directory.standardizedFileURL
+    self.root = self.directory.appendingPathComponent(Self.storeDirectoryName, isDirectory: true)
     self.database = database
   }
 
@@ -79,12 +116,17 @@ package final class BodyStore: Sendable {
     self.hook.withLock { $0 = hook }
   }
 
+  /// Installs a hook called by clean-up before it looks at a message's file, after it decided
+  /// to. For tests.
+  package func setCleanupHook(_ hook: (@Sendable (MessageID) async -> Void)?) {
+    cleanupHook.withLock { $0 = hook }
+  }
+
   // MARK: Paths
 
   /// The directory of an account's bodies.
   package func accountDirectory(_ account: AccountID) -> URL {
-    directory.appendingPathComponent(
-      account.rawValue.uuidString.lowercased(), isDirectory: true)
+    root.appendingPathComponent(account.rawValue.uuidString.lowercased(), isDirectory: true)
   }
 
   /// The file of a message's stored body.
@@ -93,75 +135,214 @@ package final class BodyStore: Sendable {
       "\(message.rawValue).eml", isDirectory: false)
   }
 
-  private enum Entry {
+  private enum Entry: Equatable {
     case body(MessageID)
     case temporary(MessageID)
     case unknown
   }
 
+  /// What an entry of an account's directory is, by its name; only names exactly as the store
+  /// makes them count.
   private static func entry(_ name: String) -> Entry {
     let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-    if parts.count == 2, parts[1] == "eml", let id = Int64(parts[0]), id > 0 {
-      return .body(MessageID(rawValue: id))
-    }
-    if parts.count == 3, parts[2] == "tmp", let id = Int64(parts[0]), id > 0 {
+    guard parts.count == 2 || parts.count == 3, let id = Int64(parts[0]), id > 0,
+      String(id) == parts[0]
+    else { return .unknown }
+    if parts.count == 2, parts[1] == "eml" { return .body(MessageID(rawValue: id)) }
+    let hex = "0123456789abcdef"
+    if parts.count == 3, parts[2] == "tmp", parts[1].count == 32,
+      parts[1].allSatisfy({ hex.contains($0) })
+    {
       return .temporary(MessageID(rawValue: id))
     }
     return .unknown
   }
 
+  private static func isAccountDirectoryName(_ name: String) -> Bool {
+    guard let uuid = UUID(uuidString: name) else { return false }
+    return uuid.uuidString.lowercased() == name
+  }
+
+  // MARK: The store's directory
+
+  /// The store's own directory, checked: a real directory (not a symbolic link) carrying the
+  /// marker. With `create`, it is made first when missing (and the caller's directory too, when
+  /// missing).
+  ///
+  /// - Returns: `nil` when it does not exist and `create` is false.
+  /// - Throws: ``BodyFileError``: the directory is not the store's (no marker), is not a
+  ///   directory, or cannot be made.
+  private func checkedRoot(create: Bool) throws -> URL? {
+    switch Self.status(directory, following: true) {
+    case .success(let info):
+      guard Self.isDirectory(info) else {
+        throw BodyFileError("the bodies directory is not a directory", ENOTDIR)
+      }
+    case .failure(let code):
+      guard code == ENOENT else { throw BodyFileError("reading the bodies directory", code) }
+      guard create else { return nil }
+      let parent = directory.deletingLastPathComponent()
+      try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+      // Created by the store: owner-only. An existing one is the caller's and stays as it is.
+      let made = Self.call(directory) { mkdir($0, 0o700) }
+      guard made == 0 || made == EEXIST else {
+        throw BodyFileError("creating the bodies directory", made)
+      }
+    }
+    switch Self.status(root) {
+    case .failure(let code):
+      guard code == ENOENT else { throw BodyFileError("reading the bodies store", code) }
+      guard create else { return nil }
+      let made = Self.call(root) { mkdir($0, 0o700) }
+      if made == 0 {
+        // Made just now by the store: its mode is exact, whatever the umask.
+        _ = Self.call(root) { chmod($0, 0o700) }
+        try writeMarker()
+        return root
+      }
+      guard made == EEXIST else { throw BodyFileError("creating the bodies store", made) }
+      // Made by another process meanwhile.
+      return try checkedRoot(create: false)
+    case .success(let info):
+      guard Self.isDirectory(info) else {
+        throw BodyFileError("the bodies store is not a directory", .unsafePath)
+      }
+      if hasMarker() { return root }
+      // Ours only if a crash came between making it and marking it: empty, owner-only and
+      // owned by this user. Never adopted by clean-up.
+      let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? ["?"]
+      if create, names.allSatisfy({ $0.hasPrefix(Self.markerName + ".") }),
+        info.st_uid == getuid(), info.st_mode & 0o777 == 0o700
+      {
+        try writeMarker()
+        return root
+      }
+      throw BodyFileError("the bodies store has no marker", .notOurs)
+    }
+  }
+
+  private func hasMarker() -> Bool {
+    let marker = root.appendingPathComponent(Self.markerName)
+    let descriptor = Self.call(marker, returning: -1) {
+      open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    }
+    guard descriptor >= 0 else { return false }
+    defer { _ = close(descriptor) }
+    var buffer = [UInt8](repeating: 0, count: 256)
+    let count = read(descriptor, &buffer, buffer.count)
+    return count >= 0 && Data(buffer[0..<count]) == Self.markerContent
+  }
+
+  /// Writes the marker atomically (a temporary file linked to its name), unless it exists.
+  private func writeMarker() throws {
+    let marker = root.appendingPathComponent(Self.markerName)
+    let temporary = root.appendingPathComponent("\(Self.markerName).\(Self.randomName())")
+    let descriptor = Self.call(temporary, returning: -1) {
+      open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    }
+    guard descriptor >= 0 else { throw BodyFileError("marking the bodies store", errno) }
+    let written = Self.markerContent.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+    _ = fsync(descriptor)
+    _ = close(descriptor)
+    defer { Self.unlinkFile(temporary) }
+    guard written == Self.markerContent.count else {
+      throw BodyFileError("marking the bodies store", EIO)
+    }
+    let linked = temporary.withUnsafeFileSystemRepresentation { from in
+      marker.withUnsafeFileSystemRepresentation { to -> Int32 in
+        guard let from, let to else { return EINVAL }
+        return link(from, to) == 0 ? 0 : errno
+      }
+    }
+    guard linked == 0 || linked == EEXIST else {
+      throw BodyFileError("marking the bodies store", linked)
+    }
+    guard hasMarker() else { throw BodyFileError("the bodies store has no marker", .notOurs) }
+  }
+
+  /// An account's directory inside the store's: a real directory (a symbolic link is refused).
+  ///
+  /// - Returns: `nil` when it does not exist and `create` is false.
+  private func checkedAccountDirectory(_ account: AccountID, create: Bool) throws -> URL? {
+    let folder = accountDirectory(account)
+    switch Self.status(folder) {
+    case .success(let info):
+      guard Self.isDirectory(info) else {
+        throw BodyFileError("an account's bodies directory is not a directory", .unsafePath)
+      }
+      return folder
+    case .failure(let code):
+      guard code == ENOENT else { throw BodyFileError("reading an account's bodies", code) }
+      guard create else { return nil }
+      let made = Self.call(folder) { mkdir($0, 0o700) }
+      if made == 0 {
+        _ = Self.call(folder) { chmod($0, 0o700) }
+        return folder
+      }
+      guard made == EEXIST else { throw BodyFileError("creating an account's bodies", made) }
+      return try checkedAccountDirectory(account, create: false)
+    }
+  }
+
   // MARK: Writing
 
-  /// Starts writing a message's body: creates its temporary file, owner-only.
+  /// Starts writing a message's body: creates its temporary file, owner-only and locked.
   package func beginWrite(_ message: MessageID, of account: AccountID) throws -> BodyWriter {
-    let folder = accountDirectory(account)
-    try Self.makeDirectory(directory, intermediates: true)
-    try Self.makeDirectory(folder, intermediates: false)
-    let random = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-    let temporary = folder.appendingPathComponent("\(message.rawValue).\(random).tmp")
-    register(message)
-    let descriptor = temporary.withUnsafeFileSystemRepresentation { path -> Int32 in
-      guard let path else { return -1 }
-      return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    _ = try checkedRoot(create: true)
+    guard let folder = try checkedAccountDirectory(account, create: true) else {
+      throw BodyFileError("creating an account's bodies", ENOENT)
     }
-    guard descriptor >= 0 else {
-      let error = BodyFileError("creating a body file", errno)
-      unregister(message, stored: false)
-      throw error
+    let temporary = folder.appendingPathComponent("\(message.rawValue).\(Self.randomName()).tmp")
+    var flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+    #if canImport(Darwin)
+      // Locked from the moment it exists.
+      flags |= O_EXLOCK
+    #endif
+    let descriptor = Self.call(temporary, returning: -1) { open($0, flags, 0o600) }
+    guard descriptor >= 0 else { throw BodyFileError("creating a body file", errno) }
+    // Held until the body is recorded or abandoned: clean-up, in this process or another,
+    // leaves a locked file alone.
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+      let code = errno
+      Self.unlinkFile(temporary)
+      _ = close(descriptor)
+      throw BodyFileError("locking a body file", code)
     }
     // The mode is final already (the umask can only remove bits); make it exact.
     _ = fchmod(descriptor, 0o600)
     let writer = BodyWriter(
       account: account, message: message, temporaryURL: temporary,
-      finalURL: fileURL(for: message, of: account), descriptor: descriptor)
+      finalURL: fileURL(for: message, of: account), descriptor: descriptor,
+      hook: hook.withLock { $0 })
     do {
       try runHook(.temporaryCreated, temporary)
     } catch {
-      if !(error is SimulatedCrash) { discard(writer) }
+      discard(writer, crashed: error is SimulatedCrash)
       throw error
     }
     return writer
   }
 
-  /// Abandons a write: deletes its temporary file.
-  package func discard(_ writer: BodyWriter) {
+  /// Abandons a write: deletes its temporary file. After a simulated crash (`crashed`), only
+  /// closes it, as the end of the process would.
+  package func discard(_ writer: BodyWriter, crashed: Bool = false) {
+    if !crashed { Self.unlinkFile(writer.temporaryURL) }
     _ = close(writer.descriptor)
-    Self.unlinkFile(writer.temporaryURL)
-    unregister(writer.message, stored: false)
   }
 
-  /// Completes a write (steps 2 to 4 above).
+  /// Completes a write (steps 2 to 5 above).
   ///
   /// - Parameters:
   ///   - date: When the body was downloaded.
   ///   - opened: Whether it is being opened now (an on-demand fetch).
   /// - Returns: The stored body, or `nil` when the message is no longer stored (its file is
   ///   then deleted).
+  /// - Throws: ``BodyFileError``, or the database's errors; nothing of the write is left then.
   package func commit(_ writer: BodyWriter, at date: Date, opened: Bool) async throws
     -> MessageBody?
   {
-    var closed = false
     do {
+      try runHook(.beforeFlush, writer.temporaryURL)
       guard fsync(writer.descriptor) == 0 else {
         throw BodyFileError("flushing a body file", errno)
       }
@@ -173,45 +354,46 @@ package final class BodyStore: Sendable {
         throw BodyFileError(
           "a body file holds \(info.st_size) bytes instead of \(writer.byteCount)", EIO)
       }
-      // Closed once whatever the result: a descriptor is never closed twice.
-      closed = true
-      guard close(writer.descriptor) == 0 else {
-        throw BodyFileError("closing a body file", errno)
-      }
       try runHook(.beforeRename, writer.temporaryURL)
-      let renamed = writer.temporaryURL.withUnsafeFileSystemRepresentation { from in
-        writer.finalURL.withUnsafeFileSystemRepresentation { to in
-          guard let from, let to else { return Int32(-1) }
-          return rename(from, to)
+      let renamed = fileOperations.withLock { _ in
+        writer.temporaryURL.withUnsafeFileSystemRepresentation { from in
+          writer.finalURL.withUnsafeFileSystemRepresentation { to -> Int32 in
+            guard let from, let to else { return EINVAL }
+            return rename(from, to) == 0 ? 0 : errno
+          }
         }
       }
-      guard renamed == 0 else { throw BodyFileError("renaming a body file", errno) }
+      guard renamed == 0 else { throw BodyFileError("renaming a body file", renamed) }
     } catch {
-      if !(error is SimulatedCrash) {
-        if !closed { _ = close(writer.descriptor) }
-        Self.unlinkFile(writer.temporaryURL)
-        unregister(writer.message, stored: false)
-      }
+      discard(writer, crashed: error is SimulatedCrash)
       throw error
     }
     Self.flushDirectory(writer.finalURL.deletingLastPathComponent())
-    let recorded: Bool
+    var recorded = false
     do {
       try runHook(.afterRename, writer.temporaryURL)
       recorded = try await database.recordBodyStored(
         writer.message, size: writer.byteCount, downloadedAt: date, openedAt: opened ? date : nil)
+      if recorded { try runHook(.afterRecord, writer.temporaryURL) }
     } catch {
-      // The final file may now exist without a record: the next reconciliation deletes it.
-      if !(error is SimulatedCrash) { unregister(writer.message, stored: false) }
+      if !(error is SimulatedCrash) && !recorded { deleteOwnFile(writer) }
+      _ = close(writer.descriptor)
       throw error
     }
     guard recorded else {
-      Self.unlinkFile(writer.finalURL)
-      unregister(writer.message, stored: false)
+      deleteOwnFile(writer)
+      _ = close(writer.descriptor)
       return nil
     }
-    unregister(writer.message, stored: true)
+    _ = close(writer.descriptor)
     return MessageBody(messageID: writer.message, fileURL: writer.finalURL, size: writer.byteCount)
+  }
+
+  /// Deletes a write's renamed file, if its name still names that file.
+  private func deleteOwnFile(_ writer: BodyWriter) {
+    var info = stat()
+    guard fstat(writer.descriptor, &info) == 0 else { return }
+    fileOperations.withLock { _ in Self.unlinkIfSame(writer.finalURL, as: info) }
   }
 
   private func runHook(_ point: WritePoint, _ url: URL) throws {
@@ -222,246 +404,265 @@ package final class BodyStore: Sendable {
   // MARK: Reading
 
   /// The stored body of a message, when the database records it and its file is complete
-  /// (`nil` otherwise). With `openedAt`, records that the body was opened then.
+  /// (`nil` otherwise). With `openedAt`, records that the body was opened then. Changes no
+  /// file.
   package func storedBody(_ message: MessageID, openedAt: Date?) async throws -> MessageBody? {
     guard let record = try await database.bodyRecord(of: message), record.state == .downloaded,
       let size = record.size
     else { return nil }
+    guard try checkedRoot(create: false) != nil,
+      try checkedAccountDirectory(record.target.accountID, create: false) != nil
+    else { return nil }
     let url = fileURL(for: message, of: record.target.accountID)
+    // Exactly the recorded size: a damaged or replaced file is never served.
     guard Self.regularFileSize(url) == size else { return nil }
     if let openedAt { try await database.recordBodyOpened(message, at: openedAt) }
     return MessageBody(messageID: message, fileURL: url, size: size)
   }
 
-  // MARK: Cleaning up
+  // MARK: Cleaning up (the syncing process only)
 
   /// Deletes the body files of an account that the database listed for deletion.
   package func collectGarbage(account: AccountID) async throws {
-    let watcher = startWatching()
-    defer { stopWatching(watcher) }
     let garbage = try await database.bodyGarbage(of: account)
     guard !garbage.isEmpty else { return }
-    let stored = try await database.storedBodies(among: garbage.map(\.messageID))
+    let folder = try checkedRoot(create: false).flatMap { _ in
+      try checkedAccountDirectory(account, create: false)
+    }
     var done: [Int64] = []
     for entry in garbage {
-      // Stored again since (an on-demand fetch after an eviction): the file is valid.
-      if stored.contains(entry.messageID) {
+      guard let folder else {
+        // No directory: no file to delete.
         done.append(entry.sequence)
         continue
       }
-      if deleteIfIdle(fileURL(for: entry.messageID, of: account), entry.messageID, watcher) {
+      let url = folder.appendingPathComponent("\(entry.messageID.rawValue).eml")
+      if try await deleteUnlessInUse(url, entry.messageID, keepingRecorded: true) {
         done.append(entry.sequence)
       }
-      // Otherwise a write of the message is in flight or just ended: the entry is looked at
-      // again next time.
+      // Otherwise a write of the message holds the file: looked at again next time.
     }
     try await database.removeBodyGarbage(done)
   }
 
   /// Makes an account's body files and its database records agree, after a crash or anything
   /// else that left them apart:
-  /// - temporary files of writes no longer in flight are deleted;
+  /// - temporary files no write holds any more are deleted;
   /// - body files the database does not record as stored, or whose size differs from the
   ///   recorded one, are deleted;
   /// - bodies recorded as stored whose file is missing or damaged are recorded as not stored
   ///   (to be downloaded again);
-  /// - anything else in the account's directory is deleted.
+  /// - entries not named as the store names them are left alone.
   package func reconcile(account: AccountID) async throws {
-    let watcher = startWatching()
-    defer { stopWatching(watcher) }
-    let folder = accountDirectory(account)
-    let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    let folder = try checkedRoot(create: false).flatMap { _ in
+      try checkedAccountDirectory(account, create: false)
+    }
+    let names = folder.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }
     var files: [MessageID: Int64?] = [:]
-    for name in names {
-      let url = folder.appendingPathComponent(name, isDirectory: false)
-      switch Self.entry(name) {
-      case .body(let message):
-        files[message] = Self.regularFileSize(url)
-      case .temporary(let message):
-        deleteIfIdle(url, message, nil)
-      case .unknown:
-        if Self.isDirectory(url) {
-          try? FileManager.default.removeItem(at: url)
-        } else {
-          Self.unlinkFile(url)
+    if let folder {
+      for name in names ?? [] {
+        let url = folder.appendingPathComponent(name, isDirectory: false)
+        switch Self.entry(name) {
+        case .body(let message):
+          files[message] = Self.regularFileSize(url)
+        case .temporary(let message):
+          _ = try await deleteUnlessInUse(url, message, keepingRecorded: false)
+        case .unknown:
+          continue
         }
       }
     }
     let recorded = try await database.storedBodies(of: account)
     for (message, size) in files {
-      let expected = recorded[message] ?? nil
+      let expected: Int64? = recorded[message] ?? nil
       if size == nil || expected == nil || size != expected {
-        deleteIfIdle(fileURL(for: message, of: account), message, watcher)
+        _ = try await deleteUnlessInUse(
+          fileURL(for: message, of: account), message, keepingRecorded: true)
       }
     }
     var missing: [MessageID] = []
     for (message, expected) in recorded {
-      let size = files[message] ?? nil
-      if size == nil || expected == nil || size != expected { missing.append(message) }
-    }
-    missing = registry.withLock { registry in
-      missing.filter { message in
-        registry.writing[message, default: 0] == 0
-          && registry.watchers[watcher]?.contains(message) != true
-      }
+      let size: Int64? = files[message] ?? nil
+      guard size == nil || expected == nil || size != expected else { continue }
+      // Looked at again: a body recorded after the listing was renamed into place before.
+      let now = folder == nil ? nil : Self.regularFileSize(fileURL(for: message, of: account))
+      if now == nil || now != expected { missing.append(message) }
     }
     if !missing.isEmpty { try await database.forgetStoredBodies(missing) }
-    if !files.isEmpty || !missing.isEmpty || !names.isEmpty {
-      try await collectGarbage(account: account)
-    }
+    try await collectGarbage(account: account)
   }
 
-  /// Deletes an account's whole body directory (the account was deleted from the store).
+  /// Deletes an account's body files and directory (the account was deleted from the store).
+  /// Entries not named as the store names them are left, with the directory holding them.
   package func removeAccount(_ account: AccountID) throws {
-    let folder = accountDirectory(account)
-    guard FileManager.default.fileExists(atPath: folder.path) else { return }
-    try FileManager.default.removeItem(at: folder)
+    guard try checkedRoot(create: false) != nil,
+      let folder = try checkedAccountDirectory(account, create: false)
+    else { return }
+    removeAccountDirectory(folder)
   }
 
   /// Deletes the body directories of accounts that are not stored any more (a crash between
-  /// deleting an account and its bodies). Only entries named like an account directory are
+  /// deleting an account and its bodies). Only directories named as the store names them are
   /// touched.
   package func removeAccounts(notIn accounts: Set<AccountID>) throws {
-    let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+    guard let root = try checkedRoot(create: false) else { return }
     let kept = Set(accounts.map { $0.rawValue.uuidString.lowercased() })
-    for name in names where !kept.contains(name) {
-      guard let uuid = UUID(uuidString: name), uuid.uuidString.lowercased() == name else {
-        continue
-      }
-      try FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+    for name in names where Self.isAccountDirectoryName(name) && !kept.contains(name) {
+      let folder = root.appendingPathComponent(name, isDirectory: true)
+      guard case .success(let info) = Self.status(folder), Self.isDirectory(info) else { continue }
+      removeAccountDirectory(folder)
     }
   }
 
-  // MARK: Writes in flight
-
-  private func register(_ message: MessageID) {
-    registry.withLock { $0.writing[message, default: 0] += 1 }
-  }
-
-  private func unregister(_ message: MessageID, stored: Bool) {
-    registry.withLock { registry in
-      let count = registry.writing[message, default: 1] - 1
-      registry.writing[message] = count > 0 ? count : nil
-      if stored {
-        for key in registry.watchers.keys { registry.watchers[key]?.insert(message) }
-      }
+  private func removeAccountDirectory(_ folder: URL) {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    for name in names where Self.entry(name) != .unknown {
+      let url = folder.appendingPathComponent(name, isDirectory: false)
+      // A file or a link is deleted itself; anything else is not the store's.
+      guard case .success(let info) = Self.status(url), !Self.isDirectory(info) else { continue }
+      fileOperations.withLock { _ in Self.unlinkFile(url) }
     }
+    _ = Self.call(folder) { rmdir($0) }
   }
 
-  private func startWatching() -> UInt64 {
-    registry.withLock { registry in
-      registry.nextWatcher += 1
-      registry.watchers[registry.nextWatcher] = []
-      return registry.nextWatcher
-    }
-  }
-
-  private func stopWatching(_ watcher: UInt64) {
-    registry.withLock { _ = $0.watchers.removeValue(forKey: watcher) }
-  }
-
-  /// Deletes a message's file unless a write of the message is in flight, or (with `watcher`)
-  /// one recorded its body as stored since the watcher started. The check and the deletion
-  /// happen together, so a write cannot slip in between.
+  /// Deletes one of the store's files for `message` unless a write holds it (it is locked), or,
+  /// with `keepingRecorded`, the database records it as stored with its size (read again after
+  /// locking it). Never follows a symbolic link: a link is deleted itself.
   ///
-  /// - Returns: Whether the file is gone.
-  @discardableResult
-  private func deleteIfIdle(_ url: URL, _ message: MessageID, _ watcher: UInt64?) -> Bool {
-    registry.withLock { registry in
-      if registry.writing[message, default: 0] > 0 { return false }
-      if let watcher, registry.watchers[watcher]?.contains(message) == true { return false }
-      Self.unlinkFile(url)
+  /// - Returns: Whether nothing is left to do for the file (it is gone, kept as recorded, or not
+  ///   a file of the store's).
+  private func deleteUnlessInUse(_ url: URL, _ message: MessageID, keepingRecorded: Bool)
+    async throws -> Bool
+  {
+    if let hook = cleanupHook.withLock({ $0 }) { await hook(message) }
+    let descriptor = Self.call(url, returning: -1) {
+      open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    }
+    guard descriptor >= 0 else {
+      switch errno {
+      case ENOENT: return true
+      case ELOOP:
+        fileOperations.withLock { _ in Self.unlinkFile(url) }
+        return true
+      default: return false
+      }
+    }
+    defer { _ = close(descriptor) }
+    var info = stat()
+    guard fstat(descriptor, &info) == 0 else { return false }
+    guard Self.isRegular(info) else { return true }
+    // A write in flight holds the lock until its body is recorded or abandoned.
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
+    if keepingRecorded, let record = try await database.bodyRecord(of: message),
+      record.state == .downloaded, record.size == Int64(info.st_size)
+    {
       return true
     }
+    fileOperations.withLock { _ in Self.unlinkIfSame(url, as: info) }
+    return true
   }
 
   // MARK: File system
 
-  /// Creates a directory owner-only (0700), or makes an existing one owner-only. Refuses a
-  /// symbolic link in its place.
-  private static func makeDirectory(_ url: URL, intermediates: Bool) throws {
-    if intermediates {
-      let parent = url.deletingLastPathComponent()
-      if !FileManager.default.fileExists(atPath: parent.path) {
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-      }
+  private enum Status {
+    case success(stat)
+    case failure(Int32)
+  }
+
+  /// The status of a path, not following a final symbolic link unless `following`.
+  private static func status(_ url: URL, following: Bool = false) -> Status {
+    var info = stat()
+    let code = call(url) { path in following ? stat(path, &info) : lstat(path, &info) }
+    return code == 0 ? .success(info) : .failure(code)
+  }
+
+  private static func isDirectory(_ info: stat) -> Bool {
+    info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+  }
+
+  private static func isRegular(_ info: stat) -> Bool {
+    info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+  }
+
+  /// Runs a system call on a path; returns its result, or `EINVAL` for a path that cannot be
+  /// represented.
+  private static func call(_ url: URL, _ body: (UnsafePointer<CChar>) -> Int32) -> Int32 {
+    url.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return EINVAL }
+      return body(path) == 0 ? 0 : errno
     }
-    let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-      guard let path else { return -1 }
-      if mkdir(path, 0o700) == 0 { return 0 }
-      let failure = errno
-      guard failure == EEXIST else { return failure }
-      return 0
-    }
-    guard result == 0 else { throw BodyFileError("creating the bodies directory", result) }
-    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-    guard attributes[.type] as? FileAttributeType == .typeDirectory else {
-      throw BodyFileError("the bodies directory is not a directory", ENOTDIR)
-    }
-    if (attributes[.posixPermissions] as? NSNumber)?.intValue != 0o700 {
-      let changed = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-        guard let path else { return -1 }
-        return chmod(path, 0o700)
-      }
-      guard changed == 0 else { throw BodyFileError("protecting the bodies directory", errno) }
+  }
+
+  /// Runs a system call on a path and returns its result as is (`fallback` for a path that
+  /// cannot be represented).
+  private static func call(
+    _ url: URL, returning fallback: Int32, _ body: (UnsafePointer<CChar>) -> Int32
+  ) -> Int32 {
+    url.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return fallback }
+      return body(path)
     }
   }
 
   /// The size of a regular file (not following a symbolic link), or `nil`.
   private static func regularFileSize(_ url: URL) -> Int64? {
-    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-      attributes[.type] as? FileAttributeType == .typeRegular
-    else { return nil }
-    return (attributes[.size] as? NSNumber)?.int64Value
-  }
-
-  private static func isDirectory(_ url: URL) -> Bool {
-    let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-    return attributes?[.type] as? FileAttributeType == .typeDirectory
+    guard case .success(let info) = status(url), isRegular(info) else { return nil }
+    return Int64(info.st_size)
   }
 
   private static func unlinkFile(_ url: URL) {
-    url.withUnsafeFileSystemRepresentation { path in
-      guard let path else { return }
-      _ = unlink(path)
-    }
+    _ = call(url) { unlink($0) }
+  }
+
+  /// Deletes `url` only if it still names the file `info` describes.
+  private static func unlinkIfSame(_ url: URL, as info: stat) {
+    guard case .success(let current) = status(url), current.st_dev == info.st_dev,
+      current.st_ino == info.st_ino
+    else { return }
+    unlinkFile(url)
   }
 
   /// Flushes a directory's entries to disk, so a rename survives a power loss. Best effort.
   private static func flushDirectory(_ url: URL) {
-    url.withUnsafeFileSystemRepresentation { path in
-      guard let path else { return }
-      let descriptor = open(path, O_RDONLY | O_CLOEXEC)
-      guard descriptor >= 0 else { return }
-      _ = fsync(descriptor)
-      _ = close(descriptor)
-    }
+    let descriptor = call(url, returning: -1) { open($0, O_RDONLY | O_CLOEXEC) }
+    guard descriptor >= 0 else { return }
+    _ = fsync(descriptor)
+    _ = close(descriptor)
+  }
+
+  private static func randomName() -> String {
+    UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
   }
 }
 
 /// A body being written to its temporary file (see ``BodyStore/beginWrite(_:of:)``). Complete
-/// it with ``BodyStore/commit(_:at:opened:)`` or abandon it with ``BodyStore/discard(_:)``.
+/// it with ``BodyStore/commit(_:at:opened:)`` or abandon it with ``BodyStore/discard(_:crashed:)``.
 package struct BodyWriter: Sendable {
   package let account: AccountID
   package let message: MessageID
   let temporaryURL: URL
   let finalURL: URL
   let descriptor: Int32
+  let hook: BodyStore.Hook?
   /// The bytes written so far.
   package private(set) var byteCount: Int64 = 0
 
   init(
-    account: AccountID, message: MessageID, temporaryURL: URL, finalURL: URL, descriptor: Int32
+    account: AccountID, message: MessageID, temporaryURL: URL, finalURL: URL, descriptor: Int32,
+    hook: BodyStore.Hook?
   ) {
     self.account = account
     self.message = message
     self.temporaryURL = temporaryURL
     self.finalURL = finalURL
     self.descriptor = descriptor
+    self.hook = hook
   }
 
   /// Appends bytes to the file.
   package mutating func append(_ data: Data) throws {
+    try hook?(.writing, temporaryURL)
     let descriptor = descriptor
     try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
       guard var base = buffer.baseAddress else { return }
@@ -482,15 +683,43 @@ package struct BodyWriter: Sendable {
 
 /// A file operation on a body failed. Holds no mail content and no path.
 package struct BodyFileError: Error, Hashable, Sendable, CustomStringConvertible {
-  package var operation: String
-  package var code: Int32
-
-  init(_ operation: String, _ code: Int32) {
-    self.operation = operation
-    self.code = code
+  /// What went wrong.
+  package enum Problem: Hashable, Sendable {
+    /// A system call failed with this `errno`.
+    case system(Int32)
+    /// The store's directory exists but does not carry the store's marker: it is not the
+    /// store's, so nothing in it is touched.
+    case notOurs
+    /// A symbolic link, or something other than a directory, where the store expects its
+    /// own directory.
+    case unsafePath
   }
 
-  package var description: String { "\(operation) failed (error \(code))" }
+  package var operation: String
+  package var problem: Problem
+
+  package init(_ operation: String, _ problem: Problem) {
+    self.operation = operation
+    self.problem = problem
+  }
+
+  package init(_ operation: String, _ code: Int32) {
+    self.init(operation, .system(code))
+  }
+
+  /// Whether the device (or the user's quota) is full.
+  package var isOutOfSpace: Bool {
+    guard case .system(let code) = problem else { return false }
+    return code == ENOSPC || code == EDQUOT
+  }
+
+  package var description: String {
+    switch problem {
+    case .system(let code): "\(operation) failed (error \(code))"
+    case .notOurs: "\(operation): the directory is not the store's"
+    case .unsafePath: "\(operation): refused"
+    }
+  }
 }
 
 /// Thrown by a test hook of ``BodyStore`` to stop a write as if the process had died there:

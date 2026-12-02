@@ -36,10 +36,14 @@ public struct SyncPolicy: Hashable, Sendable {
   /// How long a body opened on demand is kept after it was last opened, even when its message
   /// is outside the account's retention period. 30 days by default.
   public var openedBodyGracePeriod: Duration = .seconds(30 * 24 * 60 * 60)
-  /// How many times the background download tries a body that fails in a way that may pass (a
-  /// connection dropped while it was being fetched) before it stops trying it; it is then
-  /// fetched only on demand. Values below 1 count as 1.
+  /// How many times the background download tries a body whose download fails in a way that
+  /// may pass (the connection dropped after part of the body had arrived) before it sets the
+  /// body aside for ``bodyCoolDown``. A failure before any byte of the body arrived (no network)
+  /// does not count against the body. Values below 1 count as 1.
   public var bodyAttemptLimit = 3
+  /// How long the background download leaves a body alone after ``bodyAttemptLimit`` failures
+  /// before it tries the body again; on demand still tries it at once. 24 hours by default.
+  public var bodyCoolDown: Duration = .seconds(24 * 60 * 60)
 
   /// Creates a policy.
   public init(

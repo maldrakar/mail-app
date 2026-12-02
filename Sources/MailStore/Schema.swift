@@ -19,10 +19,13 @@ enum Schema {
   ///   `downloaded`.
   /// - `message.bodyDownloadedAt`, `message.bodyOpenedAt`: integer milliseconds since 1970; when
   ///   the body was stored, and when it was last opened (on demand).
-  /// - `message.bodyFailure`: why the background download stopped trying this body (the server
-  ///   refused it, or it failed too often); `NULL` while it is still wanted. An on-demand fetch
-  ///   still tries it.
-  /// - `message.bodyAttempts`: failures that may pass, counted towards that limit.
+  /// - `message.bodyFailure`: why the background download stopped trying this body for good
+  ///   (the server refused it); `NULL` while it is still wanted. An on-demand fetch still tries
+  ///   it.
+  /// - `message.bodyAttempts`: failures that may pass (a dropped connection while the body was
+  ///   arriving), counted towards the policy's limit.
+  /// - `message.bodyRetryAfter`: integer milliseconds since 1970; after that many failures the
+  ///   background download sets the body aside until then, and tries it again afterwards.
   /// - `bodyGarbage`: body files to delete, one row per message whose stored body stopped
   ///   being valid (the message or its mailbox was deleted, or the body evicted). Triggers add
   ///   the rows in the same transaction as the change, so a crash never loses one; the files
@@ -40,6 +43,7 @@ enum Schema {
         ALTER TABLE message ADD COLUMN bodyOpenedAt INTEGER;
         ALTER TABLE message ADD COLUMN bodyFailure TEXT;
         ALTER TABLE message ADD COLUMN bodyAttempts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE message ADD COLUMN bodyRetryAfter INTEGER;
 
         CREATE INDEX message_body_wanted ON message(receivedDate)
           WHERE bodyState = 'notDownloaded' AND bodyFailure IS NULL;

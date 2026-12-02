@@ -30,20 +30,23 @@ package struct BodyRecord: Hashable, Sendable {
   package var failure: String?
 }
 
-/// Which bodies the background download wants: those of messages received at or after
-/// ``notBefore`` (every message when `nil`) whose declared size is at most ``sizeLimit`` (or
-/// unknown).
+/// Which bodies the background download wants at ``now``: those of messages received at or
+/// after ``notBefore`` (every message when `nil`) whose declared size is at most ``sizeLimit``
+/// (or unknown), and that are not set aside after repeated failures until after ``now``.
 package struct BodyWindow: Hashable, Sendable {
   package var notBefore: Date?
   package var sizeLimit: Int64
+  package var now: Date
 
-  package init(notBefore: Date?, sizeLimit: Int64) {
+  package init(notBefore: Date?, sizeLimit: Int64, now: Date) {
     self.notBefore = notBefore
     self.sizeLimit = sizeLimit
+    self.now = now
   }
 
   /// The lower bound in store units; the smallest value when every message is in the window.
   var lowerBound: Int64 { notBefore.map(Rows.millis) ?? Int64.min }
+  var nowMillis: Int64 { Rows.millis(now) }
 }
 
 /// Counts of one account's bodies, for the sync status.
@@ -59,7 +62,8 @@ package struct BodyCounts: Hashable, Sendable {
   /// Bodies in the window that the background download leaves for on demand because they are
   /// larger than the window's size limit.
   package var large = 0
-  /// Bodies in the window that the background download stopped trying.
+  /// Bodies in the window that the background download stopped trying: for good (the server
+  /// refused them), or for now (set aside after repeated failures).
   package var failed = 0
 
   package init() {}
@@ -127,15 +131,15 @@ extension MailDatabase {
   }
 
   /// The next bodies the background download wants for an account, in its order: not
-  /// downloaded, not given up on, inside `window`, in a mailbox that was synchronised and is not
-  /// in `excludedMailboxes`.
+  /// downloaded, not refused, not set aside, inside `window`, in a mailbox that was
+  /// synchronised and is not in `excludedMailboxes`.
   package func bodyQueue(
     of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
     limit: Int
   ) async throws -> [BodyTarget] {
     try await writer.read { db in
       var arguments: StatementArguments = [
-        account.rawValue.uuidString, window.lowerBound, window.sizeLimit,
+        account.rawValue.uuidString, window.lowerBound, window.sizeLimit, window.nowMillis,
       ]
       var exclusion = ""
       if !excludedMailboxes.isEmpty {
@@ -151,6 +155,7 @@ extension MailDatabase {
           WHERE mailbox.accountId = ? AND message.bodyState = 'notDownloaded'
             AND message.bodyFailure IS NULL AND message.receivedDate >= ?
             AND (message.size IS NULL OR message.size <= ?)
+            AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= ?)
             AND mailbox.uidValidity IS NOT NULL \(exclusion)
           ORDER BY \(Self.queueOrder)
           LIMIT ?
@@ -174,11 +179,12 @@ extension MailDatabase {
             TOTAL(CASE WHEN wanted AND (message.size IS NULL OR message.size <= :limit)
               THEN message.size END) AS queuedBytes,
             TOTAL(wanted AND message.size > :limit) AS large,
-            TOTAL(message.bodyState = 'notDownloaded' AND message.bodyFailure IS NOT NULL
-              AND message.receivedDate >= :from) AS failed
+            TOTAL(message.bodyState = 'notDownloaded' AND message.receivedDate >= :from
+              AND (message.bodyFailure IS NOT NULL OR message.bodyRetryAfter > :now)) AS failed
           FROM (
             SELECT message.*, (message.bodyState = 'notDownloaded'
               AND message.bodyFailure IS NULL AND message.receivedDate >= :from
+              AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= :now)
               AND mailbox.uidValidity IS NOT NULL) AS wanted
             FROM message JOIN mailbox ON mailbox.id = message.mailboxId
             WHERE mailbox.accountId = :account
@@ -186,7 +192,7 @@ extension MailDatabase {
           """,
         arguments: [
           "account": account.rawValue.uuidString, "from": window.lowerBound,
-          "limit": window.sizeLimit,
+          "limit": window.sizeLimit, "now": window.nowMillis,
         ])
       var counts = BodyCounts()
       guard let row else { return counts }
@@ -213,7 +219,8 @@ extension MailDatabase {
       try db.execute(
         sql: """
           UPDATE message SET bodyState = 'downloaded', bodySize = ?, bodyDownloadedAt = ?,
-            bodyOpenedAt = COALESCE(?, bodyOpenedAt), bodyFailure = NULL, bodyAttempts = 0
+            bodyOpenedAt = COALESCE(?, bodyOpenedAt), bodyFailure = NULL, bodyAttempts = 0,
+            bodyRetryAfter = NULL
           WHERE id = ?
           """,
         arguments: [size, Rows.millis(downloadedAt), openedAt.map(Rows.millis), message.rawValue])
@@ -230,7 +237,8 @@ extension MailDatabase {
     }
   }
 
-  /// Makes the background download stop trying a body, for `reason`.
+  /// Makes the background download stop trying a body for good, for `reason` (the server
+  /// refused it).
   package func recordBodyUnavailable(_ message: MessageID, reason: String) async throws {
     try await writer.write { db in
       try db.execute(
@@ -240,23 +248,27 @@ extension MailDatabase {
   }
 
   /// Counts a failure that may pass for a body; once `limit` are counted, the background
-  /// download stops trying it.
+  /// download sets the body aside until `setAsideUntil` (and counts again from zero then).
   ///
-  /// - Returns: Whether the body was given up on now.
+  /// - Returns: Whether the body was set aside now.
   @discardableResult
-  package func recordBodyAttemptFailed(_ message: MessageID, limit: Int) async throws -> Bool {
+  package func recordBodyAttemptFailed(_ message: MessageID, limit: Int, setAsideUntil: Date)
+    async throws -> Bool
+  {
     try await writer.write { db in
+      let limit = max(limit, 1)
       try db.execute(
         sql: """
-          UPDATE message SET bodyAttempts = bodyAttempts + 1,
-            bodyFailure = CASE WHEN bodyAttempts + 1 >= ? THEN 'repeatedFailures'
-              ELSE bodyFailure END
+          UPDATE message SET
+            bodyRetryAfter = CASE WHEN bodyAttempts + 1 >= ? THEN ? ELSE bodyRetryAfter END,
+            bodyAttempts = CASE WHEN bodyAttempts + 1 >= ? THEN 0 ELSE bodyAttempts + 1 END
           WHERE id = ? AND bodyState = 'notDownloaded'
           """,
-        arguments: [max(limit, 1), message.rawValue])
-      return try String.fetchOne(
-        db, sql: "SELECT bodyFailure FROM message WHERE id = ?", arguments: [message.rawValue])
-        == "repeatedFailures"
+        arguments: [limit, Rows.millis(setAsideUntil), limit, message.rawValue])
+      guard db.changesCount > 0 else { return false }
+      return try Int.fetchOne(
+        db, sql: "SELECT bodyAttempts FROM message WHERE id = ?", arguments: [message.rawValue])
+        == 0
     }
   }
 
@@ -297,24 +309,6 @@ extension MailDatabase {
         arguments: [account.rawValue.uuidString])
       var stored: [MessageID: Int64?] = [:]
       for row in rows { stored[MessageID(rawValue: row["id"])] = row["bodySize"] as Int64? }
-      return stored
-    }
-  }
-
-  /// Of `messages`, those whose body is recorded as stored.
-  package func storedBodies(among messages: [MessageID]) async throws -> Set<MessageID> {
-    try await writer.read { db in
-      var stored = Set<MessageID>()
-      for chunk in Self.chunks(messages) {
-        let ids = try Int64.fetchAll(
-          db,
-          sql: """
-            SELECT id FROM message WHERE bodyState = 'downloaded'
-            AND id IN (\(Array(repeating: "?", count: chunk.count).joined(separator: ", ")))
-            """,
-          arguments: StatementArguments(chunk.map(\.rawValue)))
-        stored.formUnion(ids.map(MessageID.init(rawValue:)))
-      }
       return stored
     }
   }

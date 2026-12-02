@@ -105,7 +105,10 @@ public struct AccountSyncStatus: Hashable, Sendable {
 /// Where the background download of one account's message bodies stands (0015).
 ///
 /// The counts are taken from the store when the download starts and as it goes; they cover the
-/// account's retention period (every message when it keeps everything).
+/// account's retention period (every message when it keeps everything). The background
+/// download runs after each header sync, between passes: the account's
+/// ``AccountSyncStatus/activity``, ``AccountSyncStatus/finishedPasses`` and
+/// ``AccountSyncStatus/lastSuccessfulSync`` are about headers only.
 public struct BodyDownloadStatus: Hashable, Sendable {
   /// Whether bodies are being downloaded in the background right now.
   public var isDownloading: Bool
@@ -121,15 +124,22 @@ public struct BodyDownloadStatus: Hashable, Sendable {
   /// Bodies in the retention period left for on demand because they are larger than
   /// ``SyncPolicy/backgroundBodySizeLimit`` ("not downloaded: large").
   public var skippedLargeCount: Int
-  /// Bodies in the retention period that the background download stopped trying: the server
-  /// refused them, or they failed too often. They are still fetched on demand.
+  /// Bodies in the retention period that the background download stopped trying: for good
+  /// (the server refused them), or for now (set aside for ``SyncPolicy/bodyCoolDown`` after
+  /// repeated failures). They are still fetched on demand.
   public var failedCount: Int
+  /// How many times the background download went through its whole queue since the engine
+  /// started (it then waits for the next pass).
+  public var completedRuns: Int
+  /// Why bodies cannot be stored right now (the device is full, the bodies directory cannot be
+  /// used), or `nil`.
+  public var storageIssue: BodyFetchError?
 
   /// Creates a status value.
   public init(
     isDownloading: Bool = false, queuedCount: Int = 0, queuedBytes: Int64 = 0,
     downloadedCount: Int = 0, downloadedBytes: Int64 = 0, skippedLargeCount: Int = 0,
-    failedCount: Int = 0
+    failedCount: Int = 0, completedRuns: Int = 0, storageIssue: BodyFetchError? = nil
   ) {
     self.isDownloading = isDownloading
     self.queuedCount = queuedCount
@@ -138,6 +148,8 @@ public struct BodyDownloadStatus: Hashable, Sendable {
     self.downloadedBytes = downloadedBytes
     self.skippedLargeCount = skippedLargeCount
     self.failedCount = failedCount
+    self.completedRuns = completedRuns
+    self.storageIssue = storageIssue
   }
 }
 

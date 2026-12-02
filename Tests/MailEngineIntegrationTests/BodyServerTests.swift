@@ -41,17 +41,13 @@ extension EngineServerTests {
     let setup = try await BodySetup(server: server, observer: observer, policy: Self.bodyPolicy)
     defer { setup.remove() }
     let alice = setup.account
-    let updates = setup.engine.statusUpdates(bufferingPolicy: .unbounded)
     try await setup.engine.start()
-    var retried = false
-    for await status in updates {
+    // The killed connection makes the download wait and try again; the pass is not affected.
+    for await status in setup.engine.statusUpdates() {
       guard let account = status.accounts[alice.id] else { continue }
-      if case .waitingToRetry(_, let issue) = account.activity, issue.kind == .transient {
-        retried = true
-      }
-      if retried && account.activity == .idle && account.bodies.queuedCount == 0 { break }
+      if account.bodies.completedRuns >= 1 && account.bodies.queuedCount == 0 { break }
     }
-    #expect(retried, "the killed connection made the pass incomplete")
+    #expect(setup.engine.status.accounts[alice.id]?.finishedPasses == 1)
 
     // The killed body was fetched twice, the others once; all are identical to the server's.
     #expect(observer.fetches(of: 3, in: mailbox) == 2)
@@ -83,11 +79,11 @@ extension EngineServerTests {
       "mailbox", "update", "-u", server.alice.name, "--uid-validity", String(validity + 1_000),
       mailbox,
     ])
-    let passes = setup.engine.status.accounts[alice.id]?.finishedPasses ?? 0
+    let runs = setup.engine.status.accounts[alice.id]?.bodies.completedRuns ?? 0
     await setup.engine.syncNow(alice.id)
     for await status in setup.engine.statusUpdates() {
       guard let account = status.accounts[alice.id] else { continue }
-      if account.finishedPasses > passes && account.activity == .idle { break }
+      if account.bodies.completedRuns > runs { break }
     }
     for file in oldFiles {
       #expect(!FileManager.default.fileExists(atPath: file.path), "\(file.lastPathComponent)")
@@ -178,7 +174,7 @@ extension EngineTestServer {
         "From: Sender <sender@example.test>\r\nTo: Alice <alice@example.test>\r\n"
         + "Subject: \(mailbox) body \(index)\r\nMessage-ID: <body-\(index)-\(UUID().uuidString)@example.test>\r\n"
         + "Date: Tue, 01 Dec 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n"
-      FileManager.default.createFile(atPath: staging.path, contents: nil)
+      _ = FileManager.default.createFile(atPath: staging.path, contents: nil)
       let handle = try FileHandle(forWritingTo: staging)
       switch fixture {
       case .cyrillic:

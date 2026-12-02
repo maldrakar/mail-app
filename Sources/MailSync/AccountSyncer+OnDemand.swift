@@ -18,7 +18,7 @@ public struct BodyProgress: Hashable, Sendable {
   }
 }
 
-/// Why a message's body could not be returned.
+/// Why a message's body could not be returned (or stored).
 public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible {
   /// What kind of failure it is.
   public enum Kind: String, Hashable, Sendable, CaseIterable {
@@ -36,6 +36,11 @@ public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible
     /// server's certificate is not trusted (see ``issue``). Nothing is retried until the
     /// account is updated or synced by name.
     case needsAttention
+    /// The device (or the user's quota) is full: the body cannot be stored. Free some space.
+    case outOfSpace
+    /// The body could not be stored or read on the device for another reason (see
+    /// ``detail``): the bodies directory cannot be used, or the database failed.
+    case storageFailed
     /// The server refused the request, or something else failed that retrying will not fix.
     case failed
   }
@@ -44,16 +49,29 @@ public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible
   public var kind: Kind
   /// The provider's failure behind it, when there is one.
   public var issue: SyncIssue?
+  /// What failed on the device, for ``Kind/outOfSpace`` and ``Kind/storageFailed`` (no mail
+  /// content, no path).
+  public var detail: String?
 
   /// Creates an error.
-  public init(_ kind: Kind, issue: SyncIssue? = nil) {
+  public init(_ kind: Kind, issue: SyncIssue? = nil, detail: String? = nil) {
     self.kind = kind
     self.issue = issue
+    self.detail = detail
   }
 
   public var description: String {
-    guard let issue else { return kind.rawValue }
-    return "\(kind.rawValue): \(issue)"
+    var text = kind.rawValue
+    if let issue { text += ": \(issue)" }
+    if let detail { text += ": \(detail)" }
+    return text
+  }
+
+  /// The error for a local storage failure.
+  static func storage(_ error: any Error) -> BodyFetchError {
+    BodyFetchError(
+      StorageFailure.isOutOfSpace(error) ? .outOfSpace : .storageFailed,
+      detail: StorageFailure.detail(error))
   }
 }
 
@@ -65,26 +83,40 @@ struct OnDemandFetch {
   var progress: [UInt64: @Sendable (BodyProgress) -> Void] = [:]
 }
 
+/// For tests: a caller waiting until a condition on the on-demand fetches holds.
+struct OnDemandObserver {
+  var check: @Sendable (isolated AccountSyncer) -> Bool
+  var continuation: CheckedContinuation<Void, Never>
+}
+
 /// Bodies fetched on demand: a message opened whose body is not stored.
 ///
 /// - A stored body is returned at once.
-/// - Otherwise it is fetched now, on a session of its own, so it waits neither for the header
-///   sync nor for the background download (which pauses until on-demand fetches are done).
-///   On-demand fetches of an account run one at a time and share that session, which is
-///   closed when none is left.
+/// - Otherwise it is fetched now, on a session of its own, so it waits neither for a pass nor
+///   for the background download (which pauses until on-demand fetches are done; a pass never
+///   waits for them). On-demand fetches of an account run one at a time and share that session,
+///   which is closed when none is left.
 /// - Callers asking for the same body share one download; when every one of them was
 ///   cancelled, the download is cancelled too.
-/// - Failures are returned as ``BodyFetchError``: with no connection, at once, as
-///   ``BodyFetchError/Kind/notAvailableOffline``. A rejected sign-in holds the account as the
-///   header sync does, so repeated opening never repeats a failed sign-in.
+/// - Every failure is returned as ``BodyFetchError``: with no connection, at once, as
+///   ``BodyFetchError/Kind/notAvailableOffline``; a full device as
+///   ``BodyFetchError/Kind/outOfSpace``. A rejected sign-in holds the account as a pass does
+///   (``AccountSyncer/hold(_:namedSince:)``), and a held account is not signed in to at all, so
+///   opening messages never repeats a failed sign-in.
 extension AccountSyncer {
   /// The body of `target`, fetched now when it is not stored.
+  ///
+  /// - Throws: ``BodyFetchError``, or `CancellationError`.
   func body(of target: BodyTarget, progress: (@Sendable (BodyProgress) -> Void)?) async throws
     -> MessageBody
   {
     guard let bodies = context.bodies else { throw BodyFetchError(.notConfigured) }
-    if let stored = try await bodies.storedBody(target.messageID, openedAt: context.clock.now) {
-      return stored
+    do {
+      if let stored = try await bodies.storedBody(target.messageID, openedAt: context.clock.now) {
+        return stored
+      }
+    } catch {
+      throw BodyFetchError.storage(error)
     }
     if let held = heldIssue { throw BodyFetchError(.needsAttention, issue: held) }
     onDemandGeneration += 1
@@ -105,6 +137,7 @@ extension AccountSyncer {
         }
         onDemand[message]?.waiters[waiter] = continuation
         if let progress { onDemand[message]?.progress[waiter] = progress }
+        onDemandChanged()
       }
     } onCancel: {
       Task { await self.leaveOnDemandFetch(message, waiter) }
@@ -123,10 +156,13 @@ extension AccountSyncer {
       return result
     }
     onDemandRunning -= 1
-    if onDemandRunning == 0 { resumeBodyDownload() }
-    guard let fetch = onDemand[target.messageID], fetch.generation == generation else { return }
-    onDemand[target.messageID] = nil
-    for waiter in fetch.waiters.values { waiter.resume(with: result) }
+    // The background download may go on.
+    if onDemandRunning == 0 { nudge() }
+    if let fetch = onDemand[target.messageID], fetch.generation == generation {
+      onDemand[target.messageID] = nil
+      for waiter in fetch.waiters.values { waiter.resume(with: result) }
+    }
+    onDemandChanged()
   }
 
   private func fetchOnDemand(_ target: BodyTarget, _ generation: UInt64) async throws
@@ -134,26 +170,38 @@ extension AccountSyncer {
   {
     try Task.checkCancellation()
     guard let bodies = context.bodies else { throw BodyFetchError(.notConfigured) }
-    // Stored meanwhile, by the background download or an earlier fetch.
-    if let stored = try await bodies.storedBody(target.messageID, openedAt: context.clock.now) {
-      return stored
-    }
-    if let held = heldIssue { throw BodyFetchError(.needsAttention, issue: held) }
     let message = target.messageID
     let expected = target.declaredSize
+    // Taken before signing in: a named request after it wins over this attempt's failure.
+    let namedBefore = namedRequests
+    let providerError: MailProviderError
     do {
+      // Stored meanwhile, by the background download or an earlier fetch.
+      if let stored = try await bodies.storedBody(message, openedAt: context.clock.now) {
+        return stored
+      }
+      if let held = heldIssue { throw BodyFetchError(.needsAttention, issue: held) }
       let session = try await onDemandUsableSession()
       return try await downloadBody(target, on: session, into: bodies, opened: true) { received in
         self.reportProgress(
           message, generation, BodyProgress(receivedBytes: received, expectedBytes: expected))
       }
+    } catch let error as BodyFetchError {
+      throw error
+    } catch let failure as BodyDownloadFailure {
+      providerError = failure.error
     } catch let error as MailProviderError {
-      if error.sessionEnded { await closeOnDemandSession() }
-      if Task.isCancelled { throw CancellationError() }
-      throw try await onDemandError(error, target)
+      providerError = error
     } catch is BodyRowGone {
       throw BodyFetchError(.messageNotFound)
+    } catch {
+      if Task.isCancelled || error is CancellationError { throw CancellationError() }
+      if error is SimulatedCrash { throw error }
+      throw BodyFetchError.storage(error)
     }
+    if providerError.sessionEnded { await closeOnDemandSession() }
+    if Task.isCancelled { throw CancellationError() }
+    throw await onDemandError(providerError, target, namedBefore)
   }
 
   private func reportProgress(_ message: MessageID, _ generation: UInt64, _ value: BodyProgress) {
@@ -175,6 +223,7 @@ extension AccountSyncer {
     } else {
       onDemand[message] = fetch
     }
+    onDemandChanged()
   }
 
   /// Cancels every on-demand fetch and returns once they have ended (the account stops).
@@ -187,6 +236,7 @@ extension AccountSyncer {
     }
     for fetch in fetches.values { await fetch.task?.value }
     if onDemandRunning == 0 { await closeOnDemandSession() }
+    onDemandChanged()
   }
 
   private func onDemandUsableSession() async throws -> any MailProviderSession {
@@ -205,27 +255,25 @@ extension AccountSyncer {
   }
 
   /// The error an on-demand fetch returns for a provider failure, after handling the failure
-  /// as the header sync does.
-  private func onDemandError(_ error: MailProviderError, _ target: BodyTarget) async throws
-    -> BodyFetchError
-  {
+  /// as a pass does.
+  private func onDemandError(
+    _ error: MailProviderError, _ target: BodyTarget, _ namedBefore: UInt64
+  ) async -> BodyFetchError {
     let issue = SyncIssue(kind: error.kind, detail: error.detail)
     switch error.kind {
     case .transient, .cancelled:
       return BodyFetchError(.notAvailableOffline, issue: issue)
     case .messageNotFound:
-      try await database.removeMessage(target.messageID)
+      try? await database.removeMessage(target.messageID)
       return BodyFetchError(.messageNotFound, issue: issue)
     case .mailboxReset, .mailboxNotFound:
       // The next pass lists the mailboxes again and synchronises the mailbox from scratch.
       trigger(explicit: false)
       return BodyFetchError(.messageNotFound, issue: issue)
-    case .authenticationRejected, .secureConnectionFailed:
-      // Held as the header sync holds it: until the account is updated or synced by name.
-      heldIssue = issue
-      trigger(explicit: false)
-      return BodyFetchError(.needsAttention, issue: issue)
-    case .credentialsMissing:
+    case .authenticationRejected, .secureConnectionFailed, .credentialsMissing:
+      // Held as a pass holds it: until the account is updated or synced by name. The loop
+      // shows it.
+      if hold(issue, namedSince: namedBefore) { trigger(explicit: false) }
       return BodyFetchError(.needsAttention, issue: issue)
     case .permanent, .unsupported, .messageTooLarge:
       return BodyFetchError(.failed, issue: issue)
@@ -233,5 +281,28 @@ extension AccountSyncer {
       context.reportBug("the engine used a session wrongly while fetching a body: \(issue)")
       return BodyFetchError(.failed, issue: issue)
     }
+  }
+
+  // MARK: Tests
+
+  /// Waits until `check` holds of the on-demand fetches (checked whenever they change).
+  func waitForOnDemand(_ check: @escaping @Sendable (isolated AccountSyncer) -> Bool) async {
+    if check(self) { return }
+    await withCheckedContinuation { continuation in
+      onDemandObservers.append(OnDemandObserver(check: check, continuation: continuation))
+    }
+  }
+
+  private func onDemandChanged() {
+    guard !onDemandObservers.isEmpty else { return }
+    var waiting: [OnDemandObserver] = []
+    for observer in onDemandObservers {
+      if observer.check(self) {
+        observer.continuation.resume()
+      } else {
+        waiting.append(observer)
+      }
+    }
+    onDemandObservers = waiting
   }
 }

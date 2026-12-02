@@ -39,10 +39,17 @@ struct MailEngineBodyTests {
     }
 
     var bodies: URL { container.appendingPathComponent("Bodies") }
+    var store: URL { bodies.appendingPathComponent("MailBodies") }
 
     func accountFiles(_ id: AccountID) -> [String] {
-      let folder = bodies.appendingPathComponent(id.rawValue.uuidString.lowercased())
+      let folder = store.appendingPathComponent(id.rawValue.uuidString.lowercased())
       return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+    }
+
+    /// Waits until the background download went through its queue `count` times.
+    func waitForBodies(_ id: AccountID, runs count: Int) async {
+      for await status in engine.statusUpdates()
+      where (status.accounts[id]?.bodies.completedRuns ?? 0) >= count { return }
     }
 
     func waitForPasses(_ id: AccountID, _ count: Int) async {
@@ -90,7 +97,7 @@ struct MailEngineBodyTests {
     first.accounts.add(account.id, server: server, password: "pw")
     try await first.engine.addAccount(account, secret: .password("pw"))
     try await first.engine.start()
-    await first.waitForPasses(account.id, 1)
+    await first.waitForBodies(account.id, runs: 1)
     await first.engine.stop()
     #expect(first.accountFiles(account.id).isEmpty, "outside the retention period")
 
@@ -111,18 +118,18 @@ struct MailEngineBodyTests {
       account.id, server: makeServer(now: facade.clock.now, ages: [5, 60]), password: "pw")
     try await facade.engine.addAccount(account, secret: .password("pw"))
     try await facade.engine.start()
-    await facade.waitForPasses(account.id, 1)
+    await facade.waitForBodies(account.id, runs: 1)
     #expect(facade.accountFiles(account.id).count == 2)
 
     try await facade.engine.setBodyRetention(.days(30), for: account.id)
     #expect(try await facade.database.account(account.id)?.bodyRetention == .days(30))
-    await facade.waitForPasses(account.id, 2)
+    await facade.waitForBodies(account.id, runs: 2)
     let recent = try await facade.messageID(account.id, uid: 1)
     #expect(facade.accountFiles(account.id) == ["\(recent.rawValue).eml"])
 
     try await facade.engine.setBodyRetention(.keepEverything, for: account.id)
     #expect(try await facade.database.account(account.id)?.bodyRetention == .keepEverything)
-    await facade.waitForPasses(account.id, 3)
+    await facade.waitForBodies(account.id, runs: 3)
     #expect(facade.accountFiles(account.id).count == 2)
 
     let unknown = AccountID()
@@ -140,10 +147,12 @@ struct MailEngineBodyTests {
       account.id, server: makeServer(now: facade.clock.now, ages: [1, 2]), password: "pw")
     try await facade.engine.addAccount(account, secret: .password("pw"))
     try await facade.engine.start()
-    await facade.waitForPasses(account.id, 1)
+    await facade.waitForBodies(account.id, runs: 1)
     #expect(facade.accountFiles(account.id).count == 2)
     try await facade.engine.removeAccount(account.id)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: facade.bodies.path).isEmpty)
+    #expect(
+      try FileManager.default.contentsOfDirectory(atPath: facade.store.path)
+        == [".mail-bodies-store"])
     await facade.engine.stop()
   }
 

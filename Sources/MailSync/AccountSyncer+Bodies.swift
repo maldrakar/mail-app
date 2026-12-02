@@ -3,44 +3,47 @@ import MailModel
 import MailProvider
 import MailStore
 
-/// The background download of message bodies (0015), run at the end of every pass.
+/// The background download of message bodies (0015), between passes.
 ///
 /// ## What is downloaded
 /// The bodies of the account's messages received inside its retention period (every message
 /// when it keeps everything), that are not stored yet, whose header declares at most
 /// ``SyncPolicy/backgroundBodySizeLimit`` bytes (larger ones are left for on demand), and that
-/// the download has not given up on. The inbox comes first, then the other mailboxes, and junk,
+/// the download has not set aside. The inbox comes first, then the other mailboxes, and junk,
 /// trash and all mail last; newest first within each group, across its mailboxes. One body at a
-/// time, on the pass's session: the queue is the store itself (the next body is read from it
-/// each time), so it resumes after any interruption without state of its own.
+/// time: the queue is the store itself (the next body is read from it each time), so it resumes
+/// after any interruption without state of its own.
 ///
-/// ## Not starving the header sync
-/// Between two bodies the download stops when the next pass is due (the periodic interval, or
-/// the retry delay of an incomplete pass, counted from the end of the header sync) or when one
-/// was asked for (sync now, new settings). The loop then starts that pass at once, and the
-/// download goes on after its header sync. So new mail waits for at most one body.
-///
-/// While on-demand fetches run, the download pauses between two bodies.
+/// ## When
+/// After a pass that went through the mailboxes, on that pass's session, until the queue is
+/// empty. The pass is reported finished before (``AccountSyncStatus/finishedPasses``); the
+/// download reports itself in ``AccountSyncStatus/bodies``. It gives way, between two bodies,
+/// to the next pass when that is due or asked for (sync now, new settings), so new mail waits
+/// for at most one body, and to on-demand fetches, until they are done.
 ///
 /// ## Failures
-/// As in the header sync, by kind:
-/// - transient (a dropped connection): the pass ends incomplete and the account retries with
-///   the usual backoff; the body counts a failed attempt, and after
-///   ``SyncPolicy/bodyAttemptLimit`` of them the download stops trying it;
+/// - a failure that may pass (a dropped connection): the download waits with the usual backoff
+///   and tries again; the body counts a failed attempt only if part of it had arrived, and after
+///   ``SyncPolicy/bodyAttemptLimit`` of them it is set aside for ``SyncPolicy/bodyCoolDown``;
 /// - the message is gone: it is deleted locally; the mailbox was reset: its local copy is
 ///   deleted (the next pass synchronises it again); the mailbox is gone: it is skipped until
 ///   the next pass lists the mailboxes again;
-/// - refused (permanent, unsupported): the download stops trying that body (on demand still
-///   tries);
-/// - sign-in failures: the account's usual handling.
+/// - refused (permanent, unsupported): the download stops trying that body for good (on demand
+///   still tries);
+/// - sign-in failures: held as a pass holds them (``AccountSyncer/hold(_:namedSince:)``);
+/// - local storage (a full disk): reported in the status, and tried again with backoff.
 ///
 /// Every failure that ends the session counts; after ``SyncPolicy/mailboxFailuresPerPassLimit``
 /// of them the download stops until the next pass, so a server failing every body is not
 /// reconnected to in a loop.
 ///
-/// ## Eviction
-/// Before downloading, bodies of messages now outside the retention period are evicted, except
-/// those opened in the last ``SyncPolicy/openedBodyGracePeriod``; headers stay.
+/// ## Tidying
+/// Local work, without a connection, at every pass and every periodic interval in between (also
+/// while the account waits for the user or is offline): files and records are reconciled once
+/// per run of the account's task, bodies of messages now outside the retention period are
+/// evicted (except those opened in the last ``SyncPolicy/openedBodyGracePeriod``; headers
+/// stay), and the files listed for deletion are deleted. Only the process that syncs does this
+/// (see ``BodyStore``).
 extension AccountSyncer {
   /// Which bodies the background download wants at `now`.
   func bodyWindow(at now: Date) -> BodyWindow {
@@ -50,29 +53,30 @@ extension AccountSyncer {
     case .keepEverything: notBefore = nil
     }
     return BodyWindow(
-      notBefore: notBefore, sizeLimit: max(context.policy.backgroundBodySizeLimit, 0))
+      notBefore: notBefore, sizeLimit: max(context.policy.backgroundBodySizeLimit, 0), now: now)
   }
 
-  /// The body part of a pass: reconciles files and records once per run, evicts, deletes the
-  /// files listed for deletion, then downloads until the queue is empty or the next pass is due.
-  ///
-  /// - Parameter incomplete: Whether the header sync of this pass failed for some mailbox (the
-  ///   next pass is then due after a retry delay instead of the periodic interval).
-  func downloadBodies(incomplete: Bool) async throws {
+  // MARK: Tidying
+
+  /// The local work on the account's body files (see the type's documentation).
+  func maintainBodies() async throws {
     guard let bodies = context.bodies else { return }
-    let finished = passState.headersFinished ?? context.clock.now
-    let interval =
-      incomplete
-      ? context.policy.retryDelay(attempt: retryAttempt + 1, random: context.random())
-      : context.policy.periodicInterval.timeInterval
-    let due = finished.addingTimeInterval(interval)
     if !bodiesReconciled {
       try await bodies.reconcile(account: id)
       bodiesReconciled = true
     }
     try await evictBodies()
     try await bodies.collectGarbage(account: id)
-    try await downloadQueuedBodies(bodies, until: due)
+    try await publishBodyCounts(downloading: false)
+  }
+
+  /// ``maintainBodies()``, reporting a failure in the status.
+  func tidyBodies() async {
+    do {
+      try await maintainBodies()
+    } catch {
+      reportStorage(error)
+    }
   }
 
   /// Evicts the bodies outside the retention period (see the type's documentation).
@@ -84,90 +88,155 @@ extension AccountSyncer {
       of: id, receivedBefore: notBefore, keepingOpenedSince: openedSince)
   }
 
-  private func downloadQueuedBodies(_ bodies: BodyStore, until due: Date) async throws {
+  // MARK: Downloading
+
+  /// Downloads queued bodies until the queue is empty, the next pass is due at `deadline` or
+  /// asked for, an on-demand fetch waits, or a failure stops it.
+  ///
+  /// - Throws: Only `CancellationError` (or a simulated crash in tests).
+  func downloadQueuedBodies(until deadline: Date?) async throws -> BodyDownloadEnd {
+    guard let bodies = context.bodies else { return .finished }
+    let namedBefore = namedRequests
     var skippedMailboxes = Set<MailboxID>()
     var sessionsLost = 0
     let sessionLimit = max(context.policy.mailboxFailuresPerPassLimit, 1)
-    var counts = try await publishBodyCounts(downloading: true)
-    do {
-      while true {
-        try Task.checkCancellation()
-        if isRunning && (triggered || context.clock.now >= due) {
-          passState.bodiesReachedDeadline = true
-          break
-        }
-        if onDemandRunning > 0 {
-          await pauseBodyDownload()
-          continue
-        }
-        let window = bodyWindow(at: context.clock.now)
-        guard
-          let target = try await database.bodyQueue(
-            of: id, window: window, excludingMailboxes: skippedMailboxes, limit: 1
-          ).first
-        else { break }
-        do {
-          let body = try await downloadBody(
-            target, on: try await usableSession(), into: bodies, opened: false, progress: nil)
-          counts.queued = max(counts.queued - 1, 0)
-          counts.queuedBytes = max(counts.queuedBytes - (target.declaredSize ?? 0), 0)
-          counts.downloaded += 1
-          counts.downloadedBytes += body.size
-          publish(counts, downloading: true)
-        } catch is BodyRowGone {
-          // Deleted while it was downloaded (its file is deleted too).
-          counts = try await publishBodyCounts(downloading: true)
-        } catch let error as MailProviderError where !Task.isCancelled {
-          let stop = try await handleBodyFailure(error, target, &skippedMailboxes)
-          if error.sessionEnded {
-            await closeSession()
-            sessionsLost += 1
-          }
-          counts = try await publishBodyCounts(downloading: true)
-          if stop || sessionsLost >= sessionLimit { break }
-        }
+    var counts = (try? await publishBodyCounts(downloading: true)) ?? BodyCounts()
+    var end = BodyDownloadEnd.finished
+    loop: while true {
+      if Task.isCancelled {
+        publish(counts, downloading: false)
+        throw CancellationError()
       }
-    } catch {
-      publish(counts, downloading: false)
-      throw error
+      if isRunning && (triggered || deadline.map({ context.clock.now >= $0 }) ?? false) {
+        end = .interrupted
+        break
+      }
+      if onDemandRunning > 0 {
+        end = .interrupted
+        break
+      }
+      let target: BodyTarget?
+      do {
+        target = try await database.bodyQueue(
+          of: id, window: bodyWindow(at: context.clock.now),
+          excludingMailboxes: skippedMailboxes, limit: 1
+        ).first
+      } catch {
+        end = reportStorage(error)
+        break
+      }
+      guard let target else {
+        do {
+          // Files of messages deleted meanwhile (gone from the server, a reset mailbox).
+          try await bodies.collectGarbage(account: id)
+        } catch {
+          end = reportStorage(error)
+        }
+        break
+      }
+      do {
+        let body = try await downloadBody(
+          target, on: try await usableSession(), into: bodies, opened: false, progress: nil)
+        counts.queued = max(counts.queued - 1, 0)
+        counts.queuedBytes = max(counts.queuedBytes - (target.declaredSize ?? 0), 0)
+        counts.downloaded += 1
+        counts.downloadedBytes += body.size
+        publish(counts, downloading: true)
+        hub.update(id) { $0.bodies.storageIssue = nil }
+        continue
+      } catch is BodyRowGone {
+        // Deleted while it was downloaded (its file is deleted too).
+      } catch let failure as BodyDownloadFailure where !Task.isCancelled {
+        if let decided = await handleBodyFailure(
+          failure.error, received: failure.received, target, &skippedMailboxes, namedBefore)
+        {
+          end = decided
+          break loop
+        }
+        if failure.error.sessionEnded {
+          await closeSession()
+          sessionsLost += 1
+        }
+        if sessionsLost >= sessionLimit {
+          end = .stopped(nil)
+          break loop
+        }
+      } catch let failure as AccountFailure where !Task.isCancelled {
+        // Opening the session failed: nothing of the body arrived.
+        end =
+          await handleBodyFailure(
+            failure.error, received: 0, target, &skippedMailboxes, namedBefore)
+          ?? .stopped(failure.error)
+        break loop
+      } catch {
+        if Task.isCancelled || error is CancellationError || error is SimulatedCrash {
+          publish(counts, downloading: false)
+          throw error
+        }
+        end = reportStorage(error)
+        break loop
+      }
+      counts =
+        (try? await database.bodyCounts(of: id, window: bodyWindow(at: context.clock.now)))
+        ?? counts
+      publish(counts, downloading: true)
     }
-    // Files of messages deleted meanwhile (gone from the server, a reset mailbox).
-    try await bodies.collectGarbage(account: id)
-    try await publishBodyCounts(downloading: false)
+    counts =
+      (try? await database.bodyCounts(of: id, window: bodyWindow(at: context.clock.now)))
+      ?? counts
+    publish(counts, downloading: false, completed: end.isFinished)
+    return end
   }
 
-  /// Handles a failure of one body's download (see the type's documentation).
+  /// Handles a provider failure of one body's download (see the type's documentation).
   ///
-  /// - Returns: Whether the download stops for this pass.
+  /// - Parameter received: The bytes of the body that had arrived.
+  /// - Returns: How the download ends, or `nil` when it goes on with the next body.
   private func handleBodyFailure(
-    _ error: MailProviderError, _ target: BodyTarget, _ skippedMailboxes: inout Set<MailboxID>
-  ) async throws -> Bool {
+    _ error: MailProviderError, received: Int64, _ target: BodyTarget,
+    _ skippedMailboxes: inout Set<MailboxID>, _ namedBefore: UInt64
+  ) async -> BodyDownloadEnd? {
     let issue = SyncIssue(kind: error.kind, detail: error.detail)
-    switch error.kind {
-    case .messageNotFound:
-      try await database.removeMessage(target.messageID)
-      return false
-    case .mailboxReset:
-      try await database.resetMailbox(target.mailboxID)
-      skippedMailboxes.insert(target.mailboxID)
-      return false
-    case .mailboxNotFound:
-      skippedMailboxes.insert(target.mailboxID)
-      return false
-    case .permanent, .unsupported, .messageTooLarge:
-      try await database.recordBodyUnavailable(target.messageID, reason: error.kind.rawValue)
-      return false
-    case .invalidRequest:
-      context.reportBug("the engine used a session wrongly while downloading a body: \(issue)")
-      await closeSession()
-      return true
-    case .transient, .cancelled:
-      await closeSession()
-      try await database.recordBodyAttemptFailed(
-        target.messageID, limit: context.policy.bodyAttemptLimit)
-      throw IncompletePass(error: error)
-    case .authenticationRejected, .credentialsMissing, .secureConnectionFailed:
-      throw AccountFailure(error: error)
+    do {
+      switch error.kind {
+      case .messageNotFound:
+        try await database.removeMessage(target.messageID)
+        return nil
+      case .mailboxReset:
+        try await database.resetMailbox(target.mailboxID)
+        skippedMailboxes.insert(target.mailboxID)
+        return nil
+      case .mailboxNotFound:
+        skippedMailboxes.insert(target.mailboxID)
+        return nil
+      case .permanent, .unsupported, .messageTooLarge:
+        try await database.recordBodyUnavailable(target.messageID, reason: error.kind.rawValue)
+        return nil
+      case .invalidRequest:
+        context.reportBug("the engine used a session wrongly while downloading a body: \(issue)")
+        await closeSession()
+        return .stopped(nil)
+      case .transient, .cancelled:
+        await closeSession()
+        // A connection that fails before the body starts (no network) says nothing about it.
+        if received > 0 {
+          let until = context.clock.now.addingTimeInterval(
+            context.policy.bodyCoolDown.timeInterval)
+          try await database.recordBodyAttemptFailed(
+            target.messageID, limit: context.policy.bodyAttemptLimit, setAsideUntil: until)
+        }
+        return .retryLater(error)
+      case .authenticationRejected, .credentialsMissing, .secureConnectionFailed:
+        await closeSession()
+        guard hold(issue, namedSince: namedBefore) else { return .stopped(error) }
+        hub.update(id) { status in
+          status.activity = .needsAttention(issue)
+          status.nextSync = nil
+        }
+        return .held(error)
+      }
+    } catch {
+      return reportStorage(error)
     }
   }
 
@@ -176,15 +245,17 @@ extension AccountSyncer {
   /// - Parameters:
   ///   - opened: Whether the body is being opened (an on-demand fetch).
   ///   - progress: Called with the number of bytes received after each chunk.
-  /// - Throws: ``BodyRowGone`` when the message was deleted meanwhile; the provider's errors;
-  ///   the store's errors.
+  /// - Throws: ``BodyRowGone`` when the message was deleted meanwhile;
+  ///   ``BodyDownloadFailure`` for the provider's errors; the store's errors.
   func downloadBody(
     _ target: BodyTarget, on session: any MailProviderSession, into bodies: BodyStore,
     opened: Bool, progress: ((Int64) -> Void)?
   ) async throws -> MessageBody {
     guard let validity = target.uidValidity else {
-      throw MailProviderError(
-        .permanent, "the message's mailbox was never synchronised", sessionEnded: false)
+      throw BodyDownloadFailure(
+        error: MailProviderError(
+          .permanent, "the message's mailbox was never synchronised", sessionEnded: false),
+        received: 0)
     }
     var writer = try bodies.beginWrite(target.messageID, of: target.accountID)
     do {
@@ -199,7 +270,10 @@ extension AccountSyncer {
       }
       try Task.checkCancellation()
     } catch {
-      if !(error is SimulatedCrash) { bodies.discard(writer) }
+      bodies.discard(writer, crashed: error is SimulatedCrash)
+      if let error = error as? MailProviderError {
+        throw BodyDownloadFailure(error: error, received: writer.byteCount)
+      }
       throw error
     }
     guard let body = try await bodies.commit(writer, at: context.clock.now, opened: opened) else {
@@ -219,38 +293,69 @@ extension AccountSyncer {
     return counts
   }
 
-  private func publish(_ counts: BodyCounts, downloading: Bool) {
+  private func publish(_ counts: BodyCounts, downloading: Bool, completed: Bool = false) {
     hub.update(id) { status in
-      status.bodies = BodyDownloadStatus(
-        isDownloading: downloading, queuedCount: counts.queued, queuedBytes: counts.queuedBytes,
-        downloadedCount: counts.downloaded, downloadedBytes: counts.downloadedBytes,
-        skippedLargeCount: counts.large, failedCount: counts.failed)
+      status.bodies.isDownloading = downloading
+      status.bodies.queuedCount = counts.queued
+      status.bodies.queuedBytes = counts.queuedBytes
+      status.bodies.downloadedCount = counts.downloaded
+      status.bodies.downloadedBytes = counts.downloadedBytes
+      status.bodies.skippedLargeCount = counts.large
+      status.bodies.failedCount = counts.failed
+      if completed { status.bodies.completedRuns += 1 }
     }
   }
 
-  // MARK: Pausing for on-demand fetches
+  /// Reports a local storage failure in the status.
+  ///
+  /// - Returns: How the download ends: tried again later, or stopped when the bodies directory
+  ///   cannot be used as it is.
+  @discardableResult
+  func reportStorage(_ error: any Error) -> BodyDownloadEnd {
+    let issue = BodyFetchError.storage(error)
+    hub.update(id) { $0.bodies.storageIssue = issue }
+    if let fileError = error as? BodyFileError,
+      fileError.problem == .notOurs || fileError.problem == .unsafePath
+    {
+      return .stopped(error)
+    }
+    return .retryLater(error)
+  }
+}
 
-  /// Waits until no on-demand fetch runs, a pass is asked for, or the task is cancelled.
-  private func pauseBodyDownload() async {
-    await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        if onDemandRunning == 0 || (isRunning && triggered) || Task.isCancelled {
-          continuation.resume()
-        } else {
-          bodyPause = continuation
-        }
-      }
-    } onCancel: {
-      Task { await self.resumeBodyDownload() }
+/// How a run of the background download ended.
+enum BodyDownloadEnd {
+  /// The queue is empty.
+  case finished
+  /// It gave way: to a pass, an on-demand fetch, or cancellation.
+  case interrupted
+  /// A failure that may pass: tried again after a delay.
+  case retryLater(any Error)
+  /// Stopped until the next pass.
+  case stopped((any Error)?)
+  /// The account is held (a rejected sign-in).
+  case held(MailProviderError)
+
+  var isFinished: Bool {
+    if case .finished = self { return true }
+    return false
+  }
+
+  /// The failure that ended it, if any.
+  var error: (any Error)? {
+    switch self {
+    case .finished, .interrupted: nil
+    case .retryLater(let error): error
+    case .stopped(let error): error
+    case .held(let error): error
     }
   }
+}
 
-  /// Ends a pause of the background download, if there is one.
-  func resumeBodyDownload() {
-    guard let bodyPause else { return }
-    self.bodyPause = nil
-    bodyPause.resume()
-  }
+/// The provider failed while a body was downloaded, after `received` bytes of it had arrived.
+struct BodyDownloadFailure: Error {
+  var error: MailProviderError
+  var received: Int64
 }
 
 /// The message was deleted from the store while its body was downloaded.
