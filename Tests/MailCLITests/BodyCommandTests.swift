@@ -233,6 +233,56 @@ struct SyncBodiesTests {
     #expect(both.status == ExitStatus.usage)
   }
 
+  @Test func aPasswordRejectedDuringTheDownloadNeedsAttention() async throws {
+    let harness = try Harness()
+    let server = bodyServer(
+      now: harness.clock.now, [(1, eightBitBody), (2, Data("Subject: b\r\n\r\nB\r\n".utf8))])
+    try await harness.addAccount("alice@example.test", password: "a", server: server)
+    // The headers sync; the download's sign-in is then rejected (the password was changed).
+    server.failNext(
+      .fetchBody,
+      with: MailProviderError(
+        .authenticationRejected, "[AUTHENTICATIONFAILED] Authentication failed.",
+        sessionEnded: true))
+    let result = await harness.run(["sync", "--bodies", "--json"])
+    #expect(result.status == ExitStatus.needsAttention, "\(result.output)")
+    let summary = try #require(try jsonLines(result.output).last)
+    #expect(summary["result"] as? String == "needsAttention")
+    #expect(summary["exitCode"] as? Int == 2)
+    let account = try #require((summary["accounts"] as? [[String: Any]])?.first)
+    #expect(account["result"] as? String == "needsAttention")
+    let bodies = try #require(account["bodies"] as? [String: Any])
+    #expect(bodies["result"] as? String == "failed")
+    #expect(
+      (bodies["error"] as? [String: Any])?["code"] as? String == "authenticationRejected")
+  }
+
+  @Test func anErrorTheServerReportedIsNotWordedAsAConnectionProblem() async throws {
+    let harness = try Harness()
+    try await harness.addAccount("alice@example.test", password: "a")
+    harness.failConnections(
+      to: "imap.example.test",
+      with: MailProviderError(
+        .transient, "\(CLIError.serverErrorPrefix): NO [UNAVAILABLE] Maintenance",
+        sessionEnded: true))
+    let result = await harness.run(["sync"])
+    #expect(result.status == ExitStatus.failure)
+    #expect(
+      result.output.contains(
+        "imap.example.test:993 reported an error: NO [UNAVAILABLE] Maintenance. This is usually "
+          + "temporary; try again later."), "\(result.output)")
+    #expect(!result.output.contains("Check the host name"))
+    #expect(!result.output.contains("Could not reach"))
+
+    // A connection that fails is still worded as one.
+    harness.failConnections(
+      to: "imap.example.test",
+      with: MailProviderError(.transient, "connection refused", sessionEnded: true))
+    let refused = await harness.run(["sync"])
+    #expect(refused.output.contains("Could not reach imap.example.test:993: connection refused"))
+    #expect(refused.output.contains("Check the host name"))
+  }
+
   @Test func watchReportsTheBackgroundDownload() async throws {
     let harness = try Harness()
     try await harness.addAccount(
@@ -460,33 +510,126 @@ struct ShowCommandTests {
     let (harness, _) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
     let finish = DispatchSemaphore(value: 0)
-    let file = harness.databaseFile.path
-    // Once show has opened the database, another process starts a write transaction.
+    // Once show has opened the database, another process starts a write transaction, and ends
+    // it from a thread of its own while show records that the message was opened (or is about
+    // to): show's write waits for it inside SQLite (the busy timeout).
     harness.onCredentialStore {
-      let began = DispatchSemaphore(value: 0)
-      Thread {
-        guard let writer = try? DatabaseQueue(path: file) else {
-          began.signal()
-          return
-        }
-        try? writer.inDatabase { db in
-          try db.execute(sql: "BEGIN IMMEDIATE")
-          began.signal()
-          finish.wait()
-          try db.execute(sql: "ROLLBACK")
-        }
-      }.start()
-      began.wait()
+      holdWrite(on: harness.databaseFile, until: finish)
+      Thread { finish.signal() }.start()
     }
-    let run = Task { await harness.run(["show", id]) }
-    // Recording that the message was opened finds the database locked: show waits on the clock.
-    await harness.clock.waitForSleepers(1)
-    harness.onCredentialStore(nil)
-    finish.signal()
-    harness.clock.advance(by: .milliseconds(50))
-    let result = await run.value
+    let result = await harness.run(["show", id])
     #expect(result.status == 0, "\(result.errors)")
     #expect(result.outputBytes == eightBitBody)
+  }
+
+  @Test func aDatabaseBusyForLongerThanTheTimeoutIsReported() async throws {
+    let (harness, _) = try await syncedHarness()
+    let id = try await messageReference(harness, uid: 1)
+    harness.setBusyTimeout(0.02)
+    let finish = DispatchSemaphore(value: 0)
+    defer { finish.signal() }
+    harness.onCredentialStore { holdWrite(on: harness.databaseFile, until: finish) }
+    let output = harness.directory.appendingPathComponent("out.eml")
+    let result = await harness.run(["show", id, "--output", output.path, "--json"])
+    #expect(result.status == ExitStatus.failure)
+    let error = try #require(try json(result.errors)["error"] as? [String: Any])
+    #expect(error["code"] as? String == "busy")
+    #expect(
+      (error["message"] as? String)?.hasPrefix(
+        "The message could not be read: another mail-app process kept the local database busy")
+        == true, "\(error)")
+    #expect(!FileManager.default.fileExists(atPath: output.path))
+  }
+
+  @Test func aDashIsStandardOutput() async throws {
+    let (harness, _) = try await syncedHarness()
+    let id = try await messageReference(harness, uid: 1)
+    let piped = await harness.run(["show", id, "--output", "-"])
+    #expect(piped.status == 0, "\(piped.errors)")
+    #expect(piped.outputBytes == eightBitBody)
+    #expect(!FileManager.default.fileExists(atPath: harness.directory.path + "/-"))
+    // Still not to a terminal.
+    let terminal = await harness.run(["show", id, "--output", "-"], terminal: outputTerminal)
+    #expect(terminal.status == ExitStatus.usage)
+    #expect(terminal.outputBytes.isEmpty)
+    // With --json, standard output holds the document.
+    let both = await harness.run(["show", id, "--output", "-", "--json"])
+    #expect(both.status == ExitStatus.usage)
+  }
+}
+
+/// Starts a write transaction on `file` from another connection (as another process would)
+/// and returns once it has begun; it ends when `finish` is signalled.
+func holdWrite(on file: URL, until finish: DispatchSemaphore) {
+  let began = DispatchSemaphore(value: 0)
+  Thread {
+    guard let writer = try? DatabaseQueue(path: file.path) else {
+      began.signal()
+      return
+    }
+    var signalled = false
+    try? writer.inDatabase { db in
+      try db.execute(sql: "BEGIN IMMEDIATE")
+      signalled = true
+      began.signal()
+      finish.wait()
+      try db.execute(sql: "ROLLBACK")
+    }
+    if !signalled { began.signal() }
+  }.start()
+  began.wait()
+}
+
+/// `--output` writes through a temporary file or not at all: a copy that fails half way leaves
+/// nothing behind, and a file it was to replace as it was.
+@Suite struct OutputFileTests {
+  /// A source that delivers `chunks` chunks of "x" and then fails.
+  private func failingSource(after chunks: Int) -> (UnsafeMutableRawBufferPointer) throws -> Int {
+    var delivered = 0
+    return { buffer in
+      guard delivered < chunks else {
+        throw CLIError(.store, "The stored message could not be read: Input/output error.")
+      }
+      delivered += 1
+      for index in 0..<100 { buffer[index] = UInt8(ascii: "x") }
+      return 100
+    }
+  }
+
+  private func entries(_ directory: URL) throws -> [String] {
+    try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+  }
+
+  @Test func aCopyThatFailsHalfWayLeavesNoFile() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "output-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let target = directory.appendingPathComponent("message.eml")
+
+    #expect(throws: CLIError.self) {
+      try OutputFile.write(to: target, replacing: false, from: failingSource(after: 3))
+    }
+    #expect(try entries(directory) == [])
+
+    // Replacing: the old file stays exactly as it was, and no temporary file is left.
+    try Data("original\r\n".utf8).write(to: target)
+    #expect(throws: CLIError.self) {
+      try OutputFile.write(to: target, replacing: true, from: failingSource(after: 3))
+    }
+    #expect(try entries(directory) == ["message.eml"])
+    #expect(try Data(contentsOf: target) == Data("original\r\n".utf8))
+
+    // A copy that succeeds replaces it.
+    var sent = false
+    try OutputFile.write(to: target, replacing: true) { buffer in
+      guard !sent else { return 0 }
+      sent = true
+      buffer[0] = UInt8(ascii: "y")
+      return 1
+    }
+    #expect(try Data(contentsOf: target) == Data("y".utf8))
+    #expect(try entries(directory) == ["message.eml"])
   }
 }
 

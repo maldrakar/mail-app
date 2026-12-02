@@ -13,11 +13,29 @@ public struct SyncIssue: Hashable, Sendable, CustomStringConvertible {
   public var kind: MailProviderError.Kind
   /// A description without secrets.
   public var detail: String
+  /// Set when the failure happened on this device, in the local store, and not at the server
+  /// or on the network. ``kind`` is then ``MailProvider/MailProviderError/Kind/transient``
+  /// (retried later), and ``detail`` says what failed.
+  public var localFailure: LocalFailure?
+
+  /// A failure of the local store.
+  public enum LocalFailure: String, Hashable, Sendable {
+    /// Another process kept the database locked for longer than
+    /// ``MailStore/MailDatabase/busyTimeout``.
+    case busy
+    /// The device (or the user's quota) is full.
+    case outOfSpace
+    /// Another failure of the database or of the body files.
+    case failed
+  }
 
   /// Creates an issue.
-  public init(kind: MailProviderError.Kind, detail: String) {
+  public init(
+    kind: MailProviderError.Kind, detail: String, localFailure: LocalFailure? = nil
+  ) {
     self.kind = kind
     self.detail = detail
+    self.localFailure = localFailure
   }
 
   public var description: String { "\(kind.rawValue): \(detail)" }

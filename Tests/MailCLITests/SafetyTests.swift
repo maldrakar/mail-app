@@ -4,6 +4,7 @@ import MailCredentials
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import MailStore
 import MailSync
 import Testing
 
@@ -775,8 +776,8 @@ struct ConcurrentUseTests {
     server.appendMessages(3, to: "INBOX")
     try await harness.addAccount("alice@example.test", password: "a", server: server)
     #expect(await harness.run(["sync"]).status == 0)
-    let database = try await DataDirectory.openDatabase(
-      in: harness.dataDirectory, clock: harness.clock)
+    let database = try DataDirectory.openDatabase(
+      in: harness.dataDirectory, busyTimeout: MailDatabase.busyTimeout)
     let account = try #require(try await database.accounts().first)
 
     let finish = DispatchSemaphore(value: 0)
@@ -786,21 +787,6 @@ struct ConcurrentUseTests {
     #expect(try await database.mailboxes(of: account.id).count == 6)
     finish.signal()
     writer.inDatabase { _ in }
-  }
-
-  /// The result of `run` if it has finished, or `nil` once it is asleep on `clock`, whichever
-  /// comes first.
-  private func finishedOrAsleep(
-    _ run: Task<Harness.Result, Never>, on clock: ManualSyncClock
-  ) async -> Harness.Result? {
-    let (events, continuation) = AsyncStream<Harness.Result?>.makeStream()
-    Task {
-      await clock.waitForSleepers(1)
-      continuation.yield(nil)
-    }
-    Task { continuation.yield(await run.value) }
-    for await event in events { return event }
-    return nil
   }
 
   @Test func readOnlyCommandsWaitOutAWriteTransactionWhenOpening() async throws {
@@ -813,47 +799,85 @@ struct ConcurrentUseTests {
     for arguments in [
       ["account", "list"], ["status"], ["mailboxes"], ["messages"], ["verify", "--deep"],
     ] {
-      let start = harness.clock.now
       let finish = DispatchSemaphore(value: 0)
       let writer = try await holdWriteTransaction(on: harness.databaseFile, until: finish)
       let run = Task { await harness.run(arguments) }
-      // The command found the database locked and waits on the clock to try again.
-      let early = await finishedOrAsleep(run, on: harness.clock)
-      try #require(early == nil, "\(arguments) did not wait: \(early?.errors ?? "")")
-      // The writer commits (here: rolls back) and the next attempt opens the database.
+      // The writer commits (here: rolls back) while the command opens the database, or waits
+      // for it inside SQLite (its busy timeout): either way the command goes on.
       finish.signal()
       writer.inDatabase { _ in }
-      harness.clock.advance(by: .milliseconds(50))
       let result = await run.value
       #expect(result.status == 0, "\(arguments): \(result.errors)")
       #expect(!result.output.contains("changing"), "uncommitted changes are not seen")
-      #expect(harness.clock.now.timeIntervalSince(start) < DataDirectory.busyWait)
     }
   }
 
-  @Test func openingGivesUpAfterFiveSecondsOfAWriteTransaction() async throws {
+  @Test func openingGivesUpWhenAWriteTransactionOutlastsTheBusyTimeout() async throws {
     let harness = try Harness()
     try await harness.addAccount("alice@example.test", password: "a")
-    let start = harness.clock.now
+    harness.setBusyTimeout(0.02)
     let finish = DispatchSemaphore(value: 0)
     let writer = try await holdWriteTransaction(on: harness.databaseFile, until: finish)
-    let run = Task { await harness.run(["status", "--json"]) }
-    var early = await finishedOrAsleep(run, on: harness.clock)
-    try #require(early == nil, "did not wait: \(early?.errors ?? "")")
-    // Still trying just before the five seconds are up.
-    harness.clock.advance(to: start.addingTimeInterval(4.95))
-    early = await finishedOrAsleep(run, on: harness.clock)
-    try #require(early == nil, "gave up too early: \(early?.errors ?? "")")
-    // Gives up at five seconds.
-    harness.clock.advance(to: start.addingTimeInterval(5))
-    let result = await run.value
+    let result = await harness.run(["status", "--json"])
+    finish.signal()
+    writer.inDatabase { _ in }
     #expect(result.status == ExitStatus.failure)
     let error = try #require(try json(result.errors)["error"] as? [String: Any])
     #expect(error["code"] as? String == "busy")
     #expect(
       (error["message"] as? String)?.contains(
         "Another mail-app process is using the data directory") == true)
-    finish.signal()
-    writer.inDatabase { _ in }
+  }
+
+  /// A sync whose writes find the database locked by another process for longer than the busy
+  /// timeout fails as a local problem (code `busy`), never as a network one.
+  @Test func aBusyDatabaseIsNotReportedAsANetworkProblem() async throws {
+    let harness = try Harness()
+    let server = FakeMailServer()
+    server.appendMessages(3, to: "INBOX")
+    try await harness.addAccount("alice@example.test", password: "a", server: server)
+    harness.setBusyTimeout(0.02)
+    let finish = DispatchSemaphore(value: 0)
+    let file = harness.databaseFile
+    // Once sync has opened the database, another process holds a write transaction.
+    harness.onCredentialStore {
+      let began = DispatchSemaphore(value: 0)
+      Thread {
+        guard let writer = try? DatabaseQueue(path: file.path) else {
+          began.signal()
+          return
+        }
+        try? writer.inDatabase { db in
+          try db.execute(sql: "BEGIN IMMEDIATE")
+          began.signal()
+          finish.wait()
+          try db.execute(sql: "ROLLBACK")
+        }
+      }.start()
+      began.wait()
+    }
+    defer { finish.signal() }
+
+    let result = await harness.run(["sync", "--json"])
+    #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")
+    let lines = try jsonLines(result.output)
+    let summary = try #require(lines.last)
+    let account = try #require((summary["accounts"] as? [[String: Any]])?.first)
+    #expect(account["result"] as? String == "failed")
+    let error = try #require(account["error"] as? [String: Any])
+    #expect(error["code"] as? String == "busy", "\(error)")
+    let message = try #require(error["message"] as? String)
+    #expect(message.contains("kept the local database busy"), "\(message)")
+    #expect(!message.contains("Could not reach"))
+    #expect(!message.contains("network"))
+    let pass = try #require(lines.first { $0["type"] as? String == "pass" })
+    #expect((pass["error"] as? [String: Any])?["code"] as? String == "busy")
+
+    // The same transaction is still open.
+    harness.onCredentialStore(nil)
+    let human = await harness.run(["sync"])
+    #expect(human.status == ExitStatus.failure)
+    #expect(human.output.contains("kept the local database busy"), "\(human.output)")
+    #expect(!human.output.contains("Check the host name"))
   }
 }

@@ -3,6 +3,7 @@ import MailCredentials
 import MailEngine
 import MailModel
 import MailProvider
+import MailStore
 import MailSync
 
 /// Somewhere text goes: standard output, standard error, or a buffer in tests.
@@ -13,10 +14,10 @@ public protocol TextOutput: Sendable {
 
 /// Somewhere bytes go unchanged: standard output for a raw message, or a buffer in tests.
 public protocol ByteOutput: Sendable {
-  /// Writes `data` exactly as it is.
+  /// Writes `bytes` exactly as they are. The buffer is reused once this returns.
   ///
   /// - Throws: When the bytes cannot be written.
-  func write(bytes data: Data) throws
+  func write(bytes: UnsafeRawBufferPointer) throws
 }
 
 /// Where input comes from: standard input and the terminal, or a script in tests.
@@ -108,14 +109,16 @@ public struct CLIEnvironment: Sendable {
   public var credentialStore: @Sendable (_ dataDirectory: URL) throws -> any CredentialStore
   /// Makes providers.
   public var makeProvider: ProviderFactory
-  /// The time source: of the sync engine, and of the wait for another process's write
-  /// transaction when the database is opened.
+  /// The time source of the sync engine.
   public var clock: any SyncClock
   /// Called when the sync engine finds a bug of its own.
   public var reportBug: @Sendable (String) -> Void
   /// A stream of the interrupting signals received (SIGINT, SIGTERM) from the moment it is
   /// called. Commands that run until interrupted call it once.
   public var interrupts: @Sendable () -> AsyncStream<Int32>
+  /// How long, in seconds, a write to the database waits while another process writes
+  /// (SQLite's busy timeout): ``MailStore/MailDatabase/busyTimeout``. Tests shorten it.
+  public var databaseBusyTimeout: TimeInterval = MailDatabase.busyTimeout
 
   /// Creates an environment.
   public init(

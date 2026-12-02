@@ -21,8 +21,9 @@ struct ShowCommand: RunnableCommand {
     discussion: """
       The message is named by its id, as `messages --json` prints it (and the ID column of \
       `messages`). Its raw content (RFC 5322, exactly as the server sent it, not decoded) is \
-      written to standard output, or to a file with --output. A message that is not stored \
-      on this device is fetched from the server and stored.
+      written to standard output, or to a file with --output (`--output -` is standard \
+      output). A message that is not stored on this device is fetched from the server and \
+      stored.
 
       Raw mail can hold escape sequences from its sender, so it is not written to a terminal \
       unless --force is given: pipe it (`show ID | less`) or use --output. With --json, only \
@@ -41,7 +42,8 @@ struct ShowCommand: RunnableCommand {
 
   @Option(
     help: ArgumentHelp(
-      "Write the message to this file (created owner-only) instead of standard output.",
+      "Write the message to this file (created owner-only) instead of standard output; - is "
+        + "standard output.",
       valueName: "file"))
   var output: String?
 
@@ -83,7 +85,12 @@ struct ShowCommand: RunnableCommand {
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     guard let id = Self.reference(message) else { throw CLIError.usage("Not a message id.") }
-    let destination = output.map { Self.resolve($0, context) }
+    if context.json, output == "-" {
+      throw CLIError.usage(
+        "--output - writes the message to standard output, where --json writes its document; "
+          + "leave one of them out.")
+    }
+    let destination = output.flatMap { $0 == "-" ? nil : Self.resolve($0, context) }
     if !context.json, destination == nil, context.terminal.outputIsTerminal, !force {
       throw CLIError(
         .usage,
@@ -122,14 +129,15 @@ struct ShowCommand: RunnableCommand {
           id, engine: engine, account: account, store: store, progress: progress,
           context: context)
         defer { try? file.close() }
+        let source = RawFile.reader(file.fileDescriptor)
         if let destination {
-          try OutputFile.write(from: file, to: destination, replacing: force)
+          try OutputFile.write(to: destination, replacing: force, from: source)
         } else if !context.json {
-          try Self.copy(from: file) { chunk in
+          try RawFile.copy(from: source) { chunk in
             do {
               try context.environment.rawOutput.write(bytes: chunk)
             } catch {
-              throw CLIError(.failed, "Could not write the message: \(error.localizedDescription)")
+              throw CLIError(.failed, "Could not write the message: \(error).")
             }
           }
         }
@@ -167,26 +175,27 @@ struct ShowCommand: RunnableCommand {
   }
 
   /// The message's body, opened: from the store, or fetched now. A body the store deleted
-  /// between returning it and its opening (another process evicted it) is asked for again; a
-  /// write the database refused because another process was writing is tried again for up to
-  /// ``DataDirectory/busyWait``, waiting on the clock.
+  /// between returning it and its opening (another process evicted it) is asked for again.
+  ///
+  /// The store records an opened or fetched body in the database. While another process (a
+  /// sync) writes, that write waits for it (SQLite's busy timeout,
+  /// ``MailStore/MailDatabase/busyTimeout``); only a write still waiting after that fails.
   private static func fetch(
     _ id: MessageID, engine: MailEngine, account: Account, store: ObservedCredentialStore,
     progress: FetchProgress, context: CommandContext
   ) async throws -> (MessageBody, FileHandle) {
-    let clock = context.environment.clock
-    let deadline = clock.now.addingTimeInterval(DataDirectory.busyWait)
     var askedAgain = false
     while true {
       let body: MessageBody
       do {
         body = try await engine.body(of: id) { progress.report($0) }
-      } catch let error as BodyFetchError where CLIError.isBusy(error) {
-        let now = clock.now
-        guard now < deadline else { throw CLIError.busy(context.dataDirectory) }
-        try await clock.sleep(
-          until: min(now.addingTimeInterval(DataDirectory.busyRetryInterval), deadline))
-        continue
+      } catch let error as BodyFetchError where error.storeBusy {
+        if progress.fetched {
+          throw CLIError.storeBusy(
+            "The message was fetched from \(account.incoming.host):\(account.incoming.port) "
+              + "but could not be stored")
+        }
+        throw CLIError.storeBusy("The message could not be read")
       } catch let error as BodyFetchError {
         throw CLIError.body(error, account: account, store: store)
       }
@@ -197,22 +206,6 @@ struct ShowCommand: RunnableCommand {
       } catch {
         throw CLIError(.store, "The stored message could not be read: \(error).")
       }
-    }
-  }
-
-  /// Copies `file` in chunks (never the whole message in memory).
-  static func copy(from file: FileHandle, to write: (Data) throws -> Void) throws {
-    while true {
-      try Task.checkCancellation()
-      let chunk: Data?
-      do {
-        chunk = try file.read(upToCount: 64 * 1_024)
-      } catch {
-        throw CLIError(
-          .store, "The stored message could not be read: \(error.localizedDescription)")
-      }
-      guard let chunk, !chunk.isEmpty else { return }
-      try write(chunk)
     }
   }
 
@@ -288,9 +281,12 @@ enum OutputFile {
     CLIError(.alreadyExists, "\(url.path) already exists; pass --force to replace it.")
   }
 
-  /// Copies `source` into a new file at `url`. Whatever this created is deleted when it fails
-  /// or is cancelled.
-  static func write(from source: FileHandle, to url: URL, replacing: Bool) throws {
+  /// Copies what `source` reads (see ``RawFile/copy(from:to:)``) into a new file at `url`.
+  /// Whatever this created is deleted when it fails or is cancelled, and a file it was to
+  /// replace is then left as it was.
+  static func write(
+    to url: URL, replacing: Bool, from source: (UnsafeMutableRawBufferPointer) throws -> Int
+  ) throws {
     let target = url.path
     let written =
       replacing
@@ -302,35 +298,95 @@ enum OutputFile {
     guard descriptor >= 0 else {
       let code = errno
       if code == EEXIST { throw alreadyExists(url) }
-      throw CLIError(.failed, "Cannot create \(written): \(String(cString: strerror(code))).")
+      throw CLIError(.failed, "Cannot create \(written): \(RawFile.Failure(code: code)).")
     }
-    let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    var isOpen = true
     do {
       // The mode asked for is reduced by the umask; set it exactly.
       guard fchmod(descriptor, 0o600) == 0 else {
-        throw CLIError(.failed, "Cannot protect \(written): \(String(cString: strerror(errno))).")
+        throw CLIError(.failed, "Cannot protect \(written): \(RawFile.Failure(code: errno)).")
       }
-      try ShowCommand.copy(from: source) { chunk in
+      try RawFile.copy(from: source) { chunk in
         do {
-          try file.write(contentsOf: chunk)
+          try RawFile.writeAll(descriptor, chunk)
         } catch {
-          throw CLIError(.failed, "Cannot write \(written): \(error.localizedDescription)")
+          throw CLIError(.failed, "Cannot write \(written): \(error).")
         }
       }
-      do {
-        try file.synchronize()
-      } catch {
-        throw CLIError(.failed, "Cannot write \(written): \(error.localizedDescription)")
+      guard fsync(descriptor) == 0 else {
+        throw CLIError(.failed, "Cannot write \(written): \(RawFile.Failure(code: errno)).")
       }
-      try file.close()
+      isOpen = false
+      guard close(descriptor) == 0 else {
+        throw CLIError(.failed, "Cannot write \(written): \(RawFile.Failure(code: errno)).")
+      }
       if replacing, rename(written, target) != 0 {
-        throw CLIError(
-          .failed, "Cannot replace \(target): \(String(cString: strerror(errno))).")
+        throw CLIError(.failed, "Cannot replace \(target): \(RawFile.Failure(code: errno)).")
       }
     } catch {
-      try? file.close()
+      if isOpen { close(descriptor) }
       unlink(written)
       throw error
+    }
+  }
+}
+
+/// Copying raw bytes between file descriptors, through one buffer that is reused: a message of
+/// any size takes the same small memory. (Reading through `FileHandle` would leave every chunk
+/// to the autorelease pool on Apple platforms until the copy ends: the whole message.)
+enum RawFile {
+  /// The size of the buffer, in bytes.
+  static let chunkSize = 64 * 1_024
+
+  /// A system call's failure.
+  struct Failure: Error, CustomStringConvertible {
+    var code: Int32
+    var description: String { String(cString: strerror(code)) }
+  }
+
+  /// Copies everything `source` reads to `sink`, a chunk at a time, until `source` returns 0.
+  /// `source` fills the buffer it is given and returns how many bytes it put there; `sink`
+  /// gets those bytes and must not keep the buffer. Stops at cancellation.
+  static func copy(
+    from source: (UnsafeMutableRawBufferPointer) throws -> Int,
+    to sink: (UnsafeRawBufferPointer) throws -> Void
+  ) throws {
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkSize, alignment: 1)
+    defer { buffer.deallocate() }
+    while true {
+      try Task.checkCancellation()
+      let count = try source(buffer)
+      guard count > 0 else { return }
+      try sink(UnsafeRawBufferPointer(rebasing: buffer[0..<count]))
+    }
+  }
+
+  /// A source for ``copy(from:to:)`` that reads the stored message open as `descriptor`.
+  static func reader(_ descriptor: Int32) -> (UnsafeMutableRawBufferPointer) throws -> Int {
+    { buffer in
+      while true {
+        let count = read(descriptor, buffer.baseAddress, buffer.count)
+        if count >= 0 { return count }
+        let code = errno
+        if code == EINTR { continue }
+        throw CLIError(.store, "The stored message could not be read: \(Failure(code: code)).")
+      }
+    }
+  }
+
+  /// Writes all of `bytes` to `descriptor`.
+  ///
+  /// - Throws: ``Failure``.
+  static func writeAll(_ descriptor: Int32, _ bytes: UnsafeRawBufferPointer) throws {
+    var offset = 0
+    while offset < bytes.count {
+      let count = write(descriptor, bytes.baseAddress! + offset, bytes.count - offset)
+      if count < 0 {
+        let code = errno
+        if code == EINTR { continue }
+        throw Failure(code: code)
+      }
+      offset += count
     }
   }
 }

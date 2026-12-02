@@ -13,7 +13,8 @@ struct SyncCommand: RunnableCommand {
     discussion: """
       Without --watch: one pass over every mailbox of every account (or of --account), then \
       exit. Exit status 0 when every account synced, 2 when one needs attention (for example \
-      a rejected password), 1 when one failed (for example no network), 130 when interrupted.
+      a rejected password), 1 when one failed (for example no network, or another process \
+      kept the local database busy), 130 when interrupted.
 
       With --watch: keep syncing every --interval seconds until interrupted (Ctrl-C or \
       SIGTERM); the store is left consistent and the next run resumes where this one stopped.
@@ -21,8 +22,9 @@ struct SyncCommand: RunnableCommand {
       Message bodies of the last days (see `account set-retention`) download in the \
       background between passes. One pass ends with the headers and reports how many bodies \
       are queued; with --bodies it goes on until the download has gone through its queue \
-      (exit status 1 when the download stopped before; bodies left for on demand because \
-      they are large, or that the server refused, do not count as a failure). With --watch, \
+      (exit status 1 when the download stopped before or left bodies queued, 2 when it \
+      stopped because the account needs attention; bodies left for on demand because they \
+      are large, or that the server refused, do not count as a failure). With --watch, \
       bodies download as long as it runs.
       """)
 
@@ -62,10 +64,17 @@ struct SyncCommand: RunnableCommand {
       database: database, store: store,
       policy: SyncPolicy(periodicInterval: bodies ? Self.bodiesPassInterval : .seconds(interval)))
 
-    // Subscribe before starting, so no change is missed. Where the body download is reported
-    // (--bodies, --watch), every change: a download run is seen start and end in order.
-    let updates = engine.statusUpdates(
-      bufferingPolicy: bodies || watch ? .unbounded : .bufferingNewest(1))
+    // Subscribe before starting, so no change is missed. The engine's updates are taken at
+    // once into a buffer that keeps every milestone (a pass or a body download that starts or
+    // ends) in order but only the newest counts, so a reporter that cannot write (standard
+    // output stalled) holds back nothing that grows with each body or header batch.
+    let updates = engine.statusUpdates(bufferingPolicy: .unbounded)
+    let buffer = StatusBuffer()
+    let pump = Task {
+      for await status in updates { buffer.push(status) }
+      buffer.end()
+    }
+    defer { pump.cancel() }
     let interrupts = context.environment.interrupts()
     // An account removed since it was listed does not start; one pass waits only for those
     // that did, or it would wait for ever.
@@ -83,7 +92,7 @@ struct SyncCommand: RunnableCommand {
     // the report needs that status (after `stop()` every account shows as stopped).
     let outcome = await withTaskGroup(of: Outcome?.self) { group in
       group.addTask {
-        for await status in updates {
+        while let status = await buffer.next() {
           await reporter.update(status)
           if !watch, await reporter.isFinished(status, ids) {
             return .finished(status)
@@ -317,12 +326,6 @@ actor SyncReporter {
       break
     }
     if ran && !bodies.isDownloading {
-      if let issue = bodies.storageIssue, CLIError.isBusy(issue) {
-        // Another process (a `show`) was writing to the database for a moment: the download
-        // goes on after its backoff.
-        sawDownloading.remove(account.id)
-        return
-      }
       bodyOutcomes[account.id] = .failed(bodyFailure(bodies, account))
     }
   }
@@ -540,13 +543,17 @@ actor SyncReporter {
       return ExitStatus.success
     }
     var results: [AccountResult] = []
+    // The exit statuses of the body downloads that did not complete (with --bodies).
+    var bodyStatuses: [Int32] = []
     for account in accounts {
       var result = await accountResult(account, status.accounts[account.id] ?? AccountSyncStatus())
       if interrupted, (status.accounts[account.id]?.finishedPasses ?? 0) == 0 {
         result.result = "interrupted"
       }
       if let counts = bodies[account.id] {
-        result.bodies = summaryBodies(account, counts, interrupted: interrupted)
+        let (summary, failure) = summaryBodies(account, counts, interrupted: interrupted)
+        result.bodies = summary
+        if let failure { bodyStatuses.append(failure.exitStatus) }
       }
       results.append(result)
     }
@@ -554,11 +561,13 @@ actor SyncReporter {
     let overall: String
     if interrupted {
       (exitCode, overall) = (ExitStatus.interrupted, "interrupted")
-    } else if results.contains(where: {
-      $0.result == "failed" || ["failed", "incomplete"].contains($0.bodies?.result)
-    }) {
+    } else if results.contains(where: { $0.result == "failed" })
+      || bodyStatuses.contains(where: { $0 != ExitStatus.needsAttention })
+    {
       (exitCode, overall) = (ExitStatus.failure, "failed")
-    } else if results.contains(where: { $0.result == "needsAttention" }) {
+    } else if results.contains(where: { $0.result == "needsAttention" })
+      || bodyStatuses.contains(ExitStatus.needsAttention)
+    {
       (exitCode, overall) = (ExitStatus.needsAttention, "needsAttention")
     } else {
       (exitCode, overall) = (ExitStatus.success, "ok")
@@ -594,31 +603,37 @@ actor SyncReporter {
     return exitCode
   }
 
-  /// An account's bodies in the summary, with the outcome of the download with --bodies.
+  /// An account's bodies in the summary, with the outcome of the download with --bodies, and
+  /// the failure that decides the exit status when the download did not complete.
   private func summaryBodies(
     _ account: Account, _ counts: BodyDownloadStatus, interrupted: Bool
-  ) -> SummaryBodies {
+  ) -> (SummaryBodies, CLIError?) {
     guard waitsForBodies else {
-      return SummaryBodies(JSONOutput.Bodies(counts), result: nil, error: nil)
+      return (SummaryBodies(JSONOutput.Bodies(counts), result: nil, error: nil), nil)
     }
     switch bodyOutcomes[account.id] {
     case .completed where counts.queuedCount > 0:
       // Bodies whose download failed in the run (a lost connection, say) wait for the next.
-      return SummaryBodies(
-        JSONOutput.Bodies(counts), result: "incomplete",
-        error: CLIError(
-          .network,
-          "\(counts.queuedCount) message bodies could not be downloaded now (for example the "
-            + "connection was lost); the next sync tries them again."))
+      let error = CLIError(
+        .network,
+        "\(counts.queuedCount) message bodies could not be downloaded now (for example the "
+          + "connection was lost); the next sync tries them again.")
+      return (
+        SummaryBodies(JSONOutput.Bodies(counts), result: "incomplete", error: error), error
+      )
     case .completed:
-      return SummaryBodies(JSONOutput.Bodies(counts), result: "completed", error: nil)
+      return (SummaryBodies(JSONOutput.Bodies(counts), result: "completed", error: nil), nil)
     case .failed(let error):
-      return SummaryBodies(JSONOutput.Bodies(counts), result: "failed", error: error)
+      // A rejected password during the download makes the account need attention (2).
+      return (SummaryBodies(JSONOutput.Bodies(counts), result: "failed", error: error), error)
     case .notRun:
-      return SummaryBodies(JSONOutput.Bodies(counts), result: "notRun", error: nil)
+      return (SummaryBodies(JSONOutput.Bodies(counts), result: "notRun", error: nil), nil)
     case nil:
-      return SummaryBodies(
-        JSONOutput.Bodies(counts), result: interrupted ? "interrupted" : "notRun", error: nil)
+      return (
+        SummaryBodies(
+          JSONOutput.Bodies(counts), result: interrupted ? "interrupted" : "notRun", error: nil),
+        nil
+      )
     }
   }
 
@@ -682,6 +697,6 @@ actor SyncReporter {
   }
 
   private func explain(_ issue: SyncIssue, _ account: Account) -> CLIError {
-    store.explain(MailProviderError(issue.kind, issue.detail, sessionEnded: false), for: account)
+    store.explain(issue, for: account)
   }
 }

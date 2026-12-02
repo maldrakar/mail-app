@@ -113,24 +113,19 @@ extension CLIError {
           "\(account.emailAddress) needs attention before the message can be fetched; run "
             + "`\(AppIdentity.name) sync --account \(account.emailAddress)` to see why.")
       }
-      return store.explain(
-        MailProviderError(issue.kind, issue.detail, sessionEnded: false), for: account)
+      return store.explain(issue, for: account)
     case .outOfSpace:
       return CLIError(
         .outOfSpace,
         "The message cannot be stored: the disk is full (\(detail)). Free some space and try "
           + "again.")
+    case .storageFailed where error.storeBusy:
+      return storeBusy("Message bodies could not be stored or read")
     case .storageFailed:
       return CLIError(
         .store, "The message could not be stored or read on this device: \(detail).")
     case .failed:
       return CLIError(.server, "\(server) did not send the message: \(detail).")
     }
-  }
-
-  /// Whether `error` is a write that found the database locked by another process (a sync):
-  /// worth trying again in a moment.
-  static func isBusy(_ error: BodyFetchError) -> Bool {
-    error.kind == .storageFailed && (error.detail?.contains("(SQLite error 5)") ?? false)
   }
 }

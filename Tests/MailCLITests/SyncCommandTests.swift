@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import MailSync
 import Testing
 
 @testable import MailCLI
@@ -166,5 +167,72 @@ struct SyncCommandTests {
     let result = await harness.run(["sync"])
     #expect(result.status == 0)
     #expect(result.errors.contains("No accounts"))
+  }
+}
+
+/// The buffer between the engine's status updates and the reporter: counts coalesce, every
+/// other change is kept in order.
+@Suite struct StatusBufferTests {
+  private let id = AccountID()
+
+  private func status(
+    _ activity: AccountSyncStatus.Activity, passes: Int = 0, downloading: Bool = false,
+    downloaded: Int = 0, mailboxes: [MailboxSyncStatus] = []
+  ) -> SyncStatus {
+    var bodies = BodyDownloadStatus()
+    bodies.isDownloading = downloading
+    bodies.downloadedCount = downloaded
+    return SyncStatus(accounts: [
+      id: AccountSyncStatus(
+        activity: activity, finishedPasses: passes, mailboxes: mailboxes, bodies: bodies)
+    ])
+  }
+
+  @Test func countsCoalesceWhileMilestonesAreKeptInOrder() async {
+    let buffer = StatusBuffer()
+    buffer.push(status(.syncing(completed: 0, total: 3)))
+    for completed in 1...1_000 {
+      buffer.push(status(.syncing(completed: completed % 3, total: 3)))
+    }
+    #expect(buffer.count == 1, "progress does not pile up")
+    buffer.push(status(.idle, passes: 1))
+    for downloaded in 0...1_000 {
+      buffer.push(status(.idle, passes: 1, downloading: true, downloaded: downloaded))
+    }
+    buffer.push(status(.idle, passes: 1, downloading: false, downloaded: 1_000))
+    let inbox = MailboxSyncStatus(path: "INBOX", role: .inbox)
+    var synced = inbox
+    synced.lastSuccessfulSync = Date(timeIntervalSince1970: 1_800_000_000)
+    buffer.push(status(.idle, passes: 1, downloaded: 1_000, mailboxes: [inbox]))
+    buffer.push(status(.idle, passes: 1, downloaded: 1_000, mailboxes: [synced]))
+    #expect(buffer.count == 6)
+
+    var seen: [SyncStatus] = []
+    buffer.end()
+    while let next = await buffer.next() { seen.append(next) }
+    let accounts = seen.compactMap { $0.accounts[id] }
+    #expect(
+      accounts.map(\.activity) == [
+        .syncing(completed: 1_000 % 3, total: 3), .idle, .idle, .idle, .idle, .idle,
+      ])
+    #expect(accounts.map(\.bodies.isDownloading) == [false, false, true, false, false, false])
+    #expect(accounts[2].bodies.downloadedCount == 1_000, "the newest counts win")
+    #expect(
+      accounts.map { $0.mailboxes.first?.lastSuccessfulSync != nil } == [
+        false, false, false, false, false, true,
+      ])
+  }
+
+  @Test func aWaitingReaderGetsTheNextUpdateAndCancellationEndsTheBuffer() async {
+    let buffer = StatusBuffer()
+    let reader = Task { await buffer.next() }
+    buffer.push(status(.idle, passes: 1))
+    #expect(await reader.value?.accounts[id]?.finishedPasses == 1)
+
+    let cancelled = Task { await buffer.next() }
+    cancelled.cancel()
+    #expect(await cancelled.value == nil)
+    buffer.push(status(.idle, passes: 2))
+    #expect(await buffer.next() == nil, "ended")
   }
 }

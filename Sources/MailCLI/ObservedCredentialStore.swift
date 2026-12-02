@@ -1,6 +1,7 @@
 import MailCredentials
 import MailModel
 import MailProvider
+import MailSync
 import Synchronization
 
 /// A credential store that remembers the last failure reading each account's secret, so that a
@@ -43,6 +44,13 @@ final class ObservedCredentialStore: CredentialStore {
   /// The last failure reading the secret of `account`, if the last read failed.
   func failure(for account: AccountID) -> CredentialStoreError? {
     failures.withLock { $0[account] }
+  }
+
+  /// An issue the sync engine reported for `account` explained: a failure of the local store
+  /// as such (``MailSync/SyncIssue/localFailure``), anything else as ``explain(_:for:)`` does.
+  func explain(_ issue: SyncIssue, for account: Account) -> CLIError {
+    if let local = issue.localFailure { return CLIError.local(local, detail: issue.detail) }
+    return explain(MailProviderError(issue.kind, issue.detail, sessionEnded: false), for: account)
   }
 
   /// A provider's failure for `account` explained: as a credential-store failure when the last

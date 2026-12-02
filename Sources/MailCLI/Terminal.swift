@@ -20,8 +20,8 @@ struct FileOutput: TextOutput, ByteOutput {
     handle.write(Data(text.utf8))
   }
 
-  func write(bytes data: Data) throws {
-    try handle.write(contentsOf: data)
+  func write(bytes: UnsafeRawBufferPointer) throws {
+    try RawFile.writeAll(handle.fileDescriptor, bytes)
   }
 }
 

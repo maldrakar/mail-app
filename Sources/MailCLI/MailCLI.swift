@@ -173,13 +173,15 @@ struct CommandContext: Sendable {
 
   /// Opens the database to read it; works while another process writes.
   func openDatabase() async throws -> MailDatabase {
-    try await DataDirectory.openDatabase(in: dataDirectory, clock: environment.clock)
+    try DataDirectory.openDatabase(
+      in: dataDirectory, busyTimeout: environment.databaseBusyTimeout)
   }
 
   /// Opens the database to change it; fails at once when another process is changing it.
   /// Keep the lock until the command ends.
   func openDatabaseForWriting() async throws -> (MailDatabase, DataDirectoryLock) {
-    try await DataDirectory.openDatabaseForWriting(in: dataDirectory, clock: environment.clock)
+    try DataDirectory.openDatabaseForWriting(
+      in: dataDirectory, busyTimeout: environment.databaseBusyTimeout)
   }
 
   func credentialStore() throws -> ObservedCredentialStore {
