@@ -52,6 +52,8 @@ enum JSONOutput {
     var incoming: Server
     /// `null` when not set (an account on a server without a preset).
     var outgoing: Server?
+    /// How many days of message bodies are kept; `null` when every body is kept.
+    var bodyRetentionDays: Int?
 
     init(_ account: Account) {
       id = account.id.description
@@ -60,10 +62,11 @@ enum JSONOutput {
       provider = account.providerKind.rawValue
       incoming = Server(account.incoming)
       outgoing = account.outgoing.host.isEmpty ? nil : Server(account.outgoing)
+      bodyRetentionDays = JSONOutput.retentionDays(account.bodyRetention)
     }
 
     private enum CodingKeys: String, CodingKey {
-      case id, name, email, provider, incoming, outgoing
+      case id, name, email, provider, incoming, outgoing, bodyRetentionDays
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -74,6 +77,7 @@ enum JSONOutput {
       try container.encode(provider, forKey: .provider)
       try container.encode(incoming, forKey: .incoming)
       try container.encode(outgoing, forKey: .outgoing)
+      try container.encode(bodyRetentionDays, forKey: .bodyRetentionDays)
     }
   }
 

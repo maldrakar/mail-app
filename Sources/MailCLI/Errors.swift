@@ -37,6 +37,7 @@ struct CLIError: Error, Hashable, Sendable {
     case platformUnsupported
     case credentialStore
     case store
+    case outOfSpace
     case busy
     case interrupted
     case failed
@@ -66,7 +67,7 @@ struct CLIError: Error, Hashable, Sendable {
       ExitStatus.needsAttention
     case .interrupted: ExitStatus.interrupted
     case .notFound, .ambiguous, .alreadyExists, .network, .server, .platformUnsupported, .store,
-      .busy, .failed:
+      .outOfSpace, .busy, .failed:
       ExitStatus.failure
     }
   }

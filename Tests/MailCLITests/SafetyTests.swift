@@ -88,7 +88,41 @@ struct TerminalSafetyTests {
       harness, ["account", "set-password", "alice@example.test", "--password-stdin"],
       stdin: "a\n")
     await check(harness, ["sync"])
+    await check(harness, ["sync", "--bodies"])
     await check(harness, ["verify"])
+
+    // show of a message that is not stored, from a server that then fails.
+    let other = try Harness()
+    let server = FakeMailServer()
+    server.appendMessages(1, to: "INBOX")
+    try await other.addAccount("bob@example.test", password: "b", server: server)
+    #expect(await other.run(["sync"]).status == 0)
+    let id = try await messageReference(other, uid: 1)
+    other.failConnections(to: "imap.example.test", with: failure)
+    await check(other, ["show", id])
+  }
+
+  /// A raw message is the sender's bytes: never written to a terminal without --force, and
+  /// written exactly otherwise.
+  @Test func rawMessagesReachATerminalOnlyWhenForced() async throws {
+    let harness = try Harness()
+    let raw = Data("Subject: \(hostileText)\r\n\r\n\(hostileText)\r\n".utf8) + Data([0xFF, 0x9B])
+    let server = bodyServer(now: harness.clock.now, [(1, raw), (400, raw)])
+    try await harness.addAccount("alice@example.test", password: "a", server: server)
+    #expect(await harness.run(["sync", "--bodies"]).status == 0)
+    for uid in [1, 2] {
+      let id = try await messageReference(harness, uid: uid)
+      let refused = await harness.run(["show", id], terminal: outputTerminal)
+      #expect(refused.status == ExitStatus.usage)
+      #expect(refused.outputBytes.isEmpty, "no byte of the message on the terminal")
+      expectTerminalSafe(refused.errors, "show on a terminal, stderr")
+      let machine = await harness.run(["show", id, "--json"], terminal: outputTerminal)
+      expectTerminalSafe(machine.output, "show --json on a terminal")
+      expectTerminalSafe(machine.errors, "show --json on a terminal, stderr")
+      let piped = await harness.run(["show", id])
+      #expect(piped.outputBytes == raw, "a pipe gets the exact bytes")
+      expectTerminalSafe(piped.errors, "show to a pipe, stderr")
+    }
   }
 
   @Test func hostileNamesAddressesAndMailboxesAreSanitized() async throws {
@@ -112,9 +146,16 @@ struct TerminalSafetyTests {
     let id = try #require(
       (try json(await harness.run(["account", "list", "--json"]).output)["accounts"]
         as? [[String: Any]])?.first?["id"] as? String)
+    #expect(await harness.run(["sync"]).status == 0)
+    let message = try await messageReference(harness, uid: 1)
+    let output = harness.directory.appendingPathComponent(
+      "out \(hostileText.replacingOccurrences(of: "\0", with: ""))"
+    ).path
     for arguments in [
-      ["account", "list"], ["sync"], ["status"], ["mailboxes"], ["messages"], ["verify"],
-      ["sync", "--account", hostileText], ["account", "remove", id, "--yes"],
+      ["account", "list"], ["sync"], ["sync", "--bodies"], ["status"], ["mailboxes"],
+      ["messages"], ["verify"], ["show", message, "--json"], ["show", message, "--output", output],
+      ["account", "set-retention", id, "30"], ["sync", "--account", hostileText],
+      ["account", "remove", id, "--yes"],
     ] {
       let result = await harness.run(arguments)
       expectTerminalSafe(result.output, "\(arguments) stdout")
@@ -233,12 +274,28 @@ private func transcript(_ value: String) async throws -> [Run] {
     Run(
       label: "live sync of a mailbox", result: await boxes.run(["sync"], terminal: liveTerminal),
       live: true))
+  runs.append(
+    Run(label: "sync --bodies of a mailbox", result: await boxes.run(["sync", "--bodies"])))
   for arguments in [
     ["status"], ["mailboxes"], ["messages", "--account", "alice@example.test", "--mailbox", path],
     ["verify"], ["verify", "--deep"],
   ] {
     runs.append(Run(label: "\(arguments) of a mailbox", result: await boxes.run(arguments)))
   }
+  let listed = try json(
+    await boxes.run(["messages", "--account", "alice@example.test", "--mailbox", path, "--json"])
+      .output)
+  let ids = ((listed["messages"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+  try #require(ids.count == 2)
+  boxServer.failNext(
+    .fetchBody, with: MailProviderError(.permanent, "BAD \(value)", sessionEnded: false))
+  runs.append(Run(label: "show with a failing server", result: await boxes.run(["show", ids[0]])))
+  runs.append(
+    Run(
+      label: "show of a message in a mailbox, to a file",
+      result: await boxes.run([
+        "show", ids[1], "--output", boxes.directory.appendingPathComponent("out \(value)").path,
+      ])))
   boxServer.appendMessages(1, to: path)
   runs.append(Run(label: "verify of a mismatched mailbox", result: await boxes.run(["verify"])))
   // A fresh harness: its interrupt stream has not been used by another run.
@@ -247,6 +304,8 @@ private func transcript(_ value: String) async throws -> [Run] {
   let watchOutput = CapturedOutput()
   let watch = Task { await watching.run(["sync", "--watch"], output: watchOutput) }
   await watchOutput.waitFor("alice@example.test: synced:")
+  // The body download that follows the pass reports its start and its end.
+  await watchOutput.waitFor("alice@example.test: bodies: done")
   watching.interrupt()
   runs.append(Run(label: "sync --watch of a mailbox", result: await watch.value))
 
@@ -262,6 +321,10 @@ private func transcript(_ value: String) async throws -> [Run] {
           "--host", "imap.example.test", "--password-stdin",
         ], stdin: "a\n")))
   runs.append(Run(label: "list with a name", result: await named.run(["account", "list"])))
+  runs.append(
+    Run(
+      label: "set-retention of a name",
+      result: await named.run(["account", "set-retention", "Alice \(value)", "all"])))
   runs.append(
     Run(
       label: "status of a name",
@@ -299,6 +362,11 @@ private func transcript(_ value: String) async throws -> [Run] {
   for arguments in [["account", "list"], ["status"], ["mailboxes"], ["messages"], ["verify"]] {
     runs.append(Run(label: "\(arguments) of an address", result: await addressed.run(arguments)))
   }
+  let shown = try await messageReference(addressed, uid: 1)
+  runs.append(
+    Run(
+      label: "show of an address on a terminal",
+      result: await addressed.run(["show", shown], terminal: outputTerminal)))
   runs.append(
     Run(
       label: "remove of an address, declined at the prompt",
@@ -417,12 +485,19 @@ struct LineBreakSafetyTests {
         descriptor: MailboxDescriptor(path: "Box \(value)", delimiter: "/"), parentPath: nil,
         isSelectable: true))
     server.append(header("Re: \(value)", minute: 1), to: "INBOX")
+    server.appendMessages(1, to: "Box \(value)")
     try await harness.addAccount(
       "alice@example.test", password: "a", server: server, extra: ["--name", "Alice \(value)"])
     expectKept(await harness.run(["sync", "--json"]), "Box \(value)", "sync")
     expectKept(await harness.run(["account", "list", "--json"]), "Alice \(value)", "list")
     expectKept(await harness.run(["mailboxes", "--json"]), "Box \(value)", "mailboxes")
     expectKept(await harness.run(["messages", "--json"]), "Re: \(value)", "messages")
+    let boxed = try json(
+      await harness.run([
+        "messages", "--account", "alice@example.test", "--mailbox", "Box \(value)", "--json",
+      ]).output)
+    let message = try #require((boxed["messages"] as? [[String: Any]])?.first?["id"] as? String)
+    expectKept(await harness.run(["show", message, "--json"]), "Box \(value)", "show")
     expectKept(
       await harness.run(["status", "--account", "Nobody \(value)", "--json"]),
       "Nobody \(value)", "unknown account")

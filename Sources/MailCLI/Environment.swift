@@ -11,6 +11,14 @@ public protocol TextOutput: Sendable {
   func write(_ text: String)
 }
 
+/// Somewhere bytes go unchanged: standard output for a raw message, or a buffer in tests.
+public protocol ByteOutput: Sendable {
+  /// Writes `data` exactly as it is.
+  ///
+  /// - Throws: When the bytes cannot be written.
+  func write(bytes data: Data) throws
+}
+
 /// Where input comes from: standard input and the terminal, or a script in tests.
 public protocol TextInput: Sendable {
   /// Reads everything up to the end of the input.
@@ -80,6 +88,9 @@ public struct CLIEnvironment: Sendable {
 
   /// Standard output.
   public var output: any TextOutput
+  /// Standard output for bytes that are not text: a raw message (`show`). The same stream as
+  /// ``output``.
+  public var rawOutput: any ByteOutput
   /// Standard error: diagnostics, prompts and errors.
   public var errorOutput: any TextOutput
   /// Standard input and the terminal.
@@ -108,7 +119,8 @@ public struct CLIEnvironment: Sendable {
 
   /// Creates an environment.
   public init(
-    output: any TextOutput, errorOutput: any TextOutput, input: any TextInput,
+    output: any TextOutput, rawOutput: any ByteOutput, errorOutput: any TextOutput,
+    input: any TextInput,
     terminal: TerminalInfo, variables: [String: String], homeDirectory: URL,
     timeZone: TimeZone, credentialStore: @escaping @Sendable (URL) throws -> any CredentialStore,
     makeProvider: @escaping ProviderFactory, clock: any SyncClock,
@@ -116,6 +128,7 @@ public struct CLIEnvironment: Sendable {
     interrupts: @escaping @Sendable () -> AsyncStream<Int32>
   ) {
     self.output = output
+    self.rawOutput = rawOutput
     self.errorOutput = errorOutput
     self.input = input
     self.terminal = terminal
@@ -137,7 +150,8 @@ extension CLIEnvironment {
     let variables = ProcessInfo.processInfo.environment
     let errorOutput = FileOutput.standardError
     return CLIEnvironment(
-      output: FileOutput.standardOutput, errorOutput: errorOutput,
+      output: FileOutput.standardOutput, rawOutput: FileOutput.standardOutput,
+      errorOutput: errorOutput,
       input: StandardInput(prompts: errorOutput),
       terminal: Terminal.current(variables: variables), variables: variables,
       homeDirectory: FileManager.default.homeDirectoryForCurrentUser, timeZone: .current,

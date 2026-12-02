@@ -10,7 +10,7 @@ import Foundation
 #endif
 
 /// Writes to a file descriptor of the process (standard output or standard error).
-struct FileOutput: TextOutput {
+struct FileOutput: TextOutput, ByteOutput {
   let handle: FileHandle
 
   static let standardOutput = FileOutput(handle: .standardOutput)
@@ -18,6 +18,10 @@ struct FileOutput: TextOutput {
 
   func write(_ text: String) {
     handle.write(Data(text.utf8))
+  }
+
+  func write(bytes data: Data) throws {
+    try handle.write(contentsOf: data)
   }
 }
 

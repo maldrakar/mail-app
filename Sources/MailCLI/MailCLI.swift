@@ -105,7 +105,7 @@ struct RootCommand: ParsableCommand {
     version: AppIdentity.versionLine,
     subcommands: [
       AccountCommand.self, SyncCommand.self, StatusCommand.self, MailboxesCommand.self,
-      MessagesCommand.self, VerifyCommand.self,
+      MessagesCommand.self, ShowCommand.self, VerifyCommand.self,
     ])
 }
 
@@ -191,7 +191,12 @@ struct CommandContext: Sendable {
     environment.makeProvider(account, store)
   }
 
-  /// An engine over `database` whose providers sign in with `store`.
+  /// Where message bodies are stored: the data directory, in which the engine keeps them in a
+  /// directory of its own (`MailBodies`, owner-only).
+  var bodiesDirectory: URL { dataDirectory }
+
+  /// An engine over `database` whose providers sign in with `store`, storing message bodies in
+  /// ``bodiesDirectory``.
   func engine(
     database: MailDatabase, store: any CredentialStore, policy: SyncPolicy = SyncPolicy()
   ) -> MailEngine {
@@ -199,7 +204,13 @@ struct CommandContext: Sendable {
     return MailEngine(
       database: database, credentialStore: store,
       providerFactory: { environment.makeProvider($0, store) }, clock: environment.clock,
-      policy: policy, reportBug: environment.reportBug)
+      policy: policy, reportBug: environment.reportBug, bodiesDirectory: bodiesDirectory)
+  }
+
+  /// An engine that only reads the store (counts of bodies): it is never started and fetches
+  /// nothing, so it needs no credential store.
+  func localEngine(database: MailDatabase) -> MailEngine {
+    engine(database: database, store: NoCredentialStore())
   }
 
   /// Formats dates for people: `2026-12-01 14:05` in the environment's time zone.
@@ -222,6 +233,19 @@ struct CommandContext: Sendable {
       !answer.isEmpty
     else { throw CLIError.usage("Missing \(option).") }
     return answer
+  }
+}
+
+/// The credential store of an engine that never signs in (``CommandContext/localEngine(database:)``).
+private struct NoCredentialStore: CredentialStore {
+  func secret(for account: AccountID) async throws -> AccountSecret? { nil }
+
+  func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    throw CLIError(.failed, "This command does not store passwords.")
+  }
+
+  func deleteSecret(for account: AccountID) async throws {
+    throw CLIError(.failed, "This command does not delete passwords.")
   }
 }
 

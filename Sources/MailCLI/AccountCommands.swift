@@ -12,7 +12,7 @@ struct AccountCommand: ParsableCommand {
     abstract: "Add, list and remove mail accounts.",
     subcommands: [
       AccountAddCommand.self, AccountListCommand.self, AccountRemoveCommand.self,
-      AccountSetPasswordCommand.self,
+      AccountSetPasswordCommand.self, AccountSetRetentionCommand.self,
     ])
 }
 
@@ -237,13 +237,14 @@ struct AccountListCommand: RunnableCommand {
     var table = Table(columns: [
       .init(header: "ID"), .init(header: "EMAIL", flexible: true),
       .init(header: "NAME", flexible: true), .init(header: "PROVIDER"),
-      .init(header: "SERVER", flexible: true),
+      .init(header: "SERVER", flexible: true), .init(header: "BODIES KEPT"),
     ])
     for account in accounts {
       table.append([
         Cell(String(account.id.description.prefix(8))), Cell(account.emailAddress),
         Cell(account.displayName), Cell(account.providerKind.rawValue),
         Cell(AccountChecks.serverLabel(account)),
+        Cell(BodyText.retention(account.bodyRetention)),
       ])
     }
     context.printTable(table)
@@ -340,6 +341,66 @@ struct AccountSetPasswordCommand: RunnableCommand {
       context.printDocument(Document(account: JSONOutput.AccountInfo(target)))
     } else {
       context.printLine("Password of \(target.emailAddress) updated.")
+    }
+    return ExitStatus.success
+  }
+}
+
+// MARK: - set-retention
+
+struct AccountSetRetentionCommand: RunnableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "set-retention",
+    abstract: "Set how many days of an account's message bodies are kept on this device.",
+    discussion: """
+      Bodies of messages received in the last DAYS days are downloaded in the background by \
+      `sync` (90 by default); with `all`, every body is. Older bodies are fetched when they \
+      are shown. Headers are always kept. The next sync applies the change: it downloads \
+      what a longer period adds, and deletes the bodies a shorter one leaves out (except \
+      those shown in the last 30 days).
+      """)
+
+  @OptionGroup var global: GlobalOptions
+
+  @Argument(help: "The account: its ID (or a prefix of it), address or name.")
+  var account: String
+
+  @Argument(help: ArgumentHelp("A number of days (at least 1), or all.", valueName: "days|all"))
+  var period: String
+
+  mutating func validate() throws {
+    guard Self.parse(period) != nil else {
+      throw ValidationError("\"\(period)\" is not a number of days (at least 1) or all.")
+    }
+  }
+
+  static func parse(_ text: String) -> BodyRetention? {
+    if text.lowercased() == "all" { return .keepEverything }
+    guard let days = Int(text), (1...100_000).contains(days) else { return nil }
+    return .days(days)
+  }
+
+  struct Document: Encodable {
+    var account: JSONOutput.AccountInfo
+  }
+
+  func execute(_ context: CommandContext) async throws -> Int32 {
+    guard let retention = Self.parse(period) else { throw CLIError.usage("Not a period.") }
+    let (database, lock) = try await context.openDatabaseForWriting()
+    defer { withExtendedLifetime(lock) {} }
+    var target = try AccountSelection.resolve(account, in: try await database.accounts())
+    try await context.localEngine(database: database).setBodyRetention(retention, for: target.id)
+    target.bodyRetention = retention
+    if context.json {
+      context.printDocument(Document(account: JSONOutput.AccountInfo(target)))
+    } else {
+      let kept: HumanText =
+        switch retention {
+        case .days: "of the last \(BodyText.retention(retention))"
+        case .keepEverything: "of every message"
+        }
+      context.printLine(
+        "\(target.emailAddress) keeps message bodies \(kept); the next sync applies it.")
     }
     return ExitStatus.success
   }

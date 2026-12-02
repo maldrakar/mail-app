@@ -10,21 +10,34 @@ import Testing
 
 @testable import MailCLI
 
-/// Output captured in memory; a test can wait until some text has been written.
-final class CapturedOutput: TextOutput {
+/// Output captured in memory, text and bytes alike; a test can wait until some text has been
+/// written.
+final class CapturedOutput: TextOutput, ByteOutput {
   private struct State {
-    var text = ""
+    var data = Data()
     var waiters: [(needle: String, continuation: CheckedContinuation<Void, Never>)] = []
   }
 
   private let state = Mutex(State())
 
-  var text: String { state.withLock { $0.text } }
+  var text: String { String(decoding: bytes, as: UTF8.self) }
+
+  /// Every byte written.
+  var bytes: Data { state.withLock { $0.data } }
 
   func write(_ text: String) {
+    append(Data(text.utf8))
+  }
+
+  func write(bytes data: Data) throws {
+    append(data)
+  }
+
+  private func append(_ data: Data) {
     let ready = state.withLock { state in
-      state.text += text
-      let all = state.text
+      state.data += data
+      guard !state.waiters.isEmpty else { return [CheckedContinuation<Void, Never>]() }
+      let all = String(decoding: state.data, as: UTF8.self)
       let ready = state.waiters.filter { all.contains($0.needle) }.map(\.continuation)
       state.waiters.removeAll { all.contains($0.needle) }
       return ready
@@ -36,7 +49,7 @@ final class CapturedOutput: TextOutput {
   func waitFor(_ needle: String) async {
     await withCheckedContinuation { continuation in
       let done = state.withLock { state in
-        if state.text.contains(needle) { return true }
+        if String(decoding: state.data, as: UTF8.self).contains(needle) { return true }
         state.waiters.append((needle, continuation))
         return false
       }
@@ -144,6 +157,8 @@ final class Harness: Sendable {
     var status: Int32
     var output: String
     var errors: String
+    /// Standard output's bytes, exactly as written.
+    var outputBytes = Data()
   }
 
   private struct Server {
@@ -221,7 +236,7 @@ final class Harness: Sendable {
   ) -> CLIEnvironment {
     let stream = interruptStream
     return CLIEnvironment(
-      output: output, errorOutput: errors, input: input, terminal: terminal,
+      output: output, rawOutput: output, errorOutput: errors, input: input, terminal: terminal,
       variables: [:], homeDirectory: directory, timeZone: timeZone,
       credentialStore: { [self] _ in
         credentialStoreHook.withLock { $0 }?()
@@ -260,7 +275,8 @@ final class Harness: Sendable {
     let status = await MailCLI.run(
       arguments + (dataDirectoryOption ? ["--data-dir", dataDirectory.path] : []),
       environment: environment)
-    return Result(status: status, output: output.text, errors: errors.text)
+    return Result(
+      status: status, output: output.text, errors: errors.text, outputBytes: output.bytes)
   }
 
   /// Adds an account for `email` on a generic IMAP server through `account add`.
@@ -277,11 +293,16 @@ final class Harness: Sendable {
     return server
   }
 
-  /// Every byte of the database files.
+  /// Every byte of the files in the data directory (the database and the stored bodies).
   func databaseBytes() throws -> Data {
     var data = Data()
-    for name in try FileManager.default.contentsOfDirectory(atPath: dataDirectory.path) {
-      data += try Data(contentsOf: dataDirectory.appendingPathComponent(name))
+    let files = FileManager.default.enumerator(
+      at: dataDirectory, includingPropertiesForKeys: [.isRegularFileKey])
+    while let file = files?.nextObject() as? URL {
+      guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+        continue
+      }
+      data += try Data(contentsOf: file)
     }
     return data
   }

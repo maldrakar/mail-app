@@ -254,7 +254,8 @@ public actor SyncEngine {
   /// this engine's policy and the account's retention period (see ``BodyDownloadStatus``).
   package func bodyCounts(of account: Account) async throws -> BodyCounts {
     try await context.database.bodyCounts(
-      of: account.id, window: context.policy.bodyWindow(for: account.bodyRetention, at: context.clock.now))
+      of: account.id,
+      window: context.policy.bodyWindow(for: account.bodyRetention, at: context.clock.now))
   }
 
   /// Uses an account's new settings (such as its body retention) from now on and applies them
