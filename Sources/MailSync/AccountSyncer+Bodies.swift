@@ -28,8 +28,14 @@ import MailStore
 /// - the message is gone: it is deleted locally; the mailbox was reset: its local copy is
 ///   deleted (the next pass synchronises it again); the mailbox is gone: it is skipped until
 ///   the next pass lists the mailboxes again;
-/// - refused (permanent, unsupported): the download stops trying that body for good (on demand
-///   still tries);
+/// - the server refused the body (a permanent failure on a session that goes on, or the body
+///   too large for the provider): the download stops trying that body for good (on demand still
+///   tries); only failures about the body itself do that;
+/// - the server broke the session with a protocol violation, or lacks something the request
+///   needs: a failed attempt for the body (set aside after the policy's attempts, as above); for
+///   the latter the download stops until the next pass;
+/// - opening the session failed for any reason but a sign-in or the network: the download stops
+///   until the next pass, and the body is left as it was;
 /// - sign-in failures: held as a pass holds them (``AccountSyncer/hold(_:namedSince:)``);
 /// - local storage (a full disk): reported in the status, and tried again with backoff.
 ///
@@ -98,6 +104,9 @@ extension AccountSyncer {
     guard let bodies = context.bodies else { return .finished }
     let namedBefore = namedRequests
     var skippedMailboxes = Set<MailboxID>()
+    // Bodies whose download failed in this run: tried again, if at all, by a later run, so one
+    // body never takes every session of a run.
+    var skippedMessages = Set<MessageID>()
     var sessionsLost = 0
     let sessionLimit = max(context.policy.mailboxFailuresPerPassLimit, 1)
     var counts = (try? await publishBodyCounts(downloading: true)) ?? BodyCounts()
@@ -119,7 +128,7 @@ extension AccountSyncer {
       do {
         target = try await database.bodyQueue(
           of: id, window: bodyWindow(at: context.clock.now),
-          excludingMailboxes: skippedMailboxes, limit: 1
+          excludingMailboxes: skippedMailboxes, excludingMessages: skippedMessages, limit: 1
         ).first
       } catch {
         end = reportStorage(error)
@@ -147,8 +156,10 @@ extension AccountSyncer {
       } catch is BodyRowGone {
         // Deleted while it was downloaded (its file is deleted too).
       } catch let failure as BodyDownloadFailure where !Task.isCancelled {
+        skippedMessages.insert(target.messageID)
         if let decided = await handleBodyFailure(
-          failure.error, received: failure.received, target, &skippedMailboxes, namedBefore)
+          failure.error, received: failure.received, target, &skippedMailboxes, namedBefore,
+          fetching: true)
         {
           end = decided
           break loop
@@ -165,7 +176,7 @@ extension AccountSyncer {
         // Opening the session failed: nothing of the body arrived.
         end =
           await handleBodyFailure(
-            failure.error, received: 0, target, &skippedMailboxes, namedBefore)
+            failure.error, received: 0, target, &skippedMailboxes, namedBefore, fetching: false)
           ?? .stopped(failure.error)
         break loop
       } catch {
@@ -190,15 +201,43 @@ extension AccountSyncer {
 
   /// Handles a provider failure of one body's download (see the type's documentation).
   ///
-  /// - Parameter received: The bytes of the body that had arrived.
+  /// - Parameters:
+  ///   - received: The bytes of the body that had arrived.
+  ///   - fetching: Whether the body was being fetched (`false`: opening the session failed, so
+  ///     the failure says nothing about the body, which is left as it is).
   /// - Returns: How the download ends, or `nil` when it goes on with the next body.
   private func handleBodyFailure(
     _ error: MailProviderError, received: Int64, _ target: BodyTarget,
-    _ skippedMailboxes: inout Set<MailboxID>, _ namedBefore: UInt64
+    _ skippedMailboxes: inout Set<MailboxID>, _ namedBefore: UInt64, fetching: Bool
   ) async -> BodyDownloadEnd? {
     let issue = SyncIssue(kind: error.kind, detail: error.detail)
+    let aboutTheSession: Set<MailProviderError.Kind> = [
+      .authenticationRejected, .credentialsMissing, .secureConnectionFailed, .transient,
+      .cancelled, .invalidRequest,
+    ]
+    if !fetching && !aboutTheSession.contains(error.kind) {
+      // The session could not be opened: nothing about the body.
+      await closeSession()
+      return .stopped(error)
+    }
     do {
       switch error.kind {
+      case .permanent where !error.sessionEnded, .messageTooLarge:
+        // The server refused this message's body (the session is fine): asking again will not
+        // change that. On demand still asks.
+        try await database.recordBodyUnavailable(target.messageID, reason: error.kind.rawValue)
+        return nil
+      case .permanent, .unsupported:
+        // The server broke the session (a protocol violation), or lacks something the request
+        // needs: perhaps not about this body, so it counts as an attempt, and after the
+        // policy's attempts the body is set aside for the cool-down, never given up for good.
+        // A server lacking something fails every body: the download stops for the pass.
+        try await recordAttemptFailed(target)
+        if error.kind == .unsupported {
+          await closeSession()
+          return .stopped(error)
+        }
+        return nil
       case .messageNotFound:
         try await database.removeMessage(target.messageID)
         return nil
@@ -209,9 +248,6 @@ extension AccountSyncer {
       case .mailboxNotFound:
         skippedMailboxes.insert(target.mailboxID)
         return nil
-      case .permanent, .unsupported, .messageTooLarge:
-        try await database.recordBodyUnavailable(target.messageID, reason: error.kind.rawValue)
-        return nil
       case .invalidRequest:
         context.reportBug("the engine used a session wrongly while downloading a body: \(issue)")
         await closeSession()
@@ -219,12 +255,7 @@ extension AccountSyncer {
       case .transient, .cancelled:
         await closeSession()
         // A connection that fails before the body starts (no network) says nothing about it.
-        if received > 0 {
-          let until = context.clock.now.addingTimeInterval(
-            context.policy.bodyCoolDown.timeInterval)
-          try await database.recordBodyAttemptFailed(
-            target.messageID, limit: context.policy.bodyAttemptLimit, setAsideUntil: until)
-        }
+        if received > 0 { try await recordAttemptFailed(target) }
         return .retryLater(error)
       case .authenticationRejected, .credentialsMissing, .secureConnectionFailed:
         await closeSession()
@@ -238,6 +269,14 @@ extension AccountSyncer {
     } catch {
       return reportStorage(error)
     }
+  }
+
+  /// Counts a failed attempt at a body; after the policy's attempts, it is set aside for the
+  /// cool-down.
+  private func recordAttemptFailed(_ target: BodyTarget) async throws {
+    let until = context.clock.now.addingTimeInterval(context.policy.bodyCoolDown.timeInterval)
+    try await database.recordBodyAttemptFailed(
+      target.messageID, limit: context.policy.bodyAttemptLimit, setAsideUntil: until)
   }
 
   /// Downloads one body into the store, chunk by chunk, and records it.

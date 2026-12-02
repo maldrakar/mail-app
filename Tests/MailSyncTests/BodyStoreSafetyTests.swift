@@ -50,6 +50,11 @@ struct BodyStoreSafetyTests {
     try Self.write("notes", to: notes)
     let foreignFile = folder.url.appendingPathComponent(UUID().uuidString.lowercased())
     try Self.write("a file", to: foreignFile)
+    let foreignFolderURL = folder.url.appendingPathComponent(foreignFolder)
+    try FileManager.default.setAttributes(
+      [.posixPermissions: 0o751], ofItemAtPath: foreignFolderURL.path)
+    try FileManager.default.setAttributes(
+      [.posixPermissions: 0o640], ofItemAtPath: foreignFile.path)
 
     let harness = try Harness(bodiesDirectory: folder.url)
     let server = server(now: harness.clock.now)
@@ -63,6 +68,8 @@ struct BodyStoreSafetyTests {
     #expect(Self.read(notes) == "notes")
     #expect(Self.read(foreignFile) == "a file")
     #expect(BodiesFolder.permissions(of: folder.url.path) == 0o755)
+    #expect(BodiesFolder.permissions(of: foreignFolderURL.path) == 0o751)
+    #expect(BodiesFolder.permissions(of: foreignFile.path) == 0o640)
     try await expectBodiesConsistent(harness.database, account, server, folder)
   }
 
@@ -243,6 +250,43 @@ struct BodyStoreSafetyTests {
     #expect(
       try await store.storedBody(
         try await messageID(harness.database, account.id, 1), openedAt: nil) == nil)
+  }
+
+  /// A body stored while reconciliation runs (an on-demand fetch, after reconciliation listed
+  /// the files) stays stored: reconciliation looks at its file again before recording it as
+  /// missing.
+  @Test func reconciliationKeepsABodyStoredWhileItRan() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = server(now: now)
+    let old = server.appendBody(3, received: now - 400 * day)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let one = try await messageID(harness.database, account.id, 1)
+    let id = try await messageID(harness.database, account.id, old)
+    let content = try #require(server.body(uid: old, in: "INBOX"))
+    let store = try #require(await harness.engine.bodyStore)
+    // A stray temporary file: reconciliation cleans it up after it listed the files.
+    let stray = folder.accountFolder(account.id)
+      .appendingPathComponent("\(one.rawValue).\(String(repeating: "c", count: 32)).tmp")
+    try Self.write("stray", to: stray)
+    let storedMeanwhile = Flag()
+    store.setCleanupHook { message in
+      guard message == one, !storedMeanwhile.isSet else { return }
+      storedMeanwhile.set()
+      guard var writer = try? store.beginWrite(id, of: account.id) else { return }
+      try? writer.append(content)
+      _ = try? await store.commit(writer, at: now, opened: true)
+    }
+    try await store.reconcile(account: account.id)
+    #expect(storedMeanwhile.isSet)
+    #expect(!FileManager.default.fileExists(atPath: stray.path))
+    let body = try #require(try await store.storedBody(id, openedAt: nil))
+    #expect(try body.mappedData() == content)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, old])
   }
 
   /// A body file damaged behind the store's back (here, shortened) is never served: it is

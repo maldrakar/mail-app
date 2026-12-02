@@ -43,12 +43,15 @@ import Synchronization
 ///   is deleted itself, never what it points to.
 ///
 /// ## Writing a body
-/// 1. The temporary file is created owner-only from its first byte and locked (`flock`), and
-///    the chunks are written to it as they arrive (never collected in memory).
+/// 1. The temporary file is created owner-only from its first byte and locked (`flock`): on
+///    Apple platforms in the same call (`O_EXLOCK`); on Linux right after, then checked to still
+///    be the file its name names (clean-up may have taken it for a stray one in between; it is
+///    then made again under a new name). The chunks are written to it as they arrive (never
+///    collected in memory).
 /// 2. It is flushed to disk (`fsync`), and its size is checked against the bytes received.
 /// 3. It is renamed to its final name (atomic in one directory), and the directory is flushed.
 /// 4. The database records the body as stored, with its size.
-/// 5. The file is unlocked.
+/// 5. The file is closed, which unlocks it.
 ///
 /// A crash before step 4 leaves a temporary file or a final file that the database does not
 /// record; ``reconcile(account:)`` deletes both. So there is always either no body or a complete
@@ -57,21 +60,39 @@ import Synchronization
 /// ## Deleting
 /// The database lists the files to delete (`bodyGarbage`) in the same transaction as the change
 /// that invalidates them (a message or mailbox deleted, a body evicted); ``collectGarbage(account:)``
-/// deletes the files, then the list entries. Before deleting a body file, clean-up locks it and
-/// reads its record again: a file locked by a write in flight (in this process or another), or
-/// recorded as stored meanwhile, is kept.
+/// deletes the files, then the list entries. Before deleting a file, clean-up opens it (never
+/// following a link), locks it without waiting, and, for a body file, reads its record again:
+/// a file locked by a write in flight (in this process or another), or recorded as stored with
+/// its size meanwhile, is kept. It then deletes the name only if it still names the file it
+/// locked.
 ///
 /// ## Several processes
-/// One process syncs (the one that started an engine): only it reconciles, collects garbage,
-/// sweeps deleted accounts and downloads in the background. Other processes may read stored
-/// bodies and fetch bodies on demand; such a fetch writes a temporary file of its own (unique
-/// name), renames it to the body's name and records it, and never deletes anything else. The
-/// locks and the record read again keep clean-up in the syncing process from deleting another
-/// process's write. One window remains: between clean-up checking that a body file is the one it
-/// locked and deleting it (microseconds), another process can rename a new body into place;
-/// that body is then lost, and the next start's reconciliation records it as not stored, so it
-/// is downloaded again. Nothing is ever served damaged: a body is served only when its file has
-/// exactly the recorded size.
+/// One process syncs a store: the one whose engine was started. Only it reconciles, evicts,
+/// collects garbage, sweeps the directories of deleted accounts, and downloads in the
+/// background. A process whose engine is not started may read stored bodies and fetch bodies on
+/// demand; it deletes nothing but its own temporary file, or its own body file when recording
+/// it failed. Removing an account deletes that account's directory in the process that removes
+/// it (its rows are gone first, so nothing in it is anyone's body any more).
+///
+/// The locks are `flock` locks: they belong to an open file, so they exclude each other between
+/// processes and between two opens in one process, and the system releases them when the file
+/// is closed, also when the process dies (a crash never leaves a file locked). They work on
+/// the local file systems of macOS and Linux; on network file systems they may be emulated or
+/// ignored, so the bodies directory belongs on a local disk.
+///
+/// What this guarantees: a write in flight in another process is never deleted, a body recorded
+/// meanwhile is never deleted, nothing is ever served damaged (a body is served only when its
+/// file has exactly the recorded size), and nothing outside the store's directory is touched.
+/// What remains:
+/// - Between clean-up checking that a name still names the file it locked and deleting it
+///   (microseconds), another process can rename a new body into place under that name. That
+///   body is then lost: its record says stored, its file is missing, so it is not served; an
+///   on-demand request fetches it again, and the next start's reconciliation records it as not
+///   stored. Within one process, renames and deletions are serialised, so this cannot happen.
+/// - Two started engines on one store are not supported: each would tidy as if it were alone.
+///   Nothing prevents it; the outcome is the case above, more often, and duplicate downloads.
+/// - A body returned to a reader may be deleted by the syncing process at any time (evicted,
+///   its message deleted): see ``MessageBody`` (map or open it once).
 package final class BodyStore: Sendable {
   /// What happens at a step of writing a body; a test hook can fail there.
   package enum WritePoint: Hashable, Sendable, CaseIterable {
@@ -305,22 +326,15 @@ package final class BodyStore: Sendable {
     guard let folder = try checkedAccountDirectory(account, create: true) else {
       throw BodyFileError("creating an account's bodies", ENOENT)
     }
-    let temporary = folder.appendingPathComponent("\(message.rawValue).\(Self.randomName()).tmp")
-    var flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
-    #if canImport(Darwin)
-      // Locked from the moment it exists.
-      flags |= O_EXLOCK
-    #endif
-    let descriptor = Self.call(temporary, returning: -1) { open($0, flags, 0o600) }
-    guard descriptor >= 0 else { throw BodyFileError("creating a body file", errno) }
-    // Held until the body is recorded or abandoned: clean-up, in this process or another,
-    // leaves a locked file alone.
-    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-      let code = errno
-      Self.unlinkFile(temporary)
-      _ = close(descriptor)
-      throw BodyFileError("locking a body file", code)
+    var created: (url: URL, descriptor: Int32)?
+    // Where the file cannot be created already locked (Linux), clean-up in the syncing process
+    // can take it for a stray one and delete it between its creation and its lock: it is then
+    // made again under a new name.
+    for _ in 0..<3 where created == nil {
+      created = try createLockedTemporary(message, in: folder)
     }
+    guard let created else { throw BodyFileError("creating a body file", EAGAIN) }
+    let (temporary, descriptor) = created
     // The mode is final already (the umask can only remove bits); make it exact.
     _ = fchmod(descriptor, 0o600)
     let writer = BodyWriter(
@@ -334,6 +348,47 @@ package final class BodyStore: Sendable {
       throw error
     }
     return writer
+  }
+
+  /// Creates a temporary file for a body, owner-only, and locks it (`flock`, held until the
+  /// body is recorded or abandoned: clean-up, in this process or another, leaves a locked file
+  /// alone; the system releases it when the process ends, however it ends).
+  ///
+  /// - Returns: `nil` when the file was deleted before it was locked (the caller tries again).
+  private func createLockedTemporary(_ message: MessageID, in folder: URL) throws -> (
+    URL, Int32
+  )? {
+    let temporary = folder.appendingPathComponent("\(message.rawValue).\(Self.randomName()).tmp")
+    var flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+    #if canImport(Darwin)
+      // Locked from the moment it exists.
+      flags |= O_EXLOCK
+    #endif
+    let descriptor = Self.call(temporary, returning: -1) { open($0, flags, 0o600) }
+    guard descriptor >= 0 else { throw BodyFileError("creating a body file", errno) }
+    var info = stat()
+    guard fstat(descriptor, &info) == 0 else {
+      let code = errno
+      Self.unlinkFile(temporary)
+      _ = close(descriptor)
+      throw BodyFileError("creating a body file", code)
+    }
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+      let code = errno
+      // Only clean-up can hold the lock of a file this new: it is deleting it.
+      fileOperations.withLock { _ in Self.unlinkIfSame(temporary, as: info) }
+      _ = close(descriptor)
+      if code == EWOULDBLOCK { return nil }
+      throw BodyFileError("locking a body file", code)
+    }
+    // Still the file its name names, now that it is locked: nothing deletes it any more.
+    guard case .success(let current) = Self.status(temporary), current.st_dev == info.st_dev,
+      current.st_ino == info.st_ino
+    else {
+      _ = close(descriptor)
+      return nil
+    }
+    return (temporary, descriptor)
   }
 
   /// Abandons a write: deletes its temporary file. After a simulated crash (`crashed`), only

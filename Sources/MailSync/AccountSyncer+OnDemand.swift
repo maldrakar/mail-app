@@ -68,7 +68,7 @@ public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible
   }
 
   /// The error for a local storage failure.
-  static func storage(_ error: any Error) -> BodyFetchError {
+  package static func storage(_ error: any Error) -> BodyFetchError {
     BodyFetchError(
       StorageFailure.isOutOfSpace(error) ? .outOfSpace : .storageFailed,
       detail: StorageFailure.detail(error))

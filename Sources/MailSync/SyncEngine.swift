@@ -159,8 +159,8 @@ public actor SyncEngine {
   /// body files of deleted accounts, reconciles files with the store, evicts and deletes body
   /// files, and downloads bodies in the background. Start one engine per bodies directory at a
   /// time (the process that syncs); other processes may only read bodies and fetch them on
-  /// demand (``body(of:progress:)`` on an engine that is not started), which never deletes
-  /// anything.
+  /// demand (``body(of:progress:)`` on an engine that is not started), which deletes no body
+  /// file but those of an account they remove.
   public func start() async {
     await lifecycle.run {
       if let bodies = context.bodies, let accounts = try? await context.database.accounts() {

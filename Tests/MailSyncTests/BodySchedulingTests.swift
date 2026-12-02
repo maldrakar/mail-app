@@ -553,8 +553,9 @@ struct BodySchedulingTests {
     await harness.engine.stop()
   }
 
-  /// A server that ends the session on every body: the download stops for the pass after a
-  /// few sessions, so it never reconnects in a loop; each body is asked for once.
+  /// A server that ends the session on every body (a protocol violation): the download stops
+  /// for the pass after a few sessions, so it never reconnects in a loop; each body is asked
+  /// for at most once per pass, and none is given up for good.
   @Test func aServerEndingTheSessionOnEveryBodyIsNotReconnectedToInALoop() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
@@ -567,20 +568,115 @@ struct BodySchedulingTests {
     let account = try await addAccount(harness, "alice", server: server)
     await harness.engine.start()
     let first = await harness.waitUntil {
-      $0.accounts[account.id]?.bodies.failedCount == 5
-        && $0.accounts[account.id]?.bodies.isDownloading == false
+      $0.accounts[account.id]?.bodies.isDownloading == false && server.bodyFetches.count == 5
     }
     #expect(first.accounts[account.id]?.activity == .idle)
-    #expect(server.bodyFetches.count == 5)
+    #expect(first.accounts[account.id]?.bodies.failedCount == 0)
+    #expect(first.accounts[account.id]?.bodies.completedRuns == 0)
+    #expect(server.bodyFetches.map(\.uid) == [1, 2, 3, 4, 5])
     #expect(server.sessionCount == 5)
+
+    // The next pass: three more fail (each once), the others come.
     await harness.engine.syncNow(account.id)
     let second = await harness.waitForBodies(account, runs: 1)
-    #expect(second.bodies.failedCount == 8)
-    #expect(server.bodyFetches.count == 8)
-    #expect(server.sessionCount == 8)
+    #expect(second.bodies.downloadedCount == 5)
+    #expect(second.bodies.failedCount == 0)
+    #expect(server.bodyFetches.count == 13)
+    #expect(server.sessionCount == 9)
     await harness.engine.syncNow(account.id)
-    await harness.waitForBodies(account, runs: 2)
-    #expect(server.bodyFetches.count == 8)
+    let third = await harness.waitForBodies(account, runs: 2)
+    #expect(third.bodies.downloadedCount == 8)
+    #expect(server.bodyFetches.count == 16)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == Set(1...8))
+    await harness.engine.stop()
+  }
+
+  /// A body that breaks the session every time is set aside after the policy's attempts (one
+  /// per pass), for the cool-down, then tried again: never given up for good.
+  @Test func aBodyBreakingTheSessionIsSetAsideThenTriedAgain() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = server(now: start, count: 1)
+    for _ in 0..<3 {
+      server.failNext(
+        .fetchBody, with: MailProviderError(.permanent, "protocol error", sessionEnded: true))
+    }
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    var status = await harness.waitForBodies(account, runs: 1)
+    #expect(status.bodies.downloadedCount == 0)
+    #expect(status.bodies.failedCount == 0)
+    for runs in 2...4 {
+      await harness.engine.syncNow(account.id)
+      status = await harness.waitForBodies(account, runs: runs)
+    }
+    // Three attempts (one per pass), then set aside: the fourth pass does not ask for it.
+    #expect(server.bodyFetchCount(uid: 1) == 3)
+    #expect(status.bodies.failedCount == 1)
+    let id = try await messageID(harness.database, account.id, 1)
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == nil, "not for good")
+
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(to: start + 86_400 + 1)
+    status = await harness.waitForBodies(account, runs: 5)
+    #expect(status.bodies.failedCount == 0)
+    #expect(status.bodies.downloadedCount == 1)
+    #expect(server.bodyFetchCount(uid: 1) == 4)
+    await harness.engine.stop()
+  }
+
+  /// Opening a session for the body download fails for a reason that is about no body (here,
+  /// a permanent failure): the download stops for the pass, and the body it was about to fetch
+  /// is left as it was.
+  @Test func aSessionThatCannotBeOpenedSaysNothingAboutTheBody() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 2)
+    server.failNext(
+      .fetchBody, with: MailProviderError(.permanent, "protocol error", sessionEnded: true))
+    server.failNext(
+      .openSession, with: MailProviderError(.permanent, "invalid settings", sessionEnded: true),
+      skippingCalls: 1)
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    let first = await harness.waitUntil {
+      $0.accounts[account.id]?.bodies.isDownloading == false && server.bodyFetches.count == 1
+    }
+    #expect(first.accounts[account.id]?.bodies.failedCount == 0)
+    #expect(first.accounts[account.id]?.bodies.completedRuns == 0)
+    let id = try await messageID(harness.database, account.id, 2)
+    #expect(try await harness.database.bodyRecord(of: id)?.failure == nil)
+    await harness.engine.syncNow(account.id)
+    let done = await harness.waitForBodies(account, runs: 1)
+    #expect(done.bodies.downloadedCount == 2)
+    #expect(done.bodies.failedCount == 0)
+    await harness.engine.stop()
+  }
+
+  /// A server that lacks something the body download needs: the download stops for the pass at
+  /// the first body, which only counts an attempt.
+  @Test func anUnsupportedBodyFetchStopsTheDownloadForThePass() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 3)
+    server.failNext(
+      .fetchBody, with: MailProviderError(.unsupported, "no such extension", sessionEnded: false))
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    let first = await harness.waitUntil {
+      $0.accounts[account.id]?.bodies.isDownloading == false && server.bodyFetches.count == 1
+    }
+    #expect(first.accounts[account.id]?.bodies.failedCount == 0)
+    #expect(first.accounts[account.id]?.bodies.downloadedCount == 0)
+    await harness.engine.syncNow(account.id)
+    let done = await harness.waitForBodies(account, runs: 1)
+    #expect(done.bodies.downloadedCount == 3)
+    #expect(server.bodyFetches.count == 4)
     await harness.engine.stop()
   }
 
@@ -673,6 +769,45 @@ struct BodySchedulingTests {
     await harness.waitUntil { $0.accounts[id]?.bodies.downloadedCount == 0 }
     #expect(folder.files.isEmpty)
     #expect(provider.openings == 2)
+    #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == [1...2])
+    await harness.engine.stop()
+  }
+
+  /// An account that cannot reach its server (no network) still evicts bodies, when its
+  /// retention shrinks and as time passes.
+  @Test func anOfflineAccountStillEvictsBodies() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    server.appendBody(1, received: now - 5 * day)
+    server.appendBody(2, received: now - 20 * day)
+    let provider = GatedSignInProvider(
+      server: server, gating: [], rejecting: Set(2...1_000), failure: transient("no network"))
+    var account = try await gatedAccount(harness, provider)
+    let id = account.id
+    await harness.engine.start()
+    await harness.waitForBodies(account, runs: 1)
+    #expect(folder.files.count == 2)
+    await harness.engine.syncNow(account.id)
+    await harness.waitUntil { status in
+      if case .waitingToRetry = status.accounts[id]?.activity { return true }
+      return false
+    }
+
+    account.bodyRetention = .days(10)
+    try await harness.database.updateAccount(account)
+    await harness.engine.apply(account)
+    await harness.waitUntil { $0.accounts[id]?.bodies.downloadedCount == 1 }
+    #expect(folder.files.count == 1)
+
+    // Six days later the other one is outside the period too.
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(by: .seconds(6 * day))
+    await harness.waitUntil { $0.accounts[id]?.bodies.downloadedCount == 0 }
+    #expect(folder.files.isEmpty)
+    #expect(server.bodyFetches.count == 2)
     #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == [1...2])
     await harness.engine.stop()
   }

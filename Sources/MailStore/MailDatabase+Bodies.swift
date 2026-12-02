@@ -131,11 +131,11 @@ extension MailDatabase {
   }
 
   /// The next bodies the background download wants for an account, in its order: not
-  /// downloaded, not refused, not set aside, inside `window`, in a mailbox that was
-  /// synchronised and is not in `excludedMailboxes`.
+  /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, in a
+  /// mailbox that was synchronised and is not in `excludedMailboxes`.
   package func bodyQueue(
     of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
-    limit: Int
+    excludingMessages excludedMessages: Set<MessageID> = [], limit: Int
   ) async throws -> [BodyTarget] {
     try await writer.read { db in
       var arguments: StatementArguments = [
@@ -146,6 +146,11 @@ extension MailDatabase {
         exclusion =
           "AND message.mailboxId NOT IN (\(Array(repeating: "?", count: excludedMailboxes.count).joined(separator: ", ")))"
         arguments += StatementArguments(excludedMailboxes.map(\.rawValue))
+      }
+      if !excludedMessages.isEmpty {
+        exclusion +=
+          " AND message.id NOT IN (\(Array(repeating: "?", count: excludedMessages.count).joined(separator: ", ")))"
+        arguments += StatementArguments(excludedMessages.map(\.rawValue))
       }
       arguments += [max(limit, 0)]
       return try Row.fetchAll(

@@ -27,13 +27,19 @@ extension MailEngine {
       return try await sync.body(of: message, progress: progress)
     } catch let error as BodyFetchError where error.kind == .accountUnknown {
       // Not started yet: the account is known once its row is, as ``start()`` would make it.
-      try await lifecycle.run {
-        guard let record = try await database.bodyRecord(of: message) else { return }
-        let id = record.target.accountID
-        guard !(await sync.accountIDs.contains(id)),
-          let account = try await database.account(id)
-        else { return }
-        await sync.add(account)
+      do {
+        try await lifecycle.run {
+          guard let record = try await database.bodyRecord(of: message) else { return }
+          let id = record.target.accountID
+          guard !(await sync.accountIDs.contains(id)),
+            let account = try await database.account(id)
+          else { return }
+          await sync.add(account)
+        }
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        throw BodyFetchError.storage(error)
       }
       return try await sync.body(of: message, progress: progress)
     }

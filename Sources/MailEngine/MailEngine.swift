@@ -57,11 +57,16 @@ public actor MailEngine {
   ///     With `nil`, no bodies are downloaded or returned.
   ///
   /// ## Several processes
-  /// One process syncs a store: the one that calls ``start()``. Only it deletes body files
-  /// (eviction, deleted messages and accounts, repairs after a crash) and downloads bodies in
-  /// the background. Another process on the same store and bodies directory may read bodies
-  /// and fetch them on demand with ``body(of:progress:)`` without starting its engine; it then
-  /// deletes nothing. See `BodyStore` for what this guarantees.
+  /// One process syncs a store: the one that calls ``start()``. Only it tidies the bodies
+  /// directory (eviction, files of deleted messages, repairs after a crash, directories of
+  /// accounts deleted elsewhere) and downloads bodies in the background. Another process on the
+  /// same store and bodies directory may read bodies and fetch them on demand with
+  /// ``body(of:progress:)`` without starting its engine; it then deletes no body file, except
+  /// those of an account it removes with ``removeAccount(_:)``. An on-demand fetch in such a
+  /// process never damages what the syncing process stores, and the syncing process never
+  /// deletes such a fetch while it is written. Start one engine per store at a time. See
+  /// `BodyStore` for exactly what this guarantees and the one race that remains (a body fetched
+  /// on demand in another process can be lost, never served damaged, and is fetched again).
   public init(
     database: MailDatabase,
     credentialStore: any CredentialStore,

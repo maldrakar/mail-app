@@ -250,18 +250,24 @@ private struct GatedSession: MailProviderSession {
 }
 
 /// A provider whose session openings can be held at a gate and rejected: the `n`th opening
-/// (counted from 1) waits at `gates[n]`, and the openings in `rejecting` fail with a rejected
-/// password.
+/// (counted from 1) waits at `gates[n]`, and the openings in `rejecting` fail with `failure`
+/// (by default, a rejected password).
 final class GatedSignInProvider: MailProvider {
   let base: FakeMailProvider
   let gates: [Int: Gate]
   private let rejecting: Set<Int>
+  private let failure: MailProviderError
   private let count = Mutex(0)
 
-  init(server: FakeMailServer, gating: [Int], rejecting: Set<Int>) {
+  init(
+    server: FakeMailServer, gating: [Int], rejecting: Set<Int>,
+    failure: MailProviderError = MailProviderError(
+      .authenticationRejected, "wrong password", sessionEnded: true)
+  ) {
     base = FakeMailProvider(server: server)
     gates = Dictionary(uniqueKeysWithValues: gating.map { ($0, Gate()) })
     self.rejecting = rejecting
+    self.failure = failure
   }
 
   var openings: Int { count.withLock { $0 } }
@@ -272,9 +278,7 @@ final class GatedSignInProvider: MailProvider {
       return count
     }
     if let gate = gates[number] { await gate.enter() }
-    if rejecting.contains(number) {
-      throw MailProviderError(.authenticationRejected, "wrong password", sessionEnded: true)
-    }
+    if rejecting.contains(number) { throw failure }
     return try await base.openSession()
   }
 }
