@@ -48,6 +48,10 @@ struct BodyStoreSafetyTests {
     let foreignFolder = UUID().uuidString.lowercased()
     let notes = folder.url.appendingPathComponent(foreignFolder).appendingPathComponent("notes.txt")
     try Self.write("notes", to: notes)
+    // Named as the store names a body, but outside the store's directory.
+    let lookalike = folder.url.appendingPathComponent(foreignFolder)
+      .appendingPathComponent("1.eml")
+    try Self.write("not a body", to: lookalike)
     let foreignFile = folder.url.appendingPathComponent(UUID().uuidString.lowercased())
     try Self.write("a file", to: foreignFile)
     let foreignFolderURL = folder.url.appendingPathComponent(foreignFolder)
@@ -66,6 +70,7 @@ struct BodyStoreSafetyTests {
     await harness.engine.stop()
 
     #expect(Self.read(notes) == "notes")
+    #expect(Self.read(lookalike) == "not a body")
     #expect(Self.read(foreignFile) == "a file")
     #expect(BodiesFolder.permissions(of: folder.url.path) == 0o755)
     #expect(BodiesFolder.permissions(of: foreignFolderURL.path) == 0o751)
