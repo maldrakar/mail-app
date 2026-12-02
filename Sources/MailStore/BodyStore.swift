@@ -123,6 +123,7 @@ package final class BodyStore: Sendable {
   private let fileOperations = Mutex(())
   private let hook = Mutex<Hook?>(nil)
   private let cleanupHook = Mutex<(@Sendable (MessageID) async -> Void)?>(nil)
+  private let lockHook = Mutex<(@Sendable (URL) -> Void)?>(nil)
 
   /// A store of bodies in `directory`, recorded in `database`. Nothing is created until the
   /// first body is written.
@@ -143,6 +144,12 @@ package final class BodyStore: Sendable {
   /// to. For tests.
   package func setCleanupHook(_ hook: (@Sendable (MessageID) async -> Void)?) {
     cleanupHook.withLock { $0 = hook }
+  }
+
+  /// Installs a hook called with a new temporary file's URL after it is created and before the
+  /// store locks it (on Apple platforms it is locked already). For tests.
+  package func setLockHook(_ hook: (@Sendable (URL) -> Void)?) {
+    lockHook.withLock { $0 = hook }
   }
 
   // MARK: Paths
@@ -373,6 +380,7 @@ package final class BodyStore: Sendable {
       _ = close(descriptor)
       throw BodyFileError("creating a body file", code)
     }
+    if let hook = lockHook.withLock({ $0 }) { hook(temporary) }
     guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
       let code = errno
       // Only clean-up can hold the lock of a file this new: it is deleting it.

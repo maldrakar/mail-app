@@ -223,6 +223,53 @@ struct BodyStoreSafetyTests {
     #expect(downloaded["INBOX"] == [1, 2, 3])
   }
 
+  /// Clean-up (in the syncing process, while another one writes) takes a new temporary file
+  /// for a stray one between its creation and its lock, which can happen on Linux, where a file
+  /// cannot be created locked: it deletes the file, or holds its lock while it does. The write
+  /// makes its file again under a new name and completes.
+  @Test(arguments: [false, true])
+  func aTemporaryFileTakenBeforeItIsLockedIsMadeAgain(_ holding: Bool) async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = server(now: now)
+    let old = server.appendBody(3, received: now - 400 * day)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    let store = try #require(await harness.engine.bodyStore)
+    let held = Mutex<Int32?>(nil)
+    let interfered = Flag()
+    store.setLockHook { url in
+      guard !interfered.isSet else { return }
+      interfered.set()
+      // What clean-up does with a temporary file: lock it without waiting, then delete it.
+      let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+      guard descriptor >= 0 else { return }
+      guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+        // Locked already (Apple platforms create it locked): left alone.
+        _ = close(descriptor)
+        return
+      }
+      if holding {
+        held.withLock { $0 = descriptor }
+      } else {
+        _ = unlink(url.path)
+        _ = close(descriptor)
+      }
+    }
+    let body = try await harness.engine.body(of: id)
+    held.withLock { descriptor in
+      if let descriptor { _ = close(descriptor) }
+    }
+    #expect(interfered.isSet)
+    #expect(try body.mappedData() == server.body(uid: old, in: "INBOX"))
+    #expect(folder.temporaryFiles.isEmpty)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, old])
+  }
+
   /// A body stored again while clean-up was about to delete its old file (an on-demand fetch
   /// right after an eviction) is kept: clean-up reads the record again before deleting.
   @Test func cleanUpKeepsABodyRecordedMeanwhile() async throws {
