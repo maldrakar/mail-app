@@ -42,13 +42,13 @@ The database lives in `~/Library/Application Support/mail-app/` on macOS and in 
 Several processes may use one data directory:
 
 - Commands that only read (`account list`, `status`, `mailboxes`, `messages`, `verify`) run while another process syncs: the database is in WAL mode, so reads see the last committed state without waiting. Opening the database checks its schema, which needs SQLite's write lock for a moment; while a sync is inside a write transaction, opening retries for up to five seconds.
-- Commands that change the database (`account add`, `account remove`, `account set-password`, `sync`) take an exclusive lock on the directory (the file `mail-app.lock` in it). A second one fails at once with code `busy`: "Another mail-app process is using the data directory ...". Stop the other process (for example a `sync --watch`) or wait for it to finish.
+- Commands that change the database (`account add`, `account remove`, `account set-password`, `sync`) take an exclusive lock on the directory (the file `mail-app.lock` in it). A second one fails at once with code `busy`: "Another mail-app process is using the data directory ...". Stop the other process (for example a `sync --watch`) or wait for it to finish. The lock is a `flock` lock, which is not reliable on network filesystems such as NFS: keep the data directory on a local disk.
 
 ### Output
 
 Human output is aligned in columns. On a terminal it is cut to the terminal's width with an ellipsis, uses colours unless `NO_COLOR` is set (or `TERM` is `dumb`), and counts wide characters (CJK, emoji) as two columns. Piped, nothing is cut and nothing is coloured.
 
-Text that does not come from the client itself (mail headers, mailbox names, account names and addresses, server error messages, paths) is never written to a terminal as it is: control characters (C0, DEL, C1, so every escape sequence) become spaces and bidirectional overrides are removed, so a server or a sender cannot move the cursor, change colours, set the window title or reorder what is shown. JSON output keeps the text exact, escaped by the JSON encoder.
+Text that does not come from the client itself (mail headers, mailbox names and paths, account names and addresses, server messages and error details, anything read from the database or a server) is never written as it is in human output: control characters (C0, DEL and C1, so every escape sequence and the line breaks LF, CR, VT, FF and NEL) and the Unicode line and paragraph separators (U+2028, U+2029) become spaces, and bidirectional overrides and isolates are removed. Such text stays on its line (in a table, in its cell), so a server or a sender cannot start a line of its own, move the cursor, change colours, set the window title or reorder what is shown. Only the client's own text and the usage and help messages of the argument parser break lines. JSON output keeps the text exact, escaped by the JSON encoder.
 
 Like other command-line tools, `mail-app` ends silently on SIGPIPE when the reader of its output goes away (`mail-app messages | head`); the exit status is then that of the signal.
 

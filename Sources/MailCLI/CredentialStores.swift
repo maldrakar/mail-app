@@ -11,7 +11,7 @@ enum CredentialStores {
   static let displayName = "the Keychain"
 
   /// What to do when the Keychain refuses access.
-  static let accessHint =
+  static let accessHint: HumanText =
     "If macOS asked for access to the Keychain, choose Always Allow (a newly built "
     + "\(AppIdentity.name) asks again). Over SSH or without a logged-in desktop session the "
     + "Keychain cannot ask, so run the command in a Terminal on this Mac."

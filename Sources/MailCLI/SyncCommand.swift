@@ -35,7 +35,7 @@ struct SyncCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let (database, lock) = try context.openDatabaseForWriting()
+    let (database, lock) = try await context.openDatabaseForWriting()
     defer { withExtendedLifetime(lock) {} }
     let listed = try AccountSelection.select(account, from: try await database.accounts())
     guard !listed.isEmpty else { return Self.noAccounts(context) }
@@ -107,8 +107,7 @@ struct SyncCommand: RunnableCommand {
   private static func noAccounts(_ context: CommandContext) -> Int32 {
     context.note("No accounts. Add one with `\(AppIdentity.name) account add`.")
     if context.json {
-      context.print(
-        JSONOutput.line(SyncReporter.Summary(result: "ok", exitCode: 0, accounts: [])))
+      context.printJSONLine(SyncReporter.Summary(result: "ok", exitCode: 0, accounts: []))
     }
     return ExitStatus.success
   }
@@ -225,16 +224,20 @@ actor SyncReporter {
     let error = issue.map { explain($0, account) }
     switch mode {
     case .json:
-      context.print(
-        JSONOutput.line(
-          MailboxEvent(
-            account: account.id.description, email: account.emailAddress, mailbox: mailbox.path,
-            role: mailbox.role.rawValue, result: result,
-            error: error.map { JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message) })
-        ))
+      context.printJSONLine(
+        MailboxEvent(
+          account: account.id.description, email: account.emailAddress, mailbox: mailbox.path,
+          role: mailbox.role.rawValue, result: result,
+          error: error.map {
+            JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message.raw)
+          }))
     case .lines:
-      let what = error.map { "\(result == "failed" ? "failed" : "needs attention"): \($0.message)" }
-      context.printLine("\(account.emailAddress): \(mailbox.path): \(what ?? "synced")")
+      var what: HumanText = "synced"
+      if let error {
+        what =
+          result == "failed" ? "failed: \(error.message)" : "needs attention: \(error.message)"
+      }
+      context.printLine("\(account.emailAddress): \(mailbox.path): \(what)")
     case .live:
       break
     }
@@ -246,7 +249,7 @@ actor SyncReporter {
     case .json:
       var event = result
       event.type = "pass"
-      context.print(JSONOutput.line(event))
+      context.printJSONLine(event)
     case .lines:
       context.printLine("\(account.emailAddress): \(describe(result))")
     case .live:
@@ -254,7 +257,7 @@ actor SyncReporter {
     }
   }
 
-  private func describe(_ result: AccountResult) -> String {
+  private func describe(_ result: AccountResult) -> HumanText {
     switch result.result {
     case "ok":
       return "synced: \(result.mailboxes) mailboxes, \(result.messages) messages, "
@@ -282,15 +285,8 @@ actor SyncReporter {
     ])
     table.showsHeader = false
     for line in lines { table.append(line) }
-    var text = ""
-    if liveLines > 0 { text += "\r\u{1B}[\(liveLines)A" }
-    for line in table.render(width: context.terminal.width.map { $0 - 1 }, colors: context.colors)
-      .split(separator: "\n", omittingEmptySubsequences: false).dropLast()
-    {
-      text += "\u{1B}[2K" + line + "\n"
-    }
+    context.redraw(table, over: liveLines)
     liveLines = lines.count
-    context.print(text)
   }
 
   private func liveState(_ account: Account, _ status: AccountSyncStatus) -> [Cell] {
@@ -312,10 +308,10 @@ actor SyncReporter {
     case .waitingToRetry(let until, let issue):
       return [
         Cell("retrying", .yellow),
-        Cell("at \(context.formatDate(until)): \(explain(issue, account).message)"),
+        Cell("at \(context.formatDate(until)): \(explain(issue, account).message.raw)"),
       ]
     case .needsAttention(let issue):
-      return [Cell("needs attention", .red), Cell(explain(issue, account).message)]
+      return [Cell("needs attention", .red), Cell(explain(issue, account).message.raw)]
     }
   }
 
@@ -325,7 +321,7 @@ actor SyncReporter {
   func finish(_ status: SyncStatus, interrupted: Bool) async -> Int32 {
     if watch && interrupted {
       if mode == .json {
-        context.print(JSONOutput.line(Stopped()))
+        context.printJSONLine(Stopped())
       } else {
         context.note("Stopped.")
       }
@@ -352,8 +348,7 @@ actor SyncReporter {
     }
     switch mode {
     case .json:
-      context.print(
-        JSONOutput.line(Summary(result: overall, exitCode: exitCode, accounts: results)))
+      context.printJSONLine(Summary(result: overall, exitCode: exitCode, accounts: results))
     case .live, .lines:
       if mode == .live { context.printLine() }
       var table = Table(columns: [
@@ -373,7 +368,7 @@ actor SyncReporter {
           Cell("\(result.messages)"), Cell("\(result.unread)"), Cell(result.error?.message ?? ""),
         ])
       }
-      context.print(table.render(width: context.terminal.width, colors: context.colors))
+      context.printTable(table)
       if interrupted { context.note("Interrupted; the next sync resumes where this one stopped.") }
     }
     return exitCode
@@ -417,7 +412,9 @@ actor SyncReporter {
       account: account.id.description, email: account.emailAddress, result: result,
       mailboxes: summaries.count, messages: summaries.reduce(0) { $0 + $1.totalCount },
       unread: summaries.reduce(0) { $0 + $1.unreadCount },
-      error: error.map { JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message) })
+      error: error.map {
+        JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message.raw)
+      })
   }
 
   private func explain(_ issue: SyncIssue, _ account: Account) -> CLIError {

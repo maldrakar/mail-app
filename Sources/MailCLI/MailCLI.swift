@@ -51,20 +51,21 @@ public enum MailCLI {
       environment.output.write(message + "\n")
       return ExitStatus.success
     }
-    let failure = CLIError(.usage, message, exitStatus: ExitStatus.usage)
+    let failure = CLIError(
+      .usage, HumanText(parserMessage: message), exitStatus: ExitStatus.usage)
     report(failure, json: json, environment: environment)
     return failure.exitStatus
   }
 
-  /// The one place errors are written. In human mode the message is sanitised here, so no
-  /// path can put a server's or a stranger's control characters on the terminal; in JSON mode
-  /// the encoder escapes them.
+  /// The one place errors are written. In human mode the message is shown as ``HumanText``
+  /// shows it, so no value from a server or a stranger can put control characters or a line
+  /// break on the terminal; in JSON mode the encoder escapes them.
   static func report(_ error: CLIError, json: Bool, environment: CLIEnvironment) {
     if json {
       environment.errorOutput.write(JSONOutput.error(error))
       return
     }
-    let message = TextWidth.sanitize(error.message, keepingLineBreaks: true)
+    let message = error.message.shown
     if error.code == .usage {
       environment.errorOutput.write(message + "\n")
     } else {
@@ -125,34 +126,60 @@ struct CommandContext: Sendable {
   /// Whether human output may use colours.
   var colors: Bool { !json && terminal.colors }
 
-  /// Writes text that is already safe as is: JSON, or tables and live views built from
-  /// sanitised cells (their only escape sequences are our own styles and cursor movement).
-  func print(_ text: String) {
+  // Output. Human output is written only through these functions, which take ``HumanText`` or
+  // a ``Table`` (whose cells are sanitised), never a plain string: text from outside cannot
+  // reach the terminal with a control character or a line break in it.
+
+  /// Writes a JSON document (the encoder escapes every control character).
+  func printDocument(_ value: some Encodable) {
+    environment.output.write(JSONOutput.document(value))
+  }
+
+  /// Writes one JSON line of a stream.
+  func printJSONLine(_ value: some Encodable) {
+    environment.output.write(JSONOutput.line(value))
+  }
+
+  /// Writes a line for people, styled when colours are on.
+  func printLine(_ text: HumanText = "", style: Style? = nil) {
+    let shown = text.rendered(colors: colors)
+    environment.output.write((style?.apply(shown, enabled: colors) ?? shown) + "\n")
+  }
+
+  /// Writes a table, fitted to the terminal's width.
+  func printTable(_ table: Table, indent: String = "") {
+    environment.output.write(
+      table.render(width: terminal.width, indent: indent, colors: colors))
+  }
+
+  /// Draws `table` (a live view) over the `previousLines` lines drawn last, on a terminal that
+  /// can move the cursor. These cursor movements are the only ones the client writes.
+  func redraw(_ table: Table, over previousLines: Int) {
+    var text = ""
+    if previousLines > 0 { text += "\r\u{1B}[\(previousLines)A" }
+    for line in table.render(width: terminal.width.map { $0 - 1 }, colors: colors)
+      .split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+    {
+      text += "\u{1B}[2K" + line + "\n"
+    }
     environment.output.write(text)
   }
 
-  /// Writes a line for people, sanitised, then styled when colours are on.
-  func printLine(_ text: String = "", style: Style? = nil) {
-    let safe = TextWidth.sanitize(text, keepingLineBreaks: true)
-    environment.output.write((style?.apply(safe, enabled: colors) ?? safe) + "\n")
-  }
-
-  /// A note for people on standard error, sanitised (never in JSON mode, where only errors go
-  /// there).
-  func note(_ text: String) {
+  /// A note for people on standard error (never in JSON mode, where only errors go there).
+  func note(_ text: HumanText) {
     guard !json else { return }
-    environment.errorOutput.write(TextWidth.sanitize(text, keepingLineBreaks: true) + "\n")
+    environment.errorOutput.write(text.shown + "\n")
   }
 
   /// Opens the database to read it; works while another process writes.
-  func openDatabase() throws -> MailDatabase {
-    try DataDirectory.openDatabase(in: dataDirectory)
+  func openDatabase() async throws -> MailDatabase {
+    try await DataDirectory.openDatabase(in: dataDirectory, clock: environment.clock)
   }
 
   /// Opens the database to change it; fails at once when another process is changing it.
   /// Keep the lock until the command ends.
-  func openDatabaseForWriting() throws -> (MailDatabase, DataDirectoryLock) {
-    try DataDirectory.openDatabaseForWriting(in: dataDirectory)
+  func openDatabaseForWriting() async throws -> (MailDatabase, DataDirectoryLock) {
+    try await DataDirectory.openDatabaseForWriting(in: dataDirectory, clock: environment.clock)
   }
 
   func credentialStore() throws -> ObservedCredentialStore {
@@ -186,11 +213,11 @@ struct CommandContext: Sendable {
   }
 
   /// Asks for a value on the terminal; fails when there is no terminal to ask on.
-  func ask(_ question: String, missing option: String) throws -> String {
+  func ask(_ question: HumanText, missing option: String) throws -> String {
     guard terminal.inputIsTerminal, !json else {
       throw CLIError.usage("Missing \(option).")
     }
-    environment.errorOutput.write(TextWidth.sanitize(question))
+    environment.errorOutput.write(question.shown)
     guard let answer = environment.input.readLine()?.trimmingCharacters(in: .whitespaces),
       !answer.isEmpty
     else { throw CLIError.usage("Missing \(option).") }
@@ -219,13 +246,11 @@ enum AccountSelection {
     case 0:
       throw CLIError(
         .notFound,
-        "No account matches \"\(TextWidth.sanitize(query))\". List them with `\(AppIdentity.name) account list`."
-      )
+        "No account matches \"\(query)\". List them with `\(AppIdentity.name) account list`.")
     default:
       let ids = matches.map { $0.id.description }.joined(separator: ", ")
       throw CLIError(
-        .ambiguous,
-        "Several accounts match \"\(TextWidth.sanitize(query))\" (\(ids)); use the account ID.")
+        .ambiguous, "Several accounts match \"\(query)\" (\(ids)); use the account ID.")
     }
   }
 
@@ -249,7 +274,7 @@ enum PasswordInput {
   static let maximumTypedLength = 4_095
 
   static func read(
-    _ context: CommandContext, fromStandardInput: Bool, prompt: String
+    _ context: CommandContext, fromStandardInput: Bool, prompt: HumanText
   ) throws -> String {
     var password: String
     if fromStandardInput {
@@ -267,7 +292,7 @@ enum PasswordInput {
           "No terminal to ask for the password on. Pass it on standard input with "
             + "--password-stdin.")
       }
-      guard let typed = context.environment.input.readSecret(prompt: TextWidth.sanitize(prompt))
+      guard let typed = context.environment.input.readSecret(prompt: prompt.shown)
       else {
         throw CLIError.usage(
           "Could not read the password from the terminal. Pass it on standard input with "

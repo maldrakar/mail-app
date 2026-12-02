@@ -70,16 +70,15 @@ struct AccountAddCommand: RunnableCommand {
     let store = try context.credentialStore()
     let email = try email ?? context.ask("Email address: ", missing: "--email")
     guard email.contains("@") else {
-      throw CLIError.usage("\"\(TextWidth.sanitize(email))\" is not an email address.")
+      throw CLIError.usage("\"\(email)\" is not an email address.")
     }
 
     var preset: ProviderPreset?
     if let provider {
       if provider.lowercased() != "imap" {
         guard let named = ProviderPreset.named(provider) else {
-          throw CLIError.usage(
-            "Unknown provider \"\(TextWidth.sanitize(provider))\"; use one of "
-              + (ProviderPreset.all.map(\.name) + ["imap"]).joined(separator: ", ") + ".")
+          let names = (ProviderPreset.all.map(\.name) + ["imap"]).joined(separator: ", ")
+          throw CLIError.usage("Unknown provider \"\(provider)\"; use one of \(names).")
         }
         preset = named
       }
@@ -115,7 +114,7 @@ struct AccountAddCommand: RunnableCommand {
       // (an empty host) for another server: they are not guessed.
       outgoing: preset?.outgoing(username: user) ?? ProviderPreset.notSet(username: user))
 
-    let (database, lock) = try context.openDatabaseForWriting()
+    let (database, lock) = try await context.openDatabaseForWriting()
     defer { withExtendedLifetime(lock) {} }
     let existing = try await database.accounts()
     if let duplicate = existing.first(where: {
@@ -139,12 +138,11 @@ struct AccountAddCommand: RunnableCommand {
     try await context.engine(database: database, store: store).addAccount(account, secret: secret)
 
     if context.json {
-      context.print(
-        JSONOutput.document(
-          AddedAccount(account: JSONOutput.AccountInfo(account), mailboxes: mailboxes)))
+      context.printDocument(
+        AddedAccount(account: JSONOutput.AccountInfo(account), mailboxes: mailboxes))
     } else {
       context.printLine(
-        "Added \(TextWidth.sanitize(email)) (\(preset?.title ?? "IMAP"), "
+        "Added \(email) (\(preset?.title ?? "IMAP"), "
           + "\(AccountChecks.serverLabel(account))): \(mailboxes) mailboxes found.")
       context.printLine("Account ID: \(account.id)")
       context.printLine("Run `\(AppIdentity.name) sync` to download its mail.")
@@ -167,7 +165,7 @@ struct AccountAddCommand: RunnableCommand {
     case "none", "plain": return .none
     default:
       throw CLIError.usage(
-        "Unknown security mode \"\(TextWidth.sanitize(text))\"; use tls or none.")
+        "Unknown security mode \"\(text)\"; use tls or none.")
     }
   }
 
@@ -229,8 +227,7 @@ struct AccountListCommand: RunnableCommand {
   func execute(_ context: CommandContext) async throws -> Int32 {
     let accounts = try await context.openDatabase().accounts()
     if context.json {
-      context.print(
-        JSONOutput.document(Document(accounts: accounts.map(JSONOutput.AccountInfo.init))))
+      context.printDocument(Document(accounts: accounts.map(JSONOutput.AccountInfo.init)))
       return ExitStatus.success
     }
     guard !accounts.isEmpty else {
@@ -249,7 +246,7 @@ struct AccountListCommand: RunnableCommand {
         Cell(AccountChecks.serverLabel(account)),
       ])
     }
-    context.print(table.render(width: context.terminal.width, colors: context.colors))
+    context.printTable(table)
     return ExitStatus.success
   }
 }
@@ -275,12 +272,12 @@ struct AccountRemoveCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let (database, lock) = try context.openDatabaseForWriting()
+    let (database, lock) = try await context.openDatabaseForWriting()
     defer { withExtendedLifetime(lock) {} }
     let target = try AccountSelection.resolve(account, in: try await database.accounts())
     if !yes {
       let answer = try context.ask(
-        "Remove \(TextWidth.sanitize(target.emailAddress)) and its downloaded mail from this "
+        "Remove \(target.emailAddress) and its downloaded mail from this "
           + "computer? [y/N] ", missing: "--yes (confirmation)")
       guard ["y", "yes"].contains(answer.lowercased()) else {
         context.note("Nothing removed.")
@@ -296,9 +293,9 @@ struct AccountRemoveCommand: RunnableCommand {
     }
     try await context.engine(database: database, store: store).removeAccount(target.id)
     if context.json {
-      context.print(JSONOutput.document(Document(removed: JSONOutput.AccountInfo(target))))
+      context.printDocument(Document(removed: JSONOutput.AccountInfo(target)))
     } else {
-      context.printLine("Removed \(TextWidth.sanitize(target.emailAddress)).")
+      context.printLine("Removed \(target.emailAddress).")
     }
     return ExitStatus.success
   }
@@ -325,7 +322,7 @@ struct AccountSetPasswordCommand: RunnableCommand {
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     let store = try context.credentialStore()
-    let (database, lock) = try context.openDatabaseForWriting()
+    let (database, lock) = try await context.openDatabaseForWriting()
     defer { withExtendedLifetime(lock) {} }
     let target = try AccountSelection.resolve(account, in: try await database.accounts())
     let preset = AccountChecks.preset(of: target)
@@ -333,16 +330,16 @@ struct AccountSetPasswordCommand: RunnableCommand {
       context, fromStandardInput: passwordStdin,
       prompt:
         "\(preset?.usesAppPassword == true ? "App password" : "Password") for "
-        + "\(TextWidth.sanitize(target.emailAddress)): ")
+        + "\(target.emailAddress): ")
     let secret = preset?.secret(password) ?? .password(password)
     _ = try await AccountChecks.checkSignIn(
       target, secret: secret, preset: preset, context: context)
     try await context.engine(database: database, store: store).updateAccount(
       target, secret: secret)
     if context.json {
-      context.print(JSONOutput.document(Document(account: JSONOutput.AccountInfo(target))))
+      context.printDocument(Document(account: JSONOutput.AccountInfo(target)))
     } else {
-      context.printLine("Password of \(TextWidth.sanitize(target.emailAddress)) updated.")
+      context.printLine("Password of \(target.emailAddress) updated.")
     }
     return ExitStatus.success
   }

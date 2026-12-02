@@ -34,7 +34,7 @@ struct StatusCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let database = try context.openDatabase()
+    let database = try await context.openDatabase()
     let accounts = try AccountSelection.select(account, from: try await database.accounts())
     var states: [AccountState] = []
     for account in accounts {
@@ -54,7 +54,7 @@ struct StatusCommand: RunnableCommand {
           unread: mailboxes.reduce(0) { $0 + $1.unreadCount }))
     }
     if context.json {
-      context.print(JSONOutput.document(Document(accounts: states)))
+      context.printDocument(Document(accounts: states))
       return ExitStatus.success
     }
     guard !states.isEmpty else {
@@ -78,7 +78,7 @@ struct StatusCommand: RunnableCommand {
         Cell("\(state.unread)"),
       ])
     }
-    context.print(table.render(width: context.terminal.width, colors: context.colors))
+    context.printTable(table)
     return ExitStatus.success
   }
 }
@@ -124,7 +124,7 @@ struct MailboxesCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let database = try context.openDatabase()
+    let database = try await context.openDatabase()
     let accounts = try AccountSelection.select(account, from: try await database.accounts())
     var groups: [AccountMailboxes] = []
     for account in accounts {
@@ -140,7 +140,7 @@ struct MailboxesCommand: RunnableCommand {
       groups.append(AccountMailboxes(account: JSONOutput.AccountInfo(account), mailboxes: infos))
     }
     if context.json {
-      context.print(JSONOutput.document(Document(accounts: groups)))
+      context.printDocument(Document(accounts: groups))
       return ExitStatus.success
     }
     guard !groups.isEmpty else {
@@ -149,7 +149,7 @@ struct MailboxesCommand: RunnableCommand {
     }
     for (index, group) in groups.enumerated() {
       if index > 0 { context.printLine() }
-      context.printLine(group.account.email, style: .bold)
+      context.printLine("\(group.account.email)", style: .bold)
       guard !group.mailboxes.isEmpty else {
         context.printLine("  no mailboxes yet; run `\(AppIdentity.name) sync`")
         continue
@@ -166,8 +166,7 @@ struct MailboxesCommand: RunnableCommand {
           mailbox.synced ? Cell("yes") : Cell("no", .yellow),
         ])
       }
-      context.print(
-        table.render(width: context.terminal.width, indent: "  ", colors: context.colors))
+      context.printTable(table, indent: "  ")
     }
     return ExitStatus.success
   }
@@ -250,13 +249,13 @@ struct MessagesCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let database = try context.openDatabase()
+    let database = try await context.openDatabase()
     let all = try await database.accounts()
     let start: MessageCursor?
     if let cursor {
       guard let parsed = MessageCursor(token: cursor) else {
         throw CLIError.usage(
-          "\"\(TextWidth.sanitize(cursor))\" is not a cursor printed by `messages`.")
+          "\"\(cursor)\" is not a cursor printed by `messages`.")
       }
       start = parsed
     } else {
@@ -280,8 +279,8 @@ struct MessagesCommand: RunnableCommand {
       guard let found = summaries[owner.id]?.first(where: { $0.mailbox.path == mailbox }) else {
         throw CLIError(
           .notFound,
-          "\(TextWidth.sanitize(owner.emailAddress)) has no mailbox \"\(TextWidth.sanitize(mailbox))\"; list them with `\(AppIdentity.name) mailboxes`."
-        )
+          "\(owner.emailAddress) has no mailbox \"\(mailbox)\"; list them with "
+            + "`\(AppIdentity.name) mailboxes`.")
       }
       page = try await database.messages(in: found.id, after: start, limit: limit)
     } else {
@@ -291,8 +290,8 @@ struct MessagesCommand: RunnableCommand {
         guard let found = matching.first else {
           throw CLIError(
             .notFound,
-            "\(TextWidth.sanitize(owner.emailAddress)) has no \(role.rawValue) mailbox (yet); run `\(AppIdentity.name) sync`."
-          )
+            "\(owner.emailAddress) has no \(role.rawValue) mailbox (yet); run "
+              + "`\(AppIdentity.name) sync`.")
         }
         page = try await database.messages(in: found.id, after: start, limit: limit)
       } else {
@@ -314,8 +313,7 @@ struct MessagesCommand: RunnableCommand {
           keywords: message.header.keywords.sorted(), size: message.header.size,
           messageId: message.header.messageIDHeader)
       }
-      context.print(
-        JSONOutput.document(Document(messages: infos, nextCursor: page.nextCursor?.token)))
+      context.printDocument(Document(messages: infos, nextCursor: page.nextCursor?.token))
       return ExitStatus.success
     }
 
@@ -342,7 +340,7 @@ struct MessagesCommand: RunnableCommand {
       row += [Cell(sender), Cell(header.subject ?? "(no subject)")]
       table.append(row)
     }
-    context.print(table.render(width: context.terminal.width, colors: context.colors))
+    context.printTable(table)
     if let next = page.nextCursor {
       context.note("More messages: add --cursor \(next.token)")
     }

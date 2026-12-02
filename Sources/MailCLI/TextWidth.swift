@@ -38,18 +38,16 @@ enum TextWidth {
     return missing > 0 ? text + String(repeating: " ", count: missing) : text
   }
 
-  /// `text` safe to print on a terminal: control characters (escape sequences, line breaks,
-  /// tabs) become spaces and bidirectional overrides are removed, so a subject cannot move the
-  /// cursor, change colours or reorder what is shown.
-  ///
-  /// - Parameter keepingLineBreaks: Keep line feeds (for multi-line messages); carriage
-  ///   returns still become spaces.
-  static func sanitize(_ text: String, keepingLineBreaks: Bool = false) -> String {
+  /// `text` safe to print on a terminal, on one line: control characters (C0, DEL and C1, so
+  /// escape sequences, tabs and the line breaks LF, CR, VT, FF and NEL) and the line and
+  /// paragraph separators (U+2028, U+2029) become spaces, and bidirectional overrides and
+  /// isolates are removed, so a subject cannot move the cursor, change colours, start a line of
+  /// its own or reorder what is shown.
+  static func sanitize(_ text: String) -> String {
     var scalars = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {
       switch scalar.value {
-      case 0x0A where keepingLineBreaks: scalars.append(scalar)
-      case 0x00...0x1F, 0x7F...0x9F: scalars.append(" ")
+      case 0x00...0x1F, 0x7F...0x9F, 0x2028, 0x2029: scalars.append(" ")
       case 0x202A...0x202E, 0x2066...0x2069: continue
       default: scalars.append(scalar)
       }

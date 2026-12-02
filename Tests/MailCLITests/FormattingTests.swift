@@ -32,6 +32,18 @@ import Testing
     #expect(TextWidth.sanitize("a\u{1B}[2Jb\tc\r\nd\u{7}") == "a [2Jb c  d ")
     #expect(TextWidth.sanitize("x\u{202E}y\u{2066}z") == "xyz")
     #expect(TextWidth.sanitize("Привет 👩‍👩‍👧") == "Привет 👩‍👩‍👧")
+    #expect(TextWidth.sanitize("a\nb\u{0B}c\u{0C}d\u{85}e\u{2028}f\u{2029}g") == "a b c d e f g")
+  }
+
+  @Test func humanTextShowsOnlyItsOwnLineBreaks() {
+    let value = "x\ny\u{1B}[2J"
+    let inner: HumanText = "three \(value)"
+    let text: HumanText = "One \(value).\nTwo " + "\(inner)."
+    #expect(text.shown == "One x y [2J.\nTwo three x y [2J.")
+    #expect(text.raw == "One \(value).\nTwo three \(value).")
+    let styled: HumanText = "\("error", style: .red): \(value)"
+    #expect(styled.rendered(colors: true) == "\u{1B}[31merror\u{1B}[0m: x y [2J")
+    #expect(HumanText(parserMessage: "Usage:\n  x\u{1B}y").shown == "Usage:\n  x y")
   }
 
   @Test func tablesAlignAndShrinkFlexibleColumns() {

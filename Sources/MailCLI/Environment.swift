@@ -97,7 +97,8 @@ public struct CLIEnvironment: Sendable {
   public var credentialStore: @Sendable (_ dataDirectory: URL) throws -> any CredentialStore
   /// Makes providers.
   public var makeProvider: ProviderFactory
-  /// The time source of the sync engine.
+  /// The time source: of the sync engine, and of the wait for another process's write
+  /// transaction when the database is opened.
   public var clock: any SyncClock
   /// Called when the sync engine finds a bug of its own.
   public var reportBug: @Sendable (String) -> Void
@@ -149,7 +150,9 @@ extension CLIEnvironment {
         MailEngine.imapProviderFactory(credentialStore: store)(account)
       },
       clock: SystemSyncClock(),
-      reportBug: { errorOutput.write("\(AppIdentity.name): internal error: \($0)\n") },
+      reportBug: {
+        errorOutput.write("\(AppIdentity.name): internal error: \(TextWidth.sanitize($0))\n")
+      },
       interrupts: { Signals.interrupts() })
   }
 }

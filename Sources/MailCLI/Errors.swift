@@ -43,16 +43,18 @@ struct CLIError: Error, Hashable, Sendable {
   }
 
   var code: Code
-  var message: String
+  /// What people read; values from outside in it are sanitised when it is shown, and kept
+  /// exact in JSON (``HumanText/raw``).
+  var message: HumanText
   var exitStatus: Int32
 
-  init(_ code: Code, _ message: String, exitStatus: Int32? = nil) {
+  init(_ code: Code, _ message: HumanText, exitStatus: Int32? = nil) {
     self.code = code
     self.message = message
     self.exitStatus = exitStatus ?? Self.defaultStatus(code)
   }
 
-  static func usage(_ message: String) -> CLIError {
+  static func usage(_ message: HumanText) -> CLIError {
     CLIError(.usage, message)
   }
 
@@ -89,7 +91,7 @@ struct CLIError: Error, Hashable, Sendable {
     -> CLIError
   {
     let code = code(for: error.kind)
-    var message: String
+    var message: HumanText
     switch code {
     case .authenticationRejected:
       message = "Sign-in to \(server) failed: the server rejected the user name or password."
@@ -112,7 +114,7 @@ struct CLIError: Error, Hashable, Sendable {
     default:
       message = "\(server) refused the request: \(error.detail)."
     }
-    if let hint, code == .authenticationRejected { message += " " + hint }
+    if let hint, code == .authenticationRejected { message = "\(message) \(hint)" }
     return CLIError(code, message)
   }
 
@@ -137,8 +139,7 @@ struct CLIError: Error, Hashable, Sendable {
     case let error as CredentialStoreError:
       return CLIError(
         .credentialStore,
-        "Could not use \(CredentialStores.displayName): \(error). \(CredentialStores.accessHint)"
-      )
+        "Could not use \(CredentialStores.displayName): \(error). \(CredentialStores.accessHint)")
     case let error as MailStoreError:
       return CLIError(.store, "The local store failed: \(error).")
     case is CancellationError:

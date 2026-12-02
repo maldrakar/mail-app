@@ -48,11 +48,11 @@ struct VerifyCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let database = try context.openDatabase()
+    let database = try await context.openDatabase()
     let accounts = try AccountSelection.select(account, from: try await database.accounts())
     guard !accounts.isEmpty else {
       if context.json {
-        context.print(JSONOutput.document(Document(result: "match", deep: deep, accounts: [])))
+        context.printDocument(Document(result: "match", deep: deep, accounts: []))
       } else {
         context.note("No accounts. Add one with `\(AppIdentity.name) account add`.")
       }
@@ -64,7 +64,7 @@ struct VerifyCommand: RunnableCommand {
     var results: [AccountResult] = []
     var errorStatus: Int32?
     for account in accounts {
-      context.note("Checking \(TextWidth.sanitize(account.emailAddress))...")
+      context.note("Checking \(account.emailAddress)...")
       do {
         let comparison = try await engine.compareWithServer(
           account.id, provider: context.provider(for: account, store: store), deep: deep)
@@ -79,7 +79,8 @@ struct VerifyCommand: RunnableCommand {
         results.append(
           AccountResult(
             account: JSONOutput.AccountInfo(account), result: "error",
-            error: JSONOutput.ErrorInfo(code: failure.code.rawValue, message: failure.message),
+            error: JSONOutput.ErrorInfo(
+              code: failure.code.rawValue, message: failure.message.raw),
             mailboxes: []))
       }
     }
@@ -92,16 +93,14 @@ struct VerifyCommand: RunnableCommand {
     let status = errorStatus ?? (overall == "mismatch" ? ExitStatus.mismatch : ExitStatus.success)
 
     if context.json {
-      context.print(JSONOutput.document(Document(result: overall, deep: deep, accounts: results)))
+      context.printDocument(Document(result: overall, deep: deep, accounts: results))
       return status
     }
     for (index, result) in results.enumerated() {
       if index > 0 { context.printLine() }
-      context.printLine(result.account.email, style: .bold)
+      context.printLine("\(result.account.email)", style: .bold)
       if let error = result.error {
-        context.print(
-          "  " + Style.red.apply("error", enabled: context.colors) + ": "
-            + TextWidth.sanitize(error.message) + "\n")
+        context.printLine("  \("error", style: .red): \(error.message)")
         continue
       }
       var columns: [Table.Column] = [
@@ -134,8 +133,7 @@ struct VerifyCommand: RunnableCommand {
               "mismatch: " + mailbox.differences.map(Self.describe).joined(separator: ", "), .red))
         table.append(row)
       }
-      context.print(
-        table.render(width: context.terminal.width, indent: "  ", colors: context.colors))
+      context.printTable(table, indent: "  ")
     }
     context.printLine()
     let total = results.flatMap(\.mailboxes).count

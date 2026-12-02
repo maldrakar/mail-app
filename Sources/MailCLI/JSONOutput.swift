@@ -90,7 +90,7 @@ enum JSONOutput {
   static func error(_ error: CLIError) -> String {
     line(
       ErrorDocument(
-        error: ErrorInfo(code: error.code.rawValue, message: error.message),
+        error: ErrorInfo(code: error.code.rawValue, message: error.message.raw),
         exitCode: error.exitStatus))
   }
 

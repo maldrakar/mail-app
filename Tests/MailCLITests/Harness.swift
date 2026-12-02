@@ -53,9 +53,14 @@ final class ScriptedInput: TextInput {
   }
 
   private let state: Mutex<State>
+  /// Where the prompt of ``readSecret(prompt:)`` is shown, as a terminal shows it.
+  private let prompts: CapturedOutput?
 
-  init(all: String = "", lines: [String] = [], secret: String? = nil) {
+  init(
+    all: String = "", lines: [String] = [], secret: String? = nil, prompts: CapturedOutput? = nil
+  ) {
     state = Mutex(State(all: all, lines: lines, secret: secret))
+    self.prompts = prompts
   }
 
   func readAll() -> String {
@@ -70,7 +75,8 @@ final class ScriptedInput: TextInput {
   }
 
   func readSecret(prompt: String) -> String? {
-    state.withLock { $0.secret }
+    prompts?.write(prompt)
+    return state.withLock { $0.secret }
   }
 }
 

@@ -18,10 +18,11 @@ enum Style: Hashable, Sendable {
   }
 }
 
-/// A cell of a ``Table``.
+/// A cell of a ``Table``. Its text is always sanitised (``TextWidth/sanitize(_:)``), so a cell
+/// stays on its row whatever the text came from.
 struct Cell: Hashable, Sendable, ExpressibleByStringLiteral {
-  var text: String
-  var style: Style?
+  let text: String
+  let style: Style?
 
   init(_ text: String, _ style: Style? = nil) {
     self.text = TextWidth.sanitize(text)
