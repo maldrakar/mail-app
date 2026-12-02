@@ -713,7 +713,7 @@ struct BodySchedulingTests {
 
   /// A body download that keeps failing backs off across passes: the delay goes on growing to
   /// the policy's maximum instead of starting again at every pass (every 300 s here), so
-  /// sessions stay few; the body coming at last ends it.
+  /// sessions stay few; the body coming at last resets it.
   @Test func theBodyBackoffGrowsAcrossPasses() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
@@ -740,6 +740,15 @@ struct BodySchedulingTests {
     // Each pass opens a session; each run after the first (on the first pass's session) one
     // more.
     #expect(server.sessionCount == status.finishedPasses + offsets.count - 1)
+
+    // The body that came reset the backoff: a new message's body failing once is tried again
+    // after the first delay, not the maximum.
+    let uid = server.appendBody(2, received: start + 8_000)
+    server.failNext(.fetchBody, with: transient(), afterElements: 1)
+    await runClock(harness, until: start + 8_100 + 5)
+    #expect(provider.fetchTimes(uid: uid) == [start + 8_100, start + 8_105])
+    let last = try #require(harness.engine.status.accounts[account.id])
+    #expect(last.bodies.downloadedCount == 2)
     await harness.engine.stop()
   }
 
