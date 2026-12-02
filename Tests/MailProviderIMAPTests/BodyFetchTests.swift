@@ -98,6 +98,53 @@ struct BodyFetchTests {
     #expect(result.error?.sessionEnded == true)
   }
 
+  /// A response over the limit that is not known to be the body's own: `permanent` naming no
+  /// message, with the session ended (one attempt against the body, retried later), as body
+  /// fetches classified every such response before they could give a body up.
+  static func expectNotBlamedOnTheBody(
+    _ result: (body: Data?, error: MailProviderError?, usable: Bool),
+    sourceLocation: SourceLocation = #_sourceLocation
+  ) {
+    #expect(result.error?.kind == .permanent, sourceLocation: sourceLocation)
+    #expect(result.error?.uid == nil, sourceLocation: sourceLocation)
+    #expect(result.error?.sessionEnded == true, sourceLocation: sourceLocation)
+    #expect(
+      result.error?.detail.contains("a response element exceeded") == true,
+      "\(String(describing: result.error))", sourceLocation: sourceLocation)
+    #expect(!result.usable, sourceLocation: sourceLocation)
+  }
+
+  /// An unsolicited FETCH response of another message whose oversized element (a keyword list
+  /// over the limit) comes before its UID: the IMAP layer cannot tell whose it is, so it is not
+  /// blamed on the body: `permanent` with the session ended, retried later, never given up.
+  @Test func anOversizedElementBeforeAnotherMessagesUIDIsNotAboutTheBody() async throws {
+    let keywords = (1...(Self.limit / 4)).map { "$kw\($0)" }.joined(separator: " ")
+    let result = try await Self.fetchBody(
+      answering: ["* 2 FETCH (FLAGS (\(keywords)) UID 2)"], completes: false)
+    Self.expectNotBlamedOnTheBody(result)
+  }
+
+  /// An unsolicited `VANISHED` over the limit (about 900 KB), outside any FETCH response: not
+  /// about the body either.
+  @Test func anOversizedResponseOutsideAFetchIsNotAboutTheBody() async throws {
+    let uids = stride(from: 101, to: 101 + 2 * Self.limit, by: 2).map(String.init)
+      .joined(separator: ",")
+    let result = try await Self.fetchBody(answering: ["* VANISHED \(uids)"], completes: false)
+    Self.expectNotBlamedOnTheBody(result)
+  }
+
+  /// The body's own response with the oversized element before its UID: the IMAP layer has no
+  /// UID yet and cannot tell it from another message's response, so the body is not given up
+  /// but retried (`permanent`, one attempt): the safe side. With the UID first it is given up
+  /// (``anOversizedElementInTheBodysResponseIsTooLargeForThatMessage()``).
+  @Test func anOversizedElementBeforeTheBodysOwnUIDIsRetried() async throws {
+    let structure = UnreadableHeaderTests.thousandsOfParts
+    let result = try await Self.fetchBody(
+      answering: ["* 5 FETCH (BODYSTRUCTURE \(structure) UID 5 BODY[] {5}", "hello)"],
+      completes: false)
+    Self.expectNotBlamedOnTheBody(result)
+  }
+
   /// Data the parser cannot read in the body's response (within the limit, here 1 MiB): a
   /// protocol violation, `permanent`, as before; only a response too large gives the body up.
   @Test func unreadableDataInTheBodysResponseStaysAProtocolViolation() async throws {

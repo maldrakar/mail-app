@@ -52,7 +52,8 @@ public actor IMAPConnection {
   /// provider, which words the two differently.
   package private(set) var serverBye: String?
   /// The UID of the FETCH response being read (in a header, change or body stream), for error
-  /// reports.
+  /// reports: set once the response's UID has been read, `nil` before it and between responses.
+  /// So an error that names a UID happened inside a FETCH response of that message.
   private var currentUID: UInt32?
   /// Whether a FETCH response of a header or change stream is being read (it started and has
   /// not finished): a response the parser cannot read then concerns that message's data.
@@ -728,6 +729,7 @@ public actor IMAPConnection {
       case .start:
         body.responseUID = nil
         body.responseHasBody = false
+        currentUID = nil
       case .startUID(let uid):
         body.responseUID = uid.rawValue
         body.responseHasBody = false

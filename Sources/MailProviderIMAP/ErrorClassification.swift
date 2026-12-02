@@ -55,10 +55,12 @@ import MailProvider
 ///     batch; the error names that message when the IMAP layer had its UID (a server may send
 ///     ENVELOPE or BODYSTRUCTURE before UID) or when the batch holds one UID. In a body's stream
 ///     (`IMAPProviderSession.bodyFailure`) a response too large is `messageTooLarge` naming the
-///     message (its FETCH response cannot be taken; the body literal itself has no limit),
-///     unless the IMAP layer read it under another UID. Everywhere else (opening a mailbox,
-///     listing mailboxes or UIDs, a change stream) they are not about one message: the
-///     recovery recipe for `messageTooLarge` must not loop on them. (The IMAP layer reports `unreadableMessageData` only for data inside a
+///     message (its FETCH response cannot be taken; the body literal itself has no limit) only
+///     when the IMAP layer read it in a FETCH response under that message's UID, already read;
+///     with no UID yet, another UID, or outside a FETCH response it stays `permanent`.
+///     Everywhere else (opening a mailbox, listing mailboxes or UIDs, a change stream) they are
+///     not about one message: the recovery recipe for `messageTooLarge` must not loop on them.
+///     (The IMAP layer reports `unreadableMessageData` only for data inside a
 ///     FETCH response; a response the parser cannot read anywhere else is a
 ///     `protocolViolation`, `permanent` everywhere.)
 ///

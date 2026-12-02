@@ -217,7 +217,9 @@ public protocol MailProviderSession: Sendable {
   /// naming the message, when the response that carries the body cannot be taken (for IMAP, an
   /// element of it is over the provider's response size limit, such as a body the server sends
   /// as a quoted string rather than a literal); the session has then ended, and asking again
-  /// gets the same answer.
+  /// gets the same answer. Only when the provider knows the response is that message's own: one
+  /// it cannot tell (an oversized response before the message's UID) is
+  /// ``MailProviderError/Kind/permanent``.
   nonisolated(nonsending) func fetchBody<Result>(
     in mailbox: String, validity: MailboxValidity, uid: UInt32,
     _ body: (ProviderStream<Data>) async throws -> Result

@@ -456,6 +456,14 @@ struct BodySchedulingTests {
   /// up for good at once, and the run goes on with the next body on a new session; later runs
   /// never ask for it again (it used to be retried every cool-down, for ever). On demand still
   /// tries it.
+  ///
+  /// This pins the engine's side only: the fake injects `messageTooLarge` directly, so the test
+  /// passes whatever the IMAP provider reports. That the provider maps a response too large to
+  /// `messageTooLarge` only when it is the body's own is proven in `BodyFetchTests`
+  /// (`MailProviderIMAPTests`): `aQuotedBodyOverTheLimitIsTooLargeForThatMessage` and
+  /// `anOversizedElementInTheBodysResponseIsTooLargeForThatMessage` for the mapping, and the
+  /// tests of oversized responses not known to be the body's (another message's, a `VANISHED`,
+  /// an element before the body's own UID), which stay `permanent`.
   @Test func aBodyWhoseResponseCannotBeTakenIsGivenUpAtOnce() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
@@ -856,6 +864,50 @@ struct BodySchedulingTests {
     #expect(fetches.count > 0)
     #expect(fetches.count <= 23 * 5)
     #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == 0)
+    await harness.engine.stop()
+  }
+
+  /// Every body fetch drops the connection before its first byte until the download's backoff
+  /// is hours long; then the server recovers, and a body opened on demand arrives. That proves
+  /// bodies can be fetched: the backoff is reset and the background download goes on at once,
+  /// without the clock moving, instead of waiting out the hours left (up to the 4-hour maximum).
+  @Test func aBodyFetchedOnDemandEndsTheDownloadsBackoff() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    var policy = SyncPolicy.testing
+    policy.bodyRetryMaximumDelay = SyncPolicy().bodyRetryMaximumDelay
+    // No body is set aside meanwhile: every one is wanted when the server recovers.
+    policy.bodyNoByteFailureLimit = 1_000
+    let harness = try Harness(policy: policy, random: 0.999_999, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let count = 20
+    let server = server(now: start, count: count)
+    let recovered = Flag()
+    let provider = FailingBodyProvider(server: server, clock: harness.clock) { _, _, _ in
+      recovered.isSet
+        ? nil : MailProviderError(.transient, "connection reset", sessionEnded: true)
+    }
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await runClock(harness, until: start + 4 * 3_600)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    let retryAt = try #require(await syncer.bodyRetryAt)
+    #expect(await syncer.bodyRetryAttempt >= 10, "the backoff is long")
+    #expect(retryAt.timeIntervalSince(harness.clock.now) > 1_800)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == 0)
+
+    recovered.set()
+    let now = harness.clock.now
+    let id = try await messageID(harness.database, account.id, 1)
+    let body = try await harness.engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: 1, in: "INBOX"))
+    #expect(await syncer.bodyRetryAt == nil)
+    // The on-demand fetch woke the task: it downloads the rest, then waits again.
+    _ = await syncer.waitUntilWaiting()
+    #expect(harness.clock.now == now)
+    #expect(harness.engine.status.accounts[account.id]?.bodies.downloadedCount == count)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == Set(1...UInt32(count)))
     await harness.engine.stop()
   }
 

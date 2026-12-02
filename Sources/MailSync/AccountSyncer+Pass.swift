@@ -12,11 +12,15 @@ import MailStore
 /// on with the next mailbox, on a new session. A mailbox that always fails thus never keeps the
 /// ones after it from syncing. A pass with such a failure ends as failed (``IncompletePass``):
 /// the account waits with the usual backoff, and the next pass tries every mailbox again. One
-/// exception: when every such failure was a header fetch that ran out of its recovery budget
-/// after storing messages (``SyncPolicy/headerRecoveryLimit``), the pass made progress, and the
-/// next comes after the base retry delay without growing the backoff. A flood of unreadable
-/// headers is then worked through a budget per pass at that pace, instead of over hours of
-/// growing delays, while a server that sends nothing readable still backs off.
+/// exception: when the pass went through every mailbox and every such failure was a header
+/// fetch that ran out of its recovery budget (``SyncPolicy/headerRecoveryLimit``) while its
+/// mailbox advanced (more messages stored than when the pass came to it, its local copy not
+/// deleted in the pass), the pass made progress, and the next comes after the base retry delay
+/// without growing the backoff, at most ``SyncPolicy/headerRecoveryQuickRetriesPerDay`` times
+/// in 24 hours. A flood of unreadable headers is then worked through a budget per pass at that
+/// pace, instead of over hours of growing delays, while a server that sends nothing readable,
+/// or whose mailbox loses what each pass stored, still backs off. A pass that the limits below
+/// end early is not such a pass, whatever its failures were: it backs off as usual.
 ///
 /// Failures of the account as a whole end the pass at once: opening a session or signing in,
 /// listing the mailboxes (``AccountFailure``), and
@@ -56,6 +60,8 @@ extension AccountSyncer {
         continue
       }
       passState.recoveryProgressed = false
+      passState.mailboxStoredAtStart = storedCounts[mailbox.id] ?? 0
+      passState.mailboxWasReset = false
       do {
         try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
         failuresInARow = 0
@@ -191,6 +197,7 @@ extension AccountSyncer {
         case .mailboxReset:
           // The local copy is invalid: delete it and synchronise from scratch.
           try await database.resetMailbox(mailbox.id)
+          passState.mailboxWasReset = true
           if again { continue }
           markFailed(mailbox, issue)
           return

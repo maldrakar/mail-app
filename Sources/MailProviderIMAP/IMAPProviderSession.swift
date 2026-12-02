@@ -188,18 +188,27 @@ final class IMAPProviderSession: MailProviderSession {
   /// size limit applies to (``MailIMAP/IMAPConfiguration/maximumResponseSize`` bounds only what
   /// the parser holds at once), so a body of any size arrives. But the FETCH response that
   /// carries it can still hold an element too large for the limit: a body sent as a quoted
-  /// string (which the parser must hold whole), or another attribute the server added. The
-  /// command covers this one UID, so that concerns this message's body:
-  /// ``MailProviderError/Kind/messageTooLarge`` naming it, unless the IMAP layer read it under
-  /// another UID (an unsolicited FETCH of another message), which stays
-  /// ``MailProviderError/Kind/permanent``. Asking again gets the same response, so a consumer
-  /// gives the body up rather than retry it. (Data the parser cannot read in a body's response
-  /// is a protocol violation, `permanent`, as before.)
+  /// string (which the parser must hold whole), or another attribute the server added. Such a
+  /// response is ``MailProviderError/Kind/messageTooLarge`` naming this message only when it is
+  /// known to be the body's own: the IMAP layer was reading a FETCH response whose UID it had
+  /// already read, and that UID is this one. Asking again gets the same response, so a consumer
+  /// gives the body up rather than retry it.
+  ///
+  /// Everything else stays ``MailProviderError/Kind/permanent`` with the session ended (one
+  /// attempt against the body, retried after a cool-down): a response too large outside any
+  /// FETCH response (an unsolicited `VANISHED` of many UIDs), a FETCH response under another UID,
+  /// and a FETCH response whose oversized element came before its UID (`FLAGS` before `UID`, as
+  /// a server may send them unsolicited: the IMAP layer cannot tell which message it is). The
+  /// last includes the body's own response when the server puts the oversized element before
+  /// the UID; that body is then retried rather than given up, the safe side, since giving a
+  /// body up because of another message's response would lose its background download for
+  /// good. (Data the parser cannot read in a body's response is a protocol violation,
+  /// `permanent`, as before.)
   static func bodyFailure(_ failure: MailProviderError, from error: any Error, uid: UInt32)
     -> MailProviderError
   {
     guard case IMAPError.responseTooLarge(_, let reported) = error else { return failure }
-    guard failure.sessionEnded, reported == nil || reported == uid else { return failure }
+    guard failure.sessionEnded, reported == uid else { return failure }
     var refined = failure
     refined.kind = .messageTooLarge
     refined.uid = uid

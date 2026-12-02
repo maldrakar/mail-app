@@ -160,10 +160,11 @@ struct UnreadableHeaderFloodTests {
   }
 
   /// Runs the engine's loop for `passes` passes and returns, for each, how many messages were
-  /// stored after it and how long the account then waited before the next pass.
-  static func run(_ harness: Harness, _ account: Account, passes: Int) async throws
-    -> [(stored: Int, wait: TimeInterval?)]
-  {
+  /// stored after it and how long the account then waited before the next pass. `afterPass`
+  /// runs after each pass but the last, before the clock moves to the next.
+  static func run(
+    _ harness: Harness, _ account: Account, passes: Int, afterPass: () -> Void = {}
+  ) async throws -> [(stored: Int, wait: TimeInterval?)] {
     var results: [(stored: Int, wait: TimeInterval?)] = []
     await harness.engine.start()
     for pass in 1...passes {
@@ -172,6 +173,7 @@ struct UnreadableHeaderFloodTests {
       let wait = status.nextSync?.timeIntervalSince(harness.clock.now)
       results.append((stored, wait))
       guard pass < passes, let wait else { break }
+      afterPass()
       await harness.clock.waitForSleepers()
       harness.clock.advance(by: .seconds(wait))
     }
@@ -209,5 +211,47 @@ struct UnreadableHeaderFloodTests {
     #expect(results.map(\.wait) == [5, 10, 20, 40, 60, 60])
     // The per-fetch bound on sessions holds: the budget plus one per pass.
     #expect(server.sessionCount == 6 * (Self.limit + 1))
+  }
+
+  /// A server that gives the mailbox a new validity before every pass: each pass deletes the
+  /// local copy, stores the same 3 messages again and fails on the budget. Messages stored in a
+  /// pass are no progress when the pass deleted the mailbox first: after the first pass (a
+  /// first sync, which does advance), the backoff grows as for a pass that stores nothing,
+  /// instead of retrying at the base delay for ever.
+  @Test func aMailboxRebuiltEveryPassIsNoProgress() async throws {
+    var policy = SyncPolicy.testing
+    policy.headerRecoveryLimit = Self.limit
+    let harness = try Harness(policy: policy)
+    let server = Self.floodedServer(evenMinimal: false)
+    let account = try await harness.addAccount(server: server)
+    let results = try await Self.run(harness, account, passes: 6) {
+      server.resetValidity(of: "INBOX")
+    }
+    #expect(results.map(\.stored) == [3, 3, 3, 3, 3, 3])
+    #expect(results.map(\.wait) == [5, 10, 20, 40, 60, 60])
+  }
+
+  /// With room for two quick retries a day, the first two passes are followed after the base
+  /// delay; the third and fourth, which make progress too, back off (5 s, then 10, 20 s); the
+  /// fifth completes the mailbox. A day later quick retries are granted again.
+  @Test func quickRetriesAreCappedADay() async throws {
+    var policy = SyncPolicy.testing
+    policy.headerRecoveryLimit = Self.limit
+    policy.headerRecoveryQuickRetriesPerDay = 2
+    let harness = try Harness(policy: policy)
+    let server = Self.floodedServer(evenMinimal: false)
+    let account = try await harness.addAccount(server: server)
+    let results = try await Self.run(harness, account, passes: Self.rounds + 1)
+    #expect(results.map(\.stored) == [3, 6, 9, 12, 12])
+    #expect(results.map(\.wait) == [5, 5, 10, 20, 300])
+    try await expectInSync(
+      harness.database, account.id, server, minimal: ["INBOX": Set(1...12)])
+
+    // More than 24 hours after the two quick retries: two are granted again, no more.
+    harness.clock.advance(by: .seconds(86_400 + 60))
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    #expect(await syncer.grantsQuickRetry())
+    #expect(await syncer.grantsQuickRetry())
+    #expect(await !syncer.grantsQuickRetry())
   }
 }

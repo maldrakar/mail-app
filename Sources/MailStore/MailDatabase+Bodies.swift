@@ -315,8 +315,9 @@ extension MailDatabase {
     }
   }
 
-  /// Makes the background download stop trying a body for good, for `reason` (the server
-  /// refused it).
+  /// Makes the background download stop trying a body for good, for `reason`: the server
+  /// refused it again after its mailbox served another body, or the provider cannot take the
+  /// response that carries it.
   package func recordBodyUnavailable(_ message: MessageID, reason: String) async throws {
     try await writer.write { db in
       try db.execute(

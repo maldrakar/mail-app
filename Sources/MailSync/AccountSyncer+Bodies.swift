@@ -73,7 +73,8 @@ import MailStore
 ///   followed by a backoff: ``SyncPolicy/bodyRetryDelay(attempt:random:)`` of the number of
 ///   such runs in a row, doubling from ``SyncPolicy/retryBaseDelay`` to
 ///   ``SyncPolicy/bodyRetryMaximumDelay``, and carried across passes (a pass due meanwhile
-///   syncs headers; its download waits for the backoff). A body downloaded resets it, and so
+///   syncs headers; its download waits for the backoff). A body downloaded resets it (by the
+///   download, or on demand: the download then goes on once no on-demand fetch runs), and so
 ///   does an explicit request (start, sync now, an update of the account). A header pass alone
 ///   does not: headers coming says nothing about bodies failing.
 /// - So, without progress, runs come at most every ``SyncPolicy/bodyRetryMaximumDelay`` from
