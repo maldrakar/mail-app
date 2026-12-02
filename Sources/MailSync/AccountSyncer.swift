@@ -45,6 +45,10 @@ actor AccountSyncer {
   let context: SyncContext
 
   private var loop: Task<Void, Never>?
+  /// The loop ``stop()`` cancelled last, until it has ended. A loop started meanwhile waits for
+  /// it, so two loops never run at once.
+  private var ending: Task<Void, Never>?
+  private var loopGeneration: UInt64 = 0
   var session: (any MailProviderSession)?
   var passState = PassState()
   /// Mailboxes stopped until the account is updated or synced explicitly, by path.
@@ -52,6 +56,15 @@ actor AccountSyncer {
   /// The mailbox being synchronised and its progress, for the status.
   var progress: (path: String, stored: Int, total: Int)?
   private var retryAttempt = 0
+  /// A failure that only the user can resolve and that a retry makes worse (see
+  /// ``isHeldUntilNamed(_:)``): while set, no session is opened, across ``stop()`` and
+  /// ``start()`` too, until the account is updated or synced by name.
+  private(set) var heldIssue: SyncIssue?
+  /// How many times the account was updated (with a retry) or synced by name. A pass that ends
+  /// with a held failure holds it only when no such request arrived while it ran: a request
+  /// that arrived meanwhile (new credentials while the old ones were being refused) is served
+  /// by another pass, not lost.
+  private var namedRequests: UInt64 = 0
 
   // Waking the loop.
   private var triggered = false
@@ -72,36 +85,90 @@ actor AccountSyncer {
 
   // MARK: Control
 
+  /// Whether the account's task runs (it was started and not stopped since).
+  var isRunning: Bool { loop != nil }
+
   /// Starts the account's task, unless it runs.
+  ///
+  /// The last of ``start()`` and ``stop()`` wins: a start while a stop waits for the previous
+  /// task to end begins a new task, which runs once the previous one has ended.
   func start() {
     guard loop == nil else { return }
     // A "sync now" asked for while stopped is served by the first pass.
     triggered = false
     explicitRequested = false
-    loop = Task { await self.run() }
+    loopGeneration += 1
+    let generation = loopGeneration
+    let previous = ending
+    loop = Task {
+      // A stopped task closes its session and reports "stopped" before this one begins.
+      await previous?.value
+      await self.run(generation)
+    }
   }
 
-  /// Stops the account's task and returns once it has ended. The store is left consistent:
-  /// every write is a transaction, and the next start resumes from what it holds.
+  /// Stops the account's task and returns once it has ended (and any task stopped before it).
+  /// The store is left consistent: every write is a transaction, and the next start resumes
+  /// from what it holds.
   func stop() async {
-    guard let loop else { return }
-    loop.cancel()
-    await loop.value
-    if self.loop == loop { self.loop = nil }
+    if let loop {
+      self.loop = nil
+      loop.cancel()
+      ending = loop
+    }
+    guard let ending else { return }
+    await ending.value
+    if self.ending == ending { self.ending = nil }
   }
 
-  /// Uses new settings from the next session on, forgets every failure that waits for the
-  /// user, and syncs now.
-  func update(_ account: Account) {
+  /// Uses new settings from the next session on.
+  ///
+  /// - Parameter retrying: Whether to forget every failure that waits for the user and sync
+  ///   now (`true`), or only to use the settings from the next session the account opens anyway.
+  func update(_ account: Account, retrying: Bool = true) {
     self.account = account
     provider = context.providerFactory(account)
-    trigger(explicit: true)
+    if retrying {
+      heldIssue = nil
+      namedRequests += 1
+      trigger(explicit: true)
+    }
   }
 
   /// Syncs now: cuts short a wait for the next periodic sync or retry, and retries what waits
   /// for the user (stopped mailboxes, "needs attention").
-  func syncNow() {
+  ///
+  /// - Parameter named: Whether the account was named (a sync of this account rather than of
+  ///   every account). Only then is a held failure (``heldIssue``) retried.
+  func syncNow(named: Bool) {
+    if named {
+      heldIssue = nil
+      namedRequests += 1
+    }
     trigger(explicit: true)
+  }
+
+  /// Whether a failure of this kind holds the account until it is updated or synced by name:
+  /// retrying with the same secret or certificate fails again, and providers lock accounts after
+  /// repeated failed sign-ins, so neither a start, nor a periodic pass, nor a sync of every
+  /// account retries it.
+  ///
+  /// Missing credentials are not held: the secret may arrive from another device (iCloud
+  /// Keychain, 0012) without any action of the user, and checking costs nothing on the server,
+  /// because a provider reports them before it connects (see
+  /// ``MailProvider/MailProvider/openSession()``). They are checked again on every start, sync
+  /// and periodic pass (``isRecheckedPeriodically(_:)``).
+  static func isHeldUntilNamed(_ kind: MailProviderError.Kind) -> Bool {
+    switch kind {
+    case .authenticationRejected, .secureConnectionFailed: true
+    default: false
+    }
+  }
+
+  /// Whether a failure that needs attention is nevertheless checked again at the periodic
+  /// interval: missing credentials, which may arrive without the user acting.
+  static func isRecheckedPeriodically(_ kind: MailProviderError.Kind) -> Bool {
+    kind == .credentialsMissing
   }
 
   /// Runs one pass and closes its session, without the loop: for tests of the sync algorithm.
@@ -111,18 +178,28 @@ actor AccountSyncer {
       try await pass()
     } catch {
       await closeSession()
-      throw error
+      throw Self.providerError(error)
     }
     await closeSession()
   }
 
   // MARK: The loop
 
-  private func run() async {
+  private func run(_ generation: UInt64) async {
+    // A start is an explicit sync, except for a held failure.
     var explicit = true
     loop: while !Task.isCancelled {
       if explicit { stoppedMailboxes = [:] }
+      if let held = heldIssue {
+        hub.update(id) { status in
+          status.activity = .needsAttention(held)
+          status.nextSync = nil
+        }
+        explicit = await waitForTrigger(until: nil)
+        continue
+      }
       var response: FailureResponse?
+      let namedBeforePass = namedRequests
       do {
         passState = PassState()
         try await pass()
@@ -158,10 +235,17 @@ actor AccountSyncer {
         }
       case .attention(let issue):
         retryAttempt = 0
-        deadline = nil
+        // A named request during the pass (it also triggered the loop) gets another pass.
+        if Self.isHeldUntilNamed(issue.kind) && namedRequests == namedBeforePass {
+          heldIssue = issue
+        }
+        let recheck =
+          Self.isRecheckedPeriodically(issue.kind)
+          ? now.addingTimeInterval(context.policy.periodicInterval.timeInterval) : nil
+        deadline = recheck
         hub.update(id) { status in
           status.activity = .needsAttention(issue)
-          status.nextSync = nil
+          status.nextSync = recheck
           status.finishedPasses += 1
         }
       }
@@ -178,8 +262,9 @@ actor AccountSyncer {
         }
       }
     }
-    // Ended (stopped, or cancelled from within): a later start begins a new task.
-    loop = nil
+    // Ended (stopped, or cancelled from within): a later start begins a new task. A task
+    // started after a stop is not this one.
+    if generation == loopGeneration { loop = nil }
   }
 
   /// What to do after a pass failed with `error`.
@@ -188,6 +273,10 @@ actor AccountSyncer {
   /// or the connection.
   func respond(to error: any Error) -> FailureResponse {
     if Task.isCancelled || error is CancellationError { return .cancelled }
+    if let failure = error as? AccountFailure { return respond(to: failure.error) }
+    if let incomplete = error as? IncompletePass {
+      return .retry(SyncIssue(kind: incomplete.error.kind, detail: incomplete.error.detail))
+    }
     guard let error = error as? MailProviderError else {
       // The local store failed (a full disk, an I/O error): retrying later may help.
       return .retry(SyncIssue(kind: .transient, detail: "the local store failed: \(error)"))
@@ -264,11 +353,18 @@ actor AccountSyncer {
 
   /// The pass's session: opened when first needed, and again when the previous one ended
   /// (one session is one connection's lifetime; reconnecting is the engine's job).
+  ///
+  /// - Throws: ``AccountFailure`` when opening the session fails (connecting, signing in).
   func usableSession() async throws -> any MailProviderSession {
     if let session, session.isUsable { return session }
     await closeSession()
     try Task.checkCancellation()
-    let opened = try await provider.openSession()
+    let opened: any MailProviderSession
+    do {
+      opened = try await provider.openSession()
+    } catch let error as MailProviderError {
+      throw AccountFailure(error: error)
+    }
     session = opened
     return opened
   }
@@ -278,4 +374,24 @@ actor AccountSyncer {
     self.session = nil
     await session.close()
   }
+
+  /// The provider's error inside the engine's own wrappers, for callers outside the loop.
+  static func providerError(_ error: any Error) -> any Error {
+    if let failure = error as? AccountFailure { return failure.error }
+    if let incomplete = error as? IncompletePass { return incomplete.error }
+    return error
+  }
+}
+
+/// A failure of the account as a whole (opening a session, signing in, listing the mailboxes),
+/// whatever mailbox the pass was working on: it ends the pass.
+struct AccountFailure: Error {
+  var error: MailProviderError
+}
+
+/// A pass that went through every mailbox, but could not bring some of them up to date because
+/// of a failure that may pass (`error` is the first): the account retries after a backoff
+/// delay.
+struct IncompletePass: Error {
+  var error: MailProviderError
 }

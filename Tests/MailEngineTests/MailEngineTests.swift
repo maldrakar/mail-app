@@ -91,10 +91,52 @@ private func makeServer(_ count: Int = 23) -> FakeMailServer {
   return server
 }
 
+/// An in-memory credential store whose writes can be made to fail.
+final class ScriptedCredentialStore: CredentialStore {
+  private let stored = InMemoryCredentialStore()
+  private let failures = Mutex((set: false, delete: false))
+
+  /// Makes storing secrets fail (`true`) or work again.
+  func failSetting(_ fail: Bool) { failures.withLock { $0.set = fail } }
+  /// Makes deleting secrets fail (`true`) or work again.
+  func failDeleting(_ fail: Bool) { failures.withLock { $0.delete = fail } }
+
+  func secret(for account: AccountID) async throws -> AccountSecret? {
+    try await stored.secret(for: account)
+  }
+
+  func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    if failures.withLock({ $0.set }) { throw CredentialStoreError.temporarilyUnavailable("locked") }
+    try await stored.setSecret(secret, for: account)
+  }
+
+  func deleteSecret(for account: AccountID) async throws {
+    if failures.withLock({ $0.delete }) {
+      throw CredentialStoreError.temporarilyUnavailable("locked")
+    }
+    try await stored.deleteSecret(for: account)
+  }
+}
+
+final class Flag: Sendable {
+  private let value = Mutex(false)
+  func set() { value.withLock { $0 = true } }
+  var isSet: Bool { value.withLock { $0 } }
+}
+
+/// Lets other tasks run until `condition` holds, at most `limit` times (for a call that must
+/// wait for another and cannot be seen waiting). Never waits for wall-clock time.
+func yieldUntil(limit: Int = 2_000, _ condition: () async -> Bool) async {
+  for _ in 0..<limit {
+    if await condition() { return }
+    await Task.yield()
+  }
+}
+
 /// A facade on an in-memory store with fake servers behind a sign-in check.
 struct Facade {
   let database: MailDatabase
-  let credentials = InMemoryCredentialStore()
+  let credentials = ScriptedCredentialStore()
   let clock = ManualSyncClock()
   let accounts = FakeAccounts()
   let engine: MailEngine
@@ -217,6 +259,174 @@ struct MailEngineTests {
     let inbox = try await facade.database.unifiedMessages(role: .inbox, limit: 1_000)
     #expect(inbox.messages.count == 23)
     #expect(inbox.messages.allSatisfy { $0.accountID == kept.id })
+    await facade.engine.stop()
+  }
+}
+
+// MARK: - Accounts, secrets and order
+
+@Suite(.timeLimit(.minutes(1)))
+struct AccountLifecycleTests {
+  /// Adding an account with an identifier in use fails before the existing account's secret
+  /// is touched (with iCloud Keychain, losing it would reach every device).
+  @Test func addingAnAccountWhoseIdentifierIsInUseKeepsTheExistingSecret() async throws {
+    let facade = try Facade()
+    let account = makeAccount("alice")
+    facade.accounts.add(account.id, server: makeServer(), password: "first")
+    try await facade.engine.addAccount(account, secret: .password("first"))
+    var impostor = makeAccount("mallory")
+    impostor.id = account.id
+    await #expect(throws: (any Error).self) {
+      try await facade.engine.addAccount(impostor, secret: .password("second"))
+    }
+    #expect(try await facade.credentials.secret(for: account.id) == .password("first"))
+    #expect(try await facade.engine.accounts() == [account])
+    try await facade.engine.start()
+    #expect(await facade.waitForPasses(account.id, 1).activity == .idle)
+    await facade.engine.stop()
+  }
+
+  @Test func anAccountWhoseSecretCannotBeStoredIsNotAdded() async throws {
+    let facade = try Facade()
+    let account = makeAccount("alice")
+    facade.accounts.add(account.id, server: makeServer(), password: "pw")
+    facade.credentials.failSetting(true)
+    await #expect(throws: CredentialStoreError.self) {
+      try await facade.engine.addAccount(account, secret: .password("pw"))
+    }
+    #expect(try await facade.engine.accounts().isEmpty)
+    #expect(await facade.engine.sync.accountIDs.isEmpty)
+    #expect(facade.engine.status.accounts.isEmpty)
+
+    // It can be added once the credential store works.
+    facade.credentials.failSetting(false)
+    try await facade.engine.addAccount(account, secret: .password("pw"))
+    try await facade.engine.start()
+    #expect(await facade.waitForPasses(account.id, 1).activity == .idle)
+    await facade.engine.stop()
+  }
+
+  /// An update whose secret cannot be stored keeps the new settings and the old secret, and
+  /// does not try the old secret again.
+  @Test func anUpdateWhoseSecretCannotBeStoredDoesNotRetryTheOldSecret() async throws {
+    let facade = try Facade()
+    let account = makeAccount("alice")
+    facade.accounts.add(account.id, server: makeServer(), password: "right")
+    try await facade.engine.addAccount(account, secret: .password("wrong"))
+    try await facade.engine.start()
+    _ = await facade.waitForPasses(account.id, 1)
+    #expect(facade.accounts.signIns(account.id) == 1)
+
+    var renamed = account
+    renamed.displayName = "Alice at work"
+    facade.credentials.failSetting(true)
+    await #expect(throws: CredentialStoreError.self) {
+      try await facade.engine.updateAccount(renamed, secret: .password("right"))
+    }
+    #expect(try await facade.engine.accounts() == [renamed])
+    #expect(try await facade.credentials.secret(for: account.id) == .password("wrong"))
+    for _ in 0..<20 {
+      facade.clock.advance(by: .seconds(3_600))
+      await Task.yield()
+    }
+    #expect(facade.accounts.signIns(account.id) == 1)
+
+    facade.credentials.failSetting(false)
+    try await facade.engine.updateAccount(renamed, secret: .password("right"))
+    #expect(await facade.waitForPasses(account.id, 2).activity == .idle)
+    await facade.engine.stop()
+  }
+
+  /// When the secret cannot be deleted, the account is gone all the same and stays gone; removing
+  /// it again deletes the secret.
+  @Test func aSecretThatCannotBeDeletedResurrectsNothing() async throws {
+    let facade = try Facade()
+    let account = makeAccount("alice")
+    facade.accounts.add(account.id, server: makeServer(), password: "pw")
+    try await facade.engine.addAccount(account, secret: .password("pw"))
+    try await facade.engine.start()
+    _ = await facade.waitForPasses(account.id, 1)
+
+    facade.credentials.failDeleting(true)
+    await #expect(throws: CredentialStoreError.self) {
+      try await facade.engine.removeAccount(account.id)
+    }
+    #expect(try await facade.engine.accounts().isEmpty)
+    #expect(await facade.engine.sync.accountIDs.isEmpty)
+    #expect(facade.engine.status.accounts[account.id] == nil)
+    await facade.engine.stop()
+    try await facade.engine.start()
+    #expect(await facade.engine.sync.accountIDs.isEmpty)
+
+    facade.credentials.failDeleting(false)
+    try await facade.engine.removeAccount(account.id)
+    #expect(try await facade.credentials.secret(for: account.id) == nil)
+    await facade.engine.stop()
+  }
+
+  /// A start while a removal waits for the account's session to close does not bring the
+  /// account back: once the removal returns, no task, status or row of it is left.
+  @Test func aStartWhileARemovalWaitsDoesNotBringTheAccountBack() async throws {
+    let facade = try Facade()
+    let doomed = makeAccount("doomed")
+    let server = makeServer(40)
+    server.hangNext(.fetchHeaders, afterElements: 1)
+    facade.accounts.add(doomed.id, server: server, password: "pw")
+    try await facade.engine.addAccount(doomed, secret: .password("pw"))
+    try await facade.engine.start()
+    await server.waitForHangingCalls(1)
+    server.holdCloses()
+
+    let removing = Task { try await facade.engine.removeAccount(doomed.id) }
+    await server.waitForHeldCloses(1)
+    let started = Flag()
+    let starting = Task {
+      try await facade.engine.start()
+      started.set()
+    }
+    // The start waits for the removal; it cannot be seen waiting, so it gets every chance to run.
+    await yieldUntil { started.isSet }
+    server.releaseCloses()
+    try await removing.value
+    try await starting.value
+
+    #expect(await facade.engine.sync.accountIDs.isEmpty)
+    #expect(facade.engine.status.accounts[doomed.id] == nil)
+    #expect(try await facade.engine.accounts().isEmpty)
+    #expect(try await facade.database.mailboxes(of: doomed.id).isEmpty)
+    #expect(try await facade.credentials.secret(for: doomed.id) == nil)
+    let signIns = facade.accounts.signIns(doomed.id)
+    for _ in 0..<20 {
+      facade.clock.advance(by: .seconds(3_600))
+      await Task.yield()
+    }
+    #expect(facade.accounts.signIns(doomed.id) == signIns)
+    await facade.engine.stop()
+  }
+
+  /// An app that stops the engine in the background and starts it in the foreground does not
+  /// try a rejected password again on each start.
+  @Test func aRejectedPasswordIsNotRetriedByRestarts() async throws {
+    let facade = try Facade()
+    let account = makeAccount("alice")
+    facade.accounts.add(account.id, server: makeServer(), password: "right")
+    try await facade.engine.addAccount(account, secret: .password("wrong"))
+    try await facade.engine.start()
+    _ = await facade.waitForPasses(account.id, 1)
+    for _ in 0..<3 {
+      await facade.engine.stop()
+      try await facade.engine.start()
+      _ = await facade.waitUntil {
+        if case .needsAttention = $0.accounts[account.id]?.activity { return true }
+        return false
+      }
+      await facade.engine.syncNow()
+      for _ in 0..<20 { await Task.yield() }
+    }
+    #expect(facade.accounts.signIns(account.id) == 1)
+    await facade.engine.syncNow(account.id)
+    _ = await facade.waitForPasses(account.id, 2)
+    #expect(facade.accounts.signIns(account.id) == 2)
     await facade.engine.stop()
   }
 }

@@ -48,10 +48,23 @@ public struct AccountSyncStatus: Hashable, Sendable {
     case syncing(completed: Int, total: Int)
     /// A failure that may pass (no network, server unavailable): the next attempt starts at
     /// `until`, or earlier on "sync now".
+    ///
+    /// A mailbox that fails in every pass (``MailboxSyncStatus/Activity/failed(_:)``) keeps
+    /// the account here: the other mailboxes are synchronised in each pass, but passes then
+    /// come at the longest retry delay (``SyncPolicy/retryMaximumDelay``) rather than the
+    /// periodic interval, and ``AccountSyncStatus/lastSuccessfulSync`` does not advance (each
+    /// mailbox's own ``MailboxSyncStatus/lastSuccessfulSync`` does).
     case waitingToRetry(until: Date, issue: SyncIssue)
     /// A failure the user must resolve (wrong password, missing credentials, untrusted
-    /// certificate, unsupported or refused by the server). Nothing is retried until the
-    /// account is updated or synced explicitly.
+    /// certificate, unsupported or refused by the server). What retries it depends on the
+    /// kind:
+    /// - a rejected sign-in or an untrusted certificate: only an update of the account or a
+    ///   sync naming it, not a start of the engine, a sync of every account or the passing of
+    ///   time (providers lock accounts after repeated failed sign-ins);
+    /// - missing credentials: also every start, sync and periodic interval
+    ///   (``AccountSyncStatus/nextSync``), because the secret may arrive from another device
+    ///   without the user acting, and a provider finds it missing without connecting;
+    /// - anything else: an update, a sync (of this account or of every account), or a start.
     case needsAttention(SyncIssue)
   }
 
@@ -59,7 +72,8 @@ public struct AccountSyncStatus: Hashable, Sendable {
   public var activity: Activity
   /// When a pass over all of the account's mailboxes last completed.
   public var lastSuccessfulSync: Date?
-  /// When the next periodic sync starts, while ``activity`` is ``Activity/idle``.
+  /// When the next periodic sync starts, while ``activity`` is ``Activity/idle``, or when
+  /// missing credentials are checked again, while it needs attention for them.
   public var nextSync: Date?
   /// The number of passes that ended (completed or failed) since the engine started.
   public var finishedPasses: Int

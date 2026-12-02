@@ -78,9 +78,14 @@ extension AccountSyncer {
       let wanted = MessageUIDSet([floor...UInt32.max]).subtracting(stored)
       let delivered = try await fetchAndStore(
         wanted, order: .ascending, in: mailbox, validity: status.validity, state: state)
-      let highest = stored.union(delivered).max ?? 0
-      let next =
-        status.nextUID ?? max(floor, highest == UInt32.max ? UInt32.max : highest + 1)
+      let next: UInt32
+      if let nextUID = status.nextUID {
+        next = nextUID
+      } else {
+        next = try await derivedNextUID(
+          floor: floor, stored: stored, delivered: delivered, in: mailbox, status: status,
+          state: state)
+      }
       if next != state.uidNext {
         state.uidNext = next
         try await database.applyFlagChanges(
@@ -117,6 +122,35 @@ extension AccountSyncer {
     else { return false }
     return state.highestModSequence == cursor && state.uidNext == nextUID
       && status.messageCount == storedCount
+  }
+
+  /// For a backend that does not report the next UID, after the new mail (`floor` and up, minus
+  /// `stored`) was fetched: one above the highest UID stored or delivered, once every UID below
+  /// it is proven covered.
+  ///
+  /// The completed fetch delivered every requested message that existed when it started. UIDs
+  /// below one stored before it started are therefore covered: a message missing there did not
+  /// exist then, and never will, because UIDs are assigned in ascending order. A delivered
+  /// message, though, may have arrived during the fetch, and a provider may have left out an
+  /// earlier arrival while delivering it (the contract lets a call leave out messages that
+  /// arrived after it started). So the requested UIDs between the highest stored one and the
+  /// highest delivered one that were not delivered are fetched once more: a message arriving
+  /// now gets a UID above every delivered one, so what this narrow fetch does not deliver does
+  /// not exist and never will.
+  private func derivedNextUID(
+    floor: UInt32, stored: MessageUIDSet, delivered: MessageUIDSet, in mailbox: Mailbox,
+    status: MailboxStatus, state: MailboxSyncState
+  ) async throws -> UInt32 {
+    guard let highest = stored.union(delivered).max else { return floor }
+    if let highestDelivered = delivered.max {
+      let lowest = max(floor, stored.max.map { $0 == UInt32.max ? $0 : $0 + 1 } ?? 1)
+      if lowest < highestDelivered {
+        let unproven = MessageUIDSet([lowest...highestDelivered]).subtracting(delivered)
+        try await fetchAndStore(
+          unproven, order: .ascending, in: mailbox, validity: status.validity, state: state)
+      }
+    }
+    return max(floor, highest == UInt32.max ? UInt32.max : highest + 1)
   }
 
   /// For a backend that does not report the next UID: one above the highest UID in the mailbox.
