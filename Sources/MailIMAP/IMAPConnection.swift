@@ -68,6 +68,8 @@ public actor IMAPConnection {
   private var stream: StreamState?
   private var streamCounter = 0
   private var streamReading = false
+  /// Test tasks waiting for a stream reader (see ``untilReadingStream()``).
+  private var streamReaderWaiters: [AsyncStream<Void>.Continuation] = []
 
   enum State {
     case ready
@@ -502,8 +504,14 @@ public actor IMAPConnection {
     }
   }
 
-  /// Whether a task is waiting for the next element of the current stream.
-  var isReadingStream: Bool { streamReading }
+  /// Returns once a task is reading the current stream, waiting for its next element, or when
+  /// the calling task is cancelled (for tests).
+  func untilReadingStream() async {
+    if streamReading { return }
+    let (reading, continuation) = AsyncStream.makeStream(of: Void.self)
+    streamReaderWaiters.append(continuation)
+    for await _ in reading { return }
+  }
 
   private func currentStream(_ id: Int) throws -> StreamState {
     guard let current = stream, current.id == id else {
@@ -523,6 +531,8 @@ public actor IMAPConnection {
     // sequence allows only one waiting reader): the second is refused.
     guard !streamReading else { throw IMAPError.streamReadConcurrently }
     streamReading = true
+    for waiter in streamReaderWaiters { waiter.finish() }
+    streamReaderWaiters.removeAll()
     defer {
       streamReading = false
       if stream?.id == id { stream = current }

@@ -104,6 +104,162 @@ final class ManualClock: Sendable {
   }
 }
 
+/// The usual socket transport with an observer added at the end of the client's pipeline, after
+/// the bridge: it sees each read request before the bridge does, and each completed read after
+/// the bridge has handed its responses over. Tests use it to wait for what the client has done
+/// instead of waiting for time, and to hold back a read request as a busy event loop would.
+final class ObservedTransport: IMAPTransport {
+  /// Opened when a read request is held back (see ``holdRead(afterBytes:)``).
+  let readHeld = Gate()
+  private let state = Mutex(State())
+
+  private struct State {
+    var handles: PipelineHandles?
+    var observer: NIOLoopBound<PipelineObserver>?
+    var bytesSeen = 0
+    var byteGates: [(count: Int, gate: Gate)] = []
+    var holdAfter: Int?
+  }
+
+  func connect(
+    _ configuration: IMAPConfiguration,
+    installPipeline: @escaping @Sendable (any Channel) throws -> PipelineHandles
+  ) async throws -> PipelineHandles {
+    try await PosixTransport().connect(configuration) { [self] channel in
+      let handles = try installPipeline(channel)
+      let observer = PipelineObserver(transport: self, handles: handles)
+      try channel.pipeline.syncOperations.addHandler(observer)
+      state.withLock {
+        $0.handles = handles
+        $0.observer = NIOLoopBound(observer, eventLoop: channel.eventLoop)
+      }
+      return handles
+    }
+  }
+
+  /// A gate that opens once the client has read at least `count` bytes and handed over what
+  /// they held (the bytes are counted after the bridge, so their responses are delivered).
+  func arrival(ofBytes count: Int) -> Gate {
+    let gate = Gate()
+    let reached = state.withLock { state in
+      if state.bytesSeen >= count { return true }
+      state.byteGates.append((count, gate))
+      return false
+    }
+    if reached { gate.open() }
+    return gate
+  }
+
+  /// Holds back the first read request the client makes once it has read `count` bytes, until
+  /// ``releaseRead()``.
+  func holdRead(afterBytes count: Int) {
+    state.withLock { $0.holdAfter = count }
+  }
+
+  /// Passes on the held read request, if any, and stops holding.
+  func releaseRead() async {
+    guard let observer = state.withLock({ $0.observer }) else { return }
+    try? await observer.eventLoop.submit { observer.value.releaseRead() }.get()
+  }
+
+  /// Returns once the bridge has paused reading because of back-pressure.
+  func untilReadingPaused() async {
+    guard let observer = state.withLock({ $0.observer }) else { return }
+    let gate = Gate()
+    try? await observer.eventLoop.submit { observer.value.whenPaused(gate) }.get()
+    await gate.wait()
+  }
+
+  /// Checks the running watch now, also while the connection is still being opened.
+  func checkTimeout() async {
+    await state.withLock { $0.handles }?.control.checkTimeout()
+  }
+
+  /// Whether the channel is still open.
+  func isActive() async -> Bool {
+    guard let observer = state.withLock({ $0.observer }) else { return false }
+    return (try? await observer.eventLoop.submit { observer.value.isActive }.get()) ?? false
+  }
+
+  fileprivate func readCompleted(bytes: Int) {
+    let reached = state.withLock { state in
+      state.bytesSeen = bytes
+      let reached = state.byteGates.filter { $0.count <= bytes }.map(\.gate)
+      state.byteGates.removeAll { $0.count <= bytes }
+      return reached
+    }
+    for gate in reached { gate.open() }
+  }
+
+  fileprivate func shouldHoldRead(bytes: Int) -> Bool {
+    state.withLock { state in
+      guard let count = state.holdAfter, bytes >= count else { return false }
+      state.holdAfter = nil
+      return true
+    }
+  }
+}
+
+/// The handler behind ``ObservedTransport``; confined to the channel's event loop.
+final class PipelineObserver: ChannelDuplexHandler {
+  typealias InboundIn = NIOAny
+  typealias OutboundIn = NIOAny
+
+  private let transport: ObservedTransport
+  private let handles: PipelineHandles
+  private var context: ChannelHandlerContext?
+  private var heldRead = false
+  private var pauseGates: [Gate] = []
+
+  fileprivate init(transport: ObservedTransport, handles: PipelineHandles) {
+    self.transport = transport
+    self.handles = handles
+  }
+
+  var isActive: Bool { context?.channel.isActive ?? false }
+
+  func handlerAdded(context: ChannelHandlerContext) {
+    self.context = context
+  }
+
+  func handlerRemoved(context: ChannelHandlerContext) {
+    self.context = nil
+  }
+
+  func read(context: ChannelHandlerContext) {
+    let bytes = handles.statistics.bytesReceived.load(ordering: .relaxed)
+    if !heldRead, transport.shouldHoldRead(bytes: bytes) {
+      heldRead = true
+      transport.readHeld.open()
+      return
+    }
+    context.read()
+  }
+
+  func channelReadComplete(context: ChannelHandlerContext) {
+    transport.readCompleted(bytes: handles.statistics.bytesReceived.load(ordering: .relaxed))
+    if handles.control.bridge.value.isPaused {
+      for gate in pauseGates { gate.open() }
+      pauseGates.removeAll()
+    }
+    context.fireChannelReadComplete()
+  }
+
+  fileprivate func releaseRead() {
+    guard heldRead else { return }
+    heldRead = false
+    context?.read()
+  }
+
+  fileprivate func whenPaused(_ gate: Gate) {
+    if handles.control.bridge.value.isPaused {
+      gate.open()
+    } else {
+      pauseGates.append(gate)
+    }
+  }
+}
+
 /// A one-shot signal between a test and a server script: `wait()` returns once `open()` was
 /// called (before or after).
 final class Gate: Sendable {
