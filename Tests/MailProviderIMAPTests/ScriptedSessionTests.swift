@@ -69,6 +69,39 @@ struct ScriptedSessionTests {
     try await server.result()
   }
 
+  /// Another client expunged a message while a header batch was fetched, and the server
+  /// refuses the fetch with `NO [EXPUNGEISSUED]` (RFC 2180, RFC 9051), as Dovecot does: a
+  /// failure that may pass (the next pass lists the UIDs again), not a permanent one that would
+  /// stop the mailbox. Nothing of the batch is delivered, and the session goes on.
+  @Test func aFetchRefusedAfterAnotherClientExpungedIsTransient() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.openInbox(count: 3)
+      try await connection.answerUIDListing(count: 3)
+      let tag = try await connection.expect("UID FETCH 1:3 (UID FLAGS INTERNALDATE RFC822.SIZE)")
+      try await connection.sendMinimal(1)
+      try await connection.send(
+        "\(tag) NO [EXPUNGEISSUED] Some of the requested messages no longer exist")
+      _ = await connection.nextCommand()  // LOGOUT
+    }
+    let session = try await server.provider().openSession()
+    var delivered: [[UInt32]] = []
+    await #expect {
+      try await session.fetchHeaders(
+        in: "INBOX", validity: Self.validity, uids: .all,
+        options: HeaderFetchOptions(order: .ascending, batchSize: 5, detail: .minimal)
+      ) { stream in
+        for try await batch in stream { delivered.append(batch.map(\.uid)) }
+      }
+    } throws: { error in
+      let error = error as? MailProviderError
+      return error?.kind == .transient && error?.sessionEnded == false
+    }
+    #expect(delivered == [])
+    #expect(session.isUsable)
+    await session.close()
+    try await server.result()
+  }
+
   static let validity = MailboxValidity(uidValidity: 42)
 
   static func uids(_ batches: [[MessageHeader]]) -> [[UInt32]] {

@@ -32,9 +32,13 @@ import MailProvider
 /// (1) These happen while a session is being opened, so no session exists; ``IMAPProvider``
 ///     closes the connection.
 /// (2) The response code decides (RFC 5530): `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED` and
-///     `EXPIRED` are `authenticationRejected`; `UNAVAILABLE`, `INUSE`, `LIMIT` and `SERVERBUG`
-///     are `transient`; `NONEXISTENT` is `mailboxNotFound`; every other code, no code, and BAD
-///     are `permanent`.
+///     `EXPIRED` are `authenticationRejected`; `UNAVAILABLE`, `INUSE`, `LIMIT`, `SERVERBUG` and
+///     `EXPUNGEISSUED` are `transient`; `NONEXISTENT` is `mailboxNotFound`; every other code, no
+///     code, and BAD are `permanent`. `EXPUNGEISSUED` (RFC 2180, RFC 9051) means another client
+///     expunged messages of the mailbox while this command ran (a FETCH that covered one of
+///     them): the next attempt, after the mailbox is read again, does not meet it. A NO without
+///     a code stays `permanent` even for a FETCH: it says nothing of why, and a server that
+///     refuses a fetch for good would otherwise be retried for ever.
 /// (3) The IMAP layer leaves the connection untouched when the task was cancelled before a
 ///     command was sent, and closes it otherwise; the provider cannot tell which, so it always
 ///     closes the session.
@@ -181,7 +185,7 @@ enum ErrorClassification {
     guard response.status == .no else { return .permanent }
     switch codeName(response) {
     case "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED": return .authenticationRejected
-    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG": return .transient
+    case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG", "EXPUNGEISSUED": return .transient
     case "NONEXISTENT": return .mailboxNotFound
     default: return .permanent
     }

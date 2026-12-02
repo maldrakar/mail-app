@@ -90,6 +90,7 @@ struct IMAPProviderUnitTests {
       ("INUSE", .no, .transient),
       ("LIMIT", .no, .transient),
       ("SERVERBUG", .no, .transient),
+      ("EXPUNGEISSUED", .no, .transient),
       ("NONEXISTENT", .no, .mailboxNotFound),
       ("nonexistent", .no, .mailboxNotFound),
       ("NOPERM", .no, .permanent),
