@@ -789,7 +789,11 @@ struct ConcurrentUseTests {
     writer.inDatabase { _ in }
   }
 
-  @Test func readOnlyCommandsWaitOutAWriteTransactionWhenOpening() async throws {
+  /// Only that the read-only commands go on when a write transaction ends around the time they
+  /// open the database. Whether one met the lock and waited depends on timing, so this does not
+  /// prove the wait: `BusyTimeoutTests` in the store's tests does, and
+  /// `openingGivesUpWhenAWriteTransactionOutlastsTheBusyTimeout` shows that opening meets it.
+  @Test func readOnlyCommandsGoOnOnceAWriteTransactionEnds() async throws {
     let harness = try Harness()
     let server = FakeMailServer()
     server.appendMessages(3, to: "INBOX")

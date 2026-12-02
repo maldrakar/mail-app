@@ -1,44 +1,103 @@
+import Foundation
+import MailModel
 import MailSync
 import Synchronization
 
 /// Status updates on their way from the sync engine to a reporter that may write more slowly
 /// than they come (standard output a pipe nobody reads, say).
 ///
-/// An update that only moves counts (headers stored, bodies downloaded, mailboxes done)
-/// replaces the last update not yet read, so the buffer does not grow with them: the newest
-/// counts win. Every other change is kept, in order: a pass or a body download that starts or
-/// ends, a mailbox that starts, is synced or fails, a new problem, a new schedule.
+/// The buffer keeps, for each account, the states not yet read, one per milestone of the
+/// account: a pass that starts or ends (or fails, or waits to be retried), a body download
+/// that starts or ends, a new storage problem, a new schedule. A later state with the same
+/// milestones replaces the last one kept: counts (headers stored, bodies downloaded,
+/// mailboxes done) and the mailboxes' own states coalesce, the newest winning. A mailbox's
+/// state at the end of each pass is still read, because the end of a pass is a milestone and
+/// a mailbox keeps the state its pass left it in until the next pass. At most
+/// ``milestonesPerAccount`` states wait per account; beyond that the newest replaces the last
+/// one kept. So what it holds is bounded by that number times the account's mailboxes,
+/// however slow the reader and however many passes go by.
+///
+/// ``next()`` hands the states out as a whole ``SyncStatus``: the last one handed out, with
+/// the account whose waiting state is oldest moved on to it.
 final class StatusBuffer: Sendable {
-  private struct Entry {
-    var status: SyncStatus
-    var milestones: SyncStatus
+  /// At most this many states of one account wait to be read.
+  static let milestonesPerAccount = 16
+
+  /// One account's state waiting to be read; `nil` when the account went away.
+  private struct Waiting {
+    var state: AccountSyncStatus?
+    var milestones: Milestones?
+    /// Orders the waiting states of different accounts.
+    var sequence: UInt64
   }
 
   private struct State {
-    var pending: [Entry] = []
+    /// What was last handed out.
+    var delivered = SyncStatus()
+    /// The waiting states of each account, oldest first.
+    var waiting: [AccountID: [Waiting]] = [:]
+    var nextSequence: UInt64 = 0
     var waiter: CheckedContinuation<SyncStatus?, Never>?
     var ended = false
+
+    /// The newest state known of `account`, read or not.
+    func newest(_ account: AccountID) -> AccountSyncStatus? {
+      if let last = waiting[account]?.last { return last.state }
+      return delivered.accounts[account]
+    }
+
+    mutating func add(_ account: AccountID, _ state: AccountSyncStatus?) {
+      let milestones = state.map(Milestones.init)
+      var queue = waiting[account] ?? []
+      if let last = queue.last,
+        last.milestones == milestones || queue.count >= StatusBuffer.milestonesPerAccount
+      {
+        queue[queue.count - 1].state = state
+        queue[queue.count - 1].milestones = milestones
+      } else {
+        nextSequence += 1
+        queue.append(Waiting(state: state, milestones: milestones, sequence: nextSequence))
+      }
+      waiting[account] = queue
+    }
+
+    /// Moves the account whose waiting state is oldest on to it, and returns what that makes.
+    mutating func takeOldest() -> SyncStatus? {
+      var oldest: (account: AccountID, sequence: UInt64)?
+      for (account, queue) in waiting {
+        guard let first = queue.first else { continue }
+        if oldest.map({ first.sequence < $0.sequence }) ?? true {
+          oldest = (account, first.sequence)
+        }
+      }
+      guard let account = oldest?.account, var queue = waiting[account] else { return nil }
+      let taken = queue.removeFirst()
+      waiting[account] = queue.isEmpty ? nil : queue
+      delivered.accounts[account] = taken.state
+      return delivered
+    }
   }
 
   private let state = Mutex(State())
 
   /// Adds an update.
   func push(_ status: SyncStatus) {
-    let milestones = Self.milestones(status)
-    let waiter = state.withLock { state -> CheckedContinuation<SyncStatus?, Never>? in
+    let ready = state.withLock { state -> (CheckedContinuation<SyncStatus?, Never>, SyncStatus)? in
       guard !state.ended else { return nil }
-      if let waiter = state.waiter {
-        state.waiter = nil
-        return waiter
+      // An account that did not change shares its mailbox list with the state kept, so
+      // comparing it costs next to nothing.
+      for (account, current) in status.accounts where state.newest(account) != current {
+        state.add(account, current)
       }
-      if let last = state.pending.last, last.milestones == milestones {
-        state.pending[state.pending.count - 1] = Entry(status: status, milestones: milestones)
-      } else {
-        state.pending.append(Entry(status: status, milestones: milestones))
-      }
-      return nil
+      let gone =
+        state.delivered.accounts.keys.filter { status.accounts[$0] == nil }
+        + state.waiting.keys.filter { status.accounts[$0] == nil }
+      for account in Set(gone) where state.newest(account) != nil { state.add(account, nil) }
+      guard let waiter = state.waiter, let next = state.takeOldest() else { return nil }
+      state.waiter = nil
+      return (waiter, next)
     }
-    waiter?.resume(returning: status)
+    if let (waiter, next) = ready { waiter.resume(returning: next) }
   }
 
   /// No more updates: ``next()`` returns `nil` once the buffer is read.
@@ -51,16 +110,41 @@ final class StatusBuffer: Sendable {
     waiter?.resume(returning: nil)
   }
 
-  /// The updates waiting to be read. For tests.
-  var count: Int { state.withLock { $0.pending.count } }
+  /// Ends the buffer and drops what waits in it.
+  private func cancel() {
+    let waiter = state.withLock { state -> CheckedContinuation<SyncStatus?, Never>? in
+      state.ended = true
+      state.waiting = [:]
+      defer { state.waiter = nil }
+      return state.waiter
+    }
+    waiter?.resume(returning: nil)
+  }
 
-  /// The next update, waiting for one; `nil` after ``end()`` or when the calling task is
-  /// cancelled (which ends the buffer).
+  /// The states waiting to be read. For tests.
+  var count: Int { state.withLock { $0.waiting.values.reduce(0) { $0 + $1.count } } }
+
+  /// The mailbox states held, waiting or last handed out. For tests.
+  var heldMailboxes: Int {
+    state.withLock { state in
+      let waiting = state.waiting.values.joined().reduce(0) {
+        $0 + ($1.state?.mailboxes.count ?? 0)
+      }
+      return waiting + state.delivered.accounts.values.reduce(0) { $0 + $1.mailboxes.count }
+    }
+  }
+
+  /// The next update, waiting for one; `nil` after ``end()`` once the buffer is read, or as
+  /// soon as the calling task is cancelled (which ends the buffer and drops what waits in it).
   func next() async -> SyncStatus? {
-    await withTaskCancellationHandler {
+    guard !Task.isCancelled else {
+      cancel()
+      return nil
+    }
+    return await withTaskCancellationHandler {
       await withCheckedContinuation { (continuation: CheckedContinuation<SyncStatus?, Never>) in
         let ready = state.withLock { state -> SyncStatus?? in
-          if !state.pending.isEmpty { return .some(state.pending.removeFirst().status) }
+          if let next = state.takeOldest() { return .some(next) }
           if state.ended { return .some(nil) }
           state.waiter = continuation
           return nil
@@ -68,29 +152,30 @@ final class StatusBuffer: Sendable {
         if let ready { continuation.resume(returning: ready) }
       }
     } onCancel: {
-      end()
+      cancel()
     }
   }
 
-  /// `status` without its counts: two updates with the same milestones differ only in how far
-  /// something has come.
-  static func milestones(_ status: SyncStatus) -> SyncStatus {
-    var copy = status
-    for (id, var account) in copy.accounts {
-      if case .syncing = account.activity { account.activity = .syncing(completed: 0, total: 0) }
-      for index in account.mailboxes.indices {
-        if case .syncing = account.mailboxes[index].activity {
-          account.mailboxes[index].activity = .syncing(stored: 0, total: 0)
-        }
-      }
-      account.bodies.queuedCount = 0
-      account.bodies.queuedBytes = 0
-      account.bodies.downloadedCount = 0
-      account.bodies.downloadedBytes = 0
-      account.bodies.skippedLargeCount = 0
-      account.bodies.failedCount = 0
-      copy.accounts[id] = account
+  /// What sets one state of an account apart from the next as a milestone: everything but
+  /// the counts and the mailboxes.
+  private struct Milestones: Equatable {
+    var activity: AccountSyncStatus.Activity
+    var lastSuccessfulSync: Date?
+    var nextSync: Date?
+    var finishedPasses: Int
+    var isDownloading: Bool
+    var completedBodyRuns: Int
+    var storageIssue: BodyFetchError?
+
+    init(_ status: AccountSyncStatus) {
+      activity = status.activity
+      if case .syncing = activity { activity = .syncing(completed: 0, total: 0) }
+      lastSuccessfulSync = status.lastSuccessfulSync
+      nextSync = status.nextSync
+      finishedPasses = status.finishedPasses
+      isDownloading = status.bodies.isDownloading
+      completedBodyRuns = status.bodies.completedRuns
+      storageIssue = status.bodies.storageIssue
     }
-    return copy
   }
 }

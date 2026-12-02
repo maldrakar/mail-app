@@ -81,7 +81,7 @@ Disk use: `status` shows each account's stored bodies and their size (`bodies.do
   - did not run because the header pass needs attention or failed (`notRun`): nothing beyond the pass's own 2 or 1.
   - interrupted (`interrupted`): 130.
   When accounts differ, 1 wins over 2.
-- `sync --watch` downloads bodies as long as it runs, and reports the download (`bodies` events, or lines). When standard output is not read for a while (a stalled pipe), updates that only change counts are not queued up: the newest counts replace older ones, while every start and end of a pass or a download is still reported, in order.
+- `sync --watch` downloads bodies as long as it runs, and reports the download (`bodies` events, or lines). When standard output is not read for a while (a stalled pipe), what waits to be written stays bounded however long the stall: the newest counts replace older ones, and each mailbox is reported as it stands at the end of each pass (a mailbox that fails and then syncs within one pass shows only as synced). Every start and end of a pass or a download is still reported, in order, up to 16 of them per account; when more wait, the newest replaces the last one kept, so after a long stall the output goes on from where it stopped and then jumps to where things stand.
 
 ### Showing a message
 

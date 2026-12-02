@@ -506,13 +506,17 @@ struct ShowCommandTests {
     withExtendedLifetime(other) {}
   }
 
-  @Test func aWriteOfTheOtherProcessIsWaitedOut() async throws {
+  /// Only that `show` goes on when another process's write transaction has ended. Whether its
+  /// own write met the lock and waited depends on when the other thread ends it, so this does
+  /// not prove the wait: `BusyTimeoutTests` in the store's tests does (a write that meets the
+  /// lock waits inside SQLite), and `aDatabaseBusyForLongerThanTheTimeoutIsReported` shows
+  /// that `show` meets it.
+  @Test func showGoesOnOnceTheOtherProcessEndsItsWrite() async throws {
     let (harness, _) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
     let finish = DispatchSemaphore(value: 0)
     // Once show has opened the database, another process starts a write transaction, and ends
-    // it from a thread of its own while show records that the message was opened (or is about
-    // to): show's write waits for it inside SQLite (the busy timeout).
+    // it from a thread of its own, before or while show records that the message was opened.
     harness.onCredentialStore {
       holdWrite(on: harness.databaseFile, until: finish)
       Thread { finish.signal() }.start()

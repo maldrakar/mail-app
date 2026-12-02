@@ -65,9 +65,10 @@ struct SyncCommand: RunnableCommand {
       policy: SyncPolicy(periodicInterval: bodies ? Self.bodiesPassInterval : .seconds(interval)))
 
     // Subscribe before starting, so no change is missed. The engine's updates are taken at
-    // once into a buffer that keeps every milestone (a pass or a body download that starts or
-    // ends) in order but only the newest counts, so a reporter that cannot write (standard
-    // output stalled) holds back nothing that grows with each body or header batch.
+    // once into a buffer that keeps the milestones of each account (a pass or a body download
+    // that starts or ends) in order but only the newest counts and mailbox states, so a
+    // reporter that cannot write (standard output stalled) holds back nothing that grows with
+    // each update or pass.
     let updates = engine.statusUpdates(bufferingPolicy: .unbounded)
     let buffer = StatusBuffer()
     let pump = Task {
@@ -92,13 +93,12 @@ struct SyncCommand: RunnableCommand {
     // the report needs that status (after `stop()` every account shows as stopped).
     let outcome = await withTaskGroup(of: Outcome?.self) { group in
       group.addTask {
-        while let status = await buffer.next() {
+        let finished = await Self.follow(buffer) { status in
           await reporter.update(status)
-          if !watch, await reporter.isFinished(status, ids) {
-            return .finished(status)
-          }
+          guard !watch else { return false }
+          return await reporter.isFinished(status, ids)
         }
-        return nil
+        return finished.map { .finished($0) }
       }
       group.addTask {
         for await _ in interrupts { return .interrupted }
@@ -132,6 +132,19 @@ struct SyncCommand: RunnableCommand {
   private enum Outcome: Sendable {
     case finished(SyncStatus)
     case interrupted
+  }
+
+  /// Hands the buffered updates to `report`, in order, until it returns `true` (then returns
+  /// that update), the buffer ends, or the task is cancelled (then returns `nil` as soon as
+  /// the update being reported is, dropping those still queued).
+  static func follow(
+    _ buffer: StatusBuffer, _ report: (SyncStatus) async -> Bool
+  ) async -> SyncStatus? {
+    // `next()` returns `nil` once the task is cancelled.
+    while let status = await buffer.next() {
+      if await report(status) { return status }
+    }
+    return nil
   }
 
   /// Whether every account of `ids` has finished a pass.
@@ -286,6 +299,9 @@ actor SyncReporter {
     for account in accounts {
       guard let current = status.accounts[account.id] else { continue }
       let before = previous[account.id]
+      // An account that did not move on in this update shares its mailbox list with the one
+      // seen before, so this costs next to nothing.
+      if before == current { continue }
       if mode != .live {
         reportMailboxEvents(account, current, before)
       }
@@ -408,8 +424,19 @@ actor SyncReporter {
   private func reportMailboxEvents(
     _ account: Account, _ current: AccountSyncStatus, _ before: AccountSyncStatus?
   ) {
-    for mailbox in current.mailboxes {
-      let old = before?.mailbox(mailbox.path)
+    let older = before?.mailboxes ?? []
+    // Looked up by path only when the list changed (mailboxes added or removed).
+    var byPath: [String: MailboxSyncStatus]?
+    for (index, mailbox) in current.mailboxes.enumerated() {
+      let old: MailboxSyncStatus?
+      if index < older.count, older[index].path == mailbox.path {
+        old = older[index]
+      } else {
+        if byPath == nil {
+          byPath = Dictionary(older.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        old = byPath?[mailbox.path]
+      }
       if let synced = mailbox.lastSuccessfulSync, synced != old?.lastSuccessfulSync {
         emitMailbox(account, mailbox, result: "synced", issue: nil)
       }
