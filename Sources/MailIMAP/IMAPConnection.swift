@@ -47,7 +47,10 @@ public actor IMAPConnection {
 
   private var state: State = .ready
   private var tagCounter = 0
-  private var serverBye: String?
+  /// The text of the server's BYE, once it sent one: a ``IMAPError/connectionClosed(_:)`` then
+  /// carries this text and means the server ended the session, not the network. For the
+  /// provider, which words the two differently.
+  package private(set) var serverBye: String?
   /// The UID of the FETCH response being read, for error reports.
   private var currentUID: UInt32?
 
@@ -135,10 +138,27 @@ public actor IMAPConnection {
     try await connect(configuration, transport: PosixTransport())
   }
 
+  /// ``connect(_:)``, setting `serverBye` to the text of the server's BYE when it refused the
+  /// connection with one (see ``serverBye``).
+  package static func connect(_ configuration: IMAPConfiguration, serverBye: inout String?)
+    async throws -> IMAPConnection
+  {
+    try await connect(configuration, transport: PosixTransport(), serverBye: &serverBye)
+  }
+
   /// Connects through `transport`, timing out on `clock` (tests pass their own of both).
   static func connect(
     _ configuration: IMAPConfiguration, transport: some IMAPTransport,
     clock: TimeoutClock = .system
+  ) async throws -> IMAPConnection {
+    var serverBye: String?
+    return try await connect(
+      configuration, transport: transport, clock: clock, serverBye: &serverBye)
+  }
+
+  private static func connect(
+    _ configuration: IMAPConfiguration, transport: some IMAPTransport,
+    clock: TimeoutClock = .system, serverBye: inout String?
   ) async throws -> IMAPConnection {
     try configuration.validate()
     try Task.checkCancellation()
@@ -152,6 +172,7 @@ public actor IMAPConnection {
     do {
       try await connection.readGreeting()
     } catch {
+      serverBye = await connection.serverBye
       await connection.close()
       if error is CancellationError { throw error }
       throw Self.connectError(error)

@@ -59,16 +59,50 @@ enum ErrorClassification {
   /// every string of `secrets` from the description. `operation` says what was being done
   /// ("signing in", "fetching changes in INBOX"); details that need it (a response too large)
   /// name it.
+  ///
+  /// `serverBye` is the text of the BYE the server sent on this connection, if any
+  /// (`IMAPConnection.serverBye`): a closed connection is then the server's doing, and the
+  /// detail says so.
+  ///
+  /// The detail tells a consumer who failed, so it can word the problem properly (the kind
+  /// alone does not: a server error and a network failure are both `transient`):
+  /// - the server reported an error: it answered NO or BAD (`commandFailed`, or a sign-in
+  ///   refused with a response), or ended the session with BYE. The detail starts with
+  ///   ``serverErrorPrefix`` and carries the server's text;
+  /// - the network or the connection failed: "could not connect: …", "the connection was
+  ///   closed…" (no BYE), "timed out connecting to the server", "the server did not answer in
+  ///   time", "TLS handshake failed: …".
   static func classify(
-    _ error: any Error, removing secrets: [String] = [], during operation: String? = nil
+    _ error: any Error, removing secrets: [String] = [], during operation: String? = nil,
+    serverBye: String? = nil
   ) -> MailProviderError {
     if let error = error as? MailProviderError { return error }
     var classified = classifyUnredacted(error)
+    if let detail = serverErrorDetail(error, serverBye: serverBye) {
+      classified.detail = detail
+    }
     if case IMAPError.responseTooLarge = error, let operation {
       classified.detail += " while \(operation)"
     }
     classified.detail = Redaction.remove(secrets, from: classified.detail)
     return classified
+  }
+
+  /// How the detail of an error the server reported begins.
+  static let serverErrorPrefix = "the server reported an error"
+
+  /// The detail of an error the server reported (see ``classify(_:removing:during:serverBye:)``),
+  /// or `nil` for any other error.
+  private static func serverErrorDetail(_ error: any Error, serverBye: String?) -> String? {
+    switch error as? IMAPError {
+    case .commandFailed?, .authenticationFailed(.some)?:
+      return "\(serverErrorPrefix): \(error)"
+    case .connectionClosed(let text?)? where text == serverBye:
+      let said = text.isEmpty ? "" : ": \(text)"
+      return "\(serverErrorPrefix) and ended the session (BYE)\(said)"
+    default:
+      return nil
+    }
   }
 
   private static func classifyUnredacted(_ error: any Error) -> MailProviderError {

@@ -110,21 +110,28 @@ public struct IMAPProvider: MailProvider {
       of: Mapping.sentSecret(secret), username: server.username, host: server.host,
       port: server.port)
     let connection: IMAPConnection
+    var serverBye: String?
     do {
-      connection = try await IMAPConnection.connect(configuration)
+      connection = try await IMAPConnection.connect(configuration, serverBye: &serverBye)
     } catch {
-      throw ErrorClassification.classify(error, removing: secretForms, during: "connecting")
-        .endingSession()
+      throw ErrorClassification.classify(
+        error, removing: secretForms, during: "connecting", serverBye: serverBye
+      )
+      .endingSession()
     }
     do {
       try await connection.authenticate(
         Mapping.credentials(secret, username: server.username))
     } catch {
+      let serverBye = await connection.serverBye
       await connection.close()
-      throw ErrorClassification.classify(error, removing: secretForms, during: "signing in")
-        .endingSession()
+      throw ErrorClassification.classify(
+        error, removing: secretForms, during: "signing in", serverBye: serverBye
+      )
+      .endingSession()
     }
-    return IMAPProviderSession(connection: connection, changeStrategyLimit: changeStrategyLimit)
+    return IMAPProviderSession(
+      connection: connection, changeStrategyLimit: changeStrategyLimit, secrets: secretForms)
   }
 }
 

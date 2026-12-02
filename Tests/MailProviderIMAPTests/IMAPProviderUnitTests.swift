@@ -46,8 +46,27 @@ struct IMAPProviderUnitTests {
       let classified = ErrorClassification.classify(error)
       #expect(classified.kind == kind, "\(error)")
       #expect(classified.sessionEnded == ended, "\(error)")
-      #expect(classified.detail == error.description)
+      // What the server reported is marked as such; everything else keeps the IMAP layer's
+      // description.
+      let fromServer: Bool =
+        switch error {
+        case .commandFailed, .authenticationFailed(.some): true
+        default: false
+        }
+      #expect(
+        classified.detail
+          == (fromServer ? "the server reported an error: \(error)" : error.description))
     }
+    // A closed connection is the server's doing only with its BYE.
+    let closed = IMAPError.connectionClosed("Shutting down")
+    #expect(
+      ErrorClassification.classify(closed, serverBye: "Shutting down").detail
+        == "the server reported an error and ended the session (BYE): Shutting down")
+    #expect(
+      ErrorClassification.classify(closed).detail == "the connection was closed: Shutting down")
+    #expect(
+      ErrorClassification.classify(IMAPError.connectionClosed(nil), serverBye: "x").detail
+        == "the connection was closed")
     // Too large is `messageTooLarge` only in a header batch, which re-maps it there.
     let tooLarge = ErrorClassification.classify(
       IMAPError.responseTooLarge(limit: 1, uid: 9), during: "fetching changes in INBOX")

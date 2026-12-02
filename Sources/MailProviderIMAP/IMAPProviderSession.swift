@@ -25,6 +25,9 @@ enum ChangeStrategy: Int, Comparable, Sendable {
 final class IMAPProviderSession: MailProviderSession {
   private let connection: IMAPConnection
   private let changeStrategyLimit: ChangeStrategy?
+  /// What may reveal the account's secret, removed from every error's detail (a server's error
+  /// text may echo it).
+  private let secrets: [String]
   private let state = Mutex(State())
 
   private struct State {
@@ -34,9 +37,12 @@ final class IMAPProviderSession: MailProviderSession {
     var endReason: String?
   }
 
-  init(connection: IMAPConnection, changeStrategyLimit: ChangeStrategy?) {
+  init(
+    connection: IMAPConnection, changeStrategyLimit: ChangeStrategy?, secrets: [String] = []
+  ) {
     self.connection = connection
     self.changeStrategyLimit = changeStrategyLimit
+    self.secrets = secrets
   }
 
   var isUsable: Bool { state.withLock { $0.endReason == nil } }
@@ -320,7 +326,8 @@ final class IMAPProviderSession: MailProviderSession {
   /// `commandInProgress` while LOGOUT runs), so it is reported as the session-ended error.
   func failure(_ error: any Error) async -> MailProviderError {
     let operation = state.withLock { $0.operation }
-    let classified = ErrorClassification.classify(error, during: operation)
+    let classified = ErrorClassification.classify(
+      error, removing: secrets, during: operation, serverBye: await connection.serverBye)
     if classified.sessionEnded {
       await end(classified.description)
       return classified
