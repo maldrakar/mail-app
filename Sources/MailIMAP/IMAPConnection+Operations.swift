@@ -286,17 +286,20 @@ extension IMAPConnection {
   /// responses that carry only flags for a message that is not otherwise in the result
   /// (flag updates caused by other sessions) are ignored. When the command ends while a message
   /// has some but not all of its header data, the stream throws
-  /// ``IMAPError/protocolViolation(_:)`` naming its UID instead of dropping it.
+  /// ``IMAPError/unreadableMessageData(uid:detail:)`` naming its UID instead of dropping it.
   ///
   /// `MODSEQ` is requested (and ``FetchedHeader/modSequence`` set) when the selected mailbox
   /// keeps mod-sequences.
   ///
   /// The stream throws instead of ending early when anything goes wrong; in particular a
-  /// connection dropped mid-fetch throws ``IMAPError/connectionClosed(_:)``, and a message whose
+  /// connection dropped mid-fetch throws ``IMAPError/connectionClosed(_:)``, a message whose
   /// ENVELOPE or BODYSTRUCTURE exceeds ``IMAPConfiguration/maximumResponseSize`` throws
-  /// ``IMAPError/responseTooLarge(limit:uid:)`` after every message before it was delivered
-  /// (fetch that message again with ``HeaderItems/minimal``, and the rest of the range on a new
-  /// connection).
+  /// ``IMAPError/responseTooLarge(limit:uid:)``, and a message whose FETCH response the parser
+  /// cannot read (a BODYSTRUCTURE of thousands of parts) or whose UID or INTERNALDATE is invalid
+  /// throws ``IMAPError/unreadableMessageData(uid:detail:)``, after every message before it was
+  /// delivered. Fetch that message again with ``HeaderItems/minimal``, which asks for nothing
+  /// whose size or form the message's sender controls, and the rest of the range on a new
+  /// connection.
   ///
   /// - Parameters:
   ///   - uids: UID ranges; `UInt32.max` as an upper bound means "up to the last message".

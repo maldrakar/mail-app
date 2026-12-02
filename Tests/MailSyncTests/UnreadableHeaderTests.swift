@@ -1,0 +1,118 @@
+import Foundation
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailStore
+import Testing
+
+@testable import MailSync
+
+/// Headers the provider cannot read (any sender can make one: a MIME structure of thousands of
+/// parts), and servers that send unreadable data: one message never stops a mailbox, and no
+/// server makes the recovery run without bound.
+@Suite(.timeLimit(.minutes(1)))
+struct UnreadableHeaderTests {
+  /// A policy whose recovery budget is `limit`.
+  static func policy(limit: Int) -> SyncPolicy {
+    var policy = SyncPolicy.testing
+    policy.headerRecoveryLimit = limit
+    return policy
+  }
+
+  /// 30 messages in batches of 10, newest first. UID 7's full header cannot be read and the
+  /// error does not name it; UID 5 cannot be read even minimally. Everything else is stored in
+  /// full, 7 minimal, 5 is skipped, and the mailbox completes: not failed, not stopped, and
+  /// not fetched again by the next pass.
+  @Test func oneUnreadableMessageNeverStopsTheMailbox() async throws {
+    let harness = try Harness()
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    server.appendMessages(30, to: "INBOX")
+    server.makeHeaderUnreadable(uid: 7, in: "INBOX", reportsUID: false)
+    server.makeHeaderUnreadable(uid: 5, in: "INBOX", evenMinimal: true)
+    let account = try await harness.addAccount(server: server)
+    try await harness.syncOnce(account)
+
+    var expected = serverContents(server)["INBOX"] ?? [:]
+    expected[5] = nil
+    expected[7]?.subject = nil
+    #expect(try await storeContents(harness.database, account.id)["INBOX"] == expected)
+    let status = try #require(harness.engine.status.accounts[account.id]?.mailbox("INBOX"))
+    #expect(status.activity == .idle)
+    #expect(status.lastSuccessfulSync != nil)
+    let summary = try #require(try await harness.database.mailboxes(of: account.id).first)
+    let state = try await harness.database.syncState(of: summary.id)
+    #expect(state.progressCursor == nil)
+    #expect(state.uidNext == 31)
+
+    let mark = server.calls.count
+    try await harness.syncOnce(account)
+    #expect(FakeMailServer.headerFetches(server.calls[mark...]).isEmpty)
+    #expect(try await storeContents(harness.database, account.id)["INBOX"] == expected)
+    #expect(harness.engine.status.accounts[account.id]?.mailbox("INBOX")?.activity == .idle)
+  }
+
+  /// A server that sends unreadable data for every message, even for minimal headers: each
+  /// error names a message and ends the session. The pass stops after the budget (5 errors,
+  /// then one attempt at storing what they named), with the mailbox failed for the pass, not
+  /// after one session per message; the next pass costs the same, no more.
+  @Test func garbageForEveryMessageCostsABoundedNumberOfSessions() async throws {
+    let limit = 5
+    let harness = try Harness(policy: Self.policy(limit: limit))
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    for uid in server.appendMessages(60, to: "INBOX") {
+      server.makeHeaderUnreadable(uid: uid, in: "INBOX", evenMinimal: true)
+    }
+    let account = try await harness.addAccount(server: server)
+    for pass in 1...2 {
+      await #expect {
+        try await harness.syncOnce(account)
+      } throws: { error in
+        (error as? MailProviderError)?.kind == .transient
+      }
+      #expect(server.sessionCount == pass * (limit + 1), "pass \(pass)")
+      guard
+        case .failed(let issue) = harness.engine.status.accounts[account.id]?.mailbox("INBOX")?
+          .activity
+      else {
+        Issue.record("INBOX is not failed after pass \(pass)")
+        return
+      }
+      #expect(issue.kind == .transient)
+      #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == MessageUIDSet())
+    }
+  }
+
+  /// Eight named unreadable headers (UIDs 3, 6, ..., 24) and a budget of 3 errors per fetch:
+  /// each pass stores what it can, the named ones minimal, and fails the mailbox for the pass;
+  /// the next pass goes on from what is stored, at the same bounded cost, until everything is
+  /// stored.
+  @Test func manyUnreadableHeadersAreStoredOverSeveralPasses() async throws {
+    let limit = 3
+    let harness = try Harness(policy: Self.policy(limit: limit))
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    server.appendMessages(30, to: "INBOX")
+    let unreadable = Set(stride(from: UInt32(3), through: 24, by: 3))
+    for uid in unreadable { server.makeHeaderUnreadable(uid: uid, in: "INBOX") }
+    let account = try await harness.addAccount(server: server)
+    var passes = 0
+    var stored = 0
+    while true {
+      passes += 1
+      let sessions = server.sessionCount
+      var failed = false
+      do {
+        try await harness.syncOnce(account)
+      } catch let error as MailProviderError where error.kind == .transient {
+        failed = true
+      }
+      #expect(server.sessionCount - sessions <= limit + 1, "pass \(passes)")
+      let now = try await storedUIDs(harness.database, account.id)["INBOX"]?.count ?? 0
+      #expect(now > stored, "pass \(passes) stored nothing more")
+      stored = now
+      if !failed || passes == 5 { break }
+    }
+    #expect(passes == 3)
+    try await expectInSync(harness.database, account.id, server, minimal: ["INBOX": unreadable])
+    #expect(harness.engine.status.accounts[account.id]?.mailbox("INBOX")?.activity == .idle)
+  }
+}

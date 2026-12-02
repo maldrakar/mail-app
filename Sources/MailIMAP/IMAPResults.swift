@@ -72,8 +72,10 @@ public enum HeaderItems: Sendable, Hashable {
   /// header.
   case full
   /// Only UID, flags, INTERNALDATE, RFC822.SIZE and MODSEQ: small responses, for a message whose
-  /// full response exceeded the size limit (``IMAPError/responseTooLarge(limit:uid:)``), so it can
-  /// still be stored without its envelope and structure.
+  /// full response exceeded the size limit (``IMAPError/responseTooLarge(limit:uid:)``) or could
+  /// not be read (``IMAPError/unreadableMessageData(uid:detail:)``), so it can still be stored
+  /// without its envelope and structure. None of these items is written by the message's sender:
+  /// the server sets them all, so their size and form do not depend on the message.
   case minimal
 }
 

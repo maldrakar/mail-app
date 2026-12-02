@@ -290,10 +290,12 @@ private func collectHeaders(_ connection: IMAPConnection) async throws -> [Messa
     #expect(headers.map(\.uid) == [1])
   }
 
-  @Test func anIncompleteMessageAtTheEndIsAProtocolViolation() async throws {
+  /// An error about that message's data, naming it (the provider recovers from it per message),
+  /// not a protocol violation of the whole fetch.
+  @Test func anIncompleteMessageAtTheEndIsUnreadableDataNamingIt() async throws {
     await #expect(
-      throws: IMAPError.protocolViolation(
-        "the server's FETCH data for UID 3 is incomplete at the end of the command")
+      throws: IMAPError.unreadableMessageData(
+        uid: 3, detail: "its FETCH data is incomplete at the end of the command")
     ) {
       _ = try await fetch(
         headerResponse(sequence: 1, uid: 1, envelope: envelope(recipients: 1))

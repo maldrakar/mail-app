@@ -512,20 +512,27 @@ final class HeaderBatchSource: Sendable {
     return nil
   }
 
-  /// Classifies a failed batch. Only here is a response too large
-  /// ``MailProviderError/Kind/messageTooLarge`` (everywhere else it is
+  /// Classifies a failed batch. Only here are a response too large and a message's unreadable
+  /// FETCH data ``MailProviderError/Kind/messageTooLarge`` (everywhere else they are
   /// ``MailProviderError/Kind/permanent``): the commands cover, besides the batch, only UIDs
-  /// known not to exist, so it concerns the header of a message of the batch. The error names
+  /// known not to exist, so they concern the header of a message of the batch. The error names
   /// that message's UID, or none: a server may send a message's ENVELOPE or BODYSTRUCTURE before
-  /// its UID, so the IMAP layer cannot always tell which message was too large. In a batch of
-  /// one UID that UID is the message: with a batch size of 1 the error always names it.
+  /// its UID, so the IMAP layer cannot always tell which message it was. In a batch of one UID
+  /// that UID is the message: with a batch size of 1 the error always names it.
   private func failure(_ error: any Error, in batch: MessageUIDSet) async -> MailProviderError {
     var failure = await session.failure(error)
-    if case IMAPError.responseTooLarge(_, let uid) = error, failure.sessionEnded {
-      failure.kind = .messageTooLarge
-      failure.uid =
-        uid.flatMap { batch.contains($0) ? $0 : nil } ?? (batch.count == 1 ? batch.min : nil)
+    let uid: UInt32?
+    switch error {
+    case IMAPError.responseTooLarge(_, let reported),
+      IMAPError.unreadableMessageData(let reported, _):
+      uid = reported
+    default:
+      return failure
     }
+    guard failure.sessionEnded else { return failure }
+    failure.kind = .messageTooLarge
+    failure.uid =
+      uid.flatMap { batch.contains($0) ? $0 : nil } ?? (batch.count == 1 ? batch.min : nil)
     return failure
   }
 }

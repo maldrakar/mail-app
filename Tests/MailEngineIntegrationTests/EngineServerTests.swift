@@ -343,4 +343,46 @@ struct EngineServerTests {
     #expect(stored.filter { $0.uid != 3 }.allSatisfy { $0.sentDate != nil })
     await setup.engine.stop()
   }
+
+  /// A message of 8,000 MIME parts, which anyone can send: Dovecot's BODYSTRUCTURE for it is
+  /// several hundred kilobytes, more than swift-nio-imap can parse (it gives up beyond 200,000
+  /// bytes). It used to stop its mailbox for good, with nothing stored, on every pass. Now it
+  /// is stored with a minimal header, its neighbours in full, and the mailbox completes.
+  @Test func aMessageOfThousandsOfPartsIsStoredMinimalAndTheMailboxCompletes() async throws {
+    let mailbox = EngineTestServer.uniqueMailbox("EngineParts")
+    var messages = (1...5).map { EngineTestServer.message($0, subject: "\(mailbox) \($0)") }
+    let parts = String(repeating: "--b\r\n\r\nx\r\n", count: 8_000)
+    messages[2] = Array(
+      ("From: Mallory <mallory@example.test>\r\nTo: Alice <alice@example.test>\r\n"
+        + "Subject: Thousands of parts\r\nMessage-ID: <parts-\(UUID().uuidString)@example.test>\r\n"
+        + "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"
+        + parts + "--b--\r\n").utf8)
+    try server.writeMessages(to: mailbox, of: server.alice, contents: messages)
+    defer { _ = try? server.doveadm(["mailbox", "delete", "-u", server.alice.name, mailbox]) }
+    let structure = try server.doveadm([
+      "-f", "flow", "fetch", "-u", server.alice.name, "imap.bodystructure", "mailbox", mailbox,
+      "uid",
+      "3",
+    ])
+    #expect(
+      structure.utf8.count > 250_000, "the BODYSTRUCTURE is only \(structure.utf8.count) bytes")
+
+    let alice = server.account(server.alice)
+    let setup = try await setUp([(alice, server.alice.password)])
+    try await setup.engine.start()
+    let status = await waitForPasses(setup.engine, alice.id, 1)
+    #expect(status.activity == .idle)
+    #expect(status.mailbox(mailbox)?.activity == .idle)
+    try await expectMatchesServer(setup.engine, alice.id, server.alice, withFlags: [mailbox])
+    let summary = try #require(
+      try await setup.engine.database.mailboxes(of: alice.id).first { $0.mailbox.path == mailbox })
+    let stored = try await setup.engine.database.messages(in: summary.id, limit: 100).messages
+      .map(\.header)
+    #expect(stored.count == 5)
+    let hostile = try #require(stored.first { $0.uid == 3 })
+    #expect(hostile.subject == nil)
+    #expect(hostile.bodyStructure == nil)
+    #expect(stored.filter { $0.uid != 3 }.allSatisfy { $0.subject == "\(mailbox) \($0.uid)" })
+    await setup.engine.stop()
+  }
 }

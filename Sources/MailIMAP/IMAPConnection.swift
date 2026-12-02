@@ -53,6 +53,9 @@ public actor IMAPConnection {
   package private(set) var serverBye: String?
   /// The UID of the FETCH response being read, for error reports.
   private var currentUID: UInt32?
+  /// Whether a FETCH response of a header or change stream is being read (it started and has
+  /// not finished): a response the parser cannot read then concerns that message's data.
+  private var readingFetchResponse = false
 
   /// The server's capabilities in upper case (for example `IMAP4REV1`, `AUTH=PLAIN`,
   /// `CONDSTORE`), as last announced: after the greeting, and again after authentication.
@@ -312,6 +315,7 @@ public actor IMAPConnection {
     tagCounter += 1
     let tag = Command.Tag("A\(tagCounter)")!
     currentUID = nil
+    readingFetchResponse = false
     handles.control.beginWatch(
       timeout: TimeAmount(configuration.commandInactivityTimeout), error: .inactivityTimeout)
     write(.tagged(TaggedCommand(tag: tag, command: command)))
@@ -370,7 +374,13 @@ public actor IMAPConnection {
       if error.parserError is ExceededLiteralSizeLimitError {
         return IMAPError.responseTooLarge(limit: limit, uid: currentUID)
       }
-      return IMAPError.protocolViolation("unparseable response: \(error.parserError)")
+      let detail = "unparseable response: \(error.parserError)"
+      if readingFetchResponse {
+        // Inside one message's FETCH response: what the parser could not read is that
+        // message's data (a BODYSTRUCTURE of thousands of parts, for example).
+        return IMAPError.unreadableMessageData(uid: currentUID, detail: detail)
+      }
+      return IMAPError.protocolViolation(detail)
     case is UnexpectedResponse, is UnexpectedContinuationRequest:
       return IMAPError.protocolViolation(String(describing: error))
     case let error as NIOSSLError:
@@ -588,8 +598,8 @@ public actor IMAPConnection {
       // Flag updates (UID, FLAGS, MODSEQ only) are unsolicited and ignored; a message with some
       // of the header data but not all would otherwise be lost silently.
       if let uid = fetch.partial.filter({ $0.value.assembly.hasHeaderData }).keys.min() {
-        throw IMAPError.protocolViolation(
-          "the server's FETCH data for UID \(uid) is incomplete at the end of the command")
+        throw IMAPError.unreadableMessageData(
+          uid: uid, detail: "its FETCH data is incomplete at the end of the command")
       }
     default:
       break
@@ -604,10 +614,13 @@ public actor IMAPConnection {
     case .start(let sequence):
       current.assembly = FetchAssembly()
       current.responseSequence = sequence.rawValue
+      readingFetchResponse = true
     case .startUID(let uid):
       current.assembly = FetchAssembly()
       current.assembly?.uid = uid.rawValue
       current.responseSequence = nil
+      currentUID = uid.rawValue
+      readingFetchResponse = true
     case .simpleAttribute(let attribute):
       current.assembly?.add(attribute)
       if case .uid(let uid) = attribute { currentUID = uid.rawValue }
@@ -624,6 +637,7 @@ public actor IMAPConnection {
       let finished = current.assembly
       current.assembly = nil
       currentUID = nil
+      readingFetchResponse = false
       return finished
     }
     return nil
@@ -683,7 +697,8 @@ public actor IMAPConnection {
     }
     fetch.partial[uid] = nil
     guard let header = merged.header(items: fetch.items) else {
-      throw IMAPError.protocolViolation("the FETCH data for UID \(uid) has an invalid UID or date")
+      throw IMAPError.unreadableMessageData(
+        uid: uid, detail: "its FETCH data has an invalid UID or INTERNALDATE")
     }
     return header
   }

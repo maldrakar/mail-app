@@ -103,26 +103,22 @@ final class FakeMailSession: MailProviderSession {
               let order =
                 options.order == .newestFirst ? Array(batch.descending) : Array(batch.ascending)
               let present = order.filter { messages[$0] != nil }
-              // Like IMAP: the batch fails at its oldest too-large message, and nothing of it
-              // is delivered.
-              let oversized =
-                minimal
-                ? nil
-                : present.sorted().lazy.compactMap { uid in
-                  mailbox?.oversized[uid].map { (uid: uid, reportsUID: $0) }
-                }.first
+              // Like IMAP: the batch fails at its oldest message whose header cannot be taken
+              // at this detail, and nothing of it is delivered.
+              let oversized = present.sorted().lazy.compactMap { uid in
+                mailbox?.oversized[uid].flatMap { minimal && !$0.evenMinimal ? nil : (uid, $0) }
+              }.first
               return (
                 present.compactMap { uid in
                   messages[uid].map { minimal ? Self.minimal($0.header) : $0.header }
                 }, oversized
               )
             }
-            if let oversized {
+            if let (uid, unreadable) = oversized {
               // A batch of one UID names its message even when the server would not.
-              let named = oversized.reportsUID || batch.count == 1
+              let named = unreadable.reportsUID || batch.count == 1
               throw MailProviderError(
-                .messageTooLarge, "the header of a message is too large",
-                uid: named ? oversized.uid : nil, sessionEnded: true)
+                .messageTooLarge, unreadable.detail, uid: named ? uid : nil, sessionEnded: true)
             }
             if !headers.isEmpty { return headers }
           }

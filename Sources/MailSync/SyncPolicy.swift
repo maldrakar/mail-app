@@ -28,6 +28,14 @@ public struct SyncPolicy: Hashable, Sendable {
   /// the sessions one pass opens (for example against a server that refuses every other
   /// mailbox); the account then retries after a backoff delay. Values below 1 count as 1.
   public var mailboxFailuresPerPassLimit = 5
+  /// How many errors about one message's header (``MailProvider/MailProviderError/Kind/messageTooLarge``:
+  /// a header too large for the provider's limits, or one it cannot read, which any sender can
+  /// cause) one fetch of new or missing headers in a mailbox recovers from. Each such error ends
+  /// the session, so this caps the sessions they cost: a server that sends unreadable data for
+  /// every message costs at most this many, plus one, per fetch. Beyond it, the messages named
+  /// so far are stored with minimal headers and the mailbox fails for this pass with a transient
+  /// error; the next pass goes on from what is stored. Values below 1 count as 1.
+  public var headerRecoveryLimit = 20
   /// The largest message, by the size its header declares, whose body the background download
   /// fetches (0015 leaves open whether large attachments follow the retention period; in stage
   /// 1 they do not). Larger bodies are fetched only on demand, and the status counts them
