@@ -370,6 +370,7 @@ let headerTail =
         await transport.readHeld.wait()
         await transport.releaseRead()
         await connection.checkTimeout()
+        #expect(await transport.isActive(), "timed out after 29 seconds of silence")
         clock.advance(by: .seconds(2))
         await connection.checkTimeout()
         if await transport.isActive() {
@@ -437,7 +438,12 @@ let headerTail =
     }
     await firstBytes.wait()
     clock.advance(by: .seconds(40))
-    await transport.checkTimeout()  // not yet: 40 of 60 seconds
+    await transport.checkTimeout()
+    guard await transport.isActive() else {
+      Issue.record("timed out after 40 of 60 seconds")
+      server.stop()
+      return
+    }
     sendRest.open()
     await allBytes.wait()
     // 70 seconds after the start, 30 after the last byte.
@@ -537,13 +543,6 @@ struct StuckTransport: IMAPTransport {
     // it.
     await Task { [release] in await release.wait() }.value
     throw IMAPError.connectFailed("the stuck connect ended")
-  }
-}
-
-extension Array {
-  /// The elements repeated `times` times.
-  func cycled(times: Int) -> [Element] {
-    (0..<times).flatMap { _ in self }
   }
 }
 
