@@ -348,8 +348,14 @@ actor AccountSyncer {
       return .retry(SyncIssue(kind: incomplete.error.kind, detail: incomplete.error.detail))
     }
     guard let error = error as? MailProviderError else {
-      // The local store failed (a full disk, an I/O error): retrying later may help.
-      return .retry(SyncIssue(kind: .transient, detail: "the local store failed: \(error)"))
+      // The local store failed (a full disk, an I/O error, another process holding the
+      // database for too long): retrying later may help.
+      let local: SyncIssue.LocalFailure =
+        StorageFailure.isBusy(error)
+        ? .busy : StorageFailure.isOutOfSpace(error) ? .outOfSpace : .failed
+      return .retry(
+        SyncIssue(
+          kind: .transient, detail: "the local store failed: \(error)", localFailure: local))
     }
     let issue = SyncIssue(kind: error.kind, detail: error.detail)
     switch error.kind {

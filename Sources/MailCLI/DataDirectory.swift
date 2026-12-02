@@ -1,6 +1,5 @@
 import Foundation
 import MailStore
-import MailSync
 
 #if canImport(Darwin)
   import Darwin
@@ -42,11 +41,12 @@ enum DataDirectory {
   /// file (owner only, 0600) when they do not exist. An existing database file is made
   /// owner-only; an existing directory is left as it is (it may be one the user chose for
   /// other things too). SQLite gives its journal files the database file's permissions.
-  /// While another process is inside a write transaction, opening waits on `clock` (see
-  /// ``busyWait``).
-  static func openDatabase(in directory: URL, clock: any SyncClock) async throws -> MailDatabase {
+  /// While another process is inside a write transaction, opening (and every write later)
+  /// waits for it, for up to `busyTimeout` seconds (``MailStore/MailDatabase/busyTimeout``
+  /// unless a test shortens it); after that it fails with code `busy`.
+  static func openDatabase(in directory: URL, busyTimeout: TimeInterval) throws -> MailDatabase {
     try create(directory)
-    return try await open(in: directory, clock: clock)
+    return try open(in: directory, busyTimeout: busyTimeout)
   }
 
   /// Opens the database for a command that changes it, after taking the data directory's
@@ -54,12 +54,12 @@ enum DataDirectory {
   /// write ("database is locked"). Commands that only read do not take the lock; the database
   /// is in WAL mode, so they read while another process writes. Keep the lock until the
   /// command ends.
-  static func openDatabaseForWriting(in directory: URL, clock: any SyncClock) async throws -> (
+  static func openDatabaseForWriting(in directory: URL, busyTimeout: TimeInterval) throws -> (
     MailDatabase, DataDirectoryLock
   ) {
     try create(directory)
     let lock = try DataDirectoryLock(directory: directory)
-    return (try await open(in: directory, clock: clock), lock)
+    return (try open(in: directory, busyTimeout: busyTimeout), lock)
   }
 
   private static func create(_ directory: URL) throws {
@@ -76,7 +76,7 @@ enum DataDirectory {
     }
   }
 
-  private static func open(in directory: URL, clock: any SyncClock) async throws -> MailDatabase {
+  private static func open(in directory: URL, busyTimeout: TimeInterval) throws -> MailDatabase {
     let manager = FileManager.default
     do {
       let file = directory.appendingPathComponent(AppIdentity.databaseFileName)
@@ -89,41 +89,17 @@ enum DataDirectory {
         }
       }
       try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-      return try await openWaitingForWriters(file, directory: directory, clock: clock)
+      // Opening checks the schema, which takes SQLite's write lock for a moment: it waits
+      // while another process (a sync) is inside a write transaction. Reading afterwards needs
+      // no lock (WAL).
+      return try MailDatabase.open(at: file, busyTimeout: busyTimeout)
     } catch let error as CLIError {
       throw error
-    } catch let error as CancellationError {
-      throw error
+    } catch let error where MailDatabase.isBusy(error) {
+      throw CLIError.busy(directory)
     } catch {
       throw CLIError(
         .store, "Cannot open the database in \(directory.path): \(error.localizedDescription)")
-    }
-  }
-}
-
-extension DataDirectory {
-  /// How long opening waits for another process's write transaction to end, in seconds.
-  static let busyWait: TimeInterval = 5
-  /// How long opening waits before it tries again, in seconds.
-  static let busyRetryInterval: TimeInterval = 0.05
-
-  /// Opens the database file. Opening checks the schema, which takes SQLite's write lock for a
-  /// moment, so it fails ("database is locked") while another process (a sync) is inside a
-  /// write transaction. Those are short, so opening tries again every ``busyRetryInterval`` for
-  /// up to ``busyWait``, sleeping on `clock` (without holding a thread); after that it reports
-  /// that another process is using the directory. Reading afterwards needs no lock (WAL).
-  private static func openWaitingForWriters(_ file: URL, directory: URL, clock: any SyncClock)
-    async throws -> MailDatabase
-  {
-    let deadline = clock.now.addingTimeInterval(busyWait)
-    while true {
-      do {
-        return try MailDatabase.open(at: file)
-      } catch  where "\(error)".contains("database is locked") {
-        let now = clock.now
-        guard now < deadline else { throw CLIError.busy(directory) }
-        try await clock.sleep(until: min(now.addingTimeInterval(busyRetryInterval), deadline))
-      }
     }
   }
 }
@@ -161,5 +137,15 @@ extension CLIError {
       .busy,
       "Another \(AppIdentity.name) process is using the data directory \(directory.path) (for "
         + "example a sync with --watch). Try again when it has finished, or stop it first.")
+  }
+
+  /// Another process kept the database locked for longer than SQLite's busy timeout
+  /// (``MailStore/MailDatabase/busyTimeout``); `what` says what could not be done ("The message
+  /// could not be read").
+  static func storeBusy(_ what: HumanText) -> CLIError {
+    CLIError(
+      .busy,
+      "\(what): another \(AppIdentity.name) process kept the local database busy for more than "
+        + "\(Int(MailDatabase.busyTimeout)) seconds. Try again in a moment.")
   }
 }

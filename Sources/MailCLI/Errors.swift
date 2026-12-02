@@ -1,6 +1,7 @@
 import MailCredentials
 import MailProvider
 import MailStore
+import MailSync
 
 /// The exit statuses of the client. Part of its documented interface (docs/cli.md).
 public enum ExitStatus {
@@ -37,6 +38,7 @@ struct CLIError: Error, Hashable, Sendable {
     case platformUnsupported
     case credentialStore
     case store
+    case outOfSpace
     case busy
     case interrupted
     case failed
@@ -66,7 +68,7 @@ struct CLIError: Error, Hashable, Sendable {
       ExitStatus.needsAttention
     case .interrupted: ExitStatus.interrupted
     case .notFound, .ambiguous, .alreadyExists, .network, .server, .platformUnsupported, .store,
-      .busy, .failed:
+      .outOfSpace, .busy, .failed:
       ExitStatus.failure
     }
   }
@@ -86,6 +88,12 @@ struct CLIError: Error, Hashable, Sendable {
     }
   }
 
+  /// How a provider's error detail begins when the server itself answered with an error (IMAP
+  /// NO, BAD or BYE) rather than the connection failing. It must match the provider's own
+  /// constant, `ErrorClassification.serverErrorPrefix` in MailProviderIMAP (added on a branch
+  /// not merged yet; until then no detail begins with it).
+  static let serverErrorPrefix = "the server reported an error"
+
   /// A provider's failure explained, for an account reached at `server` ("host:port").
   static func provider(_ error: MailProviderError, server: String, hint: String? = nil)
     -> CLIError
@@ -99,6 +107,17 @@ struct CLIError: Error, Hashable, Sendable {
       message =
         "No password is stored for this account. Set one with `\(AppIdentity.name) account "
         + "set-password`."
+    case .network where error.detail.hasPrefix(serverErrorPrefix):
+      // The server answered: the connection works, so no advice about it.
+      var reported = error.detail.dropFirst(serverErrorPrefix.count)
+      while let first = reported.first, first == ":" || first == " " {
+        reported = reported.dropFirst()
+      }
+      message =
+        reported.isEmpty
+        ? "\(server) reported an error. This is usually temporary; try again later."
+        : "\(server) reported an error: \(String(reported)). This is usually temporary; try "
+          + "again later."
     case .network:
       message =
         "Could not reach \(server): \(error.detail). Check the host name, the port and the "
@@ -116,6 +135,24 @@ struct CLIError: Error, Hashable, Sendable {
     }
     if let hint, code == .authenticationRejected { message = "\(message) \(hint)" }
     return CLIError(code, message)
+  }
+
+  /// A failure of the local store that the sync engine reported as an account's or a pass's
+  /// issue (``MailSync/SyncIssue/localFailure``): never worded as a network problem.
+  static func local(_ failure: SyncIssue.LocalFailure, detail: String) -> CLIError {
+    let prefix = "the local store failed: "
+    let what = detail.hasPrefix(prefix) ? String(detail.dropFirst(prefix.count)) : detail
+    switch failure {
+    case .busy:
+      return storeBusy("The local store could not be written")
+    case .outOfSpace:
+      return CLIError(
+        .outOfSpace,
+        "The local store cannot be written: the disk is full (\(what)). Free some space and "
+          + "try again.")
+    case .failed:
+      return CLIError(.store, "The local store failed: \(what).")
+    }
   }
 
   /// A failure of the credential store `storeName` ("the Keychain") while reading the secret
@@ -144,6 +181,10 @@ struct CLIError: Error, Hashable, Sendable {
       return CLIError(.store, "The local store failed: \(error).")
     case is CancellationError:
       return CLIError(.interrupted, "Interrupted.")
+    case let error where MailDatabase.isBusy(error):
+      return storeBusy("The local store could not be used")
+    case let error where MailDatabase.isStoreFailure(error):
+      return CLIError(.store, "The local store failed: \(error).")
     default:
       return CLIError(.failed, "\(error)")
     }

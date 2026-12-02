@@ -12,10 +12,12 @@ Every command takes `--help`, `--json` and `--data-dir <path>`, after the comman
 | `account list` | Lists the accounts. |
 | `account remove <account> [--yes]` | Removes the account's local mail, settings and stored password. Asks for confirmation on a terminal; `--yes` is needed otherwise. Nothing changes on the server. |
 | `account set-password <account> [--password-stdin]` | Replaces the stored password after checking it. |
-| `sync [--account A] [--watch] [--interval S]` | One pass over every mailbox of every account (or of `--account`), then exit. With `--watch`, keeps syncing every `--interval` seconds (default 300) until SIGINT or SIGTERM. On a terminal it shows live progress; otherwise one line per event. |
-| `status [--account A]` | Where each account's local copy stands, from the local store only. |
-| `mailboxes [--account A]` | Each account's mailboxes with role, message and unread counts, from the local store. |
-| `messages [--account A] [--mailbox PATH \| --role ROLE] [--limit N] [--cursor C]` | Messages newest first: by default the unified inbox of every account; `--role` merges another role (`sent`, `archive`, ...); `--mailbox` lists one mailbox of one account. Paging: the next page's cursor is printed on standard error (`More messages: add --cursor C`) or as `nextCursor` in JSON. Flags column: `N` unread, `F` flagged, `A` answered, `D` draft, `X` deleted. |
+| `account set-retention <account> <days\|all>` | Sets how many days of the account's message bodies are kept on this device (default 90), or `all`. The next sync applies it (see [Message bodies](#message-bodies)). `account list` shows it (column BODIES KEPT). |
+| `sync [--account A] [--watch] [--interval S] [--bodies]` | One pass over every mailbox of every account (or of `--account`), then exit. With `--watch`, keeps syncing every `--interval` seconds (default 300) until SIGINT or SIGTERM. On a terminal it shows live progress; otherwise one line per event. Message bodies download in the background after each pass: one pass ends when the headers are synced and says how many bodies are queued; with `--bodies` it goes on until the background download has gone through its queue (see [Message bodies](#message-bodies)); `--watch` downloads them as long as it runs. `--bodies` and `--watch` do not go together. |
+| `status [--account A]` | Where each account's local copy stands, from the local store only: also its message bodies stored on this device (count and size) and still queued for download. |
+| `mailboxes [--account A]` | Each account's mailboxes with role, message and unread counts, and the bodies stored on this device, from the local store. |
+| `messages [--account A] [--mailbox PATH \| --role ROLE] [--limit N] [--cursor C]` | Messages newest first: by default the unified inbox of every account; `--role` merges another role (`sent`, `archive`, ...); `--mailbox` lists one mailbox of one account. Paging: the next page's cursor is printed on standard error (`More messages: add --cursor C`) or as `nextCursor` in JSON. The ID column (`id` in JSON) names the message for `show`. Flags column: `N` unread, `F` flagged, `A` answered, `D` draft, `X` deleted. |
+| `show <id> [--raw] [--output FILE] [--force]` | Writes a message's raw content (RFC 5322, exactly as the server sent it; not decoded) to standard output, or to `FILE` (`-` is standard output). A body that is not stored on this device is fetched from the server and stored. `<id>` is the message's `id` from `messages --json` (the ID column of `messages`). `--raw` is the default and, for now, the only format. See [Showing a message](#showing-a-message). |
 | `verify [--account A] [--deep]` | Compares each mailbox's local message count with the server right now (and with `--deep` the UID sets). The acceptance check of stage 1. |
 
 `<account>` and `--account` take an account's ID (or a unique prefix of at least four characters, as `account list` shows it), its address, or its name.
@@ -35,14 +37,20 @@ The Keychain and an unsigned binary:
 - The prompt needs a logged-in desktop session. Over SSH (or from a launch agent without one) the Keychain cannot ask and refuses access; `sync` and `verify` then report a `credentialStore` error naming the Keychain, with exit status 2. Run the command in a Terminal on the Mac once and choose Always Allow, or unlock the login keychain for the SSH session with `security unlock-keychain`.
 - A failure of the Keychain is reported as such (code `credentialStore`), never as a network or server problem.
 
+A rejected password is remembered only for the life of one process. A `sync --watch` stops signing in to that account until its password is set again, but each new run of `mail-app` (a `sync` started by cron or a launch agent, a `show` of a body that is not stored) signs in once more and is rejected again; providers lock accounts after repeated failed sign-ins. Do not schedule `sync` unattended without checking its exit status: on 2, stop and fix the account (`account set-password`) before the next run.
+
 ### Data
 
 The database lives in `~/Library/Application Support/mail-app/` on macOS and in `$XDG_DATA_HOME/mail-app/` (or `~/.local/share/mail-app/`) elsewhere, or in `--data-dir`. A directory the client creates is owner-only (0700); the database file and its journal files are owner-only (0600).
 
+Message bodies are files in the directory `MailBodies` inside the data directory, which the client creates owner-only (0700) and marks as its own; each body is an owner-only (0600) file named by the store's own identifiers, never by anything a server sent. Nothing else in the data directory is touched. See [Message bodies](#message-bodies).
+
 Several processes may use one data directory:
 
-- Commands that only read (`account list`, `status`, `mailboxes`, `messages`, `verify`) run while another process syncs: the database is in WAL mode, so reads see the last committed state without waiting. Opening the database checks its schema, which needs SQLite's write lock for a moment; while a sync is inside a write transaction, opening retries for up to five seconds.
-- Commands that change the database (`account add`, `account remove`, `account set-password`, `sync`) take an exclusive lock on the directory (the file `mail-app.lock` in it). A second one fails at once with code `busy`: "Another mail-app process is using the data directory ...". Stop the other process (for example a `sync --watch`) or wait for it to finish. The lock is a `flock` lock, which is not reliable on network filesystems such as NFS: keep the data directory on a local disk.
+- Writes take turns. SQLite lets one process write at a time; a write that meets another process's write waits for it to end (SQLite's busy timeout, five seconds) instead of failing. Every write is short (one batch of headers, one body's record), so the wait is a moment. A write still waiting after five seconds fails with code `busy` ("... another mail-app process kept the local database busy for more than 5 seconds"): in `sync`, the account's pass fails (exit 1) and is retried as any local failure is; in other commands, the command fails (exit 1). A failure of the local store is never reported as a network problem.
+- Commands that only read (`account list`, `status`, `mailboxes`, `messages`, `verify`) run while another process syncs: the database is in WAL mode, so reads see the last committed state without waiting. Opening the database checks its schema, which needs SQLite's write lock for a moment, so opening waits the same way (then code `busy`: "Another mail-app process is using the data directory ...").
+- Commands that change the database (`account add`, `account remove`, `account set-password`, `account set-retention`, `sync`) take an exclusive lock on the directory (the file `mail-app.lock` in it). A second one fails at once with code `busy`: "Another mail-app process is using the data directory ...". Stop the other process (for example a `sync --watch`) or wait for it to finish. The lock is a `flock` lock, which is not reliable on network filesystems such as NFS: keep the data directory on a local disk.
+- `show` does not take that lock, so it works while another process syncs (a `sync --watch` in another terminal, or a one-pass `sync`): the store lets a process that does not sync read stored bodies and fetch bodies on demand next to the one that syncs (only the syncing process deletes or tidies body files; a body being written is never deleted, and a body is served only when its file is complete). `show` writes to the database only to record a fetched or opened body; that write and the sync's writes take turns as above. A body that was fetched but could not be recorded within the five seconds is not kept, and `show` says so (code `busy`).
 
 ### Output
 
@@ -52,16 +60,49 @@ Text that does not come from the client itself (mail headers, mailbox names and 
 
 Like other command-line tools, `mail-app` ends silently on SIGPIPE when the reader of its output goes away (`mail-app messages | head`); the exit status is then that of the signal.
 
+## Message bodies
+
+Headers of every message are always stored. Bodies (the raw message, RFC 5322, with its attachments) are stored as decided in decision 0015:
+
+- The bodies of messages received in the last 90 days (the account's retention period; `account set-retention`, or `all`) download in the background after each sync pass, the inbox first, newest first. Bodies larger than 25 MB (as their headers declare) are left for when they are shown, as are older ones.
+- Shortening the period deletes the bodies it leaves out at the next sync (headers stay; bodies shown in the last 30 days are kept for now). Lengthening it downloads more at the next sync.
+- `show` fetches a body that is not stored and stores it.
+- Only a running `sync` tidies the bodies directory (eviction, files of deleted messages, repairs after a crash). `account remove` deletes the account's bodies.
+
+Disk use: `status` shows each account's stored bodies and their size (`bodies.downloadedBytes` in JSON), and what is still queued; `mailboxes` shows them per mailbox. The size is the raw messages' total, which is about what they take on disk. With Gmail (and any server that shows one message in several folders), a message that has a label is also in All Mail, and each folder's copy is stored on its own: such bodies take space twice. The background download takes All Mail, Trash and Junk last.
+
+### `sync` and bodies
+
+- `sync` (one pass) ends when the headers are synced, as before. Its summary says per account how many bodies are queued (JSON `bodies`, below); the download stops when the command ends and the next sync goes on with it.
+- `sync --bodies` waits, after the pass, until each account's background download has gone through its queue. Progress: a live row per account on a terminal ("bodies: N to download (size), M stored (size)"), a line per change otherwise, or `bodies` events in JSON. Its exit status follows the table below; what the download adds to it, per account:
+  - went through its queue and nothing is left queued (`bodies.result` `completed`): nothing. Bodies left for on demand because they are large (`skippedLarge`) and bodies the server refused or that were set aside after repeated failures (`failed`) are reported, not failures: they are fetched when shown.
+  - went through its queue with bodies left to download because their download failed (`incomplete`, code `network`; the next sync tries them again): 1.
+  - stopped before it went through its queue (`failed`): 1 for a lost connection again and again, the disk full (`outOfSpace`), the bodies directory unusable (`store`), the database kept busy by another process (`busy`); 2 when the account needs attention (a password rejected during the download, `authenticationRejected`, and the account's `result` is `needsAttention` too).
+  - did not run because the header pass needs attention or failed (`notRun`): nothing beyond the pass's own 2 or 1.
+  - interrupted (`interrupted`): 130.
+  When accounts differ, 1 wins over 2.
+- `sync --watch` downloads bodies as long as it runs, and reports the download (`bodies` events, or lines). When standard output is not read for a while (a stalled pipe), what waits to be written stays bounded however long the stall: the newest counts replace older ones, and each mailbox is reported as it stands at the end of each pass (a mailbox that fails and then syncs within one pass shows only as synced). Every start and end of a pass or a download is still reported, in order, up to 16 of them per account; when more wait, the newest replaces the last one kept, so after a long stall the output goes on from where it stopped and then jumps to where things stand.
+
+### Showing a message
+
+`show <id>` writes the raw message: the bytes exactly as stored, streamed from the file (a large message is never held in memory).
+
+- Raw mail is the sender's bytes and may hold terminal escape sequences, so `show` refuses to write it to a terminal (exit 64, code `usage`) unless `--force` is given: pipe it (`mail-app show ID | less`), redirect it, or use `--output FILE`. This keeps the guarantee above that no outside text reaches the terminal unsanitised.
+- `--output FILE` creates `FILE` owner-only (0600) and refuses an existing one (code `alreadyExists`); with `--force` it replaces it atomically (a temporary file in the same directory, renamed). A symbolic link at `FILE` is not followed. When writing fails half way, nothing is left at `FILE` (and a file `--force` was to replace is unchanged). `--output -` is standard output, with the same refusal of a terminal; it cannot be combined with `--json`.
+- `--json` prints facts only, never the content: `{"message": id, "account": account ID, "mailbox": path, "uid", "size": bytes, "file": the stored body's path, "fetched": bool, "output"?: FILE}`. `fetched` is true when this command downloaded the body. The stored file belongs to the store: read it, never change it; the syncing process may delete it later (evicted, or its message deleted).
+- On a fetch, progress goes to standard error (a line when it starts, at most one a second, one when it ends), never in JSON mode.
+- Errors: an unknown id or a message gone from the server: `notFound` (1); a body not on this device while the server cannot be reached: `network` (1, "not on this device ... cannot be reached now"); a rejected password, a missing password or an untrusted certificate: as for `sync` (2); the disk full: `outOfSpace` (1); the database kept busy by another process for more than five seconds: `busy` (1); another local failure: `store` (1); the server refusing the message: `server` (1); interrupted: 130.
+
 ## Exit statuses
 
 | Status | Meaning |
 |---|---|
 | 0 | Success (also: `sync --watch` stopped by SIGINT or SIGTERM). |
-| 1 | Failure: the network, the server, the store, an unknown account, another process using the data directory. |
-| 2 | Needs attention: a rejected password, a missing credential, an untrusted certificate, something the server does not support, a Keychain that refuses access. |
+| 1 | Failure: the network, the server, the store, a full disk, an unknown account or message, another process using the data directory or keeping the database busy; with `sync --bodies`, a body download that did not complete (see [`sync` and bodies](#sync-and-bodies)). |
+| 2 | Needs attention: a rejected password, a missing credential, an untrusted certificate, something the server does not support, a Keychain that refuses access; with `sync --bodies`, also a password rejected during the body download. |
 | 3 | `verify` found a mailbox that does not match the server. |
-| 64 | Usage error. |
-| 130 | `sync` (one pass) interrupted; the next `sync` resumes. |
+| 64 | Usage error (also: `show` refusing to write a raw message to a terminal without `--force`). |
+| 130 | `sync` (one pass) or `show` interrupted; the next `sync` resumes. |
 
 ## JSON
 
@@ -73,17 +114,20 @@ Errors go to standard error as one line, and the exit status is non-zero:
 {"error":{"code":"authenticationRejected","message":"Sign-in to imap.gmail.com:993 failed: ..."},"exitCode":2}
 ```
 
-Error codes: `usage`, `notFound`, `ambiguous`, `alreadyExists`, `authenticationRejected`, `credentialsMissing`, `network`, `certificate`, `unsupported`, `server`, `platformUnsupported`, `credentialStore`, `store`, `busy`, `interrupted`, `failed`.
+Error codes: `usage`, `notFound`, `ambiguous`, `alreadyExists`, `authenticationRejected`, `credentialsMissing`, `network`, `certificate`, `unsupported`, `server`, `platformUnsupported`, `credentialStore`, `store`, `outOfSpace`, `busy`, `interrupted`, `failed`.
+
+`network` covers failures that may pass: a connection that cannot be made or is lost ("Could not reach host:port: ... Check the host name, the port and the network connection."), and a temporary error the server itself reported ("host:port reported an error: ... This is usually temporary; try again later.", without the advice about the connection). `store`, `outOfSpace` and `busy` are failures on this device, never worded as network problems.
 
 An **account** object, used below:
 
 ```json
 {"id": "UUID", "name": "Alice", "email": "alice@example.com", "provider": "gmail",
  "incoming": {"host": "imap.gmail.com", "port": 993, "security": "tls", "username": "alice@example.com"},
- "outgoing": {"host": "smtp.gmail.com", "port": 465, "security": "tls", "username": "alice@example.com"}}
+ "outgoing": {"host": "smtp.gmail.com", "port": 465, "security": "tls", "username": "alice@example.com"},
+ "bodyRetentionDays": 90}
 ```
 
-`provider` is one of `genericIMAP`, `gmail`, `iCloud`, `yandex`, `mailRu`, `fastmail` (others may appear). `security` is `tls`, `startTLS` or `none`. `outgoing` is `null` when not set (an account on a server without a preset). The presets' outgoing servers, from the providers' documentation for mail clients: Gmail `smtp.gmail.com` 465 TLS, iCloud `smtp.mail.me.com` 587 STARTTLS, Yandex `smtp.yandex.com` 465 TLS, Mail.ru `smtp.mail.ru` 465 TLS, Fastmail `smtp.fastmail.com` 465 TLS.
+`provider` is one of `genericIMAP`, `gmail`, `iCloud`, `yandex`, `mailRu`, `fastmail` (others may appear). `security` is `tls`, `startTLS` or `none`. `outgoing` is `null` when not set (an account on a server without a preset). `bodyRetentionDays` is how many days of message bodies are kept, `null` when every body is (`all`). The presets' outgoing servers, from the providers' documentation for mail clients: Gmail `smtp.gmail.com` 465 TLS, iCloud `smtp.mail.me.com` 587 STARTTLS, Yandex `smtp.yandex.com` 465 TLS, Mail.ru `smtp.mail.ru` 465 TLS, Fastmail `smtp.fastmail.com` 465 TLS.
 
 | Command | Document |
 |---|---|
@@ -91,12 +135,16 @@ An **account** object, used below:
 | `account list` | `{"accounts": [account]}` |
 | `account remove` | `{"removed": account}` |
 | `account set-password` | `{"account": account}` |
-| `status` | `{"accounts": [{"account", "state": "synced"\|"incomplete"\|"neverSynced", "mailboxes", "syncedMailboxes", "incompleteMailboxes", "messages", "unread"}]}` |
-| `mailboxes` | `{"accounts": [{"account", "mailboxes": [{"path", "role", "messages", "unread", "synced"}]}]}` |
+| `account set-retention` | `{"account": account}` (with the new `bodyRetentionDays`) |
+| `status` | `{"accounts": [{"account", "state": "synced"\|"incomplete"\|"neverSynced", "mailboxes", "syncedMailboxes", "incompleteMailboxes", "messages", "unread", "bodies": bodies}]}` |
+| `mailboxes` | `{"accounts": [{"account", "mailboxes": [{"path", "role", "messages", "unread", "synced", "bodies": {"downloaded", "downloadedBytes"}}]}]}` |
 | `messages` | `{"messages": [message], "nextCursor": "C" or null}` |
+| `show --json` | `{"message", "account", "mailbox", "uid", "size", "file", "fetched", "output"?}` (see [Showing a message](#showing-a-message)) |
 | `verify` | `{"result": "match"\|"mismatch"\|"error", "deep": bool, "accounts": [{"account", "result", "error"?, "mailboxes": [{"path", "role", "result": "match"\|"mismatch", "localMessages"?, "serverMessages"?, "missingLocally"?, "extraLocally"?, "differences": [...]}]}]}` |
 
-A **message**: `{"id", "account" (ID), "mailbox" (path), "uid", "date" (received), "sentDate"?, "from": [{"name"?, "address"}], "to": [...], "cc": [...], "subject"?, "flags": ["seen", "answered", "flagged", "deleted", "draft"], "keywords": [...], "size"?, "messageId"?}`.
+A **bodies** object, an account's message bodies in the local store: `{"queued", "queuedBytes"` (still to download in the background, inside the retention period; sizes as the headers declare them), `"downloaded", "downloadedBytes"` (stored on this device, inside the retention period or not), `"skippedLarge"` (inside the period, left for on demand because larger than 25 MB), `"failed"}` (inside the period, no longer tried by the background download: refused by the server, or set aside for a day after repeated failures).
+
+A **message**: `{"id"` (the message's reference for `show`: the local store's identifier, never reused, so an id names this message or, once the message is deleted locally, none), `"account" (ID), "mailbox" (path), "uid", "date" (received), "sentDate"?, "from": [{"name"?, "address"}], "to": [...], "cc": [...], "subject"?, "flags": ["seen", "answered", "flagged", "deleted", "draft"], "keywords": [...], "size"?, "messageId"?}`.
 
 Roles: `inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`, `allMail`, `flagged`, `none`. Verify differences: `missingLocally`, `missingOnServer`, `countDiffers`, `validityDiffers`, `uidsDiffer` (deep only). `missingLocally` and `extraLocally` counts are given with `--deep`.
 
@@ -104,7 +152,8 @@ Roles: `inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`, `allMail`, `flagge
 
 - `{"type": "mailbox", "account", "email", "mailbox", "role", "result": "synced"|"failed"|"needsAttention", "error"?}`
 - `{"type": "pass", "account", "email", "result": "ok"|"needsAttention"|"failed", "mailboxes", "messages", "unread", "error"?}` when an account's pass ends;
-- at the end of a one-pass sync, `{"type": "summary", "result": "ok"|"needsAttention"|"failed"|"interrupted", "exitCode", "accounts": [{"account", "email", "result", "mailboxes", "messages", "unread", "error"?}]}`;
+- with `--bodies` or `--watch`, after an account's first pass, `{"type": "bodies", "account", "email", "downloading": bool, "queued", "queuedBytes", "downloaded", "downloadedBytes", "skippedLarge", "failed", "completedRuns", "error"?}` when the background download starts or stops (`completedRuns` counts the times it went through its queue since the command started) or a storage problem appears or goes (`error`), and while it runs at most once a second;
+- at the end of a one-pass sync, `{"type": "summary", "result": "ok"|"needsAttention"|"failed"|"interrupted", "exitCode", "accounts": [{"account", "email", "result", "mailboxes", "messages", "unread", "error"?, "bodies"}]}`, where `bodies` is a bodies object read from the store at the end and, with `--bodies`, also has `"result": "completed"|"incomplete"|"failed"|"notRun"|"interrupted"` and `"error"?`. Each account's own `result` stays that of its header pass; with `--bodies`, an `incomplete` or `failed` download makes the summary's `result` `failed` and `exitCode` 1, except a download stopped because the account needs attention, which makes them `needsAttention` and 2;
 - when `--watch` is stopped, `{"type": "stopped"}`.
 
 ## Tests and the test credential store

@@ -86,13 +86,7 @@ import MailStore
 extension AccountSyncer {
   /// Which bodies the background download wants at `now`.
   func bodyWindow(at now: Date) -> BodyWindow {
-    let notBefore: Date?
-    switch account.bodyRetention {
-    case .days(let days): notBefore = now.addingTimeInterval(-Double(max(days, 1)) * 86_400)
-    case .keepEverything: notBefore = nil
-    }
-    return BodyWindow(
-      notBefore: notBefore, sizeLimit: max(context.policy.backgroundBodySizeLimit, 0), now: now)
+    context.policy.bodyWindow(for: account.bodyRetention, at: now)
   }
 
   // MARK: Tidying
@@ -509,3 +503,15 @@ struct BodyDownloadFailure: Error {
 
 /// The message was deleted from the store while its body was downloaded.
 struct BodyRowGone: Error {}
+
+extension SyncPolicy {
+  /// Which bodies the background download wants at `now` for an account with `retention`.
+  package func bodyWindow(for retention: BodyRetention, at now: Date) -> BodyWindow {
+    let notBefore: Date?
+    switch retention {
+    case .days(let days): notBefore = now.addingTimeInterval(-Double(max(days, 1)) * 86_400)
+    case .keepEverything: notBefore = nil
+    }
+    return BodyWindow(notBefore: notBefore, sizeLimit: max(backgroundBodySizeLimit, 0), now: now)
+  }
+}

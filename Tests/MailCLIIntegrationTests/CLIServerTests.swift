@@ -60,7 +60,7 @@ struct CLIServerTests {
     #expect(subjects.contains("bob \(marker)"))
     let human = try client.run(["messages", "--limit", "5"])
     #expect(human.status == 0)
-    #expect(human.output.hasPrefix("DATE"))
+    #expect(human.output.hasPrefix("ID  DATE"))
 
     try expectVerified(client)
 
@@ -170,6 +170,227 @@ struct CLIServerTests {
       ((status["accounts"] as? [[String: Any]])?.first)?["state"] as? String == "synced")
   }
 
+  /// Bodies: `sync --bodies` stores those of the retention period, `show` writes them exactly
+  /// (8-bit, CRLF), fetches older ones on demand, and works while `sync --watch` runs.
+  @Test func bodiesAreDownloadedShownAndFetchedOnDemand() async throws {
+    let client = try CLIClient(server)
+    defer { client.cleanUp() }
+    let mailbox = "CLIBodies-\(UUID().uuidString.prefix(8))"
+    let now = Date()
+    let recent = server.eightBitMessage("recent \(mailbox)")
+    let old = server.eightBitMessage("old \(mailbox)")
+    let older = server.eightBitMessage("older \(mailbox)")
+    try server.writeRaw(
+      [
+        (recent, now - 86_400), (old, now - 400 * 86_400), (older, now - 500 * 86_400),
+      ], to: mailbox, of: server.alice)
+    let added = try client.run(
+      [
+        "account", "add", "--email", "alice@example.test", "--host", server.host, "--port",
+        String(server.plainPort), "--security", "none", "--username", server.alice.name,
+        "--password-stdin",
+      ], stdin: server.alice.password + "\n")
+    try #require(added.status == 0, "\(added.errors)")
+
+    let sync = try client.run(["sync", "--bodies", "--json"])
+    #expect(sync.status == 0, "\(sync.output)\(sync.errors)")
+    let summary = try #require(try jsonLines(sync.output).last)
+    let bodies = try #require(
+      ((summary["accounts"] as? [[String: Any]])?.first)?["bodies"] as? [String: Any])
+    #expect(bodies["result"] as? String == "completed", "\(summary)")
+    #expect(bodies["queued"] as? Int == 0)
+    #expect((bodies["downloaded"] as? Int ?? 0) >= 1)
+
+    let listed = try json(
+      try client.run([
+        "messages", "--account", "alice@example.test", "--mailbox", mailbox, "--json",
+      ]).output)
+    var ids: [String: String] = [:]
+    for message in listed["messages"] as? [[String: Any]] ?? [] {
+      if let subject = message["subject"] as? String, let id = message["id"] as? String {
+        ids[subject] = id
+      }
+    }
+    let recentID = try #require(ids["recent \(mailbox)"])
+    let oldID = try #require(ids["old \(mailbox)"])
+    let olderID = try #require(ids["older \(mailbox)"])
+
+    // Stored by the download: exact bytes, not fetched now.
+    let shown = try client.run(["show", recentID])
+    #expect(shown.status == 0, "\(shown.errors)")
+    #expect(shown.outputBytes == recent, "the stored body is the fixture, byte for byte")
+    let stored = try json(try client.run(["show", recentID, "--json"]).output)
+    #expect(stored["fetched"] as? Bool == false)
+
+    // Outside the retention period: fetched on demand, then stored.
+    let fetched = try client.run(["show", oldID])
+    #expect(fetched.status == 0, "\(fetched.errors)")
+    #expect(fetched.outputBytes == old)
+    #expect(fetched.errors.contains("Fetching the message from"))
+    let again = try json(try client.run(["show", oldID, "--json"]).output)
+    #expect(again["fetched"] as? Bool == false)
+
+    // While another process syncs.
+    let watch = try client.start(["sync", "--watch", "--json"])
+    try await watch.waitForOutput("\"type\":\"pass\"")
+    let during = try client.run(["show", olderID, "--json"])
+    #expect(during.status == 0, "\(during.errors)")
+    #expect(try json(during.output)["fetched"] as? Bool == true)
+    let duringBytes = try client.run(["show", olderID])
+    #expect(duringBytes.outputBytes == older)
+    let busy = try client.run(["sync"])
+    #expect(busy.status == 1, "a second sync is refused while one runs")
+    watch.process.interrupt()
+    let watched = await watch.finish()
+    #expect(watched.status == 0, "\(watched.output)\(watched.errors)")
+
+    let status = try json(try client.run(["status", "--json"]).output)
+    let counts = try #require(
+      ((status["accounts"] as? [[String: Any]])?.first)?["bodies"] as? [String: Any])
+    #expect((counts["downloaded"] as? Int ?? 0) >= 3)
+    try expectVerified(client)
+  }
+
+  /// Two processes on one data directory: a one-pass `sync` that stores many batches of
+  /// headers, while `show` runs again and again (each run records the opened body in the
+  /// database) and fetches bodies on demand. Their writes take turns (SQLite's busy timeout):
+  /// the sync and every show succeed, and what is stored is consistent.
+  @Test func showAndAOnePassSyncShareTheDatabase() async throws {
+    let client = try CLIClient(server)
+    defer { client.cleanUp() }
+    let prefix = "CLIShare-\(UUID().uuidString.prefix(8))"
+    let now = Date()
+    let recent = server.eightBitMessage("recent \(prefix)")
+    let olds = (1...3).map { server.eightBitMessage("old \($0) \(prefix)") }
+    try server.writeRaw(
+      [(recent, now - 86_400)] + olds.map { ($0, now - 400 * 86_400) }, to: prefix,
+      of: server.alice)
+    let added = try client.run(
+      [
+        "account", "add", "--email", "alice@example.test", "--host", server.host, "--port",
+        String(server.plainPort), "--security", "none", "--username", server.alice.name,
+        "--password-stdin",
+      ], stdin: server.alice.password + "\n")
+    try #require(added.status == 0, "\(added.errors)")
+    let first = try client.run(["sync", "--bodies"])
+    try #require(first.status == 0, "\(first.output)\(first.errors)")
+    let ids = try messageIDs(client, mailbox: prefix)
+    let recentID = try #require(ids["recent \(prefix)"])
+    let oldIDs = try (1...3).map { try #require(ids["old \($0) \(prefix)"]) }
+
+    // Many new mailboxes: the next pass stores at least one batch for each.
+    for index in 0..<250 {
+      try server.writeMessages(to: "\(prefix)-\(index)", of: server.alice, count: 1)
+    }
+    let sync = try client.start(["sync"])
+    let tally = ShowTally()
+    await withTaskGroup(of: Void.self) { group in
+      for _ in 0..<4 {
+        group.addTask {
+          while sync.process.isRunning {
+            guard let result = try? client.run(["show", recentID]) else { continue }
+            tally.runs.withLock { $0 += 1 }
+            if result.status != 0 || result.outputBytes != recent {
+              tally.failures.withLock {
+                $0.append("show \(recentID): \(result.status) \(result.errors)")
+              }
+            }
+          }
+        }
+      }
+      // Bodies not stored yet: fetched and recorded while the sync writes.
+      group.addTask {
+        for (id, expected) in zip(oldIDs, olds) {
+          guard let result = try? client.run(["show", id]) else { continue }
+          if result.status != 0 || result.outputBytes != expected {
+            tally.failures.withLock { $0.append("show \(id): \(result.status) \(result.errors)") }
+          }
+        }
+      }
+    }
+    let synced = await sync.finish()
+    #expect(synced.status == 0, "\(synced.output)\(synced.errors)")
+    #expect(!synced.output.contains("Could not reach"))
+    #expect(tally.failures.withLock { $0 } == [])
+    #expect(tally.runs.withLock { $0 } > 0, "show ran while the sync did")
+
+    // The rows match the server, and every stored body's row and file agree.
+    try expectVerified(client)
+    for (id, expected) in zip([recentID] + oldIDs, [recent] + olds) {
+      let document = try json(try client.run(["show", id, "--json"]).output)
+      #expect(document["fetched"] as? Bool == false, "\(id) is stored")
+      let file = try #require(document["file"] as? String)
+      #expect(try Data(contentsOf: URL(fileURLWithPath: file)) == expected)
+    }
+    let status = try json(try client.run(["status", "--json"]).output)
+    let counts = try #require(
+      ((status["accounts"] as? [[String: Any]])?.first)?["bodies"] as? [String: Any])
+    #expect((counts["downloaded"] as? Int ?? 0) >= 4)
+    let files = try client.storedBodyFiles()
+    #expect(counts["downloaded"] as? Int == files, "\(counts)")
+  }
+
+  /// `show` streams a large stored message through a small buffer: its peak memory does not
+  /// grow with the message (measured with /usr/bin/time, macOS only).
+  @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/time")))
+  func showOfALargeMessageKeepsMemorySmall() async throws {
+    #if os(macOS)
+      let client = try CLIClient(server)
+      defer { client.cleanUp() }
+      let mailbox = "CLILarge-\(UUID().uuidString.prefix(8))"
+      let now = Date()
+      let small = server.eightBitMessage("small \(mailbox)")
+      var large = Data("Subject: large \(mailbox)\r\nMessage-ID: <large@example.test>\r\n\r\n".utf8)
+      let line = Data((String(repeating: "0123456789", count: 7) + "\r\n").utf8)
+      large.reserveCapacity(50_000_100)
+      while large.count < 50_000_000 { large.append(line) }
+      try server.writeRaw(
+        [(small, now - 3_600), (large, now - 7_200)], to: mailbox, of: server.alice)
+      let added = try client.run(
+        [
+          "account", "add", "--email", "alice@example.test", "--host", server.host, "--port",
+          String(server.plainPort), "--security", "none", "--username", server.alice.name,
+          "--password-stdin",
+        ], stdin: server.alice.password + "\n")
+      try #require(added.status == 0, "\(added.errors)")
+      try #require(try client.run(["sync"]).status == 0)
+      let ids = try messageIDs(client, mailbox: mailbox)
+      let smallID = try #require(ids["small \(mailbox)"])
+      let largeID = try #require(ids["large \(mailbox)"])
+      // Stored (fetched on demand if the download left it), exactly.
+      let fetched = try client.run(["show", largeID])
+      try #require(fetched.status == 0, "\(fetched.errors)")
+      #expect(fetched.outputBytes == large)
+      try #require(try client.run(["show", smallID]).status == 0)
+
+      let baseline = try client.peakMemory(["show", smallID])
+      let shown = try client.peakMemory(["show", largeID])
+      let written = try client.peakMemory([
+        "show", largeID, "--output", client.directory.appendingPathComponent("large.eml").path,
+      ])
+      print("MEMORY show: small \(baseline) bytes, large \(shown) bytes, --output \(written) bytes")
+      #expect(shown < baseline + 16_000_000, "show of 50 MB: \(shown) bytes, baseline \(baseline)")
+      #expect(written < baseline + 16_000_000, "--output: \(written) bytes, baseline \(baseline)")
+      #expect(
+        try Data(contentsOf: client.directory.appendingPathComponent("large.eml")) == large)
+    #endif
+  }
+
+  /// The ids of the messages in `mailbox` of alice, by subject.
+  private func messageIDs(_ client: CLIClient, mailbox: String) throws -> [String: String] {
+    let listed = try json(
+      try client.run([
+        "messages", "--account", "alice@example.test", "--mailbox", mailbox, "--json",
+      ]).output)
+    var ids: [String: String] = [:]
+    for message in listed["messages"] as? [[String: Any]] ?? [] {
+      if let subject = message["subject"] as? String, let id = message["id"] as? String {
+        ids[subject] = id
+      }
+    }
+    return ids
+  }
+
   private func expectVerified(
     _ client: CLIClient, sourceLocation: SourceLocation = #_sourceLocation
   )
@@ -196,6 +417,8 @@ struct CLIClient {
     var status: Int32
     var output: String
     var errors: String
+    /// Standard output's bytes, exactly as written.
+    var outputBytes = Data()
   }
 
   let executable: String
@@ -248,7 +471,7 @@ struct CLIClient {
     collectedErrors.append(errors.fileHandleForReading.readDataToEndOfFile())
     return Result(
       status: process.terminationStatus, output: String(decoding: data, as: UTF8.self),
-      errors: collectedErrors.text)
+      errors: collectedErrors.text, outputBytes: data)
   }
 
   /// Starts the client and returns while it runs.
@@ -266,11 +489,58 @@ struct CLIClient {
     return running
   }
 
-  /// Every byte of the data directory's files.
+  /// The number of body files the store keeps in the data directory: every regular file but
+  /// its marker (`.mail-bodies-store`). Temporary files (`.tmp`, a write in progress or one
+  /// abandoned) are counted too, so a test sees one that was left behind.
+  func storedBodyFiles() throws -> Int {
+    var count = 0
+    let files = FileManager.default.enumerator(
+      at: URL(fileURLWithPath: dataDirectory).appendingPathComponent("MailBodies"),
+      includingPropertiesForKeys: [.isRegularFileKey])
+    while let file = files?.nextObject() as? URL {
+      if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+        file.lastPathComponent != ".mail-bodies-store"
+      {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  /// The peak memory (maximum resident set size, in bytes) of the client run with `arguments`,
+  /// its standard output discarded, as `/usr/bin/time -l` reports it (macOS).
+  func peakMemory(_ arguments: [String]) throws -> Int {
+    let process = makeProcess(arguments)
+    let executable = process.executableURL!.path
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/time")
+    process.arguments = ["-l", executable] + (process.arguments ?? [])
+    let errors = Pipe()
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = errors
+    try process.run()
+    let data = errors.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    let text = String(decoding: data, as: UTF8.self)
+    guard process.terminationStatus == 0,
+      let line = text.split(separator: "\n").first(where: {
+        $0.contains("maximum resident set size")
+      }),
+      let value = line.split(separator: " ").first.flatMap({ Int($0) })
+    else { throw FixtureError("no peak memory for \(arguments): \(text)") }
+    return value
+  }
+
+  /// Every byte of the data directory's files (the database and the stored bodies).
   func dataBytes() throws -> Data {
     var data = Data()
-    for name in try FileManager.default.contentsOfDirectory(atPath: dataDirectory) {
-      data += try Data(contentsOf: URL(fileURLWithPath: dataDirectory).appendingPathComponent(name))
+    let files = FileManager.default.enumerator(
+      at: URL(fileURLWithPath: dataDirectory), includingPropertiesForKeys: [.isRegularFileKey])
+    while let file = files?.nextObject() as? URL {
+      guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+        continue
+      }
+      data += try Data(contentsOf: file)
     }
     return data
   }
@@ -301,6 +571,12 @@ struct CLIClient {
       return Result(status: process.terminationStatus, output: output.text, errors: errors.text)
     }
   }
+}
+
+/// What concurrent `show` runs found.
+final class ShowTally: Sendable {
+  let runs = Mutex(0)
+  let failures = Mutex<[String]>([])
 }
 
 /// Bytes collected from a pipe.
@@ -399,6 +675,35 @@ struct CLITestServer: Sendable {
       let name =
         "\(base + index).M\(index)P\(ProcessInfo.processInfo.processIdentifier).cli,S=\(data.count):2,"
       try data.write(to: folder.appendingPathComponent("cur/\(name)"))
+    }
+  }
+
+  /// A raw message with 8-bit (ISO-8859-1) text and CRLF line endings.
+  func eightBitMessage(_ subject: String) -> Data {
+    Data(
+      ("From: Sender <sender@example.test>\r\nTo: alice@example.test\r\nSubject: \(subject)\r\n"
+        + "Date: Tue, 01 Dec 2026 12:00:00 +0000\r\n"
+        + "Message-ID: <cli-body-\(UUID().uuidString)@example.test>\r\nMIME-Version: 1.0\r\n"
+        + "Content-Type: text/plain; charset=ISO-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n"
+        + "\r\nCaf").utf8) + Data([0xE9, 0x20, 0xE0, 0x20, 0xFF, 0x0D, 0x0A])
+      + Data("Fin.\r\n".utf8)
+  }
+
+  /// Writes raw messages straight into a new Maildir++ folder of `user`, before the server
+  /// first opens it, each received (its file's time) at the given date.
+  func writeRaw(_ messages: [(Data, Date)], to mailbox: String, of user: User) throws {
+    let folder = URL(fileURLWithPath: user.maildir).appendingPathComponent(".\(mailbox)")
+    for sub in ["cur", "new", "tmp"] {
+      try FileManager.default.createDirectory(
+        at: folder.appendingPathComponent(sub), withIntermediateDirectories: true)
+    }
+    for (index, (data, received)) in messages.enumerated() {
+      let name =
+        "\(1_790_000_000 + index).M\(index)P\(ProcessInfo.processInfo.processIdentifier).cli,"
+        + "S=\(data.count):2,"
+      let file = folder.appendingPathComponent("cur/\(name)")
+      try data.write(to: file)
+      try FileManager.default.setAttributes([.modificationDate: received], ofItemAtPath: file.path)
     }
   }
 

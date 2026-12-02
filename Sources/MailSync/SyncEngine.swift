@@ -250,6 +250,14 @@ public actor SyncEngine {
     return try await syncer.body(of: record.target, progress: progress)
   }
 
+  /// Counts an account's bodies in the store now, as the background download counts them: with
+  /// this engine's policy and the account's retention period (see ``BodyDownloadStatus``).
+  package func bodyCounts(of account: Account) async throws -> BodyCounts {
+    try await context.database.bodyCounts(
+      of: account.id,
+      window: context.policy.bodyWindow(for: account.bodyRetention, at: context.clock.now))
+  }
+
   /// Uses an account's new settings (such as its body retention) from now on and applies them
   /// soon (a pass runs, which downloads or evicts bodies), without retrying failures that wait
   /// for the user. Does nothing for an unknown account.

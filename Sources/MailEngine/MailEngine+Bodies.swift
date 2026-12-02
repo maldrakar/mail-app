@@ -45,6 +45,28 @@ extension MailEngine {
     }
   }
 
+  /// Where an account's message bodies stand in the store right now, counted as the background
+  /// download counts them (with this engine's policy and the account's retention period): the
+  /// bodies still to download, those stored, those left for on demand because they are large,
+  /// and those the download stopped trying. Reads the store only, so it works whether this
+  /// engine syncs or not, and in a process that does not sync.
+  ///
+  /// Only the counts are filled in: ``MailSync/BodyDownloadStatus/isDownloading``,
+  /// ``MailSync/BodyDownloadStatus/completedRuns`` and ``MailSync/BodyDownloadStatus/storageIssue``
+  /// describe a running download and are left at their defaults; ``status`` has them.
+  ///
+  /// - Throws: ``MailStore/MailStoreError/accountNotFound(_:)`` for an unknown account.
+  public func bodyDownloadStatus(of account: AccountID) async throws -> BodyDownloadStatus {
+    guard let stored = try await database.account(account) else {
+      throw MailStoreError.accountNotFound(account)
+    }
+    let counts = try await sync.bodyCounts(of: stored)
+    return BodyDownloadStatus(
+      queuedCount: counts.queued, queuedBytes: counts.queuedBytes,
+      downloadedCount: counts.downloaded, downloadedBytes: counts.downloadedBytes,
+      skippedLargeCount: counts.large, failedCount: counts.failed)
+  }
+
   /// Changes how long an account's message bodies are kept, and applies it soon: a longer
   /// period downloads more in the background, a shorter one deletes the bodies outside it
   /// (headers stay; bodies opened recently are kept for a while, see

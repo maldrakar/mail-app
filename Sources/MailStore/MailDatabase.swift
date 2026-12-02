@@ -19,16 +19,55 @@ public final class MailDatabase: Sendable {
     try Schema.migrator.migrate(writer)
   }
 
+  /// How long, in seconds, a write waits while another process is writing to the same
+  /// database file before it fails: SQLite's busy timeout.
+  ///
+  /// Several processes may use one database file (an app and the command-line client, or a
+  /// `sync` and a `show`). SQLite lets one of them write at a time; without a timeout, a write
+  /// that meets another process's write fails at once ("database is locked"). Every write of
+  /// the store is short (one batch of headers, one body's record), so the writers take turns
+  /// instead. A write still waiting after this long fails with an error that ``isBusy(_:)``
+  /// recognises. Opening the file (which brings the schema up to date) waits the same way.
+  public static let busyTimeout: TimeInterval = 5
+
   /// Opens (creating it if needed) the database file at `url`, in WAL mode, and brings its
-  /// schema up to date. The parent directory is created if it does not exist.
+  /// schema up to date. The parent directory is created if it does not exist. Writes wait for
+  /// other processes' writes for up to ``busyTimeout``.
   public static func open(at url: URL) throws -> MailDatabase {
+    try open(at: url, busyTimeout: busyTimeout)
+  }
+
+  /// Opens the database file at `url` like ``open(at:)``, with writes waiting for other
+  /// processes' writes for up to `busyTimeout` seconds instead of ``busyTimeout``. For tests,
+  /// which wait milliseconds.
+  package static func open(at url: URL, busyTimeout: TimeInterval) throws -> MailDatabase {
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var configuration = Configuration()
+    // SQLite's own wait for another process's lock, on every connection of the pool (the
+    // writer, which also runs the migrations, and the readers). It is not a sleep of ours: the
+    // project's rule that code waits on its clock concerns the waits the code schedules; this
+    // one is inside SQLite, lasts as long as the other process's write, and tests shorten it
+    // with `busyTimeout`.
+    configuration.busyMode = .timeout(busyTimeout)
     // A pool opens the file in WAL mode with `synchronous = NORMAL`: every transaction stays
     // atomic and the file consistent; a power loss can only lose the last transactions, which
     // the next sync fetches again.
-    let pool = try DatabasePool(path: url.path(percentEncoded: false))
+    let pool = try DatabasePool(
+      path: url.path(percentEncoded: false), configuration: configuration)
     return try MailDatabase(writer: pool)
+  }
+
+  /// Whether `error` (thrown by the store, or by ``open(at:)``) means that another process kept
+  /// the database locked for longer than ``busyTimeout``. Trying again later may work.
+  public static func isBusy(_ error: any Error) -> Bool {
+    StorageFailure.isBusy(error)
+  }
+
+  /// Whether `error` is a failure of the local store (the database or a body file) rather than,
+  /// for example, of a mail server.
+  public static func isStoreFailure(_ error: any Error) -> Bool {
+    StorageFailure.isStorage(error)
   }
 
   /// Creates an empty database that lives in memory only. For tests and previews.
@@ -539,6 +578,23 @@ public final class MailDatabase: Sendable {
   ) -> some AsyncSequence<MessagePage, any Error> & Sendable {
     observe(scheduling: .task) { db in
       try Self.page(db, filter: .role(role), after: cursor, limit: limit)
+    }
+  }
+
+  /// The stored message with this local identifier, or `nil` when it is not stored (it was
+  /// never stored, or deleted since). Local identifiers are never reused, so an identifier
+  /// kept from an earlier read names this message or none.
+  public func message(_ id: MessageID) async throws -> Message? {
+    try await writer.read { db in
+      try Row.fetchOne(
+        db,
+        sql: """
+          SELECT \(Rows.messageSelection)
+          FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE message.id = ?
+          """,
+        arguments: [id.rawValue]
+      ).map { try Rows.message($0, JSONDecoder()) }
     }
   }
 

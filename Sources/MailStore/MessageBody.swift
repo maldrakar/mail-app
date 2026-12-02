@@ -127,6 +127,13 @@ package enum StorageFailure {
     return false
   }
 
+  /// Whether `error` means that another process kept the database locked for longer than
+  /// ``MailDatabase/busyTimeout``.
+  package static func isBusy(_ error: any Error) -> Bool {
+    guard let error = error as? DatabaseError else { return false }
+    return error.resultCode == .SQLITE_BUSY || error.resultCode == .SQLITE_LOCKED
+  }
+
   /// What failed, for a user or a log: no mail content, no path, no SQL.
   package static func detail(_ error: any Error) -> String {
     if let error = error as? BodyFileError { return error.description }

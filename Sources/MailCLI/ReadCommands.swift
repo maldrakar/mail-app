@@ -27,6 +27,8 @@ struct StatusCommand: RunnableCommand {
     var incompleteMailboxes: Int
     var messages: Int
     var unread: Int
+    /// The account's message bodies in the store.
+    var bodies: JSONOutput.Bodies
   }
 
   struct Document: Encodable {
@@ -36,6 +38,7 @@ struct StatusCommand: RunnableCommand {
   func execute(_ context: CommandContext) async throws -> Int32 {
     let database = try await context.openDatabase()
     let accounts = try AccountSelection.select(account, from: try await database.accounts())
+    let engine = context.localEngine(database: database)
     var states: [AccountState] = []
     for account in accounts {
       let mailboxes = try await database.mailboxes(of: account.id)
@@ -51,7 +54,8 @@ struct StatusCommand: RunnableCommand {
           account: JSONOutput.AccountInfo(account), state: state, mailboxes: mailboxes.count,
           syncedMailboxes: mailboxes.count - incomplete, incompleteMailboxes: incomplete,
           messages: mailboxes.reduce(0) { $0 + $1.totalCount },
-          unread: mailboxes.reduce(0) { $0 + $1.unreadCount }))
+          unread: mailboxes.reduce(0) { $0 + $1.unreadCount },
+          bodies: JSONOutput.Bodies(try await engine.bodyDownloadStatus(of: account.id))))
     }
     if context.json {
       context.printDocument(Document(accounts: states))
@@ -64,7 +68,8 @@ struct StatusCommand: RunnableCommand {
     var table = Table(columns: [
       .init(header: "ACCOUNT", flexible: true, minimum: 10), .init(header: "STATE"),
       .init(header: "MAILBOXES", alignRight: true), .init(header: "MESSAGES", alignRight: true),
-      .init(header: "UNREAD", alignRight: true),
+      .init(header: "UNREAD", alignRight: true), .init(header: "BODIES", alignRight: true),
+      .init(header: "QUEUED", alignRight: true),
     ])
     for state in states {
       let label: Cell =
@@ -76,6 +81,8 @@ struct StatusCommand: RunnableCommand {
       table.append([
         Cell(state.account.email), label, Cell("\(state.mailboxes)"), Cell("\(state.messages)"),
         Cell("\(state.unread)"),
+        Cell(BodyText.count(state.bodies.downloaded, bytes: state.bodies.downloadedBytes)),
+        Cell(BodyText.count(state.bodies.queued, bytes: state.bodies.queuedBytes)),
       ])
     }
     context.printTable(table)
@@ -112,6 +119,8 @@ struct MailboxesCommand: RunnableCommand {
     var messages: Int
     var unread: Int
     var synced: Bool
+    /// The mailbox's message bodies stored on the device.
+    var bodies: JSONOutput.StoredBodies
   }
 
   struct AccountMailboxes: Encodable {
@@ -129,13 +138,15 @@ struct MailboxesCommand: RunnableCommand {
     var groups: [AccountMailboxes] = []
     for account in accounts {
       var infos: [MailboxInfo] = []
+      let bodies = try await database.storedBodyTotals(of: account.id)
       for summary in MailboxOrder.sorted(try await database.mailboxes(of: account.id)) {
         let state = try await database.syncState(of: summary.id)
         infos.append(
           MailboxInfo(
             path: summary.mailbox.path, role: summary.mailbox.role.rawValue,
             messages: summary.totalCount, unread: summary.unreadCount,
-            synced: state.uidValidity != nil && state.progressCursor == nil))
+            synced: state.uidValidity != nil && state.progressCursor == nil,
+            bodies: JSONOutput.StoredBodies(bodies[summary.id])))
       }
       groups.append(AccountMailboxes(account: JSONOutput.AccountInfo(account), mailboxes: infos))
     }
@@ -157,13 +168,14 @@ struct MailboxesCommand: RunnableCommand {
       var table = Table(columns: [
         .init(header: "MAILBOX", flexible: true, minimum: 10), .init(header: "ROLE"),
         .init(header: "MESSAGES", alignRight: true), .init(header: "UNREAD", alignRight: true),
-        .init(header: "SYNCED"),
+        .init(header: "SYNCED"), .init(header: "BODIES", alignRight: true),
       ])
       for mailbox in group.mailboxes {
         table.append([
           Cell(mailbox.path), Cell(mailbox.role == "none" ? "" : mailbox.role),
           Cell("\(mailbox.messages)"), Cell("\(mailbox.unread)"),
           mailbox.synced ? Cell("yes") : Cell("no", .yellow),
+          Cell(BodyText.count(mailbox.bodies.downloaded, bytes: mailbox.bodies.downloadedBytes)),
         ])
       }
       context.printTable(table, indent: "  ")
@@ -183,7 +195,8 @@ struct MessagesCommand: RunnableCommand {
       With --mailbox: that mailbox of --account (needed when there are several accounts). \
       When more messages follow, the cursor for the next page is printed to standard error \
       (in the JSON document as nextCursor); pass it back with --cursor. Flags: N unread, \
-      F flagged, A answered, D draft, X deleted.
+      F flagged, A answered, D draft, X deleted. The ID (id in JSON) names the message for \
+      `show`.
       """)
 
   @OptionGroup var global: GlobalOptions
@@ -322,7 +335,9 @@ struct MessagesCommand: RunnableCommand {
       return ExitStatus.success
     }
     let showsAccount = mailbox == nil && account == nil && all.count > 1
-    var columns: [Table.Column] = [.init(header: "DATE"), .init(header: "FLAGS")]
+    var columns: [Table.Column] = [
+      .init(header: "ID", alignRight: true), .init(header: "DATE"), .init(header: "FLAGS"),
+    ]
     if showsAccount { columns.append(.init(header: "ACCOUNT", flexible: true, minimum: 8)) }
     columns += [
       .init(header: "FROM", flexible: true, minimum: 8),
@@ -332,7 +347,7 @@ struct MessagesCommand: RunnableCommand {
     for message in page.messages {
       let header = message.header
       var row = [
-        Cell(context.formatDate(header.receivedDate)),
+        Cell(message.id.description), Cell(context.formatDate(header.receivedDate)),
         Cell(Self.flagLetters(header.flags), header.flags.contains(.seen) ? nil : .bold),
       ]
       if showsAccount { row.append(Cell(byID[message.accountID]?.emailAddress ?? "")) }

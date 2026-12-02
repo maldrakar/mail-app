@@ -52,12 +52,18 @@ public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible
   /// What failed on the device, for ``Kind/outOfSpace`` and ``Kind/storageFailed`` (no mail
   /// content, no path).
   public var detail: String?
+  /// With ``Kind/storageFailed``: whether the database stayed locked by another process for
+  /// longer than ``MailStore/MailDatabase/busyTimeout``. Trying again later may work.
+  public var storeBusy: Bool
 
   /// Creates an error.
-  public init(_ kind: Kind, issue: SyncIssue? = nil, detail: String? = nil) {
+  public init(
+    _ kind: Kind, issue: SyncIssue? = nil, detail: String? = nil, storeBusy: Bool = false
+  ) {
     self.kind = kind
     self.issue = issue
     self.detail = detail
+    self.storeBusy = storeBusy
   }
 
   public var description: String {
@@ -71,7 +77,7 @@ public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible
   package static func storage(_ error: any Error) -> BodyFetchError {
     BodyFetchError(
       StorageFailure.isOutOfSpace(error) ? .outOfSpace : .storageFailed,
-      detail: StorageFailure.detail(error))
+      detail: StorageFailure.detail(error), storeBusy: StorageFailure.isBusy(error))
   }
 }
 

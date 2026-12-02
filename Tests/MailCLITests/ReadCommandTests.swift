@@ -34,7 +34,8 @@ struct ReadCommandTests {
     let lines = human.output.split(separator: "\n").map(String.init)
     #expect(lines[0].hasPrefix("ACCOUNT"))
     #expect(lines[1].contains("alice@example.test") && lines[1].contains("synced"))
-    #expect(lines[1].hasSuffix("6         4       4"))
+    #expect(lines[0].hasSuffix("UNREAD       BODIES       QUEUED"))
+    #expect(lines[1].hasSuffix("6         4       4  0 (0 bytes)  0 (0 bytes)"))
 
     let document = try json(await harness.run(["status", "--json"]).output)
     let accounts = try #require(document["accounts"] as? [[String: Any]])
@@ -43,7 +44,7 @@ struct ReadCommandTests {
     #expect(
       Set(alice.keys) == [
         "account", "state", "mailboxes", "syncedMailboxes", "incompleteMailboxes", "messages",
-        "unread",
+        "unread", "bodies",
       ])
     #expect(alice["messages"] as? Int == 4)
     #expect(alice["unread"] as? Int == 4)
@@ -64,7 +65,8 @@ struct ReadCommandTests {
     #expect(groups.count == 2)
     let mailboxes = try #require(groups[0]["mailboxes"] as? [[String: Any]])
     let inbox = try #require(mailboxes.first)
-    #expect(Set(inbox.keys) == ["path", "role", "messages", "unread", "synced"])
+    #expect(Set(inbox.keys) == ["path", "role", "messages", "unread", "synced", "bodies"])
+    #expect(inbox["bodies"] as? [String: Int] == ["downloaded": 0, "downloadedBytes": 0])
     #expect(inbox["path"] as? String == "INBOX")
     #expect(inbox["role"] as? String == "inbox")
     #expect(inbox["messages"] as? Int == 3)
@@ -96,8 +98,11 @@ struct ReadCommandTests {
 
     let human = await harness.run(["messages", "--limit", "3"])
     let lines = human.output.split(separator: "\n").map(String.init)
-    #expect(lines[0].hasPrefix("DATE") && lines[0].contains("ACCOUNT"))
-    #expect(lines[1].hasPrefix("2026-05-28 20:31  N----  alice@example.test  A Sender  alice 5"))
+    #expect(lines[0].hasPrefix("ID  DATE") && lines[0].contains("ACCOUNT"))
+    // The ID column holds the message's id, as JSON gives it, for `show`.
+    let id = try #require(message["id"] as? String)
+    #expect(
+      lines[1] == " \(id)  2026-05-28 20:31  N----  alice@example.test  A Sender  alice 5")
     #expect(lines[2].contains("-----  bob@example.test"))
     #expect(human.errors.contains("--cursor \(cursor)"))
 
@@ -158,7 +163,7 @@ struct ReadCommandTests {
     let japanese = TextWidth.columns(String(lines[2][..<lines[2].range(of: "会議")!.lowerBound]))
     #expect(russian == headerColumn)
     #expect(japanese == headerColumn)
-    #expect(lines[3].contains("[31mred [0m next line"))
+    #expect(lines[3].contains("[31mred [0m next"))
 
     // Without a terminal nothing is cut.
     let piped = await harness.run(["messages"])

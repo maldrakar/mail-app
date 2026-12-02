@@ -139,6 +139,40 @@ struct MailEngineBodyTests {
     await facade.engine.stop()
   }
 
+  /// The counts come from the store, also in an engine that does not sync, with the account's
+  /// retention period.
+  @Test func bodyCountsAreReadFromTheStore() async throws {
+    let first = try BodyFacade()
+    defer { try? FileManager.default.removeItem(at: first.container) }
+    let account = makeAccount("alice")
+    let server = makeServer(now: first.clock.now, ages: [1, 2, 400])
+    first.accounts.add(account.id, server: server, password: "pw")
+    try await first.engine.addAccount(account, secret: .password("pw"))
+    try await first.engine.start()
+    await first.waitForBodies(account.id, runs: 1)
+    await first.engine.stop()
+    let sizes = (1...2).compactMap { server.body(uid: UInt32($0), in: "INBOX")?.count }
+    let oldSize = Int64(try #require(server.body(uid: 3, in: "INBOX")).count)
+
+    let second = try BodyFacade(database: first.database, container: first.container)
+    var counts = try await second.engine.bodyDownloadStatus(of: account.id)
+    #expect(counts.downloadedCount == 2)
+    #expect(counts.downloadedBytes == Int64(sizes.reduce(0, +)))
+    #expect(counts.queuedCount == 0)
+    #expect(!counts.isDownloading && counts.completedRuns == 0)
+
+    try await second.engine.setBodyRetention(.keepEverything, for: account.id)
+    counts = try await second.engine.bodyDownloadStatus(of: account.id)
+    #expect(counts.queuedCount == 1)
+    #expect(counts.queuedBytes == oldSize)
+    #expect(counts.downloadedCount == 2)
+
+    let unknown = AccountID()
+    await #expect(throws: MailStoreError.accountNotFound(unknown)) {
+      _ = try await second.engine.bodyDownloadStatus(of: unknown)
+    }
+  }
+
   @Test func removingAnAccountDeletesItsBodies() async throws {
     let facade = try BodyFacade()
     defer { try? FileManager.default.removeItem(at: facade.container) }
