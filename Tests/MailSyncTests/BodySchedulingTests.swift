@@ -1,0 +1,679 @@
+import Foundation
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailStore
+import Synchronization
+import Testing
+
+@testable import MailSync
+
+/// How the body download shares the account with the header sync and with on-demand fetches,
+/// and how it handles each kind of failure.
+@Suite(.timeLimit(.minutes(1)))
+struct BodySchedulingTests {
+  private func server(now: Date, count: Int = 6) -> FakeMailServer {
+    let server = FakeMailServer()
+    for index in 1...count { server.appendBody(index, received: now - Double(index) * 3_600) }
+    return server
+  }
+
+  /// The calls from the `n`th body fetch on, up to the next body fetch.
+  private func callsAfterBodyFetch(_ n: Int, _ server: FakeMailServer) -> [FakeMailServer.Call] {
+    let calls = server.calls
+    let fetches = calls.indices.filter {
+      if case .fetchBody = calls[$0] { return true }
+      return false
+    }
+    guard fetches.count > n else { return [] }
+    return Array(calls[(fetches[n - 1] + 1)..<fetches[n]])
+  }
+
+  private func gatedAccount(_ harness: Harness, _ provider: any MailProvider) async throws
+    -> Account
+  {
+    let account = makeAccount("alice")
+    try await harness.database.createAccount(account)
+    harness.servers.setProvider(provider, for: account.id)
+    await harness.engine.add(account)
+    return account
+  }
+
+  // MARK: Headers first
+
+  /// A pass is reported finished when its headers are: the background download that follows
+  /// shows only in the body status.
+  @Test func aPassIsFinishedWhileItsBodiesStillDownload() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now)
+    let provider = GatedBodyProvider(server: server, gating: [1])
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await provider.gates[1]!.waitUntilEntered()
+    let status = await harness.waitUntil {
+      $0.accounts[account.id]?.finishedPasses == 1
+        && $0.accounts[account.id]?.bodies.isDownloading == true
+    }
+    let alice = try #require(status.accounts[account.id])
+    #expect(alice.activity == .idle)
+    #expect(alice.lastSuccessfulSync == harness.clock.now)
+    #expect(alice.bodies.downloadedCount == 0)
+    provider.gates[1]!.open()
+    let done = await harness.waitForBodies(account, runs: 1)
+    #expect(done.bodies.downloadedCount == 6)
+    #expect(done.finishedPasses == 1)
+    await harness.engine.stop()
+  }
+
+  // MARK: Not starving the header sync
+
+  /// "Sync now" during a long body download gets its pass after the body being fetched.
+  @Test func syncNowGetsThroughWithinOneBody() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now)
+    let provider = GatedBodyProvider(server: server, gating: [2])
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await provider.gates[2]!.waitUntilEntered()
+    await harness.engine.syncNow(account.id)
+    provider.gates[2]!.open()
+    await harness.waitUntil {
+      ($0.accounts[account.id]?.finishedPasses ?? 0) >= 2
+        && ($0.accounts[account.id]?.bodies.completedRuns ?? 0) >= 1
+    }
+    // Between the second and the third body: a whole pass (sign-in, listing, status checks).
+    let between = callsAfterBodyFetch(2, server)
+    #expect(between.contains(.listMailboxes))
+    #expect(FakeMailServer.statusPaths(between).contains("INBOX"))
+    #expect(server.bodyFetches.count == 6)
+    await harness.engine.stop()
+  }
+
+  /// The periodic header sync is due while bodies are still downloading: it runs after the
+  /// body being fetched, not after the queue.
+  @Test func thePeriodicSyncGetsThroughWithinOneBody() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now)
+    let provider = GatedBodyProvider(server: server, gating: [3])
+    let account = try await gatedAccount(harness, provider)
+    let start = harness.clock.now
+    await harness.engine.start()
+    await provider.gates[3]!.waitUntilEntered()
+    harness.clock.advance(by: .seconds(300))
+    provider.gates[3]!.open()
+    let status = await harness.waitUntil {
+      ($0.accounts[account.id]?.finishedPasses ?? 0) >= 2
+        && ($0.accounts[account.id]?.bodies.completedRuns ?? 0) >= 1
+    }
+    let between = callsAfterBodyFetch(3, server)
+    #expect(between.contains(.listMailboxes))
+    #expect(status.accounts[account.id]?.lastSuccessfulSync == start + 300)
+    #expect(server.bodyFetches.count == 6)
+    await harness.engine.stop()
+  }
+
+  /// A pass that is due while an on-demand fetch runs is not held up by it: only the
+  /// background download waits for on-demand fetches.
+  @Test func aPassDueDuringAnOnDemandFetchRuns() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = server(now: now, count: 2)
+    let old = server.appendBody(9, received: now - 400 * day)
+    let provider = GatedBodyProvider(server: server, gating: [1, 2])
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await provider.gates[1]!.waitUntilEntered()
+    let id = try await messageID(harness.database, account.id, old)
+    let engine = harness.engine
+    let opened = Task { try await engine.body(of: id) }
+    await provider.gates[2]!.waitUntilEntered()
+    // The background body ends; the download gives way to the on-demand fetch.
+    provider.gates[1]!.open()
+    await harness.waitUntil {
+      $0.accounts[account.id]?.bodies.downloadedCount == 1
+        && $0.accounts[account.id]?.bodies.isDownloading == false
+    }
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(by: .seconds(300))
+    await harness.waitForPasses(account, 2)
+    #expect(provider.fetchesStarted == 2, "the on-demand fetch still waits")
+
+    provider.gates[2]!.open()
+    _ = try await opened.value
+    await harness.waitUntil { $0.accounts[account.id]?.bodies.downloadedCount == 3 }
+    await harness.engine.stop()
+  }
+
+  // MARK: On demand
+
+  /// An on-demand fetch does not wait for the background download, which pauses until it is
+  /// done.
+  @Test func onDemandGoesFirstAndPausesTheBackgroundDownload() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = server(now: now, count: 3)
+    let old = server.appendBody(9, received: now - 400 * day)
+    let provider = GatedBodyProvider(server: server, gating: [1, 2])
+    let account = try await gatedAccount(harness, provider)
+    await harness.engine.start()
+    await provider.gates[1]!.waitUntilEntered()
+
+    // Headers are stored: open the old message while the background body waits.
+    let id = try await messageID(harness.database, account.id, old)
+    let engine = harness.engine
+    let opened = Task { try await engine.body(of: id) }
+    // Started while the background body still waits at its gate.
+    await provider.gates[2]!.waitUntilEntered()
+
+    // The background body finishes, then the download pauses: it ends its run without
+    // starting another body.
+    provider.gates[1]!.open()
+    await harness.waitUntil {
+      $0.accounts[account.id]?.bodies.downloadedCount == 1
+        && $0.accounts[account.id]?.bodies.isDownloading == false
+    }
+    #expect(provider.fetchesStarted == 2, "the background download waits for the on-demand one")
+
+    provider.gates[2]!.open()
+    let body = try await opened.value
+    #expect(try body.mappedData() == server.body(uid: old, in: "INBOX"))
+    await harness.waitUntil { $0.accounts[account.id]?.bodies.downloadedCount == 4 }
+    #expect(server.bodyFetches.map(\.uid) == [1, old, 2, 3])
+    await harness.engine.stop()
+  }
+
+  @Test func concurrentRequestsForOneBodyShareOneDownload() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day, size: 40_000)
+    let provider = GatedBodyProvider(server: server, gating: [1])
+    let account = try await gatedAccount(harness, provider)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+
+    let engine = harness.engine
+    let progress = (ProgressLog(), ProgressLog())
+    let first = Task { try await engine.body(of: id, progress: progress.0.handler) }
+    await provider.gates[1]!.waitUntilEntered()
+    let second = Task { try await engine.body(of: id, progress: progress.1.handler) }
+    await syncer.waitForOnDemand { $0.onDemand[id]?.waiters.count == 2 }
+    provider.gates[1]!.open()
+    let (a, b) = (try await first.value, try await second.value)
+    #expect(a == b)
+    #expect(try a.mappedData() == server.body(uid: old, in: "INBOX"))
+    #expect(server.bodyFetchCount(uid: old) == 1)
+    #expect(progress.0.all.last?.receivedBytes == 40_000)
+    #expect(progress.1.all.last?.receivedBytes == 40_000)
+    // One session for the sync pass, one for the on-demand fetch, closed after it.
+    #expect(server.sessionCount == 2)
+    #expect(server.calls.last == .close)
+  }
+
+  /// A cancelled caller stops waiting at once; the download goes on for the other caller, and
+  /// stops when nobody waits any more.
+  @Test func cancellingEveryCallerCancelsTheDownload() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day, size: 40_000)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+
+    server.hangNext(.fetchBody, afterElements: 1)
+    let engine = harness.engine
+    let first = Task { try await engine.body(of: id) }
+    await server.waitForHangingCalls(1)
+    let second = Task { try await engine.body(of: id) }
+    await syncer.waitForOnDemand { $0.onDemand[id]?.waiters.count == 2 }
+    first.cancel()
+    await #expect(throws: CancellationError.self) { try await first.value }
+    #expect(server.hangingCalls == 1, "the other caller still waits")
+    second.cancel()
+    await #expect(throws: CancellationError.self) { try await second.value }
+    // The fetch ended (its hanging call with it).
+    await syncer.waitForOnDemand { $0.onDemandRunning == 0 }
+    #expect(server.hangingCalls == 0)
+    #expect(folder.temporaryFiles.isEmpty)
+
+    // A new request starts afresh.
+    let body = try await engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: old, in: "INBOX"))
+  }
+
+  @Test func withoutAConnectionOnDemandFailsAtOnceAsNotAvailableOffline() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+
+    let offline = MailProviderError(.transient, "no network", sessionEnded: true)
+    server.failNext(.openSession, with: offline)
+    await #expect(
+      throws: BodyFetchError(
+        .notAvailableOffline, issue: SyncIssue(kind: .transient, detail: "no network"))
+    ) { try await harness.engine.body(of: id) }
+    server.failNext(.fetchBody, with: transient(), afterElements: 0)
+    await #expect(throws: BodyFetchError.self) { try await harness.engine.body(of: id) }
+    #expect(folder.temporaryFiles.isEmpty)
+    let body = try await harness.engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: old, in: "INBOX"))
+  }
+
+  /// A full device on demand is reported as such, at every step of the write, and nothing of
+  /// the body is left.
+  @Test(arguments: BodyStore.WritePoint.allCases.filter { $0 != .afterRecord })
+  func aFullDeviceOnDemandIsReportedAsOutOfSpace(_ point: BodyStore.WritePoint) async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    server.appendBody(1, received: now - day)
+    let old = server.appendBody(2, received: now - 400 * day, size: 40_000)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    let store = try #require(await harness.engine.bodyStore)
+    store.setTestHook { at, _ in
+      if at == point { throw BodyFileError("writing a body file", ENOSPC) }
+    }
+    await #expect(
+      throws: BodyFetchError(.outOfSpace, detail: "writing a body file failed (error \(ENOSPC))")
+    ) { try await harness.engine.body(of: id) }
+    #expect(folder.temporaryFiles.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: folder.file(account.id, id).path))
+    #expect(try await harness.database.bodyRecord(of: id)?.state == .notDownloaded)
+    store.setTestHook(nil)
+    let body = try await harness.engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: old, in: "INBOX"))
+  }
+
+  /// A store directory that is not the store's makes on-demand fetches fail as a storage
+  /// failure, without touching it.
+  @Test func anUnusableStoreOnDemandIsAStorageFailure() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    server.appendBody(1, received: now - day)
+    let old = server.appendBody(2, received: now - 400 * day)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    try FileManager.default.removeItem(
+      at: folder.store.appendingPathComponent(BodyStore.markerName))
+    await #expect(
+      throws: BodyFetchError(
+        .storageFailed, detail: "the bodies store has no marker: the directory is not the store's")
+    ) { try await harness.engine.body(of: id) }
+    #expect(folder.files.count == 1)
+  }
+
+  @Test func aRejectedSignInOnDemandHoldsTheAccount() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+
+    let rejected = MailProviderError(.authenticationRejected, "wrong password", sessionEnded: true)
+    server.failNext(.openSession, with: rejected)
+    let issue = SyncIssue(kind: .authenticationRejected, detail: "wrong password")
+    await #expect(throws: BodyFetchError(.needsAttention, issue: issue)) {
+      try await harness.engine.body(of: id)
+    }
+    let sessions = server.sessionCount
+    await #expect(throws: BodyFetchError(.needsAttention, issue: issue)) {
+      try await harness.engine.body(of: id)
+    }
+    #expect(server.sessionCount == sessions, "no second sign-in")
+    await harness.engine.syncNow(account.id)
+    let body = try await harness.engine.body(of: id)
+    #expect(body.size == 300)
+  }
+
+  /// An account held by a pass (its password was rejected) is not signed in to on demand.
+  @Test func anAccountHeldByAPassIsNotSignedInToOnDemand() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day)
+    let provider = GatedSignInProvider(server: server, gating: [], rejecting: [2])
+    let account = try await gatedAccount(harness, provider)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    await harness.engine.start()
+    let held = await harness.waitForPasses(account, 1)
+    let issue = SyncIssue(kind: .authenticationRejected, detail: "wrong password")
+    #expect(held.activity == .needsAttention(issue))
+    for _ in 0..<3 {
+      await #expect(throws: BodyFetchError(.needsAttention, issue: issue)) {
+        try await harness.engine.body(of: id)
+      }
+    }
+    #expect(provider.openings == 2)
+    await harness.engine.stop()
+  }
+
+  /// New credentials arriving while an on-demand sign-in is being refused are not undone by
+  /// that refusal: the account is not held, and the next fetch signs in with them.
+  @Test func credentialsUpdatedDuringARefusedOnDemandSignInAreKept() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day)
+    let provider = GatedSignInProvider(server: server, gating: [2], rejecting: [2])
+    let account = try await gatedAccount(harness, provider)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+
+    let engine = harness.engine
+    let opened = Task { try await engine.body(of: id) }
+    await provider.gates[2]!.waitUntilEntered()
+    await harness.engine.update(account)
+    provider.gates[2]!.open()
+    let issue = SyncIssue(kind: .authenticationRejected, detail: "wrong password")
+    await #expect(throws: BodyFetchError(.needsAttention, issue: issue)) {
+      try await opened.value
+    }
+    #expect(await syncer.heldIssue == nil)
+    let body = try await engine.body(of: id)
+    #expect(try body.mappedData() == server.body(uid: old, in: "INBOX"))
+    #expect(provider.openings == 3)
+  }
+
+  @Test func aMessageGoneFromTheServerIsDeletedOnDemand() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    let old = server.appendBody(1, received: now - 400 * day)
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    let id = try await messageID(harness.database, account.id, old)
+    server.remove([old...old], from: "INBOX")
+    await #expect(throws: BodyFetchError.self) { try await harness.engine.body(of: id) }
+    #expect(try await harness.database.bodyRecord(of: id) == nil)
+    await #expect(throws: BodyFetchError(.messageNotFound)) {
+      try await harness.engine.body(of: id)
+    }
+  }
+
+  // MARK: Failures in the background download
+
+  /// The server says a message is gone while its body is queued: it is deleted locally, and
+  /// asked for once.
+  @Test func aBodyGoneFromTheServerIsDeletedLocally() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 3)
+    server.performDuring(.fetchBody) { server.remove([2...2], from: "INBOX") }
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    #expect(server.bodyFetches.map(\.uid) == [1, 2, 3])
+    #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == [1...1, 3...3])
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 3])
+  }
+
+  /// A body the server refuses is given up on (no retry by later passes); on demand still
+  /// tries it.
+  @Test func aRefusedBodyIsAskedForOnceInTheBackground() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 3)
+    server.failNext(
+      .fetchBody, with: MailProviderError(.permanent, "refused", sessionEnded: false))
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    let first = await harness.waitForBodies(account, runs: 1)
+    #expect(first.activity == .idle)
+    #expect(first.bodies.failedCount == 1)
+    #expect(first.bodies.downloadedCount == 2)
+    for runs in 2...3 {
+      await harness.engine.syncNow(account.id)
+      await harness.waitForBodies(account, runs: runs)
+    }
+    #expect(server.bodyFetchCount(uid: 1) == 1)
+    #expect(server.sessionCount == 3)
+    let id = try await messageID(harness.database, account.id, 1)
+    _ = try await harness.engine.body(of: id)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+    await harness.engine.stop()
+  }
+
+  /// A body whose download keeps failing after part of it arrived is retried with the usual
+  /// backoff; after the policy's attempts it is set aside for the cool-down (the others go
+  /// on), then tried again: nothing gives a body up for good because the connection failed.
+  @Test func aBodyThatKeepsFailingIsSetAsideThenTriedAgain() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    var policy = SyncPolicy.testing
+    policy.bodyCoolDown = .seconds(86_400)
+    let harness = try Harness(policy: policy, bodiesDirectory: folder.url)
+    let start = harness.clock.now
+    let server = FakeMailServer()
+    server.appendBody(1, received: start - 3_600, size: 40_000)
+    server.appendBody(2, received: start - 7_200)
+    server.appendBody(3, received: start - 10_800)
+    for _ in 0..<3 { server.failNext(.fetchBody, with: transient(), afterElements: 1) }
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    var now = start
+    for (attempt, delay) in [(1, 5.0), (2, 10)] {
+      await harness.clock.waitForSleepers(1)
+      #expect(harness.clock.sleeperDeadlines == [now + delay], "attempt \(attempt)")
+      #expect(server.bodyFetchCount(uid: 1) == attempt)
+      #expect(server.sessionCount == attempt)
+      now += delay
+      harness.clock.advance(to: now)
+    }
+    // The third failure sets the body aside; the download goes on with the others after the
+    // next delay.
+    await harness.clock.waitForSleepers(1)
+    #expect(harness.clock.sleeperDeadlines == [now + 20])
+    now += 20
+    harness.clock.advance(to: now)
+    let first = await harness.waitForBodies(account, runs: 1)
+    #expect(first.bodies.failedCount == 1)
+    #expect(first.bodies.downloadedCount == 2)
+    #expect(first.finishedPasses == 1)
+    #expect(server.bodyFetchCount(uid: 1) == 3)
+
+    // A day later, it is tried again, and comes.
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(to: start + 15 + 86_400)
+    let second = await harness.waitForBodies(account, runs: 2)
+    #expect(second.bodies.failedCount == 0)
+    #expect(second.bodies.downloadedCount == 3)
+    #expect(server.bodyFetchCount(uid: 1) == 4)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+    await harness.engine.stop()
+  }
+
+  /// A connection that fails before any byte of a body arrived (no network) says nothing about
+  /// the body: however often it happens, the body is not set aside.
+  @Test func aConnectionFailingBeforeTheBodyStartsDoesNotCountAgainstIt() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 2)
+    for _ in 0..<5 { server.failNext(.fetchBody, with: transient(), afterElements: 0) }
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    var now = harness.clock.now
+    for delay in [5.0, 10, 20, 40, 60] {
+      await harness.clock.waitForSleepers(1)
+      #expect(harness.engine.status.accounts[account.id]?.bodies.failedCount == 0)
+      now += delay
+      harness.clock.advance(to: now)
+    }
+    let done = await harness.waitForBodies(account, runs: 1)
+    #expect(done.bodies.failedCount == 0)
+    #expect(done.bodies.downloadedCount == 2)
+    #expect(server.bodyFetchCount(uid: 1) == 6)
+    await harness.engine.stop()
+  }
+
+  /// A server that ends the session on every body: the download stops for the pass after a
+  /// few sessions, so it never reconnects in a loop; each body is asked for once.
+  @Test func aServerEndingTheSessionOnEveryBodyIsNotReconnectedToInALoop() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 8)
+    for _ in 0..<8 {
+      server.failNext(
+        .fetchBody, with: MailProviderError(.permanent, "protocol error", sessionEnded: true))
+    }
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    let first = await harness.waitUntil {
+      $0.accounts[account.id]?.bodies.failedCount == 5
+        && $0.accounts[account.id]?.bodies.isDownloading == false
+    }
+    #expect(first.accounts[account.id]?.activity == .idle)
+    #expect(server.bodyFetches.count == 5)
+    #expect(server.sessionCount == 5)
+    await harness.engine.syncNow(account.id)
+    let second = await harness.waitForBodies(account, runs: 1)
+    #expect(second.bodies.failedCount == 8)
+    #expect(server.bodyFetches.count == 8)
+    #expect(server.sessionCount == 8)
+    await harness.engine.syncNow(account.id)
+    await harness.waitForBodies(account, runs: 2)
+    #expect(server.bodyFetches.count == 8)
+    await harness.engine.stop()
+  }
+
+  @Test func aSignInRejectedDuringTheBodyDownloadHoldsTheAccount() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 3)
+    server.failNext(
+      .fetchBody, with: MailProviderError(.permanent, "protocol error", sessionEnded: true))
+    server.failNext(
+      .openSession,
+      with: MailProviderError(.authenticationRejected, "wrong password", sessionEnded: true),
+      skippingCalls: 1)
+    let account = try await addAccount(harness, "alice", server: server)
+    await harness.engine.start()
+    let issue = SyncIssue(kind: .authenticationRejected, detail: "wrong password")
+    let status = await harness.waitUntil {
+      $0.accounts[account.id]?.activity == .needsAttention(issue)
+    }
+    #expect(status.accounts[account.id]?.finishedPasses == 1)
+    #expect(await harness.engine.syncer(account.id)?.heldIssue == issue)
+    await harness.engine.stop()
+  }
+
+  @Test func aSessionUsedWronglyIsReportedAndStopsTheDownloadForThePass() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(expectBugs: true, bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 3)
+    server.failNext(
+      .fetchBody, with: MailProviderError(.invalidRequest, "busy", sessionEnded: false))
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    #expect(harness.bugs.count == 1)
+    #expect(server.bodyFetches.count == 1)
+    try await harness.syncOnce(account)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+  }
+
+  /// The server reports the mailbox reset while a body is fetched: its local copy is deleted
+  /// and synchronised again by the next pass.
+  @Test func aMailboxResetDuringTheBodyDownloadResetsTheMailbox() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let server = server(now: harness.clock.now, count: 3)
+    server.performDuring(.fetchBody, afterElements: 1) { server.resetValidity(of: "INBOX") }
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+    #expect(folder.files.isEmpty)
+    #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == MessageUIDSet())
+    try await harness.syncOnce(account)
+    let downloaded = try await expectBodiesConsistent(harness.database, account, server, folder)
+    #expect(downloaded["INBOX"] == [1, 2, 3])
+  }
+
+  // MARK: Tidying without a connection
+
+  /// An account held for its password still evicts bodies, when its retention shrinks and as
+  /// time passes; it signs in to nothing meanwhile.
+  @Test func aHeldAccountStillEvictsBodies() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let server = FakeMailServer()
+    server.appendBody(1, received: now - 5 * day)
+    server.appendBody(2, received: now - 20 * day)
+    let provider = GatedSignInProvider(server: server, gating: [], rejecting: [2])
+    var account = try await gatedAccount(harness, provider)
+    let id = account.id
+    await harness.engine.start()
+    await harness.waitForBodies(account, runs: 1)
+    #expect(folder.files.count == 2)
+    await harness.engine.syncNow(account.id)
+    let issue = SyncIssue(kind: .authenticationRejected, detail: "wrong password")
+    await harness.waitUntil { $0.accounts[id]?.activity == .needsAttention(issue) }
+
+    account.bodyRetention = .days(10)
+    try await harness.database.updateAccount(account)
+    await harness.engine.apply(account)
+    await harness.waitUntil { $0.accounts[id]?.bodies.downloadedCount == 1 }
+    #expect(folder.files.count == 1)
+
+    // Six days later the other one is outside the period too.
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(by: .seconds(6 * day))
+    await harness.waitUntil { $0.accounts[id]?.bodies.downloadedCount == 0 }
+    #expect(folder.files.isEmpty)
+    #expect(provider.openings == 2)
+    #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == [1...2])
+    await harness.engine.stop()
+  }
+}

@@ -12,6 +12,8 @@ struct SyncContext: Sendable {
   var policy: SyncPolicy
   var hub: SyncStatusHub
   var reportBug: @Sendable (String) -> Void
+  /// Where message bodies are stored; `nil` when the engine keeps no bodies.
+  var bodies: BodyStore?
 }
 
 /// Synchronises one account: one task, one session at a time, independent of every other
@@ -19,7 +21,8 @@ struct SyncContext: Sendable {
 ///
 /// The task runs passes over the account's mailboxes (see `AccountSyncer+Pass.swift`) and
 /// decides, from the kind of failure, whether to retry with backoff, to wait until told to, or
-/// to stop. Between passes it holds no connection.
+/// to stop. A pass brings the headers up to date; between passes the task downloads message
+/// bodies in the background (see `AccountSyncer+Bodies.swift`), then holds no connection.
 actor AccountSyncer {
   /// How the loop responds to a failed pass.
   enum FailureResponse: Equatable {
@@ -37,6 +40,9 @@ actor AccountSyncer {
     var relisted = false
     /// The paths of the mailboxes stored for the account after the last listing.
     var listed: Set<String> = []
+    /// When the pass went through every mailbox (some may have failed); the background body
+    /// download may follow.
+    var headersFinished: Date?
   }
 
   let id: AccountID
@@ -55,22 +61,38 @@ actor AccountSyncer {
   var stoppedMailboxes: [String: SyncIssue] = [:]
   /// The mailbox being synchronised and its progress, for the status.
   var progress: (path: String, stored: Int, total: Int)?
-  private var retryAttempt = 0
+  var retryAttempt = 0
   /// A failure that only the user can resolve and that a retry makes worse (see
   /// ``isHeldUntilNamed(_:)``): while set, no session is opened, across ``stop()`` and
   /// ``start()`` too, until the account is updated or synced by name.
-  private(set) var heldIssue: SyncIssue?
+  var heldIssue: SyncIssue?
   /// How many times the account was updated (with a retry) or synced by name. A pass that ends
   /// with a held failure holds it only when no such request arrived while it ran: a request
   /// that arrived meanwhile (new credentials while the old ones were being refused) is served
   /// by another pass, not lost.
-  private var namedRequests: UInt64 = 0
+  private(set) var namedRequests: UInt64 = 0
 
   // Waking the loop.
-  private var triggered = false
+  private(set) var triggered = false
   private var explicitRequested = false
   private var wakeUp: CheckedContinuation<Void, Never>?
   private var waitGeneration: UInt64 = 0
+  /// Whether a wait between passes was woken without a pass being asked for (``nudge()``).
+  private var nudged = false
+
+  // Message bodies (see `AccountSyncer+Bodies.swift`).
+  /// Whether the account's body files were reconciled with the store since the task started.
+  var bodiesReconciled = false
+  /// For tests: callers waiting for a condition on the on-demand fetches.
+  var onDemandObservers: [OnDemandObserver] = []
+  /// On-demand fetches by message, with the callers waiting for them.
+  var onDemand: [MessageID: OnDemandFetch] = [:]
+  var onDemandGeneration: UInt64 = 0
+  /// On-demand fetches running or waiting to run.
+  var onDemandRunning = 0
+  /// Runs on-demand fetches one at a time, on their own session.
+  let onDemandQueue = LifecycleQueue()
+  var onDemandSession: (any MailProviderSession)?
 
   init(account: Account, context: SyncContext) {
     self.id = account.id
@@ -116,6 +138,7 @@ actor AccountSyncer {
       loop.cancel()
       ending = loop
     }
+    await cancelOnDemandFetches()
     guard let ending else { return }
     await ending.value
     if self.ending == ending { self.ending = nil }
@@ -148,6 +171,12 @@ actor AccountSyncer {
     trigger(explicit: true)
   }
 
+  /// Runs a pass soon (the account's settings changed), without retrying what waits for the
+  /// user.
+  func requestPass() {
+    trigger(explicit: false)
+  }
+
   /// Whether a failure of this kind holds the account until it is updated or synced by name:
   /// retrying with the same secret or certificate fails again, and providers lock accounts after
   /// repeated failed sign-ins, so neither a start, nor a periodic pass, nor a sync of every
@@ -171,16 +200,42 @@ actor AccountSyncer {
     kind == .credentialsMissing
   }
 
+  /// Holds the account for `issue` when its kind holds until the account is named
+  /// (``isHeldUntilNamed(_:)``), unless the account was updated or synced by name since
+  /// `snapshot` (a value of ``namedRequests`` taken before signing in): that request (new
+  /// credentials while the old ones were being refused) is then served by another attempt, not
+  /// undone. The one rule for every path that signs in: passes, the background body download
+  /// and on-demand fetches.
+  ///
+  /// - Returns: Whether the account is held now.
+  @discardableResult
+  func hold(_ issue: SyncIssue, namedSince snapshot: UInt64) -> Bool {
+    guard Self.isHeldUntilNamed(issue.kind), namedRequests == snapshot else { return false }
+    heldIssue = issue
+    return true
+  }
+
   /// Runs one pass and closes its session, without the loop: for tests of the sync algorithm.
+  /// With bodies, it also tidies the body files first and downloads the queue after, and throws
+  /// what stopped that download.
   func syncOnce() async throws {
     passState = PassState()
     do {
+      try await maintainBodies()
       try await pass()
     } catch {
       await closeSession()
       throw Self.providerError(error)
     }
+    let end: BodyDownloadEnd
+    do {
+      end = try await downloadQueuedBodies(until: nil)
+    } catch {
+      await closeSession()
+      throw error
+    }
     await closeSession()
+    if let error = end.error { throw Self.providerError(error) }
   }
 
   // MARK: The loop
@@ -188,14 +243,17 @@ actor AccountSyncer {
   private func run(_ generation: UInt64) async {
     // A start is an explicit sync, except for a held failure.
     var explicit = true
+    bodiesReconciled = false
     loop: while !Task.isCancelled {
       if explicit { stoppedMailboxes = [:] }
+      // Local work only, so it is done whether the server can be reached or not.
+      await tidyBodies()
       if let held = heldIssue {
         hub.update(id) { status in
           status.activity = .needsAttention(held)
           status.nextSync = nil
         }
-        explicit = await waitForTrigger(until: nil)
+        explicit = await waitBetweenPasses(until: nil, downloading: false)
         continue
       }
       var response: FailureResponse?
@@ -206,7 +264,8 @@ actor AccountSyncer {
       } catch {
         response = respond(to: error)
       }
-      await closeSession()
+      // A successful pass leaves its session to the body download.
+      if response != nil || context.bodies == nil { await closeSession() }
       progress = nil
       let now = context.clock.now
       let deadline: Date?
@@ -236,9 +295,7 @@ actor AccountSyncer {
       case .attention(let issue):
         retryAttempt = 0
         // A named request during the pass (it also triggered the loop) gets another pass.
-        if Self.isHeldUntilNamed(issue.kind) && namedRequests == namedBeforePass {
-          heldIssue = issue
-        }
+        hold(issue, namedSince: namedBeforePass)
         let recheck =
           Self.isRecheckedPeriodically(issue.kind)
           ? now.addingTimeInterval(context.policy.periodicInterval.timeInterval) : nil
@@ -249,7 +306,9 @@ actor AccountSyncer {
           status.finishedPasses += 1
         }
       }
-      explicit = await waitForTrigger(until: deadline)
+      // Bodies only after a pass that went through the mailboxes.
+      explicit = await waitBetweenPasses(
+        until: deadline, downloading: passState.headersFinished != nil)
     }
     await closeSession()
     progress = nil
@@ -302,36 +361,109 @@ actor AccountSyncer {
 
   // MARK: Waking
 
-  /// Waits until `deadline` (forever when `nil`), a trigger or cancellation. Returns whether an
-  /// explicit sync was requested.
-  private func waitForTrigger(until deadline: Date?) async -> Bool {
-    if !triggered && !Task.isCancelled {
-      waitGeneration += 1
-      let generation = waitGeneration
-      let clock = context.clock
-      let timer = deadline.map { deadline in
-        Task {
-          guard (try? await clock.sleep(until: deadline)) != nil else { return }
-          self.wake(generation)
+  /// Between two passes: downloads bodies in the background (with `downloading`), tidies the
+  /// body files from time to time (every periodic interval, also while the account waits for
+  /// the user), and returns at `deadline` (never when `nil`), on a trigger, or on
+  /// cancellation. The download gives way to all three between two bodies, and pauses while
+  /// on-demand fetches run; a pass never waits for an on-demand fetch.
+  ///
+  /// - Returns: Whether an explicit sync was requested.
+  private func waitBetweenPasses(until deadline: Date?, downloading wanted: Bool) async -> Bool {
+    var downloading = wanted && context.bodies != nil
+    var retryAt: Date?
+    var attempt = 0
+    while !Task.isCancelled && !triggered {
+      let now = context.clock.now
+      if let deadline, now >= deadline { break }
+      if downloading && onDemandRunning == 0 && retryAt.map({ now >= $0 }) ?? true {
+        let end: BodyDownloadEnd
+        do {
+          end = try await downloadQueuedBodies(until: deadline)
+        } catch {
+          downloading = false
+          continue
         }
-      }
-      await withTaskCancellationHandler {
-        await withCheckedContinuation { continuation in
-          if triggered || Task.isCancelled {
-            continuation.resume()
-          } else {
-            wakeUp = continuation
-          }
+        switch end {
+        case .finished, .stopped:
+          downloading = false
+        case .interrupted:
+          break
+        case .retryLater:
+          // A failure that may pass: the download waits with the usual backoff (never a
+          // reconnection loop), and the next pass starts afresh.
+          attempt += 1
+          retryAt = context.clock.now.addingTimeInterval(
+            context.policy.retryDelay(attempt: attempt, random: context.random()))
+        case .held:
+          await closeSession()
+          return consumeTrigger()
         }
-      } onCancel: {
-        Task { await self.wake(generation) }
+        continue
       }
-      timer?.cancel()
+      // No connection is held while waiting.
+      await closeSession()
+      var wake = deadline
+      if downloading, let retryAt { wake = min(wake ?? retryAt, retryAt) }
+      var tidyAt: Date?
+      if context.bodies != nil {
+        let at = now.addingTimeInterval(context.policy.periodicInterval.timeInterval)
+        tidyAt = at
+        wake = min(wake ?? at, at)
+      }
+      await sleep(until: wake)
+      let woken = context.clock.now
+      if let tidyAt, !triggered, woken >= tidyAt, deadline.map({ woken < $0 }) ?? true {
+        await tidyBodies()
+      }
     }
+    await closeSession()
+    return consumeTrigger()
+  }
+
+  /// Waits until `deadline` (forever when `nil`), a trigger, a nudge (``nudge()``), or
+  /// cancellation.
+  private func sleep(until deadline: Date?) async {
+    defer { nudged = false }
+    guard !triggered && !nudged && !Task.isCancelled else { return }
+    waitGeneration += 1
+    let generation = waitGeneration
+    let clock = context.clock
+    let timer = deadline.map { deadline in
+      Task {
+        guard (try? await clock.sleep(until: deadline)) != nil else { return }
+        self.wake(generation)
+      }
+    }
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if triggered || nudged || Task.isCancelled {
+          continuation.resume()
+        } else {
+          wakeUp = continuation
+        }
+      }
+    } onCancel: {
+      Task { await self.wake(generation) }
+    }
+    timer?.cancel()
+  }
+
+  /// Takes the trigger: returns whether an explicit sync was requested.
+  private func consumeTrigger() -> Bool {
     let explicit = explicitRequested
     triggered = false
     explicitRequested = false
     return explicit
+  }
+
+  /// Wakes a wait between passes without asking for a pass: the background download may go on
+  /// (an on-demand fetch ended).
+  func nudge() {
+    nudged = true
+    if let wakeUp {
+      self.wakeUp = nil
+      wakeUp.resume()
+    }
   }
 
   private func wake(_ generation: UInt64) {
@@ -340,7 +472,7 @@ actor AccountSyncer {
     wakeUp.resume()
   }
 
-  private func trigger(explicit: Bool) {
+  func trigger(explicit: Bool) {
     triggered = true
     if explicit { explicitRequested = true }
     if let wakeUp {

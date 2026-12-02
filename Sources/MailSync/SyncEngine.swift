@@ -62,17 +62,22 @@ public actor SyncEngine {
   ///   - policy: Batch size, retry delays and the periodic interval.
   ///   - reportBug: Called when the engine finds a bug of its own (a session used wrongly).
   ///     Tests make it fail the test.
+  ///   - bodiesDirectory: Where message bodies are stored as files (0015), normally a directory
+  ///     next to the database that holds nothing else; it is created owner-only when needed.
+  ///     With `nil`, the engine neither downloads nor returns bodies.
   public init(
     database: MailDatabase,
     providerFactory: @escaping ProviderFactory,
     clock: any SyncClock = SystemSyncClock(),
     random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
     policy: SyncPolicy = SyncPolicy(),
-    reportBug: @escaping @Sendable (String) -> Void = SyncEngine.defaultBugReporter
+    reportBug: @escaping @Sendable (String) -> Void = SyncEngine.defaultBugReporter,
+    bodiesDirectory: URL? = nil
   ) {
     context = SyncContext(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
-      policy: policy, hub: SyncStatusHub(), reportBug: reportBug)
+      policy: policy, hub: SyncStatusHub(), reportBug: reportBug,
+      bodies: bodiesDirectory.map { BodyStore(directory: $0, database: database) })
   }
 
   // MARK: Accounts
@@ -137,14 +142,31 @@ public actor SyncEngine {
       }
       syncers[id] = nil
       context.hub.remove(id)
+      // The rows are gone, so the files are no body of anything any more. When deleting them
+      // fails, the next start deletes them (`removeAccounts(notIn:)`).
+      if let bodies = context.bodies {
+        try? bodies.removeAccount(id)
+        try? await context.database.removeBodyGarbage(of: id)
+      }
     }
   }
 
   // MARK: Running
 
   /// Starts syncing every account the engine knows.
+  ///
+  /// With a bodies directory, the started engine is the one that tidies it: it deletes the
+  /// body files of deleted accounts, reconciles files with the store, evicts and deletes body
+  /// files, and downloads bodies in the background. Start one engine per bodies directory at a
+  /// time (the process that syncs); other processes may only read bodies and fetch them on
+  /// demand (``body(of:progress:)`` on an engine that is not started), which never deletes
+  /// anything.
   public func start() async {
     await lifecycle.run {
+      if let bodies = context.bodies, let accounts = try? await context.database.accounts() {
+        // Body files of accounts deleted from the store (a crash before their files were).
+        try? bodies.removeAccounts(notIn: Set(accounts.map(\.id)))
+      }
       isRunning = true
       for syncer in syncers.values { await syncer.start() }
     }
@@ -193,8 +215,57 @@ public actor SyncEngine {
     context.hub.subscribe(bufferingPolicy: bufferingPolicy)
   }
 
+  // MARK: Bodies
+
+  /// The raw content of a stored message (0015), as a file: at once when it is stored on the
+  /// device (recording that it was opened), otherwise fetched from the server now, ahead of the
+  /// background download, stored, and returned.
+  ///
+  /// Callers asking for the same body share one download. Cancelling the call stops waiting;
+  /// the download stops when no caller waits any more. The account must be known to the engine
+  /// (``add(_:)``), running or not.
+  ///
+  /// Works in a process that does not sync (an engine never started): it reads the stored body
+  /// or fetches it, and deletes nothing (see ``start()``).
+  ///
+  /// - Parameter progress: Called as the body arrives, when it is fetched.
+  /// - Throws: ``BodyFetchError``, or `CancellationError`.
+  public func body(
+    of message: MessageID, progress: (@Sendable (BodyProgress) -> Void)? = nil
+  ) async throws -> MessageBody {
+    guard let bodies = context.bodies else { throw BodyFetchError(.notConfigured) }
+    let record: BodyRecord?
+    do {
+      if let stored = try await bodies.storedBody(message, openedAt: context.clock.now) {
+        return stored
+      }
+      record = try await context.database.bodyRecord(of: message)
+    } catch {
+      throw BodyFetchError.storage(error)
+    }
+    guard let record else { throw BodyFetchError(.messageNotFound) }
+    guard let syncer = syncers[record.target.accountID] else {
+      throw BodyFetchError(.accountUnknown)
+    }
+    return try await syncer.body(of: record.target, progress: progress)
+  }
+
+  /// Uses an account's new settings (such as its body retention) from now on and applies them
+  /// soon (a pass runs, which downloads or evicts bodies), without retrying failures that wait
+  /// for the user. Does nothing for an unknown account.
+  package func apply(_ account: Account) async {
+    await lifecycle.run {
+      guard let syncer = syncers[account.id] else { return }
+      await syncer.update(account, retrying: false)
+      await syncer.requestPass()
+    }
+  }
+
   // MARK: Tests
 
   /// The syncer of an account, for tests of the sync algorithm.
   func syncer(_ id: AccountID) -> AccountSyncer? { syncers[id] }
+
+  /// The store of body files, for tests.
+  var bodyStore: BodyStore? { context.bodies }
 }

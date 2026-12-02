@@ -79,22 +79,77 @@ public struct AccountSyncStatus: Hashable, Sendable {
   public var finishedPasses: Int
   /// The account's mailboxes, in the order they are synchronised.
   public var mailboxes: [MailboxSyncStatus]
+  /// Where the background download of message bodies stands.
+  public var bodies: BodyDownloadStatus
 
   /// Creates a status value.
   public init(
     activity: Activity = .stopped, lastSuccessfulSync: Date? = nil, nextSync: Date? = nil,
-    finishedPasses: Int = 0, mailboxes: [MailboxSyncStatus] = []
+    finishedPasses: Int = 0, mailboxes: [MailboxSyncStatus] = [],
+    bodies: BodyDownloadStatus = BodyDownloadStatus()
   ) {
     self.activity = activity
     self.lastSuccessfulSync = lastSuccessfulSync
     self.nextSync = nextSync
     self.finishedPasses = finishedPasses
     self.mailboxes = mailboxes
+    self.bodies = bodies
   }
 
   /// The status of the mailbox at `path`, if it is listed.
   public func mailbox(_ path: String) -> MailboxSyncStatus? {
     mailboxes.first { $0.path == path }
+  }
+}
+
+/// Where the background download of one account's message bodies stands (0015).
+///
+/// The counts are taken from the store when the download starts and as it goes; they cover the
+/// account's retention period (every message when it keeps everything). The background
+/// download runs after each header sync, between passes: the account's
+/// ``AccountSyncStatus/activity``, ``AccountSyncStatus/finishedPasses`` and
+/// ``AccountSyncStatus/lastSuccessfulSync`` are about headers only.
+public struct BodyDownloadStatus: Hashable, Sendable {
+  /// Whether bodies are being downloaded in the background right now.
+  public var isDownloading: Bool
+  /// Bodies still to download in the background.
+  public var queuedCount: Int
+  /// The sizes of the queued bodies added up, as their headers declare them.
+  public var queuedBytes: Int64
+  /// Bodies stored on the device, in the retention period or not (opened ones are kept for a
+  /// while).
+  public var downloadedCount: Int
+  /// The sizes of the stored bodies added up.
+  public var downloadedBytes: Int64
+  /// Bodies in the retention period left for on demand because they are larger than
+  /// ``SyncPolicy/backgroundBodySizeLimit`` ("not downloaded: large").
+  public var skippedLargeCount: Int
+  /// Bodies in the retention period that the background download stopped trying: for good
+  /// (the server refused them), or for now (set aside for ``SyncPolicy/bodyCoolDown`` after
+  /// repeated failures). They are still fetched on demand.
+  public var failedCount: Int
+  /// How many times the background download went through its whole queue since the engine
+  /// started (it then waits for the next pass).
+  public var completedRuns: Int
+  /// Why bodies cannot be stored right now (the device is full, the bodies directory cannot be
+  /// used), or `nil`.
+  public var storageIssue: BodyFetchError?
+
+  /// Creates a status value.
+  public init(
+    isDownloading: Bool = false, queuedCount: Int = 0, queuedBytes: Int64 = 0,
+    downloadedCount: Int = 0, downloadedBytes: Int64 = 0, skippedLargeCount: Int = 0,
+    failedCount: Int = 0, completedRuns: Int = 0, storageIssue: BodyFetchError? = nil
+  ) {
+    self.isDownloading = isDownloading
+    self.queuedCount = queuedCount
+    self.queuedBytes = queuedBytes
+    self.downloadedCount = downloadedCount
+    self.downloadedBytes = downloadedBytes
+    self.skippedLargeCount = skippedLargeCount
+    self.failedCount = failedCount
+    self.completedRuns = completedRuns
+    self.storageIssue = storageIssue
   }
 }
 

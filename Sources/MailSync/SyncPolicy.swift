@@ -28,6 +28,22 @@ public struct SyncPolicy: Hashable, Sendable {
   /// the sessions one pass opens (for example against a server that refuses every other
   /// mailbox); the account then retries after a backoff delay. Values below 1 count as 1.
   public var mailboxFailuresPerPassLimit = 5
+  /// The largest message, by the size its header declares, whose body the background download
+  /// fetches (0015 leaves open whether large attachments follow the retention period; in stage
+  /// 1 they do not). Larger bodies are fetched only on demand, and the status counts them
+  /// (``BodyDownloadStatus/skippedLargeCount``). 25 MB by default.
+  public var backgroundBodySizeLimit: Int64 = 25 * 1024 * 1024
+  /// How long a body opened on demand is kept after it was last opened, even when its message
+  /// is outside the account's retention period. 30 days by default.
+  public var openedBodyGracePeriod: Duration = .seconds(30 * 24 * 60 * 60)
+  /// How many times the background download tries a body whose download fails in a way that
+  /// may pass (the connection dropped after part of the body had arrived) before it sets the
+  /// body aside for ``bodyCoolDown``. A failure before any byte of the body arrived (no network)
+  /// does not count against the body. Values below 1 count as 1.
+  public var bodyAttemptLimit = 3
+  /// How long the background download leaves a body alone after ``bodyAttemptLimit`` failures
+  /// before it tries the body again; on demand still tries it at once. 24 hours by default.
+  public var bodyCoolDown: Duration = .seconds(24 * 60 * 60)
 
   /// Creates a policy.
   public init(
