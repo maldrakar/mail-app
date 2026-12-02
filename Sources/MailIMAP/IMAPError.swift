@@ -36,6 +36,16 @@ public enum IMAPError: Error, Sendable, Hashable {
   /// ``IMAPConfiguration/maximumResponseSize``. Every result before it was delivered; nothing
   /// after it was. `uid` is the message being read when it is known. The connection is closed.
   case responseTooLarge(limit: Int, uid: UInt32?)
+  /// The server's data for one message (in a FETCH response) cannot be used: the parser could
+  /// not read the response (for example a BODYSTRUCTURE of thousands of parts, which
+  /// swift-nio-imap gives up on), the message's UID or INTERNALDATE is invalid, or the command
+  /// ended before all of the message's data arrived. Every result before it was delivered;
+  /// nothing after it was. `uid` is the message when it is known. The connection is closed:
+  /// after a parser failure the rest of the byte stream cannot be trusted.
+  ///
+  /// A response the parser cannot read outside a FETCH response is a
+  /// ``protocolViolation(_:)``.
+  case unreadableMessageData(uid: UInt32?, detail: String)
   /// Another command is still running on this connection (one command at a time). Nothing was
   /// sent; the running command is not affected.
   case commandInProgress
@@ -108,6 +118,9 @@ extension IMAPError: CustomStringConvertible {
       "the connection was closed" + (detail.map { ": \($0)" } ?? "")
     case .responseTooLarge(let limit, let uid):
       "a response element exceeded \(limit) bytes" + (uid.map { " (UID \($0))" } ?? "")
+    case .unreadableMessageData(let uid, let detail):
+      "the server's data for "
+        + (uid.map { "UID \($0)" } ?? "a message") + " cannot be read: \(detail)"
     case .commandInProgress: "another command is running on this connection"
     case .streamReadConcurrently: "another task is already reading this stream"
     case .connectionUnavailable(let reason): "the connection is closed: \(reason)"

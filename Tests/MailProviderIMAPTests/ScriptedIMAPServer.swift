@@ -199,11 +199,12 @@ final class ScriptedConnection {
   }
 
   /// One FETCH response of a full header fetch: subject "Message `uid`" and `recipients` To
-  /// addresses (about 45 bytes each). With `envelopeFirst`, ENVELOPE precedes UID, as RFC 9051
-  /// allows: the IMAP layer then cannot name a message whose ENVELOPE is too large.
-  static func fullResponse(_ uid: Int, recipients: Int = 1, envelopeFirst: Bool = false)
-    -> String
-  {
+  /// addresses (about 45 bytes each). With `envelopeFirst`, ENVELOPE and BODYSTRUCTURE precede
+  /// UID, as RFC 9051 allows: the IMAP layer then cannot name a message whose ENVELOPE or
+  /// BODYSTRUCTURE it cannot take. `structure` replaces the one-part BODYSTRUCTURE.
+  static func fullResponse(
+    _ uid: Int, recipients: Int = 1, envelopeFirst: Bool = false, structure: String? = nil
+  ) -> String {
     let to = (0..<recipients).map { "(\"Recipient \($0)\" NIL \"r\($0)\" \"example.test\")" }
       .joined()
     let envelope =
@@ -211,10 +212,13 @@ final class ScriptedConnection {
       + "((NIL NIL \"a\" \"x.test\")) NIL NIL (\(to)) NIL NIL NIL \"<m\(uid)@x.test>\")"
     let attributes =
       "UID \(uid) FLAGS () INTERNALDATE \"28-May-2026 12:00:00 +0000\" RFC822.SIZE 100"
-    let tail =
-      "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL) "
-      + "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)"
-    let items = envelopeFirst ? "\(envelope) \(attributes)" : "\(attributes) \(envelope)"
+    let body =
+      "BODYSTRUCTURE "
+      + (structure ?? "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL)")
+    let tail = "BODY[HEADER.FIELDS (REFERENCES)] {2}\r\n\r\n)"
+    let items =
+      envelopeFirst
+      ? "\(envelope) \(body) \(attributes)" : "\(attributes) \(envelope) \(body)"
     return "* \(uid) FETCH (\(items) \(tail)"
   }
 
@@ -240,7 +244,8 @@ final class ScriptedConnection {
   /// minimal and full header fetches. `answer` gives the UIDs to send for the requested existing
   /// ones, in that order; it may reorder, repeat, or add UIDs that were not requested. Within
   /// one command, the first copy of a UID is sent with no flags and later copies with `\Seen`,
-  /// so a test can tell which copy won. `full` gives a full fetch's response for a UID.
+  /// so a test can tell which copy won. `full` gives a full fetch's response for a UID, and
+  /// `minimal`, when set, a minimal fetch's.
   /// `search` gives the set an ESEARCH answer lists (by default the matching UIDs, compacted).
   /// Any other command fails the script. Returns the commands received, without tags, and adds
   /// them to `log`.
@@ -248,6 +253,7 @@ final class ScriptedConnection {
   func serveInbox(
     uids existing: [Int], answer: ([Int]) -> [Int] = { $0 },
     full: (Int) -> String = { ScriptedConnection.fullResponse($0) },
+    minimal: ((Int) -> String)? = nil,
     search: ([Int]) -> String = { ScriptedConnection.compact($0) },
     log: CommandLog? = nil
   ) async throws -> [String] {
@@ -288,7 +294,8 @@ final class ScriptedConnection {
           copies[uid, default: 0] += 1
           switch String(words[3]) {
           case "(UID)": lines.append("* \(uid) FETCH (UID \(uid))")
-          case Self.minimalItems: lines.append(Self.minimalResponse(uid, flags: flags))
+          case Self.minimalItems:
+            lines.append(minimal?(uid) ?? Self.minimalResponse(uid, flags: flags))
           case Self.fullItems: lines.append(full(uid))
           default: throw ScriptFailure(description: "unexpected \(text)")
           }

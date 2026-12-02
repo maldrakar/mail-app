@@ -431,8 +431,8 @@ struct HostileStructureTests {
   /// batch is delivered either way, and the structure's mapping and encoding (recursive) cope.
   ///
   /// (Around 7,000 parts, swift-nio-imap no longer parses the BODYSTRUCTURE, and its fallback
-  /// for unreadable ones gives up beyond 200,000 bytes: the response is then a protocol
-  /// violation, which fails the batch without crashing: a known limit, not covered here.)
+  /// for unreadable ones gives up beyond 200,000 bytes: see
+  /// ``aBodyStructureOfThousandsOfPartsIsUnreadableDataOfThatMessage()``.)
   @Test func deepAndWideBodyStructuresDoNotStopTheBatch() async throws {
     let leaf = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)"
     var deep = leaf
@@ -448,5 +448,79 @@ struct HostileStructureTests {
     #expect(structure.root.parts?.count == 1_000)
     #expect(headers[0].sentDate == nil)
     #expect(headers[2].bodyStructure != nil)
+  }
+
+  /// A multipart BODYSTRUCTURE of 8,000 parts (about 330 KB, within the 1 MiB limit), as any
+  /// sender can produce. Beyond 200,000 bytes swift-nio-imap gives up on it.
+  static let thousandsOfParts =
+    "(" + String(repeating: "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)", count: 8_000)
+    + " \"MIXED\")"
+
+  /// Serves `responses` to one header fetch of UIDs 1 to 3 (the client may close the connection
+  /// while they arrive), and returns what the stream delivered and the error it threw.
+  private func fetchThreeFailing(_ responses: String) async throws -> (
+    delivered: [UInt32], error: (any Error)?, connectionClosed: Bool
+  ) {
+    let server = try await ScriptedServer.start { session in
+      try await prelude(session)
+      let tag = try await session.expect("UID FETCH 1:3 ", prefix: true)
+      try? await session.send(responses + "\(tag) OK done\r\n")
+      try? await session.drain()
+    }
+    let connection = try await openInbox(server)
+    var delivered: [UInt32] = []
+    var thrown: (any Error)?
+    do {
+      try await connection.fetchHeaders(uids: [1...3]) { stream in
+        for try await header in stream { delivered.append(header.header.uid) }
+      }
+    } catch {
+      thrown = error
+    }
+    var closed = false
+    do {
+      _ = try await connection.examine("INBOX")
+    } catch IMAPError.connectionUnavailable {
+      closed = true
+    }
+    await connection.close()
+    try await server.result()
+    return (delivered, thrown, closed)
+  }
+
+  /// The reproduction of a mailbox that stopped syncing for good: the parser fails on one
+  /// message's BODYSTRUCTURE of thousands of parts. That is an error about that message's data,
+  /// naming it (so the provider can fetch it with minimal items and the rest without it), after
+  /// the message before it was delivered; the connection is closed (the byte stream cannot be
+  /// trusted after a parser failure).
+  @Test func aBodyStructureOfThousandsOfPartsIsUnreadableDataOfThatMessage() async throws {
+    let result = try await fetchThreeFailing(
+      hostileResponse(uid: 1, date: "NIL")
+        + hostileResponse(uid: 2, date: "NIL", structure: Self.thousandsOfParts)
+        + hostileResponse(uid: 3, date: "NIL"))
+    #expect(result.delivered == [1])
+    guard case IMAPError.unreadableMessageData(let uid, let detail)? = result.error else {
+      Issue.record("unexpected error: \(String(describing: result.error))")
+      return
+    }
+    #expect(uid == 2)
+    #expect(detail.hasPrefix("unparseable response"))
+    #expect(result.connectionClosed)
+  }
+
+  /// An INTERNALDATE that is no instant (a zone of 24 hours and 60 minutes), which the parser
+  /// refuses: an error about that message's data, naming it, not a protocol violation of the
+  /// whole fetch.
+  @Test func anInvalidInternalDateIsUnreadableDataOfThatMessage() async throws {
+    let invalid = hostileResponse(uid: 2, date: "NIL").replacingOccurrences(
+      of: "\"28-May-2026 12:00:00 +0000\"", with: "\"28-May-2026 12:00:00 +2460\"")
+    let result = try await fetchThreeFailing(hostileResponse(uid: 1, date: "NIL") + invalid)
+    #expect(result.delivered == [1])
+    guard case IMAPError.unreadableMessageData(let uid, _)? = result.error else {
+      Issue.record("unexpected error: \(String(describing: result.error))")
+      return
+    }
+    #expect(uid == 2)
+    #expect(result.connectionClosed)
   }
 }

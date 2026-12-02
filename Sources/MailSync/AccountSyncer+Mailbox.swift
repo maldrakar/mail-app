@@ -8,7 +8,8 @@ import MailStore
 /// ## What the stored sync state means
 /// - `uidValidity`: the validity every stored UID belongs to.
 /// - `uidNext` (N): every message with a UID below N is stored, except, while a first sync is
-///   unfinished, the ones it has not reached yet.
+///   unfinished, the ones it has not reached yet, and the messages the provider could not read
+///   at all, not even a minimal header (see `fetchAndStore`).
 /// - `highestModSeq` (C): every stored message's flags are at least as recent as C, and every
 ///   message removed after C is reported by `fetchChanges(since: C)`. A message fetched after
 ///   the status that gave C is newer than C, so this holds for messages stored later too.
@@ -71,7 +72,7 @@ extension AccountSyncer {
 
     // 2. New mail: the UIDs from N on that are not stored, oldest first. Then N becomes the
     //    next UID of `status`: every message below it existed when the fetch started, so the
-    //    completed fetch delivered it.
+    //    completed fetch delivered it (or skipped it as unreadable, see `fetchAndStore`).
     let floor = state.uidNext ?? 1
     if status.nextUID.map({ $0 > floor }) ?? true {
       let stored = MessageUIDSet(try await database.storedUIDRanges(in: mailbox.id))
@@ -214,24 +215,82 @@ extension AccountSyncer {
   // MARK: Headers
 
   /// Fetches the headers of `wanted` in batches and stores each batch with `state` in one
-  /// transaction. Follows the provider's recipe for headers too large for its limits: they
-  /// are stored with minimal detail at the end.
+  /// transaction. Follows the provider's recipe for headers it cannot take in full (too large
+  /// for its limits, or unreadable, ``MailProviderError/Kind/messageTooLarge``): they are stored
+  /// with minimal detail at the end. A message whose minimal header cannot be read either is
+  /// skipped: it is not stored, and once this fetch completes no later pass asks for it again
+  /// (only a mailbox synchronised from scratch does). The provider reports that only when the
+  /// server sends unreadable data for what the server itself sets (flags, date, size), never
+  /// because of what a message's sender wrote.
   ///
-  /// - Returns: The UIDs stored.
+  /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them, the
+  /// messages named so far are still stored minimal (one more attempt), then this throws a
+  /// ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and the next
+  /// pass goes on from what is stored. So one call ends at most `limit + 1` sessions on such
+  /// errors, whatever the server sends.
+  ///
+  /// - Returns: The UIDs stored, and the UIDs skipped as unreadable.
   @discardableResult
   func fetchAndStore(
     _ wanted: MessageUIDSet, order: HeaderFetchOptions.Order, in mailbox: Mailbox,
     validity: MailboxValidity, state: MailboxSyncState
   ) async throws -> MessageUIDSet {
     guard !wanted.isEmpty else { return MessageUIDSet() }
-    let original = HeaderFetchOptions(order: order, batchSize: context.policy.batchSize)
+    var recoveries = HeaderRecoveries(limit: max(context.policy.headerRecoveryLimit, 1))
+    let full = try await fetchAndStore(
+      wanted, detail: .full, order: order, in: mailbox, validity: validity, state: state,
+      recoveries: &recoveries)
+    var delivered = full.delivered
+    var complete = full.complete
+    var skipped = MessageUIDSet()
+    if !full.named.isEmpty {
+      let minimal = try await fetchAndStore(
+        full.named, detail: .minimal, order: order, in: mailbox, validity: validity,
+        state: state, recoveries: &recoveries)
+      delivered = delivered.union(minimal.delivered)
+      skipped = minimal.named
+      complete = complete && minimal.complete
+    }
+    guard complete else {
+      throw MailProviderError(
+        .transient,
+        "\(recoveries.used) header responses in \(mailbox.path) could not be taken in full or "
+          + "read at all (each ends the session); what arrived is stored, the next pass goes on",
+        sessionEnded: false)
+    }
+    return delivered.union(skipped)
+  }
+
+  /// The errors about one message's header that one fetch has recovered from, and how many it
+  /// may.
+  struct HeaderRecoveries {
+    let limit: Int
+    var used = 0
+
+    var isExhausted: Bool { used >= limit }
+  }
+
+  /// One run of the provider's recipe at one detail level: fetches `wanted` in batches, stores
+  /// each batch, and sets aside the messages that ``MailProviderError/Kind/messageTooLarge``
+  /// errors name. Counts each such error in `recoveries`, and stops once they are exhausted (a
+  /// run whose budget is already spent still makes one attempt).
+  ///
+  /// - Returns: The UIDs stored, the UIDs set aside, and whether every message of `wanted` was
+  ///   either (`false` when it stopped on the budget).
+  private func fetchAndStore(
+    _ wanted: MessageUIDSet, detail: HeaderFetchOptions.Detail,
+    order: HeaderFetchOptions.Order, in mailbox: Mailbox, validity: MailboxValidity,
+    state: MailboxSyncState, recoveries: inout HeaderRecoveries
+  ) async throws -> (delivered: MessageUIDSet, named: MessageUIDSet, complete: Bool) {
+    let original = HeaderFetchOptions(
+      order: order, batchSize: context.policy.batchSize, detail: detail)
     var options = original
     // The recipe's two sets, kept across attempts.
     var delivered = MessageUIDSet()
-    var tooLarge = MessageUIDSet()
+    var named = MessageUIDSet()
     while true {
-      let remaining = wanted.subtracting(delivered).subtracting(tooLarge)
-      if remaining.isEmpty { break }
+      let remaining = wanted.subtracting(delivered).subtracting(named)
+      if remaining.isEmpty { return (delivered, named, true) }
       let session = try await usableSession()
       do {
         let leftEarly = try await session.fetchHeaders(
@@ -242,8 +301,8 @@ extension AccountSyncer {
             try await store(batch, in: mailbox, state: state)
             delivered = delivered.union(MessageUIDSet(uids: batch.map(\.uid)))
             deliveredInAttempt += batch.count
-            // In batches of one after an unnamed too-large error: past the failed batch, go
-            // back to the original batch size.
+            // In batches of one after an unnamed error: past the failed batch, go back to the
+            // original batch size.
             if options.batchSize < original.batchSize
               && deliveredInAttempt >= original.batchSize
             {
@@ -256,15 +315,16 @@ extension AccountSyncer {
           options = original
           continue
         }
-        break
+        return (delivered, named, true)
       } catch let error as MailProviderError where error.kind == .messageTooLarge {
+        recoveries.used += 1
         if let uid = error.uid {
           guard remaining.contains(uid) else {
             throw MailProviderError(
               .permanent, "the provider named UID \(uid) as too large, which was not requested",
               sessionEnded: false)
           }
-          tooLarge.insert(uid)
+          named.insert(uid)
           options = original
         } else {
           guard options.batchSize > 1 else {
@@ -274,21 +334,9 @@ extension AccountSyncer {
           }
           options.batchSize = 1
         }
+        if recoveries.isExhausted { return (delivered, named, false) }
       }
     }
-    if !tooLarge.isEmpty {
-      let minimal = HeaderFetchOptions(
-        order: order, batchSize: original.batchSize, detail: .minimal)
-      try await usableSession().fetchHeaders(
-        in: mailbox.path, validity: validity, uids: tooLarge, options: minimal
-      ) { stream in
-        for try await batch in stream {
-          try await store(batch, in: mailbox, state: state)
-          delivered = delivered.union(MessageUIDSet(uids: batch.map(\.uid)))
-        }
-      }
-    }
-    return delivered
   }
 
   private func store(_ batch: [MessageHeader], in mailbox: Mailbox, state: MailboxSyncState)

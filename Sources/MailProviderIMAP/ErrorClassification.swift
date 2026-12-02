@@ -18,6 +18,7 @@ import MailProvider
 /// | `protocolViolation`               | `permanent`              | yes          |
 /// | `connectionClosed`                | `transient`              | yes          |
 /// | `responseTooLarge`                | `permanent` (5)          | yes          |
+/// | `unreadableMessageData`           | `permanent` (5)          | yes          |
 /// | `commandInProgress`               | `invalidRequest`         | no           |
 /// | `streamReadConcurrently`          | `invalidRequest`         | no           |
 /// | `connectionUnavailable`           | `transient`              | yes          |
@@ -44,13 +45,16 @@ import MailProvider
 ///     `authenticationRejected`. The IMAP layer reports a BAD to LOGIN as `authenticationFailed`
 ///     and a BAD to AUTHENTICATE as `commandFailed`; both end up `permanent`.
 /// (5) The detail says during which operation it happened. The one exception is a header batch
-///     fetch (`HeaderBatchSource`): there it is `messageTooLarge`, because the batch's commands
-///     cover no other message that might exist, so it concerns the header of a message of the
-///     batch; the error names that message when the IMAP layer had its UID (a server may send
-///     ENVELOPE or BODYSTRUCTURE before UID) or when the batch holds one UID. Everywhere else
-///     (opening a mailbox, listing mailboxes or UIDs, a change stream, a body) a response too
-///     large is not about one message's header: the recovery recipe for `messageTooLarge` must
-///     not loop on it.
+///     fetch (`HeaderBatchSource`): there both are `messageTooLarge` (one message's header
+///     cannot be taken in full: too large, or its FETCH data unreadable), because the batch's
+///     commands cover no other message that might exist, so they concern the header of a
+///     message of the batch; the error names that message when the IMAP layer had its UID (a
+///     server may send ENVELOPE or BODYSTRUCTURE before UID) or when the batch holds one UID.
+///     Everywhere else (opening a mailbox, listing mailboxes or UIDs, a change stream, a body)
+///     they are not about one message's header: the recovery recipe for `messageTooLarge` must
+///     not loop on them. (The IMAP layer reports `unreadableMessageData` only for data inside a
+///     FETCH response; a response the parser cannot read anywhere else is a
+///     `protocolViolation`, `permanent` everywhere.)
 ///
 /// "Session ends" mirrors `IMAPConnection`'s concurrency contract: after these errors the
 /// connection is closed.
@@ -81,11 +85,19 @@ enum ErrorClassification {
     if let detail = serverErrorDetail(error, serverBye: serverBye) {
       classified.detail = detail
     }
-    if case IMAPError.responseTooLarge = error, let operation {
+    if let operation, Self.namesTheOperation(error) {
       classified.detail += " while \(operation)"
     }
     classified.detail = Redaction.remove(secrets, from: classified.detail)
     return classified
+  }
+
+  /// Whether the detail of `error` says during which operation it happened (note 5).
+  private static func namesTheOperation(_ error: any Error) -> Bool {
+    switch error as? IMAPError {
+    case .responseTooLarge?, .unreadableMessageData?: true
+    default: false
+    }
   }
 
   /// How the detail of an error the server reported begins.
@@ -139,7 +151,7 @@ enum ErrorClassification {
       return MailProviderError(kind(of: response), detail, sessionEnded: false)
     case .protocolViolation:
       return MailProviderError(.permanent, detail, sessionEnded: true)
-    case .responseTooLarge:
+    case .responseTooLarge, .unreadableMessageData:
       return MailProviderError(.permanent, detail, sessionEnded: true)
     case .commandInProgress, .streamReadConcurrently, .noMailboxSelected, .invalidArgument:
       return MailProviderError(.invalidRequest, detail, sessionEnded: false)
