@@ -22,8 +22,9 @@ enum Schema {
   /// - `message.bodyFailure`: why the background download stopped trying this body for good
   ///   (the server refused it); `NULL` while it is still wanted. An on-demand fetch still tries
   ///   it.
-  /// - `message.bodyAttempts`: failures that may pass (a dropped connection while the body was
-  ///   arriving), counted towards the policy's limit.
+  /// - `message.bodyAttempts`: failures that may pass or may not be about the body (a dropped
+  ///   connection while the body was arriving, a broken session), counted towards the policy's
+  ///   limit.
   /// - `message.bodyRetryAfter`: integer milliseconds since 1970; after that many failures the
   ///   background download sets the body aside until then, and tries it again afterwards.
   /// - `bodyGarbage`: body files to delete, one row per message whose stored body stopped

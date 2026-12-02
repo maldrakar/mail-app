@@ -41,7 +41,8 @@ import MailStore
 ///
 /// Every failure that ends the session counts; after ``SyncPolicy/mailboxFailuresPerPassLimit``
 /// of them the download stops until the next pass, so a server failing every body is not
-/// reconnected to in a loop.
+/// reconnected to in a loop. A body whose download failed is not asked for again in the same
+/// run, so one body never takes every attempt of a run.
 ///
 /// ## Tidying
 /// Local work, without a connection, at every pass and every periodic interval in between (also
