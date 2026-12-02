@@ -82,6 +82,32 @@ struct UnreadableHeaderTests {
     }
   }
 
+  /// A budget of 1 and a server that does not name the culprit (it sends BODYSTRUCTURE before
+  /// the UID): the unnamed error is still followed by the attempt in batches of one that names
+  /// it, so the first pass stores it minimal along with everything before it, and the second
+  /// pass completes the mailbox. (Before, the unnamed error spent the whole budget: every pass
+  /// stopped at the same batch, storing nothing more.)
+  @Test func aBudgetOfOneStillMakesProgressWhenTheCulpritIsNotNamed() async throws {
+    let harness = try Harness(policy: Self.policy(limit: 1))
+    let server = FakeMailServer(mailboxes: [FakeMailServer.mailbox("INBOX", role: .inbox)])
+    server.appendMessages(30, to: "INBOX")
+    server.makeHeaderUnreadable(uid: 7, in: "INBOX", reportsUID: false)
+    let account = try await harness.addAccount(server: server)
+    var storedPerPass: [Int] = []
+    for _ in 1...3 {
+      do {
+        try await harness.syncOnce(account)
+      } catch let error as MailProviderError where error.kind == .transient {}
+      storedPerPass.append(
+        try await storedUIDs(harness.database, account.id)["INBOX"]?.count ?? 0)
+    }
+    // Newest first in batches of 10: 30...21 and 20...11, then 10, 9 and 8 in batches of one,
+    // and 7 minimal; the second pass fetches 6...1.
+    #expect(storedPerPass == [24, 30, 30])
+    try await expectInSync(harness.database, account.id, server, minimal: ["INBOX": [7]])
+    #expect(harness.engine.status.accounts[account.id]?.mailbox("INBOX")?.activity == .idle)
+  }
+
   /// Eight named unreadable headers (UIDs 3, 6, ..., 24) and a budget of 3 errors per fetch:
   /// each pass stores what it can, the named ones minimal, and fails the mailbox for the pass;
   /// the next pass goes on from what is stored, at the same bounded cost, until everything is

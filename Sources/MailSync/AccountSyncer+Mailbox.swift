@@ -223,11 +223,14 @@ extension AccountSyncer {
   /// server sends unreadable data for what the server itself sets (flags, date, size), never
   /// because of what a message's sender wrote.
   ///
-  /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them, the
-  /// messages named so far are still stored minimal (one more attempt), then this throws a
-  /// ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and the next
-  /// pass goes on from what is stored. So one call ends at most `limit + 1` sessions on such
-  /// errors, whatever the server sends.
+  /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them (at
+  /// least 2), the messages named so far are still stored minimal (one more attempt), then this
+  /// throws a ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and
+  /// the next pass goes on from what is stored. So one call ends at most `limit + 1` sessions on
+  /// such errors, whatever the server sends. With a budget of at least 2, the first error is
+  /// always followed through (an unnamed one by an attempt in batches of one, which stores the
+  /// messages before the culprit and names it), so a call stores something whenever the
+  /// culprit's minimal header can be read: every pass makes progress.
   ///
   /// - Returns: The UIDs stored, and the UIDs skipped as unreadable.
   @discardableResult
@@ -236,7 +239,7 @@ extension AccountSyncer {
     validity: MailboxValidity, state: MailboxSyncState
   ) async throws -> MessageUIDSet {
     guard !wanted.isEmpty else { return MessageUIDSet() }
-    var recoveries = HeaderRecoveries(limit: max(context.policy.headerRecoveryLimit, 1))
+    var recoveries = HeaderRecoveries(limit: max(context.policy.headerRecoveryLimit, 2))
     let full = try await fetchAndStore(
       wanted, detail: .full, order: order, in: mailbox, validity: validity, state: state,
       recoveries: &recoveries)
