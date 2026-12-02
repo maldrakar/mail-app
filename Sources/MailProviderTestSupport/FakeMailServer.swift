@@ -107,6 +107,7 @@ public final class FakeMailServer: Sendable {
     var holdingCloses = false
     var heldCloses: [CheckedContinuation<Void, Never>] = []
     var heldCloseWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    var listingOverride: [ProviderMailbox]?
 
     var supportsChangeCursors: Bool { changeDetection != .comparison }
   }
@@ -291,6 +292,14 @@ public final class FakeMailServer: Sendable {
   /// as for a backend that cannot tell which UID it assigns next.
   public func setReportsNextUID(_ reports: Bool) {
     state.withLock { $0.reportsNextUID = reports }
+  }
+
+  /// Makes every mailbox listing return `listing` instead of the server's mailboxes, until
+  /// called again with `nil`, as a server in the middle of maintenance may return an odd
+  /// listing (without the inbox, or empty) while its mailboxes are all still there. Nothing
+  /// else changes: the mailboxes can still be opened and fetched.
+  public func overrideListing(_ listing: [ProviderMailbox]?) {
+    state.withLock { $0.listingOverride = listing }
   }
 
   /// Leaves `uids` out of the next header fetch whose request includes any of them, as a
@@ -536,5 +545,12 @@ public final class FakeMailServer: Sendable {
   /// The mailboxes in the order they were added.
   var mailboxList: [ProviderMailbox] {
     state.withLock { state in state.order.compactMap { state.mailboxes[$0]?.info } }
+  }
+
+  /// What a listing returns: the mailboxes, or the listing set with ``overrideListing(_:)``.
+  var listing: [ProviderMailbox] {
+    state.withLock { state in
+      state.listingOverride ?? state.order.compactMap { state.mailboxes[$0]?.info }
+    }
   }
 }
