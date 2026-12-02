@@ -17,7 +17,9 @@ import Synchronization
 /// ```
 /// <directory>/                          the caller's; created 0700 only when missing, never
 ///                                       changed otherwise
-///   MailBodies/                         0700  the store's own, created by the store
+///   MailBodies/                         0700  the store's own, created by the store (made as
+///                                             .MailBodies.<32 hex>.tmp, marked, then renamed,
+///                                             so it is never seen without its marker)
 ///     .mail-bodies-store                0600  marker: fixed name and content, written when
 ///                                             the store created the directory
 ///     <account UUID, lower case>/       0700
@@ -193,71 +195,82 @@ package final class BodyStore: Sendable {
     case .failure(let code):
       guard code == ENOENT else { throw BodyFileError("reading the bodies store", code) }
       guard create else { return nil }
-      let made = Self.call(root) { mkdir($0, 0o700) }
-      if made == 0 {
-        // Made just now by the store: its mode is exact, whatever the umask.
-        _ = Self.call(root) { chmod($0, 0o700) }
-        try writeMarker()
-        return root
-      }
-      guard made == EEXIST else { throw BodyFileError("creating the bodies store", made) }
-      // Made by another process meanwhile.
+      try makeRoot()
       return try checkedRoot(create: false)
     case .success(let info):
       guard Self.isDirectory(info) else {
         throw BodyFileError("the bodies store is not a directory", .unsafePath)
       }
-      if hasMarker() { return root }
-      // Ours only if a crash came between making it and marking it: empty, owner-only and
-      // owned by this user. Never adopted by clean-up.
-      let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? ["?"]
-      if create, names.allSatisfy({ $0.hasPrefix(Self.markerName + ".") }),
-        info.st_uid == getuid(), info.st_mode & 0o777 == 0o700
-      {
-        try writeMarker()
-        return root
+      guard Self.hasMarker(in: root) else {
+        throw BodyFileError("the bodies store has no marker", .notOurs)
       }
-      throw BodyFileError("the bodies store has no marker", .notOurs)
+      return root
     }
   }
 
-  private func hasMarker() -> Bool {
-    let marker = root.appendingPathComponent(Self.markerName)
-    let descriptor = Self.call(marker, returning: -1) {
+  /// Makes the store's directory already marked, so that no other store (in this process or
+  /// another) ever sees it without its marker: it is made under a temporary name
+  /// (`.MailBodies.<32 hex>.tmp`, owner-only), marked, then renamed to its name, without
+  /// replacing anything (on Linux, the name is checked to be free just before; a rename can
+  /// replace only an empty directory). When another store made it meanwhile, the temporary one
+  /// is deleted and the other's is used.
+  private func makeRoot() throws {
+    let staging = directory.appendingPathComponent(
+      ".\(Self.storeDirectoryName).\(Self.randomName()).tmp", isDirectory: true)
+    let made = Self.call(staging) { mkdir($0, 0o700) }
+    guard made == 0 else { throw BodyFileError("creating the bodies store", made) }
+    let marker = staging.appendingPathComponent(Self.markerName)
+    defer {
+      // Only what was made here: the marker and the temporary directory, when still there.
+      Self.unlinkFile(marker)
+      _ = Self.call(staging) { rmdir($0) }
+    }
+    // Made just now by the store: its mode is exact, whatever the umask.
+    _ = Self.call(staging) { chmod($0, 0o700) }
+    try Self.writeMarker(marker)
+    if case .success = Self.status(root) { return }
+    let moved = staging.withUnsafeFileSystemRepresentation { from in
+      root.withUnsafeFileSystemRepresentation { to -> Int32 in
+        guard let from, let to else { return EINVAL }
+        #if canImport(Darwin)
+          return renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+        #else
+          return rename(from, to) == 0 ? 0 : errno
+        #endif
+      }
+    }
+    // Made by another store meanwhile: the caller checks it.
+    guard moved == 0 || moved == EEXIST || moved == ENOTEMPTY else {
+      throw BodyFileError("creating the bodies store", moved)
+    }
+    if moved == 0 { Self.flushDirectory(directory) }
+  }
+
+  private static func hasMarker(in folder: URL) -> Bool {
+    let marker = folder.appendingPathComponent(markerName)
+    let descriptor = call(marker, returning: -1) {
       open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     }
     guard descriptor >= 0 else { return false }
     defer { _ = close(descriptor) }
     var buffer = [UInt8](repeating: 0, count: 256)
     let count = read(descriptor, &buffer, buffer.count)
-    return count >= 0 && Data(buffer[0..<count]) == Self.markerContent
+    return count >= 0 && Data(buffer[0..<count]) == markerContent
   }
 
-  /// Writes the marker atomically (a temporary file linked to its name), unless it exists.
-  private func writeMarker() throws {
-    let marker = root.appendingPathComponent(Self.markerName)
-    let temporary = root.appendingPathComponent("\(Self.markerName).\(Self.randomName())")
-    let descriptor = Self.call(temporary, returning: -1) {
+  /// Writes the marker, flushed, as a new file.
+  private static func writeMarker(_ marker: URL) throws {
+    let descriptor = call(marker, returning: -1) {
       open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     }
     guard descriptor >= 0 else { throw BodyFileError("marking the bodies store", errno) }
-    let written = Self.markerContent.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
-    _ = fsync(descriptor)
-    _ = close(descriptor)
-    defer { Self.unlinkFile(temporary) }
-    guard written == Self.markerContent.count else {
-      throw BodyFileError("marking the bodies store", EIO)
+    defer { _ = close(descriptor) }
+    _ = fchmod(descriptor, 0o600)
+    let written = markerContent.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+    guard written == markerContent.count else {
+      throw BodyFileError("marking the bodies store", written < 0 ? errno : EIO)
     }
-    let linked = temporary.withUnsafeFileSystemRepresentation { from in
-      marker.withUnsafeFileSystemRepresentation { to -> Int32 in
-        guard let from, let to else { return EINVAL }
-        return link(from, to) == 0 ? 0 : errno
-      }
-    }
-    guard linked == 0 || linked == EEXIST else {
-      throw BodyFileError("marking the bodies store", linked)
-    }
-    guard hasMarker() else { throw BodyFileError("the bodies store has no marker", .notOurs) }
+    guard fsync(descriptor) == 0 else { throw BodyFileError("marking the bodies store", errno) }
   }
 
   /// An account's directory inside the store's: a real directory (a symbolic link is refused).

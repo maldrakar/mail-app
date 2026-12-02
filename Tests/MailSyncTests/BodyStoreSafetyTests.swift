@@ -157,6 +157,29 @@ struct BodyStoreSafetyTests {
         atPath: movedStore.appendingPathComponent(BodyStore.markerName).path))
   }
 
+  /// Stores making the store's directory at the same moment (several accounts, several
+  /// processes) all find it marked: none takes it for someone else's, and nothing is left of
+  /// the ones that lost.
+  @Test func storesMakingTheDirectoryAtOnceAllFindItMarked() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let database = try MailDatabase.inMemory()
+    let account = AccountID()
+    let directory = folder.url
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      for index in 1...32 {
+        group.addTask {
+          let store = BodyStore(directory: directory, database: database)
+          let writer = try store.beginWrite(MessageID(rawValue: Int64(index)), of: account)
+          store.discard(writer)
+        }
+      }
+      try await group.waitForAll()
+    }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["MailBodies"])
+    #expect(folder.files.isEmpty)
+  }
+
   // MARK: Writes in flight
 
   /// A write in flight (here, by another process's store on the same directory) holds its
