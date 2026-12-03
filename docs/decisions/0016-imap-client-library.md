@@ -5,7 +5,7 @@
 
 ## Context
 
-The IMAP provider (0005) needs an IMAP client library. 0004 keeps the core in Swift, names young Swift mail libraries as its main risk and leaves the choice to stage 1. Three candidates were run through the same checklist against a local Dovecot server: apple/swift-nio-imap used directly, Cocoanetics/SwiftMail, and the Rust crate async-imap behind UniFFI. Evidence and numbers are in [docs/plans/stage-1-imap-evaluation.md](../plans/stage-1-imap-evaluation.md) and the pull request.
+The IMAP provider (0005) needs an IMAP client library. 0004 keeps the core in Swift, names young Swift mail libraries as its main risk and leaves the choice to stage 1. Three candidates were run through the same checklist against a local Dovecot server: apple/swift-nio-imap used directly, Cocoanetics/SwiftMail, and the Rust crate async-imap behind UniFFI. Evidence and numbers are in [docs/plans/stage-1-imap-evaluation.md](https://github.com/maldrakar/mail-app/blob/8acbc1d56514d7addbfef7c161321a9a90caa880/docs/plans/stage-1-imap-evaluation.md) and the pull request.
 
 ## Decision
 

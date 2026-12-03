@@ -8,11 +8,11 @@ The working name is `mail-app`; it may change.
 
 ## Status
 
-Stage 1, the sync core, is in progress: there is no user interface and no usable app yet. See [ROADMAP.md](ROADMAP.md) for the stages and what comes next.
+Stage 1 is done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server. There is no graphical app yet. Stage 2, reading mail on macOS and acting on it, is next. See [ROADMAP.md](ROADMAP.md) for the stages.
 
 ## Command-line client
 
-Early and for testing the sync core: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, writes a message's raw content (fetching it when it is not stored), and checks that the local copy matches the server. It does not decode messages (MIME) or send mail yet. It runs on macOS; passwords are kept in the macOS login keychain only.
+Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, writes a message's raw content (fetching it when it is not stored), and checks that the local copy matches the server. It does not decode messages (MIME) or send mail yet. It runs on macOS; passwords are kept in the macOS login keychain only.
 
 Gmail currently needs an [app password](https://myaccount.google.com/apppasswords) (2-Step Verification must be on); signing in with your Google account comes in a later stage. iCloud, Yandex, Mail.ru and Fastmail also need app passwords.
 
@@ -54,6 +54,8 @@ Things to know:
 
 - [ROADMAP.md](ROADMAP.md): the stages, as outcomes, and where the project is now.
 - [docs/decisions/](docs/decisions/README.md): architectural decision records, with the reasoning and their status.
+- [docs/known-limitations.md](docs/known-limitations.md): what the sync core and the command-line client knowingly leave open.
+- [docs/performance.md](docs/performance.md): speed measurements of the sync core, and how to repeat them.
 - [CLAUDE.md](CLAUDE.md): rules for agent sessions working on this repository.
 
 ## Licence
