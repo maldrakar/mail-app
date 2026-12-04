@@ -43,7 +43,7 @@ A rejected password is remembered only for the life of one process. A `sync --wa
 
 The database lives in `~/Library/Application Support/mail-app/` on macOS and in `$XDG_DATA_HOME/mail-app/` (or `~/.local/share/mail-app/`) elsewhere, or in `--data-dir`. A directory the client creates is owner-only (0700); the database file and its journal files are owner-only (0600).
 
-Message bodies are files in the directory `MailBodies` inside the data directory, which the client creates owner-only (0700) and marks as its own; each body is an owner-only (0600) file named by the store's own identifiers, never by anything a server sent. Nothing else in the data directory is touched. See [Message bodies](#message-bodies).
+Message bodies are files in the directory `MailBodies.noindex` inside the data directory, which the client creates owner-only (0700) and marks as its own; each body is an owner-only (0600) file named by the store's own identifiers, never by anything a server sent. Nothing else in the data directory is touched. See [Message bodies](#message-bodies).
 
 Several processes may use one data directory:
 
@@ -68,6 +68,7 @@ Headers of every message are always stored. Bodies (the raw message, RFC 5322, w
 - Shortening the period deletes the bodies it leaves out at the next sync (headers stay; bodies shown in the last 30 days are kept for now). Lengthening it downloads more at the next sync.
 - `show` fetches a body that is not stored and stores it.
 - Only a running `sync` tidies the bodies directory (eviction, files of deleted messages, repairs after a crash). `account remove` deletes the account's bodies.
+- Spotlight does not index the bodies: the `.noindex` suffix of `MailBodies.noindex` keeps macOS search out of it (decision 0022). Earlier versions named it `MailBodies`, which Spotlight indexes as mail. The first command that uses the bodies (`sync`, `show`, `account remove`) renames a `MailBodies` that the client marked as its own to `MailBodies.noindex`, with every body in it: nothing is downloaded again, and Spotlight drops its entries for the old paths. Stop a running `sync --watch` of an earlier version before running the new one; otherwise the old process keeps storing new bodies in a new `MailBodies`. When both names exist, the client uses `MailBodies.noindex` and leaves `MailBodies` as it is (still indexed); delete it by hand. A `MailBodies` the client did not mark (a file, a link, a directory without the marker) is never touched. When the rename fails (the data directory is read-only), the command fails with a storage error and nothing changes; it is tried again on the next run.
 
 Disk use: `status` shows each account's stored bodies and their size (`bodies.downloadedBytes` in JSON), and what is still queued; `mailboxes` shows them per mailbox. The size is the raw messages' total, which is about what they take on disk. With Gmail (and any server that shows one message in several folders), a message that has a label is also in All Mail, and each folder's copy is stored on its own: such bodies take space twice. The background download takes All Mail, Trash and Junk last.
 

@@ -52,8 +52,10 @@ public actor MailEngine {
   ///   - reportBug: Called when the engine finds a bug of its own.
   ///   - bodiesDirectory: Where message bodies are stored as files (0015), normally next to the
   ///     database. The engine keeps them in a directory of its own inside it
-  ///     (`MailBodies`, owner-only, marked as the engine's) and touches nothing else there; a
-  ///     missing `bodiesDirectory` is created owner-only, an existing one is left as it is.
+  ///     (`MailBodies.noindex`, owner-only, marked as the engine's, not indexed by Spotlight;
+  ///     one named `MailBodies` by an earlier version is renamed to it) and touches nothing else
+  ///     there; a missing `bodiesDirectory` is created owner-only, an existing one is left as it
+  ///     is.
   ///     With `nil`, no bodies are downloaded or returned.
   ///
   /// ## Several processes

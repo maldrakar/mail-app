@@ -46,6 +46,7 @@ What the sync core and the command-line client knowingly leave open at the end o
 
 - **Opening the database can block the calling thread.** Opening the database is synchronous and waits up to 5 seconds while another process writes (SQLite's busy timeout). An app must not open it on its main thread.
 - **Local data is not encrypted by the app.** The database and the body files are protected by file permissions only (owner-only), so other programs running as the same user can read them until the apps run sandboxed. Whether to encrypt the local store is an open decision for a later stage and needs a decision record.
+- **Only the bodies directory is kept out of Spotlight.** Body files live in a `.noindex` directory, which macOS search does not index (checked on macOS 27; a store left by an earlier version is renamed into it, and the old entries disappeared from search at once). The database is not excluded: SQLite is not a format Spotlight reads as text. Time Machine still backs up the whole store (0022). A `MailBodies` directory that an earlier version left beside the new one (see [docs/cli.md](cli.md)) stays indexed until the user deletes it.
 
 ## Code structure
 

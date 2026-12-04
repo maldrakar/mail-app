@@ -495,7 +495,7 @@ struct CLIClient {
   func storedBodyFiles() throws -> Int {
     var count = 0
     let files = FileManager.default.enumerator(
-      at: URL(fileURLWithPath: dataDirectory).appendingPathComponent("MailBodies"),
+      at: URL(fileURLWithPath: dataDirectory).appendingPathComponent("MailBodies.noindex"),
       includingPropertiesForKeys: [.isRegularFileKey])
     while let file = files?.nextObject() as? URL {
       if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
