@@ -4,7 +4,7 @@
 /// UTF-8 and US-ASCII are decoded by the standard library; ISO-8859-1 maps bytes directly to code
 /// points; the single-byte sets below map 0x80–0xFF through a table (generated from Python's
 /// codecs; bytes a set leaves undefined decode to U+FFFD).
-enum Charset: Sendable {
+package enum Charset: Sendable {
   case utf8
   case ascii
   case latin1
@@ -12,7 +12,7 @@ enum Charset: Sendable {
 
   /// The charset for a MIME charset name (case-insensitive, common aliases accepted), or `nil`
   /// when it is not supported.
-  init?(name rawName: String) {
+  package init?(name rawName: String) {
     var name = rawName.lowercased()
     // RFC 2231 allows a language suffix: "utf-8*ru".
     if let star = name.firstIndex(of: "*") { name = String(name[..<star]) }
@@ -37,7 +37,7 @@ enum Charset: Sendable {
 
   /// Decodes bytes, or returns `nil` when they are not valid in this charset (only UTF-8 and
   /// US-ASCII can be invalid).
-  func decode(_ bytes: [UInt8]) -> String? {
+  package func decode(_ bytes: [UInt8]) -> String? {
     switch self {
     case .utf8:
       return String(validating: bytes, as: UTF8.self)
