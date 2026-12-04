@@ -51,6 +51,9 @@ What the sync core and the command-line client knowingly leave open at the end o
 ## macOS app
 
 - **The app adds and lists accounts, nothing more.** It does not sync, and shows no mailboxes or messages yet.
+- **Adding an account is guarded within the app only.** The app refuses a second add of the same account while the first is under way, but it does not take the data directory's lock to do so, as the command-line client's `account add` does. The two never share a store (the app's data directory is named after its bundle identifier, in its container), so this matters only if something else ever opens the app's store.
+- **A build without its entitlements keeps no data.** The app opens its store only when it runs sandboxed (it checks `APP_SANDBOX_CONTAINER_ID`, which macOS sets for sandboxed apps); the unsigned CI build, launched, says the store cannot be used.
+- **A window restored from an older build was not reopened.** Without a fixed window identifier, the saved window state was keyed by the view's type, and a build that changed the type started with no window (a reopen from the Dock or `open` showed one). The window now has a fixed identifier, which no launch has confirmed yet; on a Mac where an older build ran, the first launch of this one may still open no window.
 - **Keychain prompts after a rebuild are unchecked.** The app is signed ad hoc, so each rebuild with changed code signs it as a new program. Relaunching a rebuilt app on an existing container showed no prompt; whether the login keychain asks before it hands an existing password to a rebuilt app has not been seen yet, since no account was added on the machine that checked it.
 - **A Debug build is not signed as a release is.** Signed ad hoc, a Debug build has the debugger entitlement (`com.apple.security.get-task-allow`) on top of the app's three, and Xcode drops the hardened runtime from it. A Release build has exactly the three entitlements and the hardened runtime.
 

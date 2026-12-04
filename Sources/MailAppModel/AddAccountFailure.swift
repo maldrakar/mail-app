@@ -7,6 +7,9 @@ import MailStore
 public enum AddAccountFailure: Error, Hashable, Sendable {
   /// The same address on the same server with the same user name is already added.
   case alreadyAdded(email: String, server: String)
+  /// The same account is being added already (another form, or a submit that was cancelled
+  /// while its sign-in went on); it can be submitted again once that has ended.
+  case beingAdded(email: String, server: String)
   /// The server rejected the user name or password; `hint` says what the provider needs.
   case passwordRejected(server: String, hint: String?)
   /// The server could not be reached (host name, port, network).
@@ -31,6 +34,8 @@ public enum AddAccountFailure: Error, Hashable, Sendable {
     switch self {
     case .alreadyAdded(let email, let server):
       "\(email) on \(server) is already added."
+    case .beingAdded(let email, let server):
+      "\(email) on \(server) is being added already. Try again once that has finished."
     case .passwordRejected(let server, let hint):
       ["Sign-in to \(server) failed: the server rejected the user name or password.", hint]
         .compactMap { $0 }.joined(separator: " ")
@@ -77,7 +82,9 @@ public enum AddAccountFailure: Error, Hashable, Sendable {
 
   /// The failure of storing an account or its secret.
   init(storing error: any Error) {
-    if let error = error as? CredentialStoreError {
+    if error is CancellationError {
+      self = .cancelled
+    } else if let error = error as? CredentialStoreError {
       self = .credentialStore(error.description)
     } else if MailDatabase.isBusy(error) {
       self = .store(

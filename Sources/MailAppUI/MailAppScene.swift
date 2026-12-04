@@ -16,7 +16,9 @@
     }
 
     public var body: some Scene {
-      WindowGroup {
+      // A fixed identifier: without one, the saved window state is keyed by the view's type,
+      // and an update that changes the type opens no window at the next launch.
+      WindowGroup(id: "accounts") {
         AccountsView(model: model)
           .task { await model.open() }
           .frame(minWidth: 420, minHeight: 300)
@@ -26,25 +28,41 @@
   }
 
   extension MailAppEnvironment {
-    /// The name of the app's data directory inside its Application Support directory.
-    static let dataDirectoryName = "mail-app"
-
     /// The app's environment: the store in the Application Support directory of the app's
     /// container (the app is sandboxed, 0019), secrets in the login keychain, servers over IMAP.
+    ///
+    /// The data directory is named after the bundle identifier, so it is never the
+    /// command-line client's (`mail-app`), even outside the sandbox. A process that is not
+    /// sandboxed (a build without entitlements, such as the unsigned CI build) opens no store
+    /// at all: its Application Support directory is the user's own, shared with every program.
+    /// The sandbox is detected by `APP_SANDBOX_CONTAINER_ID`, which macOS sets in the
+    /// environment of every sandboxed app.
     ///
     /// The Keychain items' service is the bundle identifier followed by `.accounts`. The app is
     /// signed ad hoc and has no keychain access group, so it cannot use the data protection
     /// keychain or iCloud Keychain (0012's defaults); its items stay in this Mac's login
     /// keychain, as the command-line client's do.
-    public static func live(bundle: Bundle = .main) -> MailAppEnvironment {
-      let identifier = bundle.bundleIdentifier ?? dataDirectoryName
-      let directory = URL.applicationSupportDirectory.appendingPathComponent(
-        dataDirectoryName, isDirectory: true)
+    public static func live(
+      bundle: Bundle = .main,
+      processEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> MailAppEnvironment {
+      let identifier = bundle.bundleIdentifier ?? ""
       let credentials = KeychainCredentialStore(
         configuration: KeychainConfiguration(
           service: "\(identifier).accounts", synchronizable: false,
           useDataProtectionKeychain: false))
-      return MailAppEnvironment(store: .directory(directory), credentialStore: credentials)
+      let store: StoreLocation
+      if identifier.isEmpty {
+        store = .unavailable(reason: "the app has no bundle identifier")
+      } else if processEnvironment["APP_SANDBOX_CONTAINER_ID", default: ""].isEmpty {
+        store = .unavailable(
+          reason: "the app is not running sandboxed, so it keeps no data (was it built without "
+            + "its entitlements?)")
+      } else {
+        store = .directory(
+          URL.applicationSupportDirectory.appendingPathComponent(identifier, isDirectory: true))
+      }
+      return MailAppEnvironment(store: store, credentialStore: credentials)
     }
   }
 #endif

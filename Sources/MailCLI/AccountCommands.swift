@@ -202,13 +202,20 @@ enum AccountChecks {
     } catch let error as MailProviderError {
       throw CLIError.provider(
         error, server: "\(account.incoming.host):\(account.incoming.port)",
-        hint: preset?.signInHint)
+        hint: preset?.commandLineSignInHint)
     }
   }
 
   /// The preset of an account's provider kind.
   static func preset(of account: Account) -> ProviderPreset? {
     ProviderPreset.all.first { $0.kind == account.providerKind }
+  }
+}
+
+extension ProviderPreset {
+  /// The sign-in hint as this client gives it: the user name clause names `--username`.
+  var commandLineSignInHint: String? {
+    hint(userName: userNameHint.map { "\($0); try --username." })
   }
 }
 

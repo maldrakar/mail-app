@@ -36,6 +36,21 @@ struct AddAccountTests {
     server.calls.filter { $0 == .openSession }.count
   }
 
+  /// Submits `form` while another sign-in is held at the closed gate. Returns once the submit
+  /// has ended, or, should it reach the gate too, opens the gate and waits for it, so that a
+  /// missing refusal fails the test instead of holding it for ever.
+  private func submitWhileHeld(_ form: AddAccountForm) async {
+    let before = servers.signIns.arrivals
+    let ended = Flag()
+    let submit = Task {
+      await form.submit()
+      ended.set()
+    }
+    while !ended.isSet, servers.signIns.arrivals == before { await Task.yield() }
+    if !ended.isSet { servers.signIns.open() }
+    await submit.value
+  }
+
   @Test func theFormSaysWhatIsMissingOrWrong() async throws {
     let model = await openModel()
     let form = model.makeAddAccountForm()
@@ -188,6 +203,133 @@ struct AddAccountTests {
     #expect(model.accounts.count == 2)
   }
 
+  @Test func theDefaultPortFollowsEncryptionUntilItIsSet() async throws {
+    let model = await openModel()
+    let form = imapForm(model)
+    #expect(form.port == 993)
+    form.usesTLS = false
+    #expect(form.port == 143)
+    form.usesTLS = true
+    #expect(form.port == 993)
+    form.port = 1_993
+    form.usesTLS = false
+    #expect(form.port == 1_993)
+    form.host = "localhost"
+    #expect(form.makeAccount().0.incoming.port == 1_993)
+  }
+
+  /// The first add is held at its sign-in while the second one is submitted: the second is
+  /// refused without signing in, and one account and one secret are stored.
+  @Test func theSameAccountSubmittedTwiceAtOnceIsAddedOnce() async throws {
+    servers.add("imap.example.test", password: "secret")
+    let model = await openModel()
+    let one = imapForm(model)
+    let two = imapForm(model)
+    servers.signIns.close()
+    let first = Task { await one.submit() }
+    await servers.signIns.waitForArrivals(1)
+    // Cancelled, as by the sheet's Cancel button; the sign-in goes on regardless.
+    first.cancel()
+    await submitWhileHeld(two)
+    #expect(
+      two.state == .failed(.beingAdded(email: "alice@example.test", server: "imap.example.test")))
+    #expect(servers.signIns.arrivals == 1)
+    servers.signIns.open()
+    await first.value
+    #expect(model.accounts.count <= 1)
+    #expect(servers.credentials.secrets.count == model.accounts.count)
+    // Once the first add has ended, the second is refused as an account already added, or
+    // (when the cancel stopped the first) adds it.
+    await two.submit()
+    let account = try #require(model.accounts.first)
+    #expect(model.accounts.count == 1)
+    #expect(servers.credentials.secrets.count == 1)
+    if one.state == .added(account) {
+      #expect(
+        two.state
+          == .failed(.alreadyAdded(email: "alice@example.test", server: "imap.example.test")))
+    } else {
+      #expect(one.state == .failed(.cancelled))
+      #expect(two.state == .added(account))
+    }
+
+    // Both at once without holding either: still one account, whichever order they run in.
+    let other = Servers()
+    other.add("imap.example.test", password: "secret")
+    let fresh = AppModel(environment: other.environment())
+    await fresh.open()
+    let three = imapForm(fresh)
+    let four = imapForm(fresh)
+    async let submittedThree: Void = three.submit()
+    async let submittedFour: Void = four.submit()
+    _ = await (submittedThree, submittedFour)
+    #expect(fresh.accounts.count == 1)
+    #expect(other.credentials.secrets.count == 1)
+    let added = [three.state, four.state].filter {
+      if case .added = $0 { true } else { false }
+    }
+    #expect(added.count == 1)
+  }
+
+  @Test func differentAccountsSubmittedAtOnceAreBothAdded() async throws {
+    servers.add("imap.example.test", password: "secret")
+    let model = await openModel()
+    let alice = imapForm(model)
+    let bob = imapForm(model, email: "bob@example.test")
+    servers.signIns.close()
+    let first = Task { await alice.submit() }
+    let second = Task { await bob.submit() }
+    await servers.signIns.waitForArrivals(2)
+    servers.signIns.open()
+    await first.value
+    await second.value
+    #expect(
+      Set(model.accounts.map(\.emailAddress)) == ["alice@example.test", "bob@example.test"])
+    #expect(servers.credentials.secrets.count == 2)
+  }
+
+  /// A failed add, while a second one for the same account was refused, leaves the account
+  /// free to be submitted again.
+  @Test func afterAFailedAddTheSameAccountCanBeSubmittedAgain() async throws {
+    servers.add("imap.example.test", password: "secret")
+    let model = await openModel()
+    let wrong = imapForm(model, password: "wrong")
+    let right = imapForm(model)
+    servers.signIns.close()
+    let first = Task { await wrong.submit() }
+    await servers.signIns.waitForArrivals(1)
+    await submitWhileHeld(right)
+    #expect(
+      right.state
+        == .failed(.beingAdded(email: "alice@example.test", server: "imap.example.test")))
+    servers.signIns.open()
+    await first.value
+    #expect(
+      wrong.state == .failed(.passwordRejected(server: "imap.example.test:993", hint: nil)))
+    #expect(model.accounts.isEmpty)
+
+    await right.submit()
+    let account = try #require(model.accounts.first)
+    #expect(right.state == .added(account))
+    #expect(servers.credentials.secrets == [account.id: .password("secret")])
+  }
+
+  @Test func aCancelWhileStoringIsReportedAsCancelled() {
+    #expect(AddAccountFailure(storing: CancellationError()) == .cancelled)
+  }
+
+  @Test func aStoreThatMayNotBeOpenedSaysWhy() async throws {
+    let model = await openModel(.unavailable(reason: "the app is not running sandboxed"))
+    #expect(
+      model.storeState
+        == .failed("The local mail store could not be used: the app is not running sandboxed."))
+    servers.add("imap.example.test", password: "secret")
+    let form = imapForm(model)
+    await form.submit()
+    #expect(form.state == .failed(.store("the app is not running sandboxed")))
+    #expect(servers.credentials.secrets.isEmpty)
+  }
+
   @Test func twoAccountsAreAddedAndListedInOrder() async throws {
     servers.add("imap.gmail.com", password: "app")
     servers.add("imap.example.test", password: "secret")
@@ -242,12 +384,9 @@ struct AddAccountTests {
     #expect(reopened.accounts == first.accounts)
 
     // Created owner-only.
-    let manager = FileManager.default
-    let directoryMode = try manager.attributesOfItem(atPath: directory.url.path)[.posixPermissions]
     let file = directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
-    let fileMode = try manager.attributesOfItem(atPath: file.path)[.posixPermissions]
-    #expect(directoryMode as? Int == 0o700)
-    #expect(fileMode as? Int == 0o600)
+    #expect(try permissions(atPath: directory.url.path) == 0o700)
+    #expect(try permissions(atPath: file.path) == 0o600)
   }
 
   /// How the test proves it: the open starts from the main actor and reports, from the opening

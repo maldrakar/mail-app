@@ -19,6 +19,8 @@ final class Servers: Sendable {
 
   private let entries = Mutex<[String: Entry]>([:])
   let credentials = RecordingCredentialStore()
+  /// Every sign-in passes it before it reaches a server: closed, it holds them.
+  let signIns = Gate()
 
   /// Adds a server at `host` that accepts `password` (as a password or an app password).
   @discardableResult
@@ -34,7 +36,7 @@ final class Servers: Sendable {
       let entry = entries.withLock { $0[account.incoming.host] }
       return CheckingProvider(
         server: entry?.server, password: entry?.password, accountID: account.id,
-        credentials: credentials)
+        credentials: credentials, gate: signIns)
     }
   }
 }
@@ -47,8 +49,10 @@ struct CheckingProvider: MailProvider {
   let password: String?
   let accountID: AccountID
   let credentials: any CredentialStore
+  let gate: Gate
 
   func openSession() async throws -> any MailProviderSession {
+    await gate.pass()
     guard let server, let password else {
       throw MailProviderError(.transient, "no server answers at this name", sessionEnded: true)
     }
@@ -85,6 +89,60 @@ final class RecordingCredentialStore: CredentialStore {
 
   func deleteSecret(for account: AccountID) async throws {
     _ = state.withLock { $0.secrets.removeValue(forKey: account) }
+  }
+}
+
+/// Holds whoever passes it while it is closed, until it is opened; counts who arrived. Waiting
+/// ignores cancellation, as a sign-in that does not notice it would.
+final class Gate: Sendable {
+  private struct State {
+    var isClosed = false
+    var arrivals = 0
+    var waiting: [CheckedContinuation<Void, Never>] = []
+  }
+
+  private let state = Mutex(State())
+
+  /// How many have arrived at the gate so far.
+  var arrivals: Int { state.withLock { $0.arrivals } }
+
+  func close() { state.withLock { $0.isClosed = true } }
+
+  /// Opens the gate and lets everyone held through.
+  func open() {
+    let waiting = state.withLock { state in
+      state.isClosed = false
+      defer { state.waiting = [] }
+      return state.waiting
+    }
+    for continuation in waiting { continuation.resume() }
+  }
+
+  func pass() async {
+    await withCheckedContinuation { continuation in
+      let passes = state.withLock { state in
+        state.arrivals += 1
+        if state.isClosed { state.waiting.append(continuation) }
+        return !state.isClosed
+      }
+      if passes { continuation.resume() }
+    }
+  }
+
+  /// Returns once `count` have arrived, letting other tasks run meanwhile.
+  func waitForArrivals(_ count: Int) async {
+    while arrivals < count { await Task.yield() }
+  }
+}
+
+/// The permission bits of a file (an NSNumber on Darwin, possibly another integer type
+/// elsewhere).
+func permissions(atPath path: String) throws -> Int? {
+  switch try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] {
+  case let value as Int: value & 0o777
+  case let value as UInt16: Int(value) & 0o777
+  case let value as NSNumber: value.intValue & 0o777
+  default: nil
   }
 }
 

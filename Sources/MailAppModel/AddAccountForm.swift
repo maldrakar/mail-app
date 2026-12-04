@@ -75,8 +75,14 @@ public final class AddAccountForm: Identifiable {
   public var server = ServerChoice.automatic
   /// The IMAP server's host name, when no preset applies.
   public var host = ""
-  /// The IMAP server's port, when no preset applies.
-  public var port = 993
+  /// The IMAP server's port, when no preset applies. Until it is set, it follows ``usesTLS``
+  /// as the command-line client's default does: 993 with TLS, 143 without.
+  public var port: Int {
+    get { editedPort ?? (usesTLS ? 993 : 143) }
+    set { editedPort = newValue }
+  }
+  /// The port as set, or `nil` for the default.
+  private var editedPort: Int?
   /// Whether the connection to a server without a preset uses TLS (from its first byte).
   public var usesTLS = true
   /// The user name to sign in with; the address when empty.

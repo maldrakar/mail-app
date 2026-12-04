@@ -34,6 +34,9 @@ public final class AppModel {
   @ObservationIgnored private let environment: MailAppEnvironment
   @ObservationIgnored private var engine: MailEngine?
   @ObservationIgnored private var opening: Task<MailEngine, any Error>?
+  /// The sign-ins whose add is under way, from before the stored accounts are read until the
+  /// add ends: a second add of the same sign-in is refused while the first runs.
+  @ObservationIgnored private var signInsBeingAdded: Set<SignIn> = []
 
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
@@ -97,10 +100,21 @@ public final class AppModel {
   /// client's `account add` does: an account already added is refused before anything else;
   /// the secret is tried through a credential store of its own and stored (in the environment's
   /// credential store) only once the server accepted it, together with the account.
+  ///
+  /// The command-line client holds the data directory's lock from its duplicate check to its
+  /// write; here, on the main actor, the sign-in is marked as being added before the stored
+  /// accounts are read (before any suspension), and unmarked when the add ends however it
+  /// ends. A second add of the same sign-in meanwhile is refused as being added; one that
+  /// starts after the first ended reads the accounts after the first one's write.
   func add(_ account: Account, secret: AccountSecret, preset: ProviderPreset?)
     async throws(AddAccountFailure)
   {
     let server = Self.serverName(account.incoming)
+    let signIn = SignIn(account)
+    guard signInsBeingAdded.insert(signIn).inserted else {
+      throw .beingAdded(email: account.emailAddress, server: account.incoming.host)
+    }
+    defer { signInsBeingAdded.remove(signIn) }
     let engine: MailEngine
     let existing: [Account]
     do {
@@ -138,9 +152,21 @@ public final class AppModel {
 
   /// Whether two accounts are the same sign-in: one address on one server as one user.
   static func signsInTheSame(_ one: Account, _ other: Account) -> Bool {
-    one.emailAddress.lowercased() == other.emailAddress.lowercased()
-      && one.incoming.host.lowercased() == other.incoming.host.lowercased()
-      && one.incoming.username == other.incoming.username
+    SignIn(one) == SignIn(other)
+  }
+
+  /// What makes two accounts the same: the address and the server's name in any case, and the
+  /// user name as it is (user names may be case sensitive).
+  struct SignIn: Hashable {
+    let emailAddress: String
+    let host: String
+    let username: String
+
+    init(_ account: Account) {
+      emailAddress = account.emailAddress.lowercased()
+      host = account.incoming.host.lowercased()
+      username = account.incoming.username
+    }
   }
 
   /// "host:port".

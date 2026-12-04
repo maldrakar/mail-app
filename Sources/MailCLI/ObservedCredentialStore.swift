@@ -68,6 +68,6 @@ final class ObservedCredentialStore: CredentialStore {
     }
     return CLIError.provider(
       error, server: "\(account.incoming.host):\(account.incoming.port)",
-      hint: AccountChecks.preset(of: account)?.signInHint)
+      hint: AccountChecks.preset(of: account)?.commandLineSignInHint)
   }
 }

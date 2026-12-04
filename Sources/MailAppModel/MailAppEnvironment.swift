@@ -16,6 +16,14 @@ public struct MailAppEnvironment: Sendable {
     case directory(URL)
     /// A store in memory only, empty on every open (tests and previews).
     case inMemory
+    /// No store may be opened here, for the reason given (for example, an app that should run
+    /// sandboxed does not): opening fails with that reason.
+    case unavailable(reason: String)
+  }
+
+  /// Why the store cannot be opened (``StoreLocation/unavailable(reason:)``).
+  public struct StoreUnavailable: Error, CustomStringConvertible {
+    public var description: String
   }
 
   /// Makes the provider for an account, signing in with the secret in the given credential
@@ -62,7 +70,7 @@ public struct MailAppEnvironment: Sendable {
   public var dataDirectory: URL? {
     switch store {
     case .directory(let url): url
-    case .inMemory: nil
+    case .inMemory, .unavailable: nil
     }
   }
 
@@ -73,6 +81,8 @@ public struct MailAppEnvironment: Sendable {
     switch store {
     case .inMemory:
       return try MailDatabase.inMemory()
+    case .unavailable(let reason):
+      throw StoreUnavailable(description: reason)
     case .directory(let directory):
       let file = try Self.prepare(directory)
       return try await MailDatabase.openInBackground(

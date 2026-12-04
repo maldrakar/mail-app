@@ -91,10 +91,13 @@ jobs:
           xcode-select -p
           xcodebuild -version
 
+      # The project pins its dependencies with a copy of Package.resolved (scripts/check.sh
+      # checks that it matches); the build uses those versions only.
       - name: Build the app
         run: |
           xcodebuild -project App/MailApp.xcodeproj -scheme MailApp -configuration Debug \
-            -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+            -destination 'platform=macOS' -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO build
 
   # Core targets must build and pass their unit tests on Linux too (decision 0017). The format
   # lint runs only in the macOS `check` job: its result depends on the source and the
