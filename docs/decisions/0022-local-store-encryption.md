@@ -1,16 +1,17 @@
 # 0022. Encryption of the local store
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-04
 
 ## Context
 
-On 2026-12-02 the owner asked whether other programs can read stored message bodies. Today the database and the body files are owner-only by file permissions and nothing more, so any program running as the same user can read them. The command-line client keeps them in `~/Library/Application Support`. 0019 proposes a sandboxed app. macOS protects a sandboxed app's container since macOS 14: another app that opens it needs the user's consent, unless it has Full Disk Access or comes from the same team. Credentials are already in the Keychain (0012).
+On 2026-12-02 the owner asked whether other programs can read stored message bodies. Today the database and the body files are owner-only by file permissions and nothing more, so any program running as the same user can read them. The command-line client keeps them in `~/Library/Application Support`. 0019 makes the app sandboxed. macOS protects a sandboxed app's container since macOS 14: another app that opens it needs the user's consent, unless it has Full Disk Access or comes from the same team. Credentials are already in the Keychain (0012).
 
 ## Decision
 
 - No encryption by the app for now. The store relies on the app sandbox's container protection, the system's disk encryption (FileVault) and owner-only permissions.
-- The app and the documentation say plainly what this protects against and what it does not (below); the known limitation stays until this record is accepted or replaced.
+- The app and the documentation say plainly what this protects against and what it does not (below); the known limitation stays listed and says the same.
+- The store is not excluded from Time Machine backups (the owner's choice): backups hold the mail in clear unless the backup disk is encrypted.
 - Body files must not be indexed by Spotlight or other system search: checked, and prevented if needed, in the first app pull request.
 - If the owner wants encryption anyway, the order is: body files first (a key in the Keychain, AES-GCM in chunks, through the Apple crypto API or swift-crypto on Linux), the database second (SQLCipher). Neither is built in stage 2.
 
@@ -24,4 +25,4 @@ On 2026-12-02 the owner asked whether other programs can read stored message bod
 
 ## Revisit when
 
-The iPhone and iPad apps are built (they choose a file protection class), the Linux command-line client is built (no sandbox there), the owner asks for protection against programs with Full Disk Access, or the app is ever shipped without the sandbox.
+The iPhone and iPad apps are built (they choose a file protection class), the Linux command-line client is built (no sandbox there), the owner asks for protection against programs with Full Disk Access, the store moves into a shared app group container (0019), or the app is ever shipped without the sandbox.
