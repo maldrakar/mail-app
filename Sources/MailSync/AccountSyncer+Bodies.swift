@@ -296,7 +296,7 @@ extension AccountSyncer {
     _ error: MailProviderError, received: Int64, _ target: BodyTarget, _ run: inout BodyRun,
     _ namedBefore: UInt64
   ) async -> BodyDownloadEnd? {
-    let issue = SyncIssue(kind: error.kind, detail: error.detail)
+    let issue = SyncIssue(error)
     let coolDownEnd = context.clock.now.addingTimeInterval(
       context.policy.bodyCoolDown.timeInterval)
     do {
@@ -382,7 +382,7 @@ extension AccountSyncer {
     -> BodyDownloadEnd
   {
     await closeSession()
-    let issue = SyncIssue(kind: error.kind, detail: error.detail)
+    let issue = SyncIssue(error)
     guard hold(issue, namedSince: namedBefore) else { return .stopped(error) }
     hub.update(id) { status in
       status.activity = .needsAttention(issue)

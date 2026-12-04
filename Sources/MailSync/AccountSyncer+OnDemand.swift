@@ -30,7 +30,9 @@ public struct BodyFetchError: Error, Hashable, Sendable, CustomStringConvertible
     /// locally, or its mailbox is synchronised again).
     case messageNotFound
     /// The body is not on the device and the server cannot be reached now (no network, the
-    /// server is down or does not answer). Try again later.
+    /// server is down or does not answer), or the server answered with an error that may pass
+    /// (``issue`` then has ``SyncIssue/Reason/reportedByServer``: the server was reached).
+    /// Try again later.
     case notAvailableOffline
     /// The account needs the user: its credentials were rejected or are missing, or its
     /// server's certificate is not trusted (see ``issue``). Nothing is retried until the
@@ -273,7 +275,7 @@ extension AccountSyncer {
   private func onDemandError(
     _ error: MailProviderError, _ target: BodyTarget, _ namedBefore: UInt64
   ) async -> BodyFetchError {
-    let issue = SyncIssue(kind: error.kind, detail: error.detail)
+    let issue = SyncIssue(error)
     switch error.kind {
     case .transient, .cancelled:
       return BodyFetchError(.notAvailableOffline, issue: issue)

@@ -79,8 +79,9 @@ enum ErrorClassification {
   /// The detail tells a consumer who failed, so it can word the problem properly (the kind
   /// alone does not: a server error and a network failure are both `transient`):
   /// - the server reported an error: it answered NO or BAD (`commandFailed`, or a sign-in
-  ///   refused with a response), or ended the session with BYE. The detail starts with
-  ///   ``serverErrorPrefix`` and carries the server's text;
+  ///   refused with a response), or ended the session with BYE. The error is marked
+  ///   ``MailProvider/MailProviderError/reportedByServer`` (what consumers go by), and its
+  ///   detail starts with ``serverErrorPrefix`` and carries the server's text;
   /// - the network or the connection failed: "could not connect: …", "the connection was
   ///   closed…" (no BYE), "timed out connecting to the server", "the server did not answer in
   ///   time", "TLS handshake failed: …".
@@ -92,6 +93,7 @@ enum ErrorClassification {
     var classified = classifyUnredacted(error)
     if let detail = serverErrorDetail(error, serverBye: serverBye) {
       classified.detail = detail
+      classified.reportedByServer = true
     }
     if let operation, Self.namesTheOperation(error) {
       classified.detail += " while \(operation)"

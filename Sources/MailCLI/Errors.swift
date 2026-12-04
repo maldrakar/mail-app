@@ -88,12 +88,6 @@ struct CLIError: Error, Hashable, Sendable {
     }
   }
 
-  /// How a provider's error detail begins when the server itself answered with an error (IMAP
-  /// NO, BAD or BYE) rather than the connection failing. It must match the provider's own
-  /// constant, `ErrorClassification.serverErrorPrefix` in MailProviderIMAP (added on a branch
-  /// not merged yet; until then no detail begins with it).
-  static let serverErrorPrefix = "the server reported an error"
-
   /// A provider's failure explained, for an account reached at `server` ("host:port").
   static func provider(_ error: MailProviderError, server: String, hint: String? = nil)
     -> CLIError
@@ -107,17 +101,13 @@ struct CLIError: Error, Hashable, Sendable {
       message =
         "No password is stored for this account. Set one with `\(AppIdentity.name) account "
         + "set-password`."
-    case .network where error.detail.hasPrefix(serverErrorPrefix):
-      // The server answered: the connection works, so no advice about it.
-      var reported = error.detail.dropFirst(serverErrorPrefix.count)
-      while let first = reported.first, first == ":" || first == " " {
-        reported = reported.dropFirst()
-      }
+    case .network where error.reportedByServer:
+      // The server answered: the connection works, so no advice about it. The detail says
+      // what the server reported ("the server reported an error: ...", or "... and ended the
+      // session (BYE): ...").
       message =
-        reported.isEmpty
-        ? "\(server) reported an error. This is usually temporary; try again later."
-        : "\(server) reported an error: \(String(reported)). This is usually temporary; try "
-          + "again later."
+        "\(server) was reached, but \(error.detail). This is usually temporary; try again "
+        + "later."
     case .network:
       message =
         "Could not reach \(server): \(error.detail). Check the host name, the port and the "
@@ -135,6 +125,34 @@ struct CLIError: Error, Hashable, Sendable {
     }
     if let hint, code == .authenticationRejected { message = "\(message) \(hint)" }
     return CLIError(code, message)
+  }
+
+  /// An issue the sync engine describes itself (``MailSync/SyncIssue/reason``) explained, for an
+  /// account reached at `server`; `nil` when the provider's error says it all. The server was
+  /// reached in each case, so none is worded as a network problem. The code stays `network`,
+  /// the code of every failure that may pass (docs/cli.md).
+  static func described(_ issue: SyncIssue, server: String) -> CLIError? {
+    switch issue.reason {
+    case .unreadableHeaders(let path, let count)?:
+      return CLIError(
+        .network,
+        "Some message headers in \(path) on \(server) are too large or unreadable (\(count) "
+          + "met in this pass, each ending the connection); what arrived is stored, and the "
+          + "next sync goes on with the rest.")
+    case .listingWithoutInbox(let listed)?:
+      let what: HumanText =
+        switch listed {
+        case 0: "\(server) listed no mailboxes"
+        case 1: "\(server) listed 1 mailbox but no inbox"
+        default: "\(server) listed \(listed) mailboxes but no inbox"
+        }
+      return CLIError(
+        .network,
+        "\(what); nothing was changed locally, and the next sync asks again (a server can do "
+          + "this for a while, during maintenance for example).")
+    case .reportedByServer?, nil:
+      return nil
+    }
   }
 
   /// A failure of the local store that the sync engine reported as an account's or a pass's

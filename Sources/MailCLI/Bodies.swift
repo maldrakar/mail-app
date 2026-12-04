@@ -101,6 +101,12 @@ extension CLIError {
         .notFound,
         "The message no longer exists on \(server) (\(detail)); the next sync removes it from "
           + "the local copy.")
+    case .notAvailableOffline where error.issue?.reason == .reportedByServer:
+      // The server answered: the connection works, so no advice about it.
+      return CLIError(
+        .network,
+        "The message is not on this device, and fetching it failed: \(server) was reached, but "
+          + "\(detail). This may be temporary; try again later.")
     case .notAvailableOffline:
       return CLIError(
         .network,

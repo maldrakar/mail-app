@@ -391,6 +391,10 @@ actor SyncReporter {
       var line: HumanText
       if now.isDownloading {
         line = "downloading, \(Self.bodiesLeft(now)), \(Self.bodiesStored(now))"
+      } else if now.completedRuns > old.completedRuns && now.queuedCount > 0 {
+        // Went through its queue, but bodies whose download failed are still queued: the
+        // summary says "stopped" (result `incomplete`), and so does this line.
+        line = "stopped, \(Self.bodiesLeft(now)), \(Self.bodiesStored(now))"
       } else if now.completedRuns > old.completedRuns {
         line = "done, \(Self.bodiesStored(now))\(Self.bodiesLeftOut(now))"
       } else {

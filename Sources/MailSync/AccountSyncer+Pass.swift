@@ -44,7 +44,7 @@ extension AccountSyncer {
     let storedCounts = Dictionary(
       try await database.mailboxes(of: id).map { ($0.id, $0.totalCount) },
       uniquingKeysWith: { first, _ in first })
-    var firstFailure: MailProviderError?
+    var firstFailure: (error: MailProviderError, issue: SyncIssue)?
     var everyFailureProgressed = true
     var failuresInARow = 0
     var failures = 0
@@ -65,14 +65,15 @@ extension AccountSyncer {
       do {
         try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
         failuresInARow = 0
-      } catch let error as MailProviderError
-        where Self.endsOnlyTheMailbox(error) && !Task.isCancelled
-      {
+      } catch {
+        guard !Task.isCancelled, let failure = Self.failureEndingOnlyTheMailbox(error) else {
+          throw error
+        }
         if !passState.recoveryProgressed { everyFailureProgressed = false }
-        markFailed(mailbox, SyncIssue(kind: error.kind, detail: error.detail))
+        markFailed(mailbox, failure.issue)
         // The next mailbox starts on a new session.
         await closeSession()
-        firstFailure = firstFailure ?? error
+        firstFailure = firstFailure ?? failure
         failuresInARow += 1
         failures += 1
         if failuresInARow >= failureLimit || failures >= failuresPerPass { throw error }
@@ -81,7 +82,9 @@ extension AccountSyncer {
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
     passState.headersFinished = context.clock.now
     if let firstFailure {
-      throw IncompletePass(error: firstFailure, madeProgress: everyFailureProgressed)
+      throw IncompletePass(
+        error: firstFailure.error, issue: firstFailure.issue,
+        madeProgress: everyFailureProgressed)
     }
   }
 
@@ -90,6 +93,20 @@ extension AccountSyncer {
   /// may pass. A `cancelled` error reaches here only when the engine's task was not cancelled.
   static func endsOnlyTheMailbox(_ error: MailProviderError) -> Bool {
     error.kind == .transient || error.kind == .cancelled
+  }
+
+  /// The provider's error and the issue to report, when `error` ends only the mailbox (see
+  /// ``endsOnlyTheMailbox(_:)``); `nil` otherwise.
+  static func failureEndingOnlyTheMailbox(_ error: any Error)
+    -> (error: MailProviderError, issue: SyncIssue)?
+  {
+    if let failure = error as? DescribedFailure, endsOnlyTheMailbox(failure.error) {
+      return (failure.error, failure.issue)
+    }
+    if let error = error as? MailProviderError, endsOnlyTheMailbox(error) {
+      return (error, SyncIssue(error))
+    }
+    return nil
   }
 
   // MARK: Mailbox list
@@ -117,7 +134,8 @@ extension AccountSyncer {
     guard listing.contains(where: { $0.path == "INBOX" }) else {
       throw AccountFailure(
         error: MailProviderError(
-          .transient, Self.listingWithoutInbox(listing), sessionEnded: false))
+          .transient, Self.listingWithoutInbox(listing), sessionEnded: false),
+        reason: .listingWithoutInbox(listed: listing.count))
     }
     var seen = Set<String>()
     let descriptors = listing.filter { $0.isSelectable && seen.insert($0.path).inserted }
@@ -189,7 +207,7 @@ extension AccountSyncer {
         progress = nil
         if Task.isCancelled || error is CancellationError { throw error }
         guard let failure = error as? MailProviderError else { throw error }
-        let issue = SyncIssue(kind: failure.kind, detail: failure.detail)
+        let issue = SyncIssue(failure)
         // The stored count may be stale after what follows.
         shortcut = nil
         let again = attempts < Self.mailboxAttemptsPerPass

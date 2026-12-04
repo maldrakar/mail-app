@@ -47,10 +47,17 @@ final class ObservedCredentialStore: CredentialStore {
   }
 
   /// An issue the sync engine reported for `account` explained: a failure of the local store
-  /// as such (``MailSync/SyncIssue/localFailure``), anything else as ``explain(_:for:)`` does.
+  /// as such (``MailSync/SyncIssue/localFailure``), one the engine describes itself as it
+  /// describes it (``MailSync/SyncIssue/reason``), anything else as ``explain(_:for:)`` does.
   func explain(_ issue: SyncIssue, for account: Account) -> CLIError {
     if let local = issue.localFailure { return CLIError.local(local, detail: issue.detail) }
-    return explain(MailProviderError(issue.kind, issue.detail, sessionEnded: false), for: account)
+    let server = "\(account.incoming.host):\(account.incoming.port)"
+    if let described = CLIError.described(issue, server: server) { return described }
+    return explain(
+      MailProviderError(
+        issue.kind, issue.detail, sessionEnded: false,
+        reportedByServer: issue.reason == .reportedByServer),
+      for: account)
   }
 
   /// A provider's failure for `account` explained: as a credential-store failure when the last

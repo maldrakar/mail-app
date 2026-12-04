@@ -388,9 +388,12 @@ actor AccountSyncer {
   /// or the connection.
   func respond(to error: any Error) -> FailureResponse {
     if Task.isCancelled || error is CancellationError { return .cancelled }
-    if let failure = error as? AccountFailure { return respond(to: failure.error) }
-    if let incomplete = error as? IncompletePass {
-      return .retry(SyncIssue(kind: incomplete.error.kind, detail: incomplete.error.detail))
+    if let failure = error as? AccountFailure {
+      return respond(to: failure.error, reason: failure.reason)
+    }
+    if let incomplete = error as? IncompletePass { return .retry(incomplete.issue) }
+    if let failure = error as? DescribedFailure {
+      return respond(to: failure.error, reason: failure.reason)
     }
     guard let error = error as? MailProviderError else {
       // The local store failed (a full disk, an I/O error, another process holding the
@@ -402,7 +405,15 @@ actor AccountSyncer {
         SyncIssue(
           kind: .transient, detail: "the local store failed: \(error)", localFailure: local))
     }
-    let issue = SyncIssue(kind: error.kind, detail: error.detail)
+    return respond(to: error, reason: nil)
+  }
+
+  /// What to do after a pass failed with the provider's `error`, reported with `reason` when
+  /// the engine describes it better (``SyncIssue/reason``).
+  private func respond(to error: MailProviderError, reason: SyncIssue.Reason?)
+    -> FailureResponse
+  {
+    let issue = SyncIssue(error, reason: reason)
     switch error.kind {
     case .authenticationRejected, .credentialsMissing, .secureConnectionFailed:
       // Retrying with the same secret or certificate fails again, and providers lock
@@ -588,6 +599,7 @@ actor AccountSyncer {
   static func providerError(_ error: any Error) -> any Error {
     if let failure = error as? AccountFailure { return failure.error }
     if let incomplete = error as? IncompletePass { return incomplete.error }
+    if let failure = error as? DescribedFailure { return failure.error }
     return error
   }
 }
@@ -596,13 +608,25 @@ actor AccountSyncer {
 /// whatever mailbox the pass was working on: it ends the pass.
 struct AccountFailure: Error {
   var error: MailProviderError
+  /// How the engine describes it, when it knows more than `error` says (``SyncIssue/reason``).
+  var reason: SyncIssue.Reason?
+}
+
+/// A failure of one mailbox that the engine itself describes (``SyncIssue/reason``): handled as
+/// `error` is (its kind decides), and reported with `reason`.
+struct DescribedFailure: Error {
+  var error: MailProviderError
+  var reason: SyncIssue.Reason
+
+  var issue: SyncIssue { SyncIssue(error, reason: reason) }
 }
 
 /// A pass that went through every mailbox, but could not bring some of them up to date because
-/// of a failure that may pass (`error` is the first): the account retries after a backoff
-/// delay.
+/// of a failure that may pass (`error` is the first, reported as `issue`): the account retries
+/// after a backoff delay.
 struct IncompletePass: Error {
   var error: MailProviderError
+  var issue: SyncIssue
   /// Whether every mailbox that failed did so only because a header fetch ran out of its
   /// recovery budget while the mailbox advanced (``AccountSyncer/PassState/recoveryProgressed``):
   /// the account then retries after the base delay, without growing the backoff, within
