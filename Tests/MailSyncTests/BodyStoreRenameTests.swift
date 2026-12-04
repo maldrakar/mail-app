@@ -300,6 +300,49 @@ struct BodyStoreRenameTests {
     try await expectBodiesConsistent(old.database, old.account, old.server, old.folder)
   }
 
+  /// The earlier store's marker cannot be read (here its mode is 0000): whether the directory
+  /// is the store's is not known, so every use fails, nothing is made beside it, and no body is
+  /// recorded as missing. Once the marker is readable again, the next use renames it. Root
+  /// ignores file permissions, so the test does not run as root.
+  @Test(.enabled(if: geteuid() != 0, "file permissions do not apply to root"))
+  func anUnreadableEarlierMarkerChangesNothing() async throws {
+    let old = try await OldStore()
+    defer { old.folder.remove() }
+    let legacy = Self.legacy(old.folder)
+    let before = Self.snapshot(legacy)
+    let fetches = old.server.bodyFetches.count
+    let marker = legacy.appendingPathComponent(BodyStore.markerName)
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: marker.path)
+    let harness = try Harness(database: old.database, bodiesDirectory: old.folder.url)
+    try await addAccount(harness, "alice", server: old.server, id: old.account.id)
+    let failed = BodyFileError("reading the earlier bodies store's marker", EACCES)
+    let store = old.store()
+    await #expect(throws: failed) { try await store.storedBody(old.messages[0], openedAt: nil) }
+    await #expect(throws: failed) { try await store.reconcile(account: old.account.id) }
+    for message in old.messages {
+      #expect(try await old.database.bodyRecord(of: message)?.state == .downloaded)
+    }
+    #expect(throws: failed) { try store.removeAccounts(notIn: []) }
+    #expect(throws: failed) { try store.beginWrite(MessageID(rawValue: 99), of: old.account.id) }
+    await #expect(throws: failed) { try await harness.syncOnce(old.account) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+    #expect(Self.snapshot(legacy) == before)
+    #expect(Self.names(old.folder.url) == ["MailBodies"])
+    for message in old.messages {
+      #expect(try await old.database.bodyRecord(of: message)?.state == .downloaded)
+    }
+    #expect(old.server.bodyFetches.count == fetches)
+
+    for (index, message) in old.messages.enumerated() {
+      let body = try #require(try await store.storedBody(message, openedAt: nil))
+      #expect(try body.mappedData() == old.server.body(uid: UInt32(index + 1), in: "INBOX"))
+    }
+    #expect(Self.names(old.folder.url) == [BodyStore.storeDirectoryName])
+    try await harness.syncOnce(old.account)
+    #expect(old.server.bodyFetches.count == fetches)
+    try await expectBodiesConsistent(old.database, old.account, old.server, old.folder)
+  }
+
   // MARK: Clean-up under the new name
 
   /// Clean-up refuses a `MailBodies.noindex` without the marker (and no earlier store beside

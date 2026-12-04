@@ -124,8 +124,9 @@ package final class BodyStore: Sendable {
   /// the marker, the store renames it to ``storeDirectoryName`` (one `rename` in the caller's
   /// directory, never replacing anything) before anything else, so its bodies are kept. Anything
   /// else of this name (no marker, a link, a file), or any of it once the store's directory
-  /// exists, is not the store's: it is left as it is and never looked into. When the rename
-  /// fails, the operation fails (``BodyFileError``) and nothing is created in its place.
+  /// exists, is not the store's: it is left as it is and never looked into. When its marker
+  /// cannot be read (no permission, an I/O error) or the rename fails, the operation fails
+  /// (``BodyFileError``), nothing is created in its place and nothing is recorded as missing.
   package static let legacyStoreDirectoryName = "MailBodies"
   /// The name and content of the marker that makes a directory the store's own.
   package static let markerName = ".mail-bodies-store"
@@ -268,15 +269,27 @@ package final class BodyStore: Sendable {
   /// store (in this process or another) doing the same at the same moment, or making the
   /// store's directory, wins or loses the rename; either way the caller then checks ``root``.
   ///
-  /// - Throws: ``BodyFileError`` when the rename fails otherwise (a read-only directory, say):
+  /// Only a former directory that is missing, is not a real directory, or has no marker (none
+  /// of that name, or something that is not the marker) is not the store's.
+  ///
+  /// - Throws: ``BodyFileError`` when the former directory or its marker cannot be read (no
+  ///   permission, an I/O error), or the rename fails otherwise (a read-only directory, say):
   ///   the former directory is left as it is, and no new one is made beside it, which would
-  ///   leave its bodies behind.
+  ///   leave its bodies behind; the next use tries again.
   private func moveLegacyRoot() throws {
     let legacy = directory.appendingPathComponent(
       Self.legacyStoreDirectoryName, isDirectory: true)
-    guard case .success(let info) = Self.status(legacy), Self.isDirectory(info),
-      Self.hasMarker(in: legacy)
-    else { return }
+    switch Self.status(legacy) {
+    case .failure(ENOENT): return
+    case .failure(let code): throw BodyFileError("reading the earlier bodies store", code)
+    case .success(let info): guard Self.isDirectory(info) else { return }
+    }
+    switch Self.marker(in: legacy) {
+    case .present: break
+    case .absent: return
+    case .unreadable(let code):
+      throw BodyFileError("reading the earlier bodies store's marker", code)
+    }
     let moved = Self.renameWithoutReplacing(legacy, to: root)
     switch moved {
     case 0: Self.flushDirectory(directory)
@@ -336,16 +349,45 @@ package final class BodyStore: Sendable {
     }
   }
 
-  private static func hasMarker(in folder: URL) -> Bool {
+  /// What a directory holds under the marker's name.
+  private enum Marker: Equatable {
+    /// The marker, with its exact content.
+    case present
+    /// No marker: nothing of that name (or the directory itself is gone or no longer a
+    /// directory), or something that is not the marker (a symbolic link, a directory, a file
+    /// with other content).
+    case absent
+    /// It could not be read (`errno`: no permission, no descriptor left, an I/O error), so
+    /// whether the directory is the store's is not known.
+    case unreadable(Int32)
+  }
+
+  private static func marker(in folder: URL) -> Marker {
     let marker = folder.appendingPathComponent(markerName)
-    let descriptor = call(marker, returning: -1) {
-      open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    var failure = EINVAL
+    let descriptor = call(marker, returning: -1) { path in
+      let opened = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      if opened < 0 { failure = errno }
+      return opened
     }
-    guard descriptor >= 0 else { return false }
+    guard descriptor >= 0 else {
+      // ELOOP: a symbolic link with the marker's name (never followed).
+      return [ENOENT, ENOTDIR, ELOOP].contains(failure) ? .absent : .unreadable(failure)
+    }
     defer { _ = close(descriptor) }
     var buffer = [UInt8](repeating: 0, count: 256)
     let count = read(descriptor, &buffer, buffer.count)
-    return count >= 0 && Data(buffer[0..<count]) == markerContent
+    guard count >= 0 else {
+      let code = errno
+      return code == EISDIR ? .absent : .unreadable(code)
+    }
+    return Data(buffer[0..<count]) == markerContent ? .present : .absent
+  }
+
+  /// Whether `folder` carries the marker; a marker that cannot be read counts as missing, so
+  /// the caller refuses the directory.
+  private static func hasMarker(in folder: URL) -> Bool {
+    marker(in: folder) == .present
   }
 
   /// Writes the marker, flushed, as a new file.
