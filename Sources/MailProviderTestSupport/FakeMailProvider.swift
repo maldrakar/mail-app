@@ -25,7 +25,7 @@ public struct FakeMailProvider: MailProvider {
         action()
       }
     }
-    return FakeMailSession(server: server)
+    return FakeMailSession(server: server, writeSupport: server.writeSupport)
   }
 }
 
@@ -39,6 +39,7 @@ public struct FakeMailProvider: MailProvider {
 final class FakeMailSession: MailProviderSession {
   private let server: FakeMailServer
   private let state = Mutex(SessionState())
+  let writeSupport: WriteSupport
 
   private struct SessionState {
     var busy = false
@@ -48,8 +49,9 @@ final class FakeMailSession: MailProviderSession {
   /// The size of body chunks.
   static let chunkSize = 16 * 1024
 
-  init(server: FakeMailServer) {
+  init(server: FakeMailServer, writeSupport: WriteSupport) {
     self.server = server
+    self.writeSupport = writeSupport
   }
 
   var isUsable: Bool { state.withLock { $0.endReason == nil } }
@@ -170,6 +172,129 @@ final class FakeMailSession: MailProviderSession {
       }, body)
   }
 
+  // MARK: Changing messages
+
+  func changeFlags(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, _ change: FlagEdit
+  ) async throws {
+    try Self.check(change)
+    if uids.isEmpty || change.isEmpty { return }
+    try await performWrite(.changeFlags(mailbox, uids: uids, change), .changeFlags) { stepDone in
+      if !change.addFlags.isEmpty || !change.addKeywords.isEmpty {
+        try server.storeFlags(
+          in: mailbox, validity: validity, uids: uids, change.addFlags, change.addKeywords,
+          adding: true)
+        try await stepDone()
+      }
+      if !change.removeFlags.isEmpty || !change.removeKeywords.isEmpty {
+        try server.storeFlags(
+          in: mailbox, validity: validity, uids: uids, change.removeFlags, change.removeKeywords,
+          adding: false)
+        try await stepDone()
+      }
+    }
+  }
+
+  func moveMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> MoveResult {
+    try Self.check(source: mailbox, target: target)
+    if uids.isEmpty { return MoveResult(newUIDs: .notReported, sources: .removed) }
+    let support = writeSupport
+    return try await performWrite(.moveMessages(mailbox, uids: uids, to: target), .moveMessages) {
+      stepDone in
+      switch support.move {
+      case .singleStep:
+        let moved = try server.copy(
+          from: mailbox, validity: validity, uids: uids, to: target, removingSources: true)
+        try await stepDone()
+        return MoveResult(newUIDs: server.newUIDs(moved, support), sources: .removed)
+      case .copyThenRemove:
+        let copied = try server.copy(
+          from: mailbox, validity: validity, uids: uids, to: target, removingSources: false)
+        try await stepDone()
+        // As the IMAP provider: only the sources the copy's report names are marked and
+        // removed; without a report the source stays untouched.
+        let newUIDs = server.newUIDs(copied, support)
+        guard case .reported = newUIDs else {
+          return MoveResult(newUIDs: .notReported, sources: .untouched)
+        }
+        let sources = MessageUIDSet(uids: copied.uids.keys)
+        try server.storeFlags(
+          in: mailbox, validity: validity, uids: sources, .deleted, [], adding: true)
+        try await stepDone()
+        try server.expungeDeleted(in: mailbox, validity: validity, uids: sources)
+        try await stepDone()
+        return MoveResult(newUIDs: newUIDs, sources: .removed)
+      }
+    }
+  }
+
+  func copyMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> NewUIDs {
+    try Self.check(source: mailbox, target: target)
+    if uids.isEmpty { return .notReported }
+    let support = writeSupport
+    return try await performWrite(.copyMessages(mailbox, uids: uids, to: target), .copyMessages) {
+      stepDone in
+      let copied = try server.copy(
+        from: mailbox, validity: validity, uids: uids, to: target, removingSources: false)
+      try await stepDone()
+      return server.newUIDs(copied, support)
+    }
+  }
+
+  func removeMessages(in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet)
+    async throws
+  {
+    if uids.isEmpty { return }
+    let support = writeSupport
+    try await performWrite(.removeMessages(mailbox, uids: uids), .removeMessages) { stepDone in
+      try server.storeFlags(in: mailbox, validity: validity, uids: uids, .deleted, [], adding: true)
+      try await stepDone()
+      guard support.removesChosenMessages else {
+        throw MailProviderError(
+          .unsupported, "the server cannot remove chosen messages only: they stay marked deleted",
+          sessionEnded: false)
+      }
+      try server.expungeDeleted(in: mailbox, validity: validity, uids: uids)
+      try await stepDone()
+    }
+  }
+
+  /// Refuses a flag change that adds and removes the same flag or keyword, or names a keyword
+  /// that is not an IMAP atom, as the IMAP provider does.
+  private static func check(_ change: FlagEdit) throws {
+    let removedKeywords = Set(change.removeKeywords.map { $0.lowercased() })
+    guard change.addFlags.isDisjoint(with: change.removeFlags),
+      !change.addKeywords.contains(where: { removedKeywords.contains($0.lowercased()) })
+    else {
+      throw MailProviderError(
+        .invalidRequest, "a flag change adds and removes the same flag or keyword",
+        sessionEnded: false)
+    }
+    let special: Set<Character> = ["(", ")", "{", " ", "%", "*", "\"", "\\", "]"]
+    for keyword in change.addKeywords.union(change.removeKeywords) {
+      let valid =
+        !keyword.isEmpty
+        && keyword.allSatisfy { $0.isASCII && !$0.isWhitespace && !special.contains($0) }
+        && keyword.unicodeScalars.allSatisfy { $0.value > 0x20 && $0.value < 0x7F }
+      guard valid else {
+        throw MailProviderError(
+          .invalidRequest, "\"\(keyword)\" cannot be a keyword", sessionEnded: false)
+      }
+    }
+  }
+
+  private static func check(source: String, target: String) throws {
+    guard FakeMailServer.normalized(source) != FakeMailServer.normalized(target) else {
+      throw MailProviderError(
+        .invalidRequest, "the target of a copy or a move is its source, \(source)",
+        sessionEnded: false)
+    }
+  }
+
   func close() async {
     server.state.withLock { $0.calls.append(.close) }
     await server.passCloseGate()
@@ -187,6 +312,34 @@ final class FakeMailSession: MailProviderSession {
     do {
       if let event = server.record(call, operation) { try await run(event) }
       return try work()
+    } catch {
+      throw fail(error)
+    }
+  }
+
+  /// Runs an operation that changes messages under the session's rules. `work` calls its
+  /// argument after each step it took on the server; a scripted event with `afterElements` set
+  /// applies once that many steps are done, or after the last one (a lost answer).
+  private func performWrite<T>(
+    _ call: FakeMailServer.Call, _ operation: FakeMailServer.Operation,
+    _ work: (_ stepDone: () async throws -> Void) async throws -> T
+  ) async throws -> T {
+    try begin()
+    defer { finish() }
+    do {
+      let event = server.record(call, operation)
+      if let event, event.afterElements <= 0 { try await run(event) }
+      var pending = event.flatMap { $0.afterElements > 0 ? $0 : nil }
+      var done = 0
+      let result = try await work {
+        done += 1
+        if let due = pending, done >= due.afterElements {
+          pending = nil
+          try await run(due)
+        }
+      }
+      if let due = pending { try await run(due) }
+      return result
     } catch {
       throw fail(error)
     }

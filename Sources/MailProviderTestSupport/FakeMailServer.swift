@@ -24,6 +24,10 @@ public final class FakeMailServer: Sendable {
     case fetchHeaders(String, uids: MessageUIDSet, options: HeaderFetchOptions)
     case fetchChanges(String, since: SyncPoint, known: MessageUIDSet)
     case fetchBody(String, uid: UInt32)
+    case changeFlags(String, uids: MessageUIDSet, FlagEdit)
+    case moveMessages(String, uids: MessageUIDSet, to: String)
+    case copyMessages(String, uids: MessageUIDSet, to: String)
+    case removeMessages(String, uids: MessageUIDSet)
     case close
   }
 
@@ -36,6 +40,10 @@ public final class FakeMailServer: Sendable {
     case fetchHeaders
     case fetchChanges
     case fetchBody
+    case changeFlags
+    case moveMessages
+    case copyMessages
+    case removeMessages
   }
 
   struct StoredMessage: Sendable {
@@ -117,6 +125,8 @@ public final class FakeMailServer: Sendable {
     var heldCloses: [CheckedContinuation<Void, Never>] = []
     var heldCloseWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     var listingOverride: [ProviderMailbox]?
+    var writeSupport = WriteSupport(move: .singleStep, removesChosenMessages: true)
+    var reportsNewUIDs = true
 
     var supportsChangeCursors: Bool { changeDetection != .comparison }
   }
@@ -416,7 +426,9 @@ public final class FakeMailServer: Sendable {
 
   /// Makes the next call of `operation` fail with `error`: at once when `afterElements` is 0,
   /// otherwise its stream throws after delivering that many elements (batches for headers,
-  /// changes, or body chunks). The failure stands for anything that goes wrong while the next
+  /// changes, or body chunks). For an operation that changes messages, `afterElements` counts
+  /// its steps instead, which take effect on the server before the failure (see
+  /// ``loseAnswerNext(_:with:skippingCalls:)``). The failure stands for anything that goes wrong while the next
   /// element is being produced, a connection dropped halfway through a batch included: as with
   /// the IMAP provider, nothing of that element is delivered. When `error.sessionEnded` is set,
   /// the session ends as a real one would.
@@ -464,6 +476,32 @@ public final class FakeMailServer: Sendable {
           operation: operation, afterElements: afterElements, skippingCalls: skippingCalls,
           action: action))
     }
+  }
+
+  /// Makes the next call of `operation` (one that changes messages) do all its work on the
+  /// server, then throw `error`, as when the connection drops before the answer arrives: the
+  /// caller cannot tell whether anything happened.
+  ///
+  /// To fail between the steps of such an operation, use
+  /// ``failNext(_:with:afterElements:skippingCalls:)`` with `afterElements` counting the steps
+  /// done before the failure:
+  /// - ``Operation/changeFlags``: adding (when the change adds), then removing (when it
+  ///   removes);
+  /// - ``Operation/moveMessages`` of kind ``MailProvider/WriteSupport/Move/singleStep``: the
+  ///   move; of kind ``MailProvider/WriteSupport/Move/copyThenRemove``: the copy, marking the
+  ///   sources deleted, then removing them (the last two only when the copy reports new UIDs);
+  /// - ``Operation/copyMessages``: the copy;
+  /// - ``Operation/removeMessages``: marking deleted, then removing (when the server removes
+  ///   chosen messages).
+  ///
+  /// A number at or above the number of steps loses the answer, as this method does.
+  public func loseAnswerNext(
+    _ operation: Operation,
+    with error: MailProviderError = MailProviderError(
+      .transient, "the connection was closed before the answer arrived", sessionEnded: true),
+    skippingCalls: Int = 0
+  ) {
+    script(operation, Int.max, skippingCalls, .fail(error))
   }
 
   /// The number of calls hanging right now (see ``hangNext(_:afterElements:skippingCalls:)``).

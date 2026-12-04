@@ -453,6 +453,32 @@ private struct BodyObservedSession: MailProviderSession {
     observer.completed(bytes.withLock { $0 })
     return result
   }
+  var writeSupport: WriteSupport { base.writeSupport }
+
+  func changeFlags(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, _ change: FlagEdit
+  ) async throws {
+    try await base.changeFlags(in: mailbox, validity: validity, uids: uids, change)
+  }
+
+  func moveMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> MoveResult {
+    try await base.moveMessages(in: mailbox, validity: validity, uids: uids, to: target)
+  }
+
+  func copyMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> NewUIDs {
+    try await base.copyMessages(in: mailbox, validity: validity, uids: uids, to: target)
+  }
+
+  func removeMessages(in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet)
+    async throws
+  {
+    try await base.removeMessages(in: mailbox, validity: validity, uids: uids)
+  }
+
   func close() async { await base.close() }
 }
 

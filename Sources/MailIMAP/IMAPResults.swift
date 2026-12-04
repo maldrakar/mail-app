@@ -17,7 +17,8 @@ public struct IMAPMailbox: Sendable, Hashable {
   }
 }
 
-/// The state of a mailbox opened with ``IMAPConnection/examine(_:)``.
+/// The state of a mailbox opened with ``IMAPConnection/examine(_:)`` or
+/// ``IMAPConnection/select(_:)``.
 public struct SelectedMailbox: Sendable, Hashable {
   /// The path that was opened.
   public var path: String
@@ -30,17 +31,22 @@ public struct SelectedMailbox: Sendable, Hashable {
   public var highestModSequence: UInt64?
   /// The number of messages (EXISTS).
   public var messageCount: Int
+  /// Whether the mailbox is open read-only: opened with EXAMINE, or with SELECT answered
+  /// `READ-ONLY` (the server does not let this user change it). Commands that change it are
+  /// refused before anything is sent.
+  public var isReadOnly: Bool
 
   /// Creates a value.
   public init(
     path: String, uidValidity: UInt32, uidNext: UInt32?, highestModSequence: UInt64?,
-    messageCount: Int
+    messageCount: Int, isReadOnly: Bool = true
   ) {
     self.path = path
     self.uidValidity = uidValidity
     self.uidNext = uidNext
     self.highestModSequence = highestModSequence
     self.messageCount = messageCount
+    self.isReadOnly = isReadOnly
   }
 
   /// The state in the store's terms (without a progress cursor).
@@ -77,6 +83,28 @@ public enum HeaderItems: Sendable, Hashable {
   /// without its envelope and structure. None of these items is written by the message's sender:
   /// the server sets them all, so their size and form do not depend on the message.
   case minimal
+}
+
+/// Where a copy or a move put messages, from the server's `COPYUID` response code (RFC 4315).
+public struct CopiedUIDs: Sendable, Hashable {
+  /// The destination mailbox's UIDVALIDITY.
+  public var destinationUIDValidity: UInt32
+  /// The UID in the destination mailbox of each source UID the server copied or moved.
+  public var destinationUIDs: [UInt32: UInt32]
+
+  /// Creates a value.
+  public init(destinationUIDValidity: UInt32, destinationUIDs: [UInt32: UInt32]) {
+    self.destinationUIDValidity = destinationUIDValidity
+    self.destinationUIDs = destinationUIDs
+  }
+}
+
+/// Whether ``IMAPConnection/storeFlags(_:flags:keywords:uids:)`` adds flags or removes them.
+public enum FlagUpdate: Sendable, Hashable {
+  /// `+FLAGS.SILENT`: adds the flags, keeping the others.
+  case add
+  /// `-FLAGS.SILENT`: removes the flags, keeping the others.
+  case remove
 }
 
 /// A change reported by ``IMAPConnection/fetchChanges(since:uids:_:)``.

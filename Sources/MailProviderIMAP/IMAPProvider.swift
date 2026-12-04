@@ -130,8 +130,13 @@ public struct IMAPProvider: MailProvider {
       )
       .endingSession()
     }
+    // Read after signing in: servers may announce more capabilities to a signed-in user.
+    let writeSupport = WriteSupport(
+      move: await connection.supportsMove ? .singleStep : .copyThenRemove,
+      removesChosenMessages: await connection.supportsUIDPlus)
     return IMAPProviderSession(
-      connection: connection, changeStrategyLimit: changeStrategyLimit, secrets: secretForms)
+      connection: connection, changeStrategyLimit: changeStrategyLimit,
+      writeSupport: writeSupport, secrets: secretForms)
   }
 }
 
