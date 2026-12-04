@@ -17,6 +17,10 @@ let package = Package(
     // The command-line client (0014). Its name is the owner's open decision; it is also kept in
     // AppIdentity.name (Sources/MailCLI).
     .executable(name: "mail-app", targets: ["mail-app"]),
+    // The macOS app's screens: their state and logic (portable) and their views (Apple-only).
+    // The app itself is the Xcode project in App/ (0019).
+    .library(name: "MailAppModel", targets: ["MailAppModel"]),
+    .library(name: "MailAppUI", targets: ["MailAppUI"]),
     .library(name: "MailCredentials", targets: ["MailCredentials"]),
     .library(name: "MailCredentialsKeychain", targets: ["MailCredentialsKeychain"]),
     .library(name: "MailEngine", targets: ["MailEngine"]),
@@ -53,6 +57,22 @@ let package = Package(
         "MailCredentials", "MailCredentialsKeychain", "MailEngine", "MailModel", "MailProvider",
         "MailProviderIMAP", "MailStore", "MailSync",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    // The state and logic of the app's screens, observable (Observation, no SwiftUI). Portable:
+    // built and tested on Linux like the core (0019).
+    .target(
+      name: "MailAppModel",
+      dependencies: ["MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailStore"],
+      swiftSettings: strictSettings
+    ),
+    // The app's SwiftUI views over MailAppModel, and its live environment (the Keychain, the
+    // app's container). Apple-only: its sources compile to nothing without SwiftUI.
+    .target(
+      name: "MailAppUI",
+      dependencies: [
+        "MailAppModel", "MailCredentials", "MailCredentialsKeychain", "MailEngine", "MailModel",
       ],
       swiftSettings: strictSettings
     ),
@@ -123,6 +143,16 @@ let package = Package(
       name: "MailStore",
       dependencies: [
         "MailModel",
+        .product(name: "GRDB", package: "GRDB.swift"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailAppModelTests",
+      dependencies: [
+        "MailAppModel", "MailCredentials", "MailEngine", "MailModel", "MailProvider",
+        "MailProviderTestSupport", "MailStore",
+        // To hold a write transaction from a second connection while the store opens.
         .product(name: "GRDB", package: "GRDB.swift"),
       ],
       swiftSettings: strictSettings
