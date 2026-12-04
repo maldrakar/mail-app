@@ -130,6 +130,10 @@ struct SyncLockTests {
   /// An engine that goes away while it syncs releases the lock once its accounts have stopped.
   /// The test waits for the release itself: a thread blocks in `flock` on the lock file until
   /// the system hands the lock over (no polling, no clock).
+  ///
+  /// Before it goes away, its sync is asleep on the clock until the next pass. Stopping cancels
+  /// that sleep, so once the lock is released nothing may be asleep on the clock any more: a
+  /// sync that still ran would be (an engine whose deinit only dropped the lock fails here).
   @Test func anEngineThatGoesAwayWithoutStoppingReleasesTheLock() async throws {
     let directory = Directory()
     defer { directory.remove() }
@@ -142,12 +146,14 @@ struct SyncLockTests {
     await #expect(throws: DataDirectoryLockError.busy(directory: directory.url)) {
       try await second.start()
     }
+    await directory.clock.waitForSleepers(1)
 
     first = nil
     #expect(gone == nil)
     await Self.waitUntilUnlocked(directory.url)
-    // Released only after its sync stopped: nothing signs in any more, however far the clock
-    // moves.
+    // Released only after its sync stopped: nothing waits for a next pass, and nothing signs
+    // in any more, however far the clock moves.
+    #expect(directory.clock.sleeperDeadlines.isEmpty)
     let signIns = directory.accounts.signIns(directory.account.id)
     directory.clock.advance(by: .seconds(20 * 3_600))
     #expect(directory.accounts.signIns(directory.account.id) == signIns)

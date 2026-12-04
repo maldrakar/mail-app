@@ -1,0 +1,46 @@
+// Build settings of the app target, kept here rather than in the project file so that they
+// read well in review. Paths are relative to App/.
+
+// The bundle identifier, defined here only. A placeholder the owner will replace: the app's
+// sandbox container (~/Library/Containers/<identifier>/, which holds its local store) and the
+// Keychain service of its stored passwords (<identifier>.accounts) are named after it, so a
+// new identifier starts with an empty store and no stored passwords.
+PRODUCT_BUNDLE_IDENTIFIER = io.github.maldrakar.mail-app
+
+PRODUCT_NAME = MailApp
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+// The Info.plist: generated from these settings, merged with MailApp/Info.plist.
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_FILE = MailApp/Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = Mail App
+
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+COMBINE_HIDPI_IMAGES = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks
+
+SDKROOT = macosx
+SUPPORTED_PLATFORMS = macosx
+MACOSX_DEPLOYMENT_TARGET = 26.0
+
+// Swift 6 language mode; warnings are errors, as in the package.
+SWIFT_VERSION = 6.0
+SWIFT_TREAT_WARNINGS_AS_ERRORS = YES
+GCC_TREAT_WARNINGS_AS_ERRORS = YES
+
+// Sandboxed with the hardened runtime from the first build (0019). The entitlements are only
+// those in MailApp/MailApp.entitlements: the sandbox, outgoing network connections, and files
+// the user picks.
+CODE_SIGN_ENTITLEMENTS = MailApp/MailApp.entitlements
+ENABLE_HARDENED_RUNTIME = YES
+// Xcode adds `com.apple.security.get-task-allow` (a debugger may attach) to what it signs; a
+// Release build gets exactly the entitlements above.
+CODE_SIGN_INJECT_BASE_ENTITLEMENTS[config=Release] = NO
+
+// Signed ad hoc ("Sign to Run Locally"): no team, no provisioning profile (0019).
+CODE_SIGN_IDENTITY = -
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM =
+PROVISIONING_PROFILE_SPECIFIER =

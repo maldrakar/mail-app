@@ -1,0 +1,204 @@
+import Foundation
+import GRDB
+import MailCredentials
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import Synchronization
+import Testing
+
+@testable import MailAppModel
+
+/// Fake servers by host name, each accepting one password, and a credential store that records
+/// what it holds: an environment for the app's models without a network or a Keychain.
+final class Servers: Sendable {
+  private struct Entry {
+    var server: FakeMailServer
+    var password: String
+  }
+
+  private let entries = Mutex<[String: Entry]>([:])
+  let credentials = RecordingCredentialStore()
+  /// Every sign-in passes it before it reaches a server: closed, it holds them.
+  let signIns = Gate()
+
+  /// Adds a server at `host` that accepts `password` (as a password or an app password).
+  @discardableResult
+  func add(_ host: String, password: String) -> FakeMailServer {
+    let server = FakeMailServer()
+    entries.withLock { $0[host] = Entry(server: server, password: password) }
+    return server
+  }
+
+  /// The environment on `store`, reaching these servers.
+  func environment(_ store: MailAppEnvironment.StoreLocation = .inMemory) -> MailAppEnvironment {
+    MailAppEnvironment(store: store, credentialStore: credentials) { [self] account, credentials in
+      let entry = entries.withLock { $0[account.incoming.host] }
+      return CheckingProvider(
+        server: entry?.server, password: entry?.password, accountID: account.id,
+        credentials: credentials, gate: signIns)
+    }
+  }
+}
+
+/// A provider that signs in with the account's secret from its credential store, as the IMAP
+/// provider does, and is refused unless it is the server's password. Without a server, nothing
+/// answers at that host.
+struct CheckingProvider: MailProvider {
+  let server: FakeMailServer?
+  let password: String?
+  let accountID: AccountID
+  let credentials: any CredentialStore
+  let gate: Gate
+
+  func openSession() async throws -> any MailProviderSession {
+    await gate.pass()
+    guard let server, let password else {
+      throw MailProviderError(.transient, "no server answers at this name", sessionEnded: true)
+    }
+    let secret = try await credentials.secret(for: accountID)
+    guard secret == .password(password) || secret == .appPassword(password) else {
+      throw MailProviderError(
+        .authenticationRejected, "the server rejected the credentials", sessionEnded: true,
+        reportedByServer: true)
+    }
+    return try await FakeMailProvider(server: server).openSession()
+  }
+}
+
+/// An in-memory credential store that tells what it holds, and whose writes can be made to fail.
+final class RecordingCredentialStore: CredentialStore {
+  private let state = Mutex((secrets: [AccountID: AccountSecret](), failsWrites: false))
+
+  /// Every stored secret.
+  var secrets: [AccountID: AccountSecret] { state.withLock { $0.secrets } }
+
+  /// Makes storing secrets fail (`true`) or work again.
+  func failWrites(_ fail: Bool) { state.withLock { $0.failsWrites = fail } }
+
+  func secret(for account: AccountID) async throws -> AccountSecret? {
+    state.withLock { $0.secrets[account] }
+  }
+
+  func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    try state.withLock { state in
+      if state.failsWrites { throw CredentialStoreError.failed("writes fail in this test") }
+      state.secrets[account] = secret
+    }
+  }
+
+  func deleteSecret(for account: AccountID) async throws {
+    _ = state.withLock { $0.secrets.removeValue(forKey: account) }
+  }
+}
+
+/// Holds whoever passes it while it is closed, until it is opened; counts who arrived. Waiting
+/// ignores cancellation, as a sign-in that does not notice it would.
+final class Gate: Sendable {
+  private struct State {
+    var isClosed = false
+    var arrivals = 0
+    var waiting: [CheckedContinuation<Void, Never>] = []
+  }
+
+  private let state = Mutex(State())
+
+  /// How many have arrived at the gate so far.
+  var arrivals: Int { state.withLock { $0.arrivals } }
+
+  func close() { state.withLock { $0.isClosed = true } }
+
+  /// Opens the gate and lets everyone held through.
+  func open() {
+    let waiting = state.withLock { state in
+      state.isClosed = false
+      defer { state.waiting = [] }
+      return state.waiting
+    }
+    for continuation in waiting { continuation.resume() }
+  }
+
+  func pass() async {
+    await withCheckedContinuation { continuation in
+      let passes = state.withLock { state in
+        state.arrivals += 1
+        if state.isClosed { state.waiting.append(continuation) }
+        return !state.isClosed
+      }
+      if passes { continuation.resume() }
+    }
+  }
+
+  /// Returns once `count` have arrived, letting other tasks run meanwhile.
+  func waitForArrivals(_ count: Int) async {
+    while arrivals < count { await Task.yield() }
+  }
+}
+
+/// The permission bits of a file (an NSNumber on Darwin, possibly another integer type
+/// elsewhere).
+func permissions(atPath path: String) throws -> Int? {
+  switch try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] {
+  case let value as Int: value & 0o777
+  case let value as UInt16: Int(value) & 0o777
+  case let value as NSNumber: value.intValue & 0o777
+  default: nil
+  }
+}
+
+/// A temporary data directory, removed by ``remove()``.
+struct TemporaryDirectory {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "MailAppModelTests-\(UUID().uuidString)", isDirectory: true)
+
+  func remove() { try? FileManager.default.removeItem(at: url) }
+}
+
+/// A flag set once, readable from any thread.
+final class Flag: Sendable {
+  private let value = Mutex(false)
+  func set() { value.withLock { $0 = true } }
+  var isSet: Bool { value.withLock { $0 } }
+}
+
+/// Another connection (as another process would hold it) inside a write transaction on a
+/// database file until ``release()``.
+final class WriteHolder: Sendable {
+  private let finish = DispatchSemaphore(value: 0)
+  private let done = DispatchSemaphore(value: 0)
+
+  init(_ url: URL) async throws {
+    var configuration = Configuration()
+    configuration.busyMode = .timeout(60)
+    let other = try DatabasePool(path: url.path, configuration: configuration)
+    let (finish, done) = (finish, done)
+    let (began, beginning) = AsyncStream<Bool>.makeStream()
+    Task {
+      let began = Flag()
+      try? await other.writeWithoutTransaction { db in
+        // An empty write-ahead log, as after a checkpoint: opening the database then needs the
+        // write lock too.
+        try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+        try db.execute(sql: "BEGIN IMMEDIATE")
+        began.set()
+        beginning.yield(true)
+        finish.wait()
+        try db.execute(sql: "ROLLBACK")
+      }
+      if !began.isSet { beginning.yield(false) }
+      done.signal()
+    }
+    var result = false
+    for await value in began {
+      result = value
+      break
+    }
+    try #require(result, "the other connection could not begin a write transaction")
+  }
+
+  /// Ends the other connection's transaction, and returns once it has ended.
+  func release() {
+    finish.signal()
+    done.wait()
+  }
+}
