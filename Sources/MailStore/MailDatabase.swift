@@ -33,6 +33,9 @@ public final class MailDatabase: Sendable {
   /// Opens (creating it if needed) the database file at `url`, in WAL mode, and brings its
   /// schema up to date. The parent directory is created if it does not exist. Writes wait for
   /// other processes' writes for up to ``busyTimeout``.
+  ///
+  /// Opening waits that way too, blocking the calling thread; from an actor that must stay
+  /// responsive (the main actor), use ``openInBackground(at:)``.
   public static func open(at url: URL) throws -> MailDatabase {
     try open(at: url, busyTimeout: busyTimeout)
   }
@@ -56,6 +59,34 @@ public final class MailDatabase: Sendable {
     let pool = try DatabasePool(
       path: url.path(percentEncoded: false), configuration: configuration)
     return try MailDatabase(writer: pool)
+  }
+
+  /// Opens the database file at `url` like ``open(at:)``, on a thread of its own: the caller's
+  /// thread, and its actor (the main actor of an app, say), stay free meanwhile.
+  ///
+  /// ``open(at:)`` blocks its thread while another process is inside a write transaction on
+  /// the file, for up to ``busyTimeout`` (bringing the schema up to date needs the write lock
+  /// for a moment). This one waits the same way, but suspends its caller instead of blocking
+  /// it, and does not hold one of the threads that run Swift's tasks either. Cancelling the
+  /// caller does not end the wait early; it ends within ``busyTimeout``.
+  public static func openInBackground(at url: URL) async throws -> MailDatabase {
+    try await openInBackground(at: url, busyTimeout: busyTimeout)
+  }
+
+  /// Opens the database file at `url` like ``openInBackground(at:)``, with the busy timeout
+  /// `busyTimeout`. `willOpen` is called on the opening thread just before the open begins.
+  /// For tests.
+  package static func openInBackground(
+    at url: URL, busyTimeout: TimeInterval, willOpen: @escaping @Sendable () -> Void = {}
+  ) async throws -> MailDatabase {
+    try await withCheckedThrowingContinuation { continuation in
+      let thread = Thread {
+        willOpen()
+        continuation.resume(with: Result { try open(at: url, busyTimeout: busyTimeout) })
+      }
+      thread.name = "MailDatabase.openInBackground"
+      thread.start()
+    }
   }
 
   /// Whether `error` (thrown by the store, or by ``open(at:)``) means that another process kept

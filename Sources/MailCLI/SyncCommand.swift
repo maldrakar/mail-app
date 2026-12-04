@@ -55,8 +55,10 @@ struct SyncCommand: RunnableCommand {
   private static let bodiesPassInterval: Duration = .seconds(365 * 86_400)
 
   func execute(_ context: CommandContext) async throws -> Int32 {
+    // Taken first, so a second sync fails at once with `busy`, before anything else; handed
+    // over to the engine below, whose start takes it for as long as it syncs.
     let (database, lock) = try await context.openDatabaseForWriting()
-    defer { withExtendedLifetime(lock) {} }
+    defer { lock.release() }
     let listed = try AccountSelection.select(account, from: try await database.accounts())
     guard !listed.isEmpty else { return Self.noAccounts(context) }
     let store = try context.credentialStore()
@@ -79,7 +81,16 @@ struct SyncCommand: RunnableCommand {
     let interrupts = context.environment.interrupts()
     // An account removed since it was listed does not start; one pass waits only for those
     // that did, or it would wait for ever.
-    let ids = try await engine.start(only: Set(listed.map(\.id)))
+    // The engine takes the data directory's lock itself. Another process can take it between
+    // this release and the start; the start then fails with `busy` as the open above would
+    // have, and never do two processes sync at once.
+    lock.release()
+    let ids: Set<AccountID>
+    do {
+      ids = try await engine.start(only: Set(listed.map(\.id)))
+    } catch let error as DataDirectoryLockError {
+      throw CLIError(error)
+    }
     let targets = listed.filter { ids.contains($0.id) }
     guard !targets.isEmpty else {
       await engine.stop()
