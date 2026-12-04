@@ -225,6 +225,82 @@ public protocol MailProviderSession: Sendable {
     _ body: (ProviderStream<Data>) async throws -> Result
   ) async throws -> Result
 
+  // MARK: Changing messages
+
+  /// What the backend can do when it changes messages: how it moves them, and whether it can
+  /// remove chosen messages for good. Known once the session is open; it does not change.
+  var writeSupport: WriteSupport { get }
+
+  /// Adds and removes flags and keywords of the messages in `uids`, leaving every other flag
+  /// and keyword as it is.
+  ///
+  /// UIDs that do not exist (any more) are skipped: nothing is done to them and nothing is
+  /// thrown, so repeating a change is harmless. An empty `uids` or an empty `change` does
+  /// nothing and contacts no server.
+  ///
+  /// - Throws: ``MailProviderError/Kind/invalidRequest`` (nothing sent) when `change` adds and
+  ///   removes the same flag or keyword, or names a keyword the backend cannot represent;
+  ///   ``MailProviderError/Kind/mailboxReset`` (nothing changed) when the mailbox's validity is
+  ///   no longer `validity`; ``MailProviderError/Kind/permanent`` when the server refuses the
+  ///   change (for example a mailbox it opens read-only); others as for every call. See
+  ///   ``MailProviderError/mailbox`` for which mailbox a
+  ///   ``MailProviderError/Kind/mailboxNotFound`` concerns.
+  func changeFlags(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, _ change: FlagEdit
+  ) async throws
+
+  /// Moves the messages in `uids` to the mailbox `target`, and reports their new UIDs when the
+  /// backend does (see ``NewUIDs``).
+  ///
+  /// How depends on ``writeSupport``: in one step, or as a copy followed by a removal of the
+  /// copied messages from the source (which removes only messages the copy step proved are in
+  /// the target). UIDs that do not exist are skipped. An empty `uids` does nothing.
+  ///
+  /// **Lost answers.** When the call throws, any part of it may have happened on the server.
+  /// With ``WriteSupport/Move/singleStep``, each message is either moved or still in the
+  /// source. With ``WriteSupport/Move/copyThenRemove`` a message may be in both; a caller that
+  /// must save progress between the steps takes them itself with
+  /// ``copyMessages(in:validity:uids:to:)`` and ``removeMessages(in:validity:uids:)``.
+  ///
+  /// - Throws: ``MailProviderError/Kind/invalidRequest`` when `target` is `mailbox`;
+  ///   ``MailProviderError/Kind/mailboxReset`` (nothing changed) when the source's validity is
+  ///   no longer `validity`; ``MailProviderError/Kind/mailboxNotFound`` with
+  ///   ``MailProviderError/mailbox`` naming the source or the target when either does not exist;
+  ///   ``MailProviderError/Kind/permanent`` when the server refuses (a read-only mailbox, over
+  ///   quota); others as for every call.
+  func moveMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> MoveResult
+
+  /// Copies the messages in `uids` to the mailbox `target`, leaving the source untouched, and
+  /// reports the copies' UIDs when the backend does: the first step of a move taken step by
+  /// step (see ``WriteSupport/Move/copyThenRemove``). UIDs that do not exist are skipped. An
+  /// empty `uids` does nothing.
+  ///
+  /// A call that throws may still have copied some or all of the messages.
+  ///
+  /// - Throws: As ``moveMessages(in:validity:uids:to:)``.
+  func copyMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> NewUIDs
+
+  /// Removes the messages in `uids` for good, and only them: the second step of a move taken
+  /// step by step, or the end of a message's life (deleting it from the trash).
+  ///
+  /// UIDs that do not exist are skipped, so repeating a removal is harmless. An empty `uids`
+  /// does nothing.
+  ///
+  /// When the backend cannot remove chosen messages (``WriteSupport/removesChosenMessages`` is
+  /// `false`), the messages are marked deleted (``MailModel/MessageFlags/deleted``) and the call
+  /// throws ``MailProviderError/Kind/unsupported``: they stay in the mailbox, marked, rather
+  /// than removing other clients' deleted messages with them.
+  ///
+  /// - Throws: ``MailProviderError/Kind/mailboxReset`` (nothing changed) when the mailbox's
+  ///   validity is no longer `validity`; ``MailProviderError/Kind/unsupported`` as above;
+  ///   ``MailProviderError/Kind/permanent`` when the server refuses; others as for every call.
+  func removeMessages(in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet)
+    async throws
+
   /// Ends the session: signs out politely when possible, otherwise closes at once (aborting a
   /// running operation). Never throws; calling it twice is harmless.
   func close() async

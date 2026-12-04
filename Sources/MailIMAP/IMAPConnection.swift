@@ -66,7 +66,7 @@ public actor IMAPConnection {
   public internal(set) var enabledExtensions: Set<String> = []
   /// Whether the connection is authenticated.
   public internal(set) var isAuthenticated = false
-  /// The mailbox opened by the last successful ``examine(_:)``.
+  /// The mailbox opened by the last successful ``examine(_:)`` or ``select(_:)``.
   public internal(set) var selectedMailbox: SelectedMailbox?
 
   /// Raw mailbox names from the last LIST, by decoded path, so a name that does not round-trip

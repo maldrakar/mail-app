@@ -23,6 +23,7 @@ import MailProvider
 /// | `streamReadConcurrently`          | `invalidRequest`         | no           |
 /// | `connectionUnavailable`           | `transient`              | yes          |
 /// | `noMailboxSelected`               | `invalidRequest`         | no           |
+/// | `mailboxReadOnly`                 | `permanent` (6)          | no           |
 /// | `messageNotFound`                 | `messageNotFound` + UID  | no           |
 /// | `unsupportedByServer`             | `unsupported`            | no           |
 /// | `invalidArgument`                 | `invalidRequest`         | no           |
@@ -33,10 +34,11 @@ import MailProvider
 ///     closes the connection.
 /// (2) The response code decides (RFC 5530): `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED` and
 ///     `EXPIRED` are `authenticationRejected`; `UNAVAILABLE`, `INUSE`, `LIMIT`, `SERVERBUG` and
-///     `EXPUNGEISSUED` are `transient`; `NONEXISTENT` is `mailboxNotFound`; every other code, no
-///     code, and BAD are `permanent`. `EXPUNGEISSUED` (RFC 2180, RFC 9051) means another client
-///     expunged messages of the mailbox while this command ran (a FETCH that covered one of
-///     them): the next attempt, after the mailbox is read again, does not meet it. A NO without
+///     `EXPUNGEISSUED` are `transient`; `NONEXISTENT` and `TRYCREATE` (the target of a copy or a
+///     move does not exist) are `mailboxNotFound`; every other code (among them `OVERQUOTA`,
+///     `NOPERM`, `CANNOT`), no code, and BAD are `permanent`. `EXPUNGEISSUED` (RFC 2180,
+///     RFC 9051) means another client expunged messages of the mailbox while this command ran
+///     (a FETCH that covered one of them): the next attempt, after the mailbox is read again, does not meet it. A NO without
 ///     a code stays `permanent` even for a FETCH: it says nothing of why, and a server that
 ///     refuses a fetch for good would otherwise be retried for ever.
 /// (3) The IMAP layer leaves the connection untouched when the task was cancelled before a
@@ -63,6 +65,20 @@ import MailProvider
 ///     (The IMAP layer reports `unreadableMessageData` only for data inside a
 ///     FETCH response; a response the parser cannot read anywhere else is a
 ///     `protocolViolation`, `permanent` everywhere.)
+///
+/// (6) The IMAP layer refuses, before sending anything, a change to a mailbox open read-only.
+///     ``IMAPProviderSession`` checks the answer to SELECT itself and throws `permanent` marked
+///     as reported by the server, so this case only follows a mistake in the provider.
+///
+/// Writes (changing flags, moving, copying, removing) in short, for the layer that queues
+/// them: `transient` may pass (retry later, on a new session when it ended);
+/// `authenticationRejected` needs the user; `mailboxReset`, `mailboxNotFound` (with
+/// ``MailProvider/MailProviderError/mailbox`` naming the source or the target) and
+/// `messageNotFound` say what is gone; `permanent`, `unsupported` and `invalidRequest` are
+/// refusals that retrying does not change. A NO without a code, a read-only mailbox and
+/// `OVERQUOTA` are refusals: retrying cannot help until the user acts, and the user learns of
+/// it from the refused change, with the server's text. IMAP's UID commands skip messages that
+/// no longer exist without an error, so a write never reports one gone.
 ///
 /// "Session ends" mirrors `IMAPConnection`'s concurrency contract: after these errors the
 /// connection is closed.
@@ -165,6 +181,8 @@ enum ErrorClassification {
       return MailProviderError(.permanent, detail, sessionEnded: true)
     case .commandInProgress, .streamReadConcurrently, .noMailboxSelected, .invalidArgument:
       return MailProviderError(.invalidRequest, detail, sessionEnded: false)
+    case .mailboxReadOnly:
+      return MailProviderError(.permanent, detail, sessionEnded: false)
     case .messageNotFound(let uid):
       return MailProviderError(.messageNotFound, detail, uid: uid, sessionEnded: false)
     case .unsupportedByServer:
@@ -192,7 +210,7 @@ enum ErrorClassification {
     switch codeName(response) {
     case "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED": return .authenticationRejected
     case "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG", "EXPUNGEISSUED": return .transient
-    case "NONEXISTENT": return .mailboxNotFound
+    case "NONEXISTENT", "TRYCREATE": return .mailboxNotFound
     default: return .permanent
     }
   }

@@ -188,8 +188,25 @@ extension IMAPConnection {
   ///
   /// - Parameter path: The mailbox path as returned by ``listMailboxes()``.
   public func examine(_ path: String) async throws -> SelectedMailbox {
+    try await open(path, readWrite: false)
+  }
+
+  /// Opens a mailbox read-write (SELECT) and returns its state, for commands that change it.
+  ///
+  /// Works as ``examine(_:)`` otherwise. The server may still open the mailbox read-only (it
+  /// answers `READ-ONLY`, for example when the user may not change it):
+  /// ``SelectedMailbox/isReadOnly`` then says so, and commands that change the mailbox are
+  /// refused before anything is sent.
+  ///
+  /// - Parameter path: The mailbox path as returned by ``listMailboxes()``.
+  public func select(_ path: String) async throws -> SelectedMailbox {
+    try await open(path, readWrite: true)
+  }
+
+  private func open(_ path: String, readWrite: Bool) async throws -> SelectedMailbox {
     try await enableExtensionsIfNeeded()
     let name = mailboxName(path)
+    let commandName = readWrite ? "SELECT" : "EXAMINE"
     var parameters: [SelectParameter] = []
     if capabilities.contains("CONDSTORE"), !enabledExtensions.contains("CONDSTORE"),
       !enabledExtensions.contains("QRESYNC")
@@ -215,20 +232,23 @@ extension IMAPConnection {
         break
       }
     }
-    // The server deselects its mailbox once EXAMINE is sent, even when EXAMINE fails.
-    try await run(
-      .examine(name, parameters), name: "EXAMINE", onSent: { selectedMailbox = nil }, handle)
+    // The server deselects its mailbox once EXAMINE or SELECT is sent, even when it fails.
+    let text = try await run(
+      readWrite ? .select(name, parameters) : .examine(name, parameters), name: commandName,
+      onSent: { selectedMailbox = nil }, handle)
     guard let uidValidity else {
-      throw fail(IMAPError.protocolViolation("EXAMINE \(path) returned no UIDVALIDITY"))
+      throw fail(IMAPError.protocolViolation("\(commandName) \(path) returned no UIDVALIDITY"))
     }
+    var readOnly = !readWrite
+    if case .readOnly? = text.code { readOnly = true }
     let selected = SelectedMailbox(
       path: path, uidValidity: uidValidity, uidNext: uidNext,
-      highestModSequence: highestModSequence, messageCount: count)
+      highestModSequence: highestModSequence, messageCount: count, isReadOnly: readOnly)
     selectedMailbox = selected
     return selected
   }
 
-  private func mailboxName(_ path: String) -> MailboxName {
+  func mailboxName(_ path: String) -> MailboxName {
     if path == "INBOX" { return .inbox }
     if let raw = rawMailboxNames[path] { return MailboxName(raw) }
     return MailboxName(ModifiedUTF7.encode(path))
@@ -266,7 +286,7 @@ extension IMAPConnection {
     hasCondStore && selectedMailbox?.highestModSequence != nil
   }
 
-  private func requireSelection() throws -> SelectedMailbox {
+  func requireSelection() throws -> SelectedMailbox {
     guard let selectedMailbox else { throw IMAPError.noMailboxSelected }
     return selectedMailbox
   }

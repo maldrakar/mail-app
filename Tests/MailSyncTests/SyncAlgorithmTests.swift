@@ -223,6 +223,10 @@ struct ResumeTests {
     case .fetchHeaders: .fetchHeaders
     case .fetchChanges: .fetchChanges
     case .fetchBody: .fetchBody
+    case .changeFlags: .changeFlags
+    case .moveMessages: .moveMessages
+    case .copyMessages: .copyMessages
+    case .removeMessages: .removeMessages
     case .close: nil
     }
   }

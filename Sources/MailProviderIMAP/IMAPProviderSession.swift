@@ -20,11 +20,13 @@ enum ChangeStrategy: Int, Comparable, Sendable {
 
 /// One IMAP connection behind the ``MailProvider/MailProviderSession`` interface.
 ///
-/// Every operation opens the mailbox it names with EXAMINE (read-only), so a cached selection
-/// can never be stale, then checks the validity the caller's UIDs belong to.
+/// Every operation opens the mailbox it names, so a cached selection can never be stale, then
+/// checks the validity the caller's UIDs belong to before sending anything else. Reads and
+/// copies open it with EXAMINE (read-only); changes to it with SELECT.
 final class IMAPProviderSession: MailProviderSession {
   private let connection: IMAPConnection
   private let changeStrategyLimit: ChangeStrategy?
+  let writeSupport: WriteSupport
   /// What may reveal the account's secret, removed from every error's detail (a server's error
   /// text may echo it).
   private let secrets: [String]
@@ -38,10 +40,12 @@ final class IMAPProviderSession: MailProviderSession {
   }
 
   init(
-    connection: IMAPConnection, changeStrategyLimit: ChangeStrategy?, secrets: [String] = []
+    connection: IMAPConnection, changeStrategyLimit: ChangeStrategy?,
+    writeSupport: WriteSupport, secrets: [String] = []
   ) {
     self.connection = connection
     self.changeStrategyLimit = changeStrategyLimit
+    self.writeSupport = writeSupport
     self.secrets = secrets
   }
 
@@ -215,6 +219,188 @@ final class IMAPProviderSession: MailProviderSession {
     return refined
   }
 
+  // MARK: Changing messages
+
+  func changeFlags(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, _ change: FlagEdit
+  ) async throws {
+    try Self.check(change)
+    if uids.isEmpty || change.isEmpty { return }
+    try await perform("changing flags in \(mailbox)") {
+      let selected = try await openForWriting(mailbox, validity: validity)
+      guard let ranges = try await existingRanges(of: uids, in: selected) else { return }
+      if !change.addFlags.isEmpty || !change.addKeywords.isEmpty {
+        try await connection.storeFlags(
+          .add, flags: change.addFlags, keywords: change.addKeywords, uids: ranges)
+      }
+      if !change.removeFlags.isEmpty || !change.removeKeywords.isEmpty {
+        try await connection.storeFlags(
+          .remove, flags: change.removeFlags, keywords: change.removeKeywords, uids: ranges)
+      }
+    }
+  }
+
+  func moveMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> MoveResult {
+    try Self.check(source: mailbox, target: target)
+    let nothing = MoveResult(newUIDs: .notReported, sourcesRemoved: true)
+    if uids.isEmpty { return nothing }
+    return try await perform("moving messages from \(mailbox) to \(target)") {
+      let selected = try await openForWriting(mailbox, validity: validity)
+      guard let ranges = try await existingRanges(of: uids, in: selected) else { return nothing }
+      let targetPath = Mapping.normalizedPath(target)
+      switch writeSupport.move {
+      case .singleStep:
+        let moved = try await naming(target) {
+          try await connection.moveMessages(uids: ranges, to: targetPath)
+        }
+        return MoveResult(newUIDs: Self.newUIDs(moved), sourcesRemoved: true)
+      case .copyThenRemove:
+        let copied = try await naming(target) {
+          try await connection.copyMessages(uids: ranges, to: targetPath)
+        }
+        // The tagged OK proves the copy of every requested message that existed; COPYUID, when
+        // sent, names them. Only those are removed.
+        let sources =
+          copied.map { MessageUIDSet(uids: $0.destinationUIDs.keys) } ?? MessageUIDSet(ranges)
+        let newUIDs = Self.newUIDs(copied)
+        if sources.isEmpty { return MoveResult(newUIDs: newUIDs, sourcesRemoved: true) }
+        try await connection.storeFlags(.add, flags: .deleted, uids: sources.ranges)
+        guard writeSupport.removesChosenMessages else {
+          return MoveResult(newUIDs: newUIDs, sourcesRemoved: false)
+        }
+        try await connection.expunge(uids: sources.ranges)
+        return MoveResult(newUIDs: newUIDs, sourcesRemoved: true)
+      }
+    }
+  }
+
+  func copyMessages(
+    in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
+  ) async throws -> NewUIDs {
+    try Self.check(source: mailbox, target: target)
+    if uids.isEmpty { return .notReported }
+    return try await perform("copying messages from \(mailbox) to \(target)") {
+      // A copy leaves the source as it is: EXAMINE is enough, and works on a read-only mailbox.
+      let selected = try await naming(mailbox) { try await select(mailbox, validity: validity) }
+      guard let ranges = try await existingRanges(of: uids, in: selected) else {
+        return .notReported
+      }
+      let targetPath = Mapping.normalizedPath(target)
+      return Self.newUIDs(
+        try await naming(target) {
+          try await connection.copyMessages(uids: ranges, to: targetPath)
+        })
+    }
+  }
+
+  func removeMessages(in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet)
+    async throws
+  {
+    if uids.isEmpty { return }
+    try await perform("removing messages from \(mailbox)") {
+      let selected = try await openForWriting(mailbox, validity: validity)
+      guard let ranges = try await existingRanges(of: uids, in: selected) else { return }
+      try await connection.storeFlags(.add, flags: .deleted, uids: ranges)
+      guard writeSupport.removesChosenMessages else {
+        throw MailProviderError(
+          .unsupported,
+          "the server cannot remove chosen messages only (it lacks UIDPLUS): they stay in "
+            + "\(selected.path), marked deleted",
+          sessionEnded: false)
+      }
+      try await connection.expunge(uids: ranges)
+    }
+  }
+
+  /// Refuses a flag change that adds and removes the same flag or keyword (IMAP keywords are
+  /// case-insensitive), or names a keyword IMAP cannot carry. Nothing is sent.
+  static func check(_ change: FlagEdit) throws {
+    let removedKeywords = Set(change.removeKeywords.map { $0.lowercased() })
+    let both = change.addKeywords.filter { removedKeywords.contains($0.lowercased()) }
+    guard change.addFlags.isDisjoint(with: change.removeFlags), both.isEmpty else {
+      throw MailProviderError(
+        .invalidRequest, "a flag change adds and removes the same flag or keyword",
+        sessionEnded: false)
+    }
+    let invalid = change.addKeywords.union(change.removeKeywords).filter {
+      !IMAPConnection.canSendKeyword($0)
+    }
+    if let keyword = invalid.sorted().first {
+      throw MailProviderError(
+        .invalidRequest, "\"\(keyword)\" cannot be sent to the server as a keyword",
+        sessionEnded: false)
+    }
+  }
+
+  /// Refuses a copy or a move into its own source. Nothing is sent.
+  private static func check(source: String, target: String) throws {
+    guard Mapping.normalizedPath(source) != Mapping.normalizedPath(target) else {
+      throw MailProviderError(
+        .invalidRequest, "the target of a copy or a move is its source, \(source)",
+        sessionEnded: false)
+    }
+  }
+
+  private static func newUIDs(_ copied: CopiedUIDs?) -> NewUIDs {
+    guard let copied else { return .notReported }
+    return .reported(
+      validity: MailboxValidity(uidValidity: copied.destinationUIDValidity),
+      uids: copied.destinationUIDs)
+  }
+
+  /// Opens `mailbox` read-write (SELECT) and checks its validity, as ``select(_:validity:)``
+  /// does. A mailbox the server opens read-only is a refusal: nothing is sent.
+  private func openForWriting(_ mailbox: String, validity: MailboxValidity) async throws
+    -> SelectedMailbox
+  {
+    let selected = try await naming(mailbox) {
+      try await connection.select(Mapping.normalizedPath(mailbox))
+    }
+    try checkValidity(selected, validity)
+    guard !selected.isReadOnly else {
+      throw MailProviderError(
+        .permanent,
+        "\(ErrorClassification.serverErrorPrefix): the mailbox \(selected.path) is read-only "
+          + "(READ-ONLY)",
+        sessionEnded: false, reportedByServer: true)
+    }
+    return selected
+  }
+
+  /// The UIDs of `uids` that may exist in the selected mailbox, as ranges a write command can
+  /// carry, or `nil` when none can.
+  ///
+  /// A write never covers a UID at or above UIDNEXT: none exists yet, and a range up to
+  /// `UInt32.max` would be sent as `*`, which matches the highest UID even below the range.
+  /// Without UIDNEXT, the UIDs are listed first.
+  private func existingRanges(of uids: MessageUIDSet, in selected: SelectedMailbox)
+    async throws -> [ClosedRange<UInt32>]?
+  {
+    if selected.messageCount == 0 { return nil }
+    let limited: MessageUIDSet
+    if let next = selected.uidNext, next > 1 {
+      limited = uids.intersection([1...(next - 1)])
+    } else {
+      limited = uids.intersection(try await listUIDs(in: Mapping.requestRanges(uids)))
+        .intersection([1...(UInt32.max - 1)])
+    }
+    return limited.isEmpty ? nil : limited.ranges
+  }
+
+  /// Runs a step that concerns `mailbox`: a ``MailProviderError/Kind/mailboxNotFound`` from it
+  /// names that mailbox (``MailProviderError/mailbox``).
+  private nonisolated(nonsending) func naming<Result>(
+    _ mailbox: String, _ step: () async throws -> Result
+  ) async throws -> Result {
+    do {
+      return try await step()
+    } catch {
+      throw MailboxStep(error: error, mailbox: mailbox)
+    }
+  }
+
   func close() async {
     let wasUsable = state.withLock { state in
       defer { state.endReason = state.endReason ?? "closed by the caller" }
@@ -310,6 +496,11 @@ final class IMAPProviderSession: MailProviderSession {
     -> SelectedMailbox
   {
     let selected = try await connection.examine(Mapping.normalizedPath(mailbox))
+    try checkValidity(selected, validity)
+    return selected
+  }
+
+  private func checkValidity(_ selected: SelectedMailbox, _ validity: MailboxValidity) throws {
     let current = MailboxValidity(uidValidity: selected.uidValidity)
     guard current == validity else {
       throw MailProviderError(
@@ -317,7 +508,6 @@ final class IMAPProviderSession: MailProviderSession {
         "the UIDVALIDITY of \(selected.path) is \(current), the caller's UIDs belong to \(validity)",
         sessionEnded: false)
     }
-    return selected
   }
 
   /// Runs one operation: refuses it when the session has ended or is busy, and classifies every
@@ -345,6 +535,10 @@ final class IMAPProviderSession: MailProviderSession {
       return try await operation()
     } catch let error as CallerError {
       throw error.error
+    } catch let step as MailboxStep {
+      var failure = await failure(step.error)
+      if failure.kind == .mailboxNotFound { failure.mailbox = step.mailbox }
+      throw failure
     } catch {
       throw await failure(error)
     }
@@ -406,6 +600,12 @@ final class IMAPProviderSession: MailProviderSession {
 /// An error thrown by the caller's closure, carried through the IMAP layer unchanged.
 private struct CallerError: Error {
   let error: any Error
+}
+
+/// A failure of a step that concerns one mailbox (see `IMAPProviderSession.naming`).
+private struct MailboxStep: Error {
+  let error: any Error
+  let mailbox: String
 }
 
 /// Whether an IMAP stream was opened and whether it reached its end.

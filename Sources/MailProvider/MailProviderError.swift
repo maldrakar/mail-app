@@ -27,7 +27,8 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
     /// backend can no longer report changes since the given cursor). Delete the local copy and
     /// synchronise the mailbox from scratch.
     case mailboxReset
-    /// The mailbox does not exist (any more). List the mailboxes again.
+    /// The mailbox does not exist (any more). List the mailboxes again. For a write that names
+    /// two mailboxes (a move or a copy), ``MailProviderError/mailbox`` says which one.
     case mailboxNotFound
     /// The message does not exist (any more) in the mailbox. Remove it locally.
     case messageNotFound
@@ -66,24 +67,31 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
   /// ``Kind/messageTooLarge`` error always names it when its header batch held one message (so
   /// always with a batch size of 1).
   public var uid: UInt32?
+  /// The mailbox concerned, for a ``Kind/mailboxNotFound`` thrown by a write (a change of
+  /// flags, a move, a copy or a removal): the source, or the target of a move or a copy, so the
+  /// caller can tell a message whose mailbox is gone from a move whose target is gone. `nil`
+  /// elsewhere.
+  public var mailbox: String?
   /// Whether the session that reported the error can no longer be used. When `true`, every
   /// later call on it throws a ``Kind/transient`` error; open a new session.
   public var sessionEnded: Bool
   /// Whether the server was reached and answered with this error itself (in IMAP: a tagged NO
-  /// or BAD, or a BYE that ended the session), rather than the connection failing or the
-  /// provider being unable to use what it received. The connection worked, so a consumer
+  /// or BAD, a BYE that ended the session, or a mailbox the server opened read-only for a
+  /// write), rather than the connection failing or the provider being unable to use what it
+  /// received. The connection worked, so a consumer
   /// does not word it as a network problem; ``detail`` then carries the server's text. The
   /// ``kind`` stays as classified: such an error may be ``Kind/transient``.
   public var reportedByServer: Bool
 
   /// Creates an error.
   public init(
-    _ kind: Kind, _ detail: String, uid: UInt32? = nil, sessionEnded: Bool,
-    reportedByServer: Bool = false
+    _ kind: Kind, _ detail: String, uid: UInt32? = nil, mailbox: String? = nil,
+    sessionEnded: Bool, reportedByServer: Bool = false
   ) {
     self.kind = kind
     self.detail = detail
     self.uid = uid
+    self.mailbox = mailbox
     self.sessionEnded = sessionEnded
     self.reportedByServer = reportedByServer
   }
@@ -91,6 +99,7 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
   public var description: String {
     var text = "\(kind.rawValue): \(detail)"
     if let uid { text += " (UID \(uid))" }
+    if let mailbox { text += " (mailbox \(mailbox))" }
     if sessionEnded { text += " [session ended]" }
     return text
   }

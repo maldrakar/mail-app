@@ -59,6 +59,10 @@ public enum IMAPError: Error, Sendable, Hashable {
   case connectionUnavailable(reason: String)
   /// The call needs a selected mailbox; call ``IMAPConnection/examine(_:)`` first.
   case noMailboxSelected
+  /// The call changes the selected mailbox, which is open read-only: it was opened with
+  /// ``IMAPConnection/examine(_:)``, or the server answered ``IMAPConnection/select(_:)`` with
+  /// `READ-ONLY`. The associated value is the mailbox's path. Nothing was sent.
+  case mailboxReadOnly(String)
   /// The requested message does not exist (any more) in the selected mailbox.
   case messageNotFound(uid: UInt32)
   /// The server lacks an extension the call needs (for example CONDSTORE). Nothing was sent.
@@ -125,6 +129,7 @@ extension IMAPError: CustomStringConvertible {
     case .streamReadConcurrently: "another task is already reading this stream"
     case .connectionUnavailable(let reason): "the connection is closed: \(reason)"
     case .noMailboxSelected: "no mailbox is selected"
+    case .mailboxReadOnly(let path): "the mailbox \(path) is open read-only"
     case .messageNotFound(let uid): "message UID \(uid) does not exist"
     case .unsupportedByServer(let detail): "not supported by the server: \(detail)"
     case .invalidArgument(let detail): "invalid argument: \(detail)"
