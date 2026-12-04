@@ -7,19 +7,19 @@ import Foundation
 /// INTERNALDATE: nothing here may trap, whatever the text. Every numeric field is read from a
 /// bounded run of ASCII digits and checked against its range before any arithmetic, and the
 /// arithmetic only runs on checked values (see ``years``), so it cannot overflow.
-enum MessageDate {
+package enum MessageDate {
   /// The years a date may have. RFC 5322 years have four digits (two or three in the obsolete
   /// syntax, which maps into this range); IMAP's INTERNALDATE has four. Within this range, every
   /// intermediate value of ``daysFromCivil(year:month:day:)`` and ``make`` stays far below
   /// `Int32.max` days and `Int64.max` seconds.
-  static let years = 1...9999
+  package static let years = 1...9999
 
   /// The longest digit run read as a year: longer runs are rejected before they are converted.
   private static let maximumYearDigits = 9
 
   /// The date for a calendar time with a zone offset in minutes, or `nil` when a field is out of
   /// range.
-  static func make(
+  package static func make(
     year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, zoneMinutes: Int
   ) -> Date? {
     guard (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second),
@@ -34,7 +34,7 @@ enum MessageDate {
   /// Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's algorithm), or
   /// `nil` when the year is outside ``years``, the month outside 1–12 or the day outside 1–31.
   /// A day past the end of its month counts on into the next month.
-  static func daysFromCivil(year: Int, month: Int, day: Int) -> Int? {
+  package static func daysFromCivil(year: Int, month: Int, day: Int) -> Int? {
     guard years.contains(year), (1...12).contains(month), (1...31).contains(day) else {
       return nil
     }
@@ -52,7 +52,7 @@ enum MessageDate {
   /// 2000–2049, 50–99 and three digits are 1900 plus the value). An unknown or out-of-range zone
   /// counts as `+0000`. Returns `nil` when no date can be read or a field is out of range (a
   /// year outside ``years``, day 32, hour 24, …): the message then has no sent date.
-  static func parse(_ text: String) -> Date? {
+  package static func parse(_ text: String) -> Date? {
     var tokens = tokens(Array(text.utf8))
     if let first = tokens.first, first.count >= 3, digits(first, atMost: 2) == nil,
       monthNumber(first) == nil

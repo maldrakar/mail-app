@@ -50,7 +50,6 @@ What the sync core and the command-line client knowingly leave open at the end o
 ## Code structure
 
 - **The store's schema is shaped by IMAP.** Mailbox sync state is stored in IMAP's terms (UID validity, next UID, highest modification sequence), and messages are keyed by mailbox and UID, rather than in terms that do not depend on the provider.
-- **The MIME structure type lives in the IMAP module.** The provider-neutral MIME structure that the store keeps as an opaque blob is defined in the IMAP client module, not in the model.
 - **Two clock abstractions.** The sync engine waits on its own clock (`SyncClock`), and the IMAP client has a separate one for its connection timeouts (`TimeoutClock`).
 - **Several test-server wrappers.** The IMAP, provider and engine integration tests each read the local test server's settings with a wrapper of their own.
 

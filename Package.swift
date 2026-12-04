@@ -20,6 +20,7 @@ let package = Package(
     .library(name: "MailCredentials", targets: ["MailCredentials"]),
     .library(name: "MailCredentialsKeychain", targets: ["MailCredentialsKeychain"]),
     .library(name: "MailEngine", targets: ["MailEngine"]),
+    .library(name: "MailContent", targets: ["MailContent"]),
     .library(name: "MailIMAP", targets: ["MailIMAP"]),
     .library(name: "MailModel", targets: ["MailModel"]),
     .library(name: "MailProvider", targets: ["MailProvider"]),
@@ -72,9 +73,17 @@ let package = Package(
       dependencies: ["MailModel", "MailProvider", "MailStore"],
       swiftSettings: strictSettings
     ),
+    // Reading a stored message (0021): MIME parsing, transfer encodings, charsets, header text.
+    // Portable, no Apple API and no NIO.
+    .target(
+      name: "MailContent",
+      dependencies: ["MailModel"],
+      swiftSettings: strictSettings
+    ),
     .target(
       name: "MailIMAP",
       dependencies: [
+        "MailContent",
         "MailModel",
         .product(name: "NIOIMAP", package: "swift-nio-imap"),
         .product(name: "NIOCore", package: "swift-nio"),
@@ -169,8 +178,14 @@ let package = Package(
       swiftSettings: strictSettings
     ),
     .testTarget(
+      name: "MailContentTests",
+      dependencies: ["MailContent", "MailModel"],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
       name: "MailIMAPTests",
       dependencies: [
+        "MailContent",
         "MailIMAP",
         "MailModel",
         .product(name: "NIOCore", package: "swift-nio"),
