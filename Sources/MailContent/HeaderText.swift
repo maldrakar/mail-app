@@ -8,12 +8,13 @@
 ///   are joined as bytes before decoding, because mailers split one multi-byte UTF-8 character
 ///   across two words.
 /// - A word with an unknown charset, an unknown encoding, invalid Base64 or bytes that are invalid
-///   in its charset is kept as its raw text; the rest of the value is still decoded.
+///   in its charset is kept as its raw text; the rest of the value is still decoded. A charset is
+///   known when the built-in tables (``Charset``) have it, or when `additional` decodes it.
 /// - Raw bytes outside encoded-words are UTF-8 when valid, otherwise ISO-8859-1 (which maps every
 ///   byte, so nothing is lost).
-enum HeaderText {
-  /// Decodes a raw header value.
-  static func decode(_ raw: [UInt8]) -> String {
+package enum HeaderText {
+  /// Decodes a raw header value. `additional` decodes the charsets the built-in tables lack.
+  package static func decode(_ raw: [UInt8], additional: (any CharsetDecoder)? = nil) -> String {
     let bytes = unfold(raw)
     var output = ""
     var pendingText: [UInt8] = []  // raw bytes not yet appended
@@ -26,7 +27,7 @@ enum HeaderText {
     func flushWord() {
       guard let word = pendingWord else { return }
       pendingWord = nil
-      if let charset = Charset(name: word.charset), let text = charset.decode(word.bytes) {
+      if let text = decodeWord(word.bytes, charset: word.charset, additional: additional) {
         output += text
       } else {
         output += plainText(word.raw)
@@ -41,7 +42,9 @@ enum HeaderText {
 
     var index = 0
     while index < bytes.count {
-      if bytes[index] == UInt8(ascii: "="), let word = encodedWord(in: bytes, at: index, &scan) {
+      if bytes[index] == UInt8(ascii: "="),
+        let word = encodedWord(in: bytes, at: index, additional: additional, &scan)
+      {
         flushText()
         if let decoded = word.decoded {
           // White space between two encoded-words is dropped.
@@ -102,12 +105,12 @@ enum HeaderText {
   }
 
   /// Raw bytes outside encoded-words: UTF-8 when valid, otherwise ISO-8859-1.
-  static func plainText(_ bytes: [UInt8]) -> String {
+  package static func plainText(_ bytes: [UInt8]) -> String {
     String(validating: bytes, as: UTF8.self) ?? Charset.latin1.decode(bytes) ?? ""
   }
 
   /// Removes header folding: CRLF (or a bare LF) followed by white space becomes that white space.
-  static func unfold(_ bytes: [UInt8]) -> [UInt8] {
+  package static func unfold(_ bytes: [UInt8]) -> [UInt8] {
     guard bytes.contains(UInt8(ascii: "\n")) else { return bytes }
     var result: [UInt8] = []
     result.reserveCapacity(bytes.count)
@@ -127,9 +130,9 @@ enum HeaderText {
 
   /// Parses `=?charset?encoding?text?=` starting at `start`, or returns `nil` when there is no
   /// well-formed encoded-word there. `decoded` is `nil` when the encoding or its text is invalid.
-  private static func encodedWord(in bytes: [UInt8], at start: Int, _ scan: inout TextScan)
-    -> EncodedWord?
-  {
+  private static func encodedWord(
+    in bytes: [UInt8], at start: Int, additional: (any CharsetDecoder)?, _ scan: inout TextScan
+  ) -> EncodedWord? {
     let question = UInt8(ascii: "?")
     guard start + 1 < bytes.count, bytes[start + 1] == question else { return nil }
     // charset
@@ -161,13 +164,23 @@ enum HeaderText {
     let text = Array(bytes[textStart..<index])
     let end = index + 2
     // A word in an unknown charset counts as malformed: it stays raw.
+    // With `additional`, any charset may be known; a word it cannot decode stays raw when flushed.
+    let known = Charset(name: charset) != nil || additional != nil
     let decoded: [UInt8]? =
-      switch Charset(name: charset) == nil ? 0 : encoding {
+      switch known ? encoding : 0 {
       case UInt8(ascii: "b"): Base64.decode(text)
       case UInt8(ascii: "q"): decodeQ(text)
       default: nil
       }
     return EncodedWord(charset: charset, decoded: decoded, start: start, end: end)
+  }
+
+  /// A word's bytes in its charset: the built-in tables first, then `additional`.
+  private static func decodeWord(
+    _ bytes: [UInt8], charset: String, additional: (any CharsetDecoder)?
+  ) -> String? {
+    if let builtIn = Charset(name: charset) { return builtIn.decode(bytes) }
+    return additional?.decode(bytes, charset: charset)
   }
 
   private static func isTokenByte(_ byte: UInt8) -> Bool {
@@ -210,8 +223,8 @@ enum HeaderText {
 }
 
 /// A small Base64 decoder (standard alphabet), lenient about missing padding.
-enum Base64 {
-  static func decode(_ text: [UInt8]) -> [UInt8]? {
+package enum Base64 {
+  package static func decode(_ text: [UInt8]) -> [UInt8]? {
     var result: [UInt8] = []
     result.reserveCapacity(text.count * 3 / 4)
     var accumulator: UInt32 = 0
@@ -235,7 +248,7 @@ enum Base64 {
     return result
   }
 
-  static func encode(_ bytes: [UInt8]) -> String {
+  package static func encode(_ bytes: [UInt8]) -> String {
     let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
     var result: [UInt8] = []
     var index = 0

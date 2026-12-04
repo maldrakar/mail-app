@@ -1,6 +1,6 @@
 import Testing
 
-@testable import MailIMAP
+@testable import MailContent
 
 @Suite struct HeaderTextTests {
   private func decode(_ text: String) -> String {
