@@ -38,7 +38,7 @@ Things to know:
 - `--password-stdin` is for pipes and files; typed on a terminal, standard input echoes the password. Leave the flag out to get a prompt that does not echo.
 - IMAP servers are reached over TLS (port 993); STARTTLS is not supported yet.
 - `sync --watch` and other commands that change the data can't run twice at once on the same data directory; reading commands and `show` work alongside them.
-- Message bodies are stored as files next to the database (in `MailBodies`); `status` shows how much disk they use. With Gmail, a message that is in another folder too is also in All Mail, so its body is stored twice.
+- Message bodies are stored as files next to the database (in `MailBodies.noindex`, which Spotlight does not index); `status` shows how much disk they use. With Gmail, a message that is in another folder too is also in All Mail, so its body is stored twice.
 - `show` writes the message as the sender's server sent it, which can include terminal escape sequences, so it refuses to write to a terminal: pipe it to a pager or use `--output FILE`.
 
 ## Principles

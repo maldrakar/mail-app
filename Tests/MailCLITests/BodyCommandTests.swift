@@ -203,7 +203,7 @@ struct SyncBodiesTests {
     try await harness.addAccount("alice@example.test", password: "a", server: server)
     // Something else holds the store's directory name.
     try Data("not ours".utf8).write(
-      to: harness.dataDirectory.appendingPathComponent("MailBodies"))
+      to: harness.dataDirectory.appendingPathComponent("MailBodies.noindex"))
     let result = await harness.run(["sync", "--bodies", "--json"])
     #expect(result.status == ExitStatus.failure, "\(result.output)")
     let summary = try #require(try jsonLines(result.output).last)
@@ -212,7 +212,7 @@ struct SyncBodiesTests {
     #expect(bodies["result"] as? String == "failed")
     #expect((bodies["error"] as? [String: Any])?["code"] as? String == "store")
     #expect(
-      try Data(contentsOf: harness.dataDirectory.appendingPathComponent("MailBodies"))
+      try Data(contentsOf: harness.dataDirectory.appendingPathComponent("MailBodies.noindex"))
         == Data("not ours".utf8))
   }
 
@@ -336,7 +336,7 @@ struct ShowCommandTests {
     #expect(document["size"] as? Int == eightBitBody.count)
     #expect(document["fetched"] as? Bool == false)
     let file = try #require(document["file"] as? String)
-    #expect(file.hasPrefix(harness.dataDirectory.appendingPathComponent("MailBodies").path))
+    #expect(file.hasPrefix(harness.dataDirectory.appendingPathComponent("MailBodies.noindex").path))
     #expect(try Data(contentsOf: URL(fileURLWithPath: file)) == eightBitBody)
     #expect(sessions(server) == before)
   }

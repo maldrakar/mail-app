@@ -17,9 +17,9 @@ import Synchronization
 /// ```
 /// <directory>/                          the caller's; created 0700 only when missing, never
 ///                                       changed otherwise
-///   MailBodies/                         0700  the store's own, created by the store (made as
-///                                             .MailBodies.<32 hex>.tmp, marked, then renamed,
-///                                             so it is never seen without its marker)
+///   MailBodies.noindex/                 0700  the store's own, created by the store (made as
+///                                             .MailBodies.noindex.<32 hex>.tmp, marked, then
+///                                             renamed, so it is never seen without its marker)
 ///     .mail-bodies-store                0600  marker: fixed name and content, written when
 ///                                             the store created the directory
 ///     <account UUID, lower case>/       0700
@@ -31,12 +31,19 @@ import Synchronization
 /// text can reach a path. A message stored again after its mailbox was reset (UIDs reused) gets
 /// a new identifier, so a body file can never be taken for another message's.
 ///
+/// ## Not indexed by system search
+/// The `.noindex` suffix keeps Spotlight out of the store's directory on macOS (0022): it reads
+/// `.eml` files as mail and indexes their text otherwise. Elsewhere it is only a name. Earlier
+/// versions named the directory `MailBodies`; see ``legacyStoreDirectoryName`` for how such a
+/// directory is taken over.
+///
 /// ## Touching only what is ours
 /// The store deletes, and changes the mode of, nothing it did not create:
-/// - everything lives in `MailBodies`, which the store creates itself and marks; clean-up
-///   (``reconcile(account:)``, ``collectGarbage(account:)``, ``removeAccount(_:)``,
-///   ``removeAccounts(notIn:)``) works only inside a `MailBodies` that carries the marker, and
-///   otherwise does nothing and throws ``BodyFileError`` (``BodyFileError/Problem/notOurs``);
+/// - everything lives in `MailBodies.noindex`, which the store creates itself and marks (or
+///   renames from its former name, marked); clean-up (``reconcile(account:)``,
+///   ``collectGarbage(account:)``, ``removeAccount(_:)``, ``removeAccounts(notIn:)``) works only
+///   inside a `MailBodies.noindex` that carries the marker, and otherwise does nothing and throws
+///   ``BodyFileError`` (``BodyFileError/Problem/notOurs``);
 /// - inside it, only entries named exactly as above are touched, anything else is left alone;
 /// - symbolic links are never followed: a link where the store expects its directory or an
 ///   account's is refused (``BodyFileError/Problem/unsafePath``), and a link with a body's name
@@ -109,8 +116,18 @@ package final class BodyStore: Sendable {
     case afterRecord
   }
 
-  /// The name of the store's own directory inside the caller's.
-  package static let storeDirectoryName = "MailBodies"
+  /// The name of the store's own directory inside the caller's. The `.noindex` suffix keeps
+  /// Spotlight out of it (0022).
+  package static let storeDirectoryName = "MailBodies.noindex"
+  /// The name of the store's directory in earlier versions. When the store's directory does not
+  /// exist and a directory of this name does, a real directory (not a symbolic link) carrying
+  /// the marker, the store renames it to ``storeDirectoryName`` (one `rename` in the caller's
+  /// directory, never replacing anything) before anything else, so its bodies are kept. Anything
+  /// else of this name (no marker, a link, a file), or any of it once the store's directory
+  /// exists, is not the store's: it is left as it is and never looked into. When its marker
+  /// cannot be read (no permission, an I/O error) or the rename fails, the operation fails
+  /// (``BodyFileError``), nothing is created in its place and nothing is recorded as missing.
+  package static let legacyStoreDirectoryName = "MailBodies"
   /// The name and content of the marker that makes a directory the store's own.
   package static let markerName = ".mail-bodies-store"
   static let markerContent = Data("mail-app message bodies\nformat 1\n".utf8)
@@ -199,29 +216,16 @@ package final class BodyStore: Sendable {
   // MARK: The store's directory
 
   /// The store's own directory, checked: a real directory (not a symbolic link) carrying the
-  /// marker. With `create`, it is made first when missing (and the caller's directory too, when
-  /// missing).
+  /// marker. When missing, it is first renamed from its former name if that is the store's
+  /// (``legacyStoreDirectoryName``); with `create`, it is made when still missing (and the
+  /// caller's directory too, when missing).
   ///
   /// - Returns: `nil` when it does not exist and `create` is false.
   /// - Throws: ``BodyFileError``: the directory is not the store's (no marker), is not a
-  ///   directory, or cannot be made.
+  ///   directory, or cannot be made or renamed from its former name.
   private func checkedRoot(create: Bool) throws -> URL? {
-    switch Self.status(directory, following: true) {
-    case .success(let info):
-      guard Self.isDirectory(info) else {
-        throw BodyFileError("the bodies directory is not a directory", ENOTDIR)
-      }
-    case .failure(let code):
-      guard code == ENOENT else { throw BodyFileError("reading the bodies directory", code) }
-      guard create else { return nil }
-      let parent = directory.deletingLastPathComponent()
-      try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-      // Created by the store: owner-only. An existing one is the caller's and stays as it is.
-      let made = Self.call(directory) { mkdir($0, 0o700) }
-      guard made == 0 || made == EEXIST else {
-        throw BodyFileError("creating the bodies directory", made)
-      }
-    }
+    try checkedDirectory(create: create)
+    if case .failure(ENOENT) = Self.status(root) { try moveLegacyRoot() }
     switch Self.status(root) {
     case .failure(let code):
       guard code == ENOENT else { throw BodyFileError("reading the bodies store", code) }
@@ -239,9 +243,65 @@ package final class BodyStore: Sendable {
     }
   }
 
+  /// Checks the caller's directory; with `create`, makes it when missing. Returns without
+  /// doing anything when it is missing and `create` is false.
+  private func checkedDirectory(create: Bool) throws {
+    switch Self.status(directory, following: true) {
+    case .success(let info):
+      guard Self.isDirectory(info) else {
+        throw BodyFileError("the bodies directory is not a directory", ENOTDIR)
+      }
+    case .failure(let code):
+      guard code == ENOENT else { throw BodyFileError("reading the bodies directory", code) }
+      guard create else { return }
+      let parent = directory.deletingLastPathComponent()
+      try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+      // Created by the store: owner-only. An existing one is the caller's and stays as it is.
+      let made = Self.call(directory) { mkdir($0, 0o700) }
+      guard made == 0 || made == EEXIST else {
+        throw BodyFileError("creating the bodies directory", made)
+      }
+    }
+  }
+
+  /// Renames the store's directory from its former name (``legacyStoreDirectoryName``), when
+  /// that is a real directory carrying the marker; the caller found ``root`` missing. Another
+  /// store (in this process or another) doing the same at the same moment, or making the
+  /// store's directory, wins or loses the rename; either way the caller then checks ``root``.
+  ///
+  /// Only a former directory that is missing, is not a real directory, or has no marker (none
+  /// of that name, or something that is not the marker) is not the store's.
+  ///
+  /// - Throws: ``BodyFileError`` when the former directory or its marker cannot be read (no
+  ///   permission, an I/O error), or the rename fails otherwise (a read-only directory, say):
+  ///   the former directory is left as it is, and no new one is made beside it, which would
+  ///   leave its bodies behind; the next use tries again.
+  private func moveLegacyRoot() throws {
+    let legacy = directory.appendingPathComponent(
+      Self.legacyStoreDirectoryName, isDirectory: true)
+    switch Self.status(legacy) {
+    case .failure(ENOENT): return
+    case .failure(let code): throw BodyFileError("reading the earlier bodies store", code)
+    case .success(let info): guard Self.isDirectory(info) else { return }
+    }
+    switch Self.marker(in: legacy) {
+    case .present: break
+    case .absent: return
+    case .unreadable(let code):
+      throw BodyFileError("reading the earlier bodies store's marker", code)
+    }
+    let moved = Self.renameWithoutReplacing(legacy, to: root)
+    switch moved {
+    case 0: Self.flushDirectory(directory)
+    // Renamed by another store meanwhile (gone), or the name taken meanwhile.
+    case ENOENT, EEXIST, ENOTEMPTY: return
+    default: throw BodyFileError("moving the bodies store", moved)
+    }
+  }
+
   /// Makes the store's directory already marked, so that no other store (in this process or
   /// another) ever sees it without its marker: it is made under a temporary name
-  /// (`.MailBodies.<32 hex>.tmp`, owner-only), marked, then renamed to its name, without
+  /// (`.MailBodies.noindex.<32 hex>.tmp`, owner-only), marked, then renamed to its name, without
   /// replacing anything (on Linux, the name is checked to be free just before; a rename can
   /// replace only an empty directory). When another store made it meanwhile, the temporary one
   /// is deleted and the other's is used.
@@ -259,9 +319,26 @@ package final class BodyStore: Sendable {
     // Made just now by the store: its mode is exact, whatever the umask.
     _ = Self.call(staging) { chmod($0, 0o700) }
     try Self.writeMarker(marker)
-    if case .success = Self.status(root) { return }
-    let moved = staging.withUnsafeFileSystemRepresentation { from in
-      root.withUnsafeFileSystemRepresentation { to -> Int32 in
+    let moved = Self.renameWithoutReplacing(staging, to: root)
+    // Made by another store meanwhile: the caller checks it.
+    guard moved == 0 || moved == EEXIST || moved == ENOTEMPTY else {
+      throw BodyFileError("creating the bodies store", moved)
+    }
+    if moved == 0 { Self.flushDirectory(directory) }
+  }
+
+  /// Renames a directory without replacing anything at `destination`: on Apple platforms in
+  /// one call (`RENAME_EXCL`); on Linux, the name is checked to be free just before (a rename
+  /// can then replace only an empty directory, and the store's is never empty).
+  ///
+  /// - Returns: 0, or the `errno` of the failure (`EEXIST` or `ENOTEMPTY` when the name is
+  ///   taken).
+  private static func renameWithoutReplacing(_ source: URL, to destination: URL) -> Int32 {
+    #if !canImport(Darwin)
+      if case .success = status(destination) { return EEXIST }
+    #endif
+    return source.withUnsafeFileSystemRepresentation { from in
+      destination.withUnsafeFileSystemRepresentation { to -> Int32 in
         guard let from, let to else { return EINVAL }
         #if canImport(Darwin)
           return renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
@@ -270,23 +347,47 @@ package final class BodyStore: Sendable {
         #endif
       }
     }
-    // Made by another store meanwhile: the caller checks it.
-    guard moved == 0 || moved == EEXIST || moved == ENOTEMPTY else {
-      throw BodyFileError("creating the bodies store", moved)
-    }
-    if moved == 0 { Self.flushDirectory(directory) }
   }
 
-  private static func hasMarker(in folder: URL) -> Bool {
+  /// What a directory holds under the marker's name.
+  private enum Marker: Equatable {
+    /// The marker, with its exact content.
+    case present
+    /// No marker: nothing of that name (or the directory itself is gone or no longer a
+    /// directory), or something that is not the marker (a symbolic link, a directory, a file
+    /// with other content).
+    case absent
+    /// It could not be read (`errno`: no permission, no descriptor left, an I/O error), so
+    /// whether the directory is the store's is not known.
+    case unreadable(Int32)
+  }
+
+  private static func marker(in folder: URL) -> Marker {
     let marker = folder.appendingPathComponent(markerName)
-    let descriptor = call(marker, returning: -1) {
-      open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    var failure = EINVAL
+    let descriptor = call(marker, returning: -1) { path in
+      let opened = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      if opened < 0 { failure = errno }
+      return opened
     }
-    guard descriptor >= 0 else { return false }
+    guard descriptor >= 0 else {
+      // ELOOP: a symbolic link with the marker's name (never followed).
+      return [ENOENT, ENOTDIR, ELOOP].contains(failure) ? .absent : .unreadable(failure)
+    }
     defer { _ = close(descriptor) }
     var buffer = [UInt8](repeating: 0, count: 256)
     let count = read(descriptor, &buffer, buffer.count)
-    return count >= 0 && Data(buffer[0..<count]) == markerContent
+    guard count >= 0 else {
+      let code = errno
+      return code == EISDIR ? .absent : .unreadable(code)
+    }
+    return Data(buffer[0..<count]) == markerContent ? .present : .absent
+  }
+
+  /// Whether `folder` carries the marker; a marker that cannot be read counts as missing, so
+  /// the caller refuses the directory.
+  private static func hasMarker(in folder: URL) -> Bool {
+    marker(in: folder) == .present
   }
 
   /// Writes the marker, flushed, as a new file.
