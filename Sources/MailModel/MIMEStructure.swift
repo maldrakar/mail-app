@@ -1,9 +1,8 @@
 import Foundation
-import NIOIMAP
 
 /// The MIME structure of a message (its BODYSTRUCTURE), in a provider-neutral form.
 ///
-/// ``MailModel/MessageHeader/bodyStructure`` holds it as an opaque blob: ``encoded()`` writes it
+/// ``MessageHeader/bodyStructure`` holds it as an opaque blob: ``encoded()`` writes it
 /// as UTF-8 JSON with sorted keys, wrapped as `{"v":1,"root":{...}}` so the format can change
 /// later; ``init(encoded:)`` reads it back. Absent fields are left out of the JSON.
 public struct MIMEStructure: Codable, Sendable, Hashable {
@@ -26,7 +25,7 @@ public struct MIMEStructure: Codable, Sendable, Hashable {
     self.root = envelope.root
   }
 
-  /// The blob stored in ``MailModel/MessageHeader/bodyStructure``.
+  /// The blob stored in ``MessageHeader/bodyStructure``.
   public func encoded() -> Data {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
@@ -90,57 +89,5 @@ public struct MIMEPart: Codable, Sendable, Hashable {
   public init(type: String, subtype: String) {
     self.type = type
     self.subtype = subtype
-  }
-}
-
-extension MIMEPart {
-  /// Maps swift-nio-imap's body structure.
-  init(_ body: BodyStructure) {
-    let mediaType = body.mediaType
-    self.init(
-      type: String(mediaType.topLevel).lowercased(), subtype: String(mediaType.sub).lowercased())
-    switch body {
-    case .singlepart(let single):
-      parameters = Self.parameters(single.fields.parameters.elements)
-      id = single.fields.id
-      description = single.fields.contentDescription
-      encoding = single.fields.encoding.map { String($0).lowercased() }
-      size = single.fields.octetCount
-      switch single.kind {
-      case .basic: break
-      case .text(let text): lines = text.lineCount
-      case .message(let message):
-        lines = message.lineCount
-        parts = [MIMEPart(message.body)]
-      }
-      if let ext = single.extension {
-        md5 = ext.digest
-        apply(ext.dispositionAndLanguage)
-      }
-    case .multipart(let multi):
-      parts = multi.parts.map(MIMEPart.init)
-      if let ext = multi.extension {
-        parameters = Self.parameters(ext.parameters.elements)
-        apply(ext.dispositionAndLanguage)
-      }
-    }
-  }
-
-  private mutating func apply(_ value: BodyStructure.DispositionAndLanguage?) {
-    guard let value else { return }
-    if let disposition = value.disposition {
-      self.disposition = disposition.kind.rawValue.lowercased()
-      dispositionParameters = Self.parameters(disposition.parameters.elements)
-    }
-    if let language = value.language {
-      languages = language.languages.isEmpty ? nil : language.languages
-      location = language.location?.location
-    }
-  }
-
-  private static func parameters(
-    _ pairs: some Collection<(key: String, value: String)>
-  ) -> [Parameter]? {
-    pairs.isEmpty ? nil : pairs.map { Parameter(name: $0.key.lowercased(), value: $0.value) }
   }
 }

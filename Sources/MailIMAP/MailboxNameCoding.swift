@@ -1,3 +1,5 @@
+import MailContent
+
 /// IMAP's modified UTF-7 for mailbox names (RFC 3501 section 5.1.3): printable ASCII stands for
 /// itself, `&` is written `&-`, and other characters are UTF-16 in Base64 (with `,` for `/`)
 /// between `&` and `-`.
