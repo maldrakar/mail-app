@@ -1,14 +1,6 @@
 import Foundation
 import MailStore
 
-#if canImport(Darwin)
-  import Darwin
-#elseif canImport(Glibc)
-  import Glibc
-#elseif canImport(Musl)
-  import Musl
-#endif
-
 /// Where the client keeps its data: the database (and, later, message bodies).
 enum DataDirectory {
   /// The default directory: `~/Library/Application Support/<name>/` on macOS,
@@ -50,15 +42,21 @@ enum DataDirectory {
   }
 
   /// Opens the database for a command that changes it, after taking the data directory's
-  /// lock: a second such process fails at once with a clear message instead of on its first
-  /// write ("database is locked"). Commands that only read do not take the lock; the database
-  /// is in WAL mode, so they read while another process writes. Keep the lock until the
-  /// command ends.
+  /// lock (the core's ``MailStore/DataDirectoryLock``, which a syncing engine takes too): a
+  /// second such process fails at once with a clear message instead of on its first write
+  /// ("database is locked"). Commands that only read do not take the lock; the database is in
+  /// WAL mode, so they read while another process writes. Keep the lock until the command
+  /// ends.
   static func openDatabaseForWriting(in directory: URL, busyTimeout: TimeInterval) throws -> (
     MailDatabase, DataDirectoryLock
   ) {
     try create(directory)
-    let lock = try DataDirectoryLock(directory: directory)
+    let lock: DataDirectoryLock
+    do {
+      lock = try DataDirectoryLock(directory: directory)
+    } catch {
+      throw CLIError(error)
+    }
     return (try open(in: directory, busyTimeout: busyTimeout), lock)
   }
 
@@ -104,33 +102,19 @@ enum DataDirectory {
   }
 }
 
-/// An exclusive lock on a data directory, held by a process that changes its database. It is
-/// an advisory lock (`flock`) on a file in the directory, released when the lock is
-/// deinitialised or the process ends, however it ends. `flock` is not reliable on network
-/// filesystems (NFS, for example), so the lock holds only for a data directory on a local disk.
-final class DataDirectoryLock: Sendable {
-  private let descriptor: Int32
-
-  /// Takes the lock, or fails at once when another process holds it.
-  init(directory: URL) throws {
-    let path = directory.appendingPathComponent("\(AppIdentity.name).lock").path
-    let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-    guard descriptor >= 0 else {
-      throw CLIError(.store, "Cannot create the lock file \(path).")
-    }
-    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-      close(descriptor)
-      throw CLIError.busy(directory)
-    }
-    self.descriptor = descriptor
-  }
-
-  deinit {
-    close(descriptor)
-  }
-}
-
 extension CLIError {
+  /// The data directory's lock could not be taken: another process holds it (code `busy`), or
+  /// its file cannot be used.
+  init(_ error: DataDirectoryLockError) {
+    switch error {
+    case .busy(let directory):
+      self = .busy(directory)
+    case .unusable(let directory, _):
+      let file = directory.appendingPathComponent(DataDirectoryLock.fileName)
+      self.init(.store, "Cannot create the lock file \(file.path).")
+    }
+  }
+
   /// Another process is changing the database in `directory`.
   static func busy(_ directory: URL) -> CLIError {
     CLIError(
