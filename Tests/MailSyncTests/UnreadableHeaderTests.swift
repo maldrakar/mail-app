@@ -78,6 +78,9 @@ struct UnreadableHeaderTests {
         return
       }
       #expect(issue.kind == .transient)
+      // Described as what it is, not as a failure of the connection: the budget's errors and
+      // the one attempt at the minimal headers.
+      #expect(issue.reason == .unreadableHeaders(path: "INBOX", count: limit + 1))
       #expect(try await storedUIDs(harness.database, account.id)["INBOX"] == MessageUIDSet())
     }
   }

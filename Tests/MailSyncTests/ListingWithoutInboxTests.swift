@@ -41,7 +41,8 @@ struct ListingWithoutInboxTests {
     harness.clock.advance(to: now)
     let second = await harness.waitForPasses(account, 2)
     let issue = SyncIssue(
-      kind: .transient, detail: AccountSyncer.listingWithoutInbox(listing))
+      kind: .transient, detail: AccountSyncer.listingWithoutInbox(listing),
+      reason: .listingWithoutInbox(listed: listing.count))
     #expect(second.activity == .waitingToRetry(until: now + 5, issue: issue))
     #expect(second.lastSuccessfulSync == first.lastSuccessfulSync)
     // Nothing local was deleted or changed, and nothing but the listing was asked for.

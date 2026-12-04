@@ -226,7 +226,8 @@ extension AccountSyncer {
   ///
   /// Each such error ends the session. After ``SyncPolicy/headerRecoveryLimit`` of them (at
   /// least 2), the messages named so far are still stored minimal (one more attempt), then this
-  /// throws a ``MailProviderError/Kind/transient`` error: the mailbox fails for this pass, and
+  /// throws a ``MailProviderError/Kind/transient`` error (in a ``DescribedFailure``, reported as
+  /// ``SyncIssue/Reason/unreadableHeaders(path:count:)``): the mailbox fails for this pass, and
   /// the next pass goes on from what is stored (after the base retry delay when the mailbox
   /// advanced in this pass, see ``AccountSyncer/PassState/recoveryProgressed``). So one call
   /// ends at most `limit + 1` sessions on such errors, whatever the server sends. With a budget
@@ -261,11 +262,14 @@ extension AccountSyncer {
       // The mailbox advanced: the pass made progress, and the next one need not wait longer
       // (``AccountSyncer/PassState/recoveryProgressed``).
       passState.recoveryProgressed = await advancedInThisPass(mailbox)
-      throw MailProviderError(
-        .transient,
-        "\(recoveries.used) header responses in \(mailbox.path) could not be taken in full or "
-          + "read at all (each ends the session); what arrived is stored, the next pass goes on",
-        sessionEnded: false)
+      throw DescribedFailure(
+        error: MailProviderError(
+          .transient,
+          "\(recoveries.used) header responses in \(mailbox.path) could not be taken in full "
+            + "or read at all (each ends the session); what arrived is stored, the next pass "
+            + "goes on",
+          sessionEnded: false),
+        reason: .unreadableHeaders(path: mailbox.path, count: recoveries.used))
     }
     return delivered.union(skipped)
   }

@@ -56,17 +56,20 @@ struct IMAPProviderUnitTests {
       #expect(
         classified.detail
           == (fromServer ? "the server reported an error: \(error)" : error.description))
+      // Consumers go by the typed flag, not by the detail's wording.
+      #expect(classified.reportedByServer == fromServer, "\(error)")
     }
     // A closed connection is the server's doing only with its BYE.
     let closed = IMAPError.connectionClosed("Shutting down")
-    #expect(
-      ErrorClassification.classify(closed, serverBye: "Shutting down").detail
-        == "the server reported an error and ended the session (BYE): Shutting down")
+    let bye = ErrorClassification.classify(closed, serverBye: "Shutting down")
+    #expect(bye.detail == "the server reported an error and ended the session (BYE): Shutting down")
+    #expect(bye.reportedByServer)
     #expect(
       ErrorClassification.classify(closed).detail == "the connection was closed: Shutting down")
-    #expect(
-      ErrorClassification.classify(IMAPError.connectionClosed(nil), serverBye: "x").detail
-        == "the connection was closed")
+    #expect(!ErrorClassification.classify(closed).reportedByServer)
+    let dropped = ErrorClassification.classify(IMAPError.connectionClosed(nil), serverBye: "x")
+    #expect(dropped.detail == "the connection was closed")
+    #expect(!dropped.reportedByServer)
     // Too large is `messageTooLarge` only in a header batch or a body fetch, which re-map it
     // there.
     let tooLarge = ErrorClassification.classify(

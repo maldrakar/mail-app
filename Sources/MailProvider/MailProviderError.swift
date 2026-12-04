@@ -69,13 +69,23 @@ public struct MailProviderError: Error, Hashable, Sendable, CustomStringConverti
   /// Whether the session that reported the error can no longer be used. When `true`, every
   /// later call on it throws a ``Kind/transient`` error; open a new session.
   public var sessionEnded: Bool
+  /// Whether the server was reached and answered with this error itself (in IMAP: a tagged NO
+  /// or BAD, or a BYE that ended the session), rather than the connection failing or the
+  /// provider being unable to use what it received. The connection worked, so a consumer
+  /// does not word it as a network problem; ``detail`` then carries the server's text. The
+  /// ``kind`` stays as classified: such an error may be ``Kind/transient``.
+  public var reportedByServer: Bool
 
   /// Creates an error.
-  public init(_ kind: Kind, _ detail: String, uid: UInt32? = nil, sessionEnded: Bool) {
+  public init(
+    _ kind: Kind, _ detail: String, uid: UInt32? = nil, sessionEnded: Bool,
+    reportedByServer: Bool = false
+  ) {
     self.kind = kind
     self.detail = detail
     self.uid = uid
     self.sessionEnded = sessionEnded
+    self.reportedByServer = reportedByServer
   }
 
   public var description: String {

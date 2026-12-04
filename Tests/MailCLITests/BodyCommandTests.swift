@@ -263,14 +263,14 @@ struct SyncBodiesTests {
     harness.failConnections(
       to: "imap.example.test",
       with: MailProviderError(
-        .transient, "\(CLIError.serverErrorPrefix): NO [UNAVAILABLE] Maintenance",
-        sessionEnded: true))
+        .transient, "the server reported an error: NO [UNAVAILABLE] Maintenance",
+        sessionEnded: true, reportedByServer: true))
     let result = await harness.run(["sync"])
     #expect(result.status == ExitStatus.failure)
     #expect(
       result.output.contains(
-        "imap.example.test:993 reported an error: NO [UNAVAILABLE] Maintenance. This is usually "
-          + "temporary; try again later."), "\(result.output)")
+        "imap.example.test:993 was reached, but the server reported an error: NO [UNAVAILABLE] "
+          + "Maintenance. This is usually temporary; try again later."), "\(result.output)")
     #expect(!result.output.contains("Check the host name"))
     #expect(!result.output.contains("Could not reach"))
 

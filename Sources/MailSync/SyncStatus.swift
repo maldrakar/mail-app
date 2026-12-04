@@ -17,6 +17,31 @@ public struct SyncIssue: Hashable, Sendable, CustomStringConvertible {
   /// or on the network. ``kind`` is then ``MailProvider/MailProviderError/Kind/transient``
   /// (retried later), and ``detail`` says what failed.
   public var localFailure: LocalFailure?
+  /// What happened at the server, when the engine knows more than ``kind`` says; `nil` for a
+  /// failure of the connection (or one the engine cannot tell more of). Lets a consumer say
+  /// what happened instead of wording every ``MailProvider/MailProviderError/Kind/transient``
+  /// issue as a network problem.
+  public var reason: Reason?
+
+  /// What happened at the server (see ``SyncIssue/reason``). In every case the server was
+  /// reached.
+  public enum Reason: Hashable, Sendable {
+    /// The server answered with an error (in IMAP: NO, BAD, or BYE ending the session); the
+    /// connection works. ``SyncIssue/detail`` carries the server's text
+    /// (``MailProvider/MailProviderError/reportedByServer``).
+    case reportedByServer
+    /// Headers of messages in the mailbox at `path` could not be taken in full or read at all,
+    /// so many that this pass's recovery budget for the mailbox
+    /// (``SyncPolicy/headerRecoveryLimit``) ran out: `count` such responses, each of which
+    /// ended the session. Progress, slowly: what arrived is stored, and the next pass goes on
+    /// from there. ``SyncIssue/kind`` is ``MailProvider/MailProviderError/Kind/transient``.
+    case unreadableHeaders(path: String, count: Int)
+    /// The server's mailbox list has no inbox: it listed `listed` mailboxes (0: none). Nothing
+    /// was changed locally, and the account tries again later (a server in maintenance can
+    /// list nothing for a while). ``SyncIssue/kind`` is
+    /// ``MailProvider/MailProviderError/Kind/transient``.
+    case listingWithoutInbox(listed: Int)
+  }
 
   /// A failure of the local store.
   public enum LocalFailure: String, Hashable, Sendable {
@@ -31,11 +56,21 @@ public struct SyncIssue: Hashable, Sendable, CustomStringConvertible {
 
   /// Creates an issue.
   public init(
-    kind: MailProviderError.Kind, detail: String, localFailure: LocalFailure? = nil
+    kind: MailProviderError.Kind, detail: String, localFailure: LocalFailure? = nil,
+    reason: Reason? = nil
   ) {
     self.kind = kind
     self.detail = detail
     self.localFailure = localFailure
+    self.reason = reason
+  }
+
+  /// The issue for a provider's `error`: ``Reason/reportedByServer`` when the server reported
+  /// it, unless the engine gives a `reason` of its own.
+  package init(_ error: MailProviderError, reason: Reason? = nil) {
+    self.init(
+      kind: error.kind, detail: error.detail,
+      reason: reason ?? (error.reportedByServer ? .reportedByServer : nil))
   }
 
   public var description: String { "\(kind.rawValue): \(detail)" }
