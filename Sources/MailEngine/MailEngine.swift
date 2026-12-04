@@ -38,6 +38,10 @@ public actor MailEngine {
   let lifecycle = LifecycleQueue()
   /// Deletes an account's rows from the store; replaced by tests to make the deletion fail.
   var deleteAccountRows: @Sendable (AccountID) async throws -> Void
+  /// The directory whose ``MailStore/DataDirectoryLock`` a start takes: the bodies directory.
+  private let lockedDirectory: URL?
+  /// The data directory's lock, held from a start to the next stop.
+  private var syncLock: DataDirectoryLock?
 
   /// Creates an engine with a provider factory of your own (tests pass fakes).
   ///
@@ -54,17 +58,27 @@ public actor MailEngine {
   ///     database. The engine keeps them in a directory of its own inside it
   ///     (`MailBodies`, owner-only, marked as the engine's) and touches nothing else there; a
   ///     missing `bodiesDirectory` is created owner-only, an existing one is left as it is.
-  ///     With `nil`, no bodies are downloaded or returned.
+  ///     With `nil`, no bodies are downloaded or returned. It is also the data directory whose
+  ///     lock a start takes (see "Several processes").
+  ///
+  /// Creating an engine does not block, and neither does ``start()``. Opening the database
+  /// can: open it with ``MailStore/MailDatabase/openInBackground(at:)`` from an actor that must
+  /// stay responsive.
   ///
   /// ## Several processes
-  /// One process syncs a store: the one that calls ``start()``. Only it tidies the bodies
+  /// One process syncs a store: the one that calls ``start()``. With a `bodiesDirectory`, a
+  /// start takes that directory's ``MailStore/DataDirectoryLock`` and holds it until
+  /// ``stop()``, or until the engine goes away; a start while another process (or another
+  /// engine in this process) holds it fails at once with
+  /// ``MailStore/DataDirectoryLockError/busy(directory:)``, and syncs nothing. An engine that
+  /// is not started takes no lock. Only the syncing process tidies the bodies
   /// directory (eviction, files of deleted messages, repairs after a crash, directories of
   /// accounts deleted elsewhere) and downloads bodies in the background. Another process on the
   /// same store and bodies directory may read bodies and fetch them on demand with
   /// ``body(of:progress:)`` without starting its engine; it then deletes no body file, except
   /// those of an account it removes with ``removeAccount(_:)``. An on-demand fetch in such a
   /// process never damages what the syncing process stores, and the syncing process never
-  /// deletes such a fetch while it is written. Start one engine per store at a time. See
+  /// deletes such a fetch while it is written. See
   /// `BodyStore` for exactly what this guarantees and the one race that remains (a body fetched
   /// on demand in another process can be lost, never served damaged, and is fetched again).
   public init(
@@ -80,6 +94,7 @@ public actor MailEngine {
     self.database = database
     self.credentials = credentialStore
     self.deleteAccountRows = { [database] id in try await database.deleteAccount(id) }
+    self.lockedDirectory = bodiesDirectory
     self.sync = SyncEngine(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
       policy: policy, reportBug: reportBug, bodiesDirectory: bodiesDirectory)
@@ -192,21 +207,54 @@ public actor MailEngine {
   // MARK: Sync
 
   /// Starts syncing every stored account.
+  ///
+  /// - Throws: ``MailStore/DataDirectoryLockError``: another process or engine syncs the data
+  ///   directory (``MailStore/DataDirectoryLockError/busy(directory:)``), or its lock file
+  ///   cannot be used; nothing is started then. Or a failure to read the store.
   public func start() async throws {
     try await lifecycle.run {
-      let known = Set(await sync.accountIDs)
-      for account in try await database.accounts() where !known.contains(account.id) {
-        await sync.add(account)
+      try await whileHoldingSyncLock {
+        let known = Set(await sync.accountIDs)
+        for account in try await database.accounts() where !known.contains(account.id) {
+          await sync.add(account)
+        }
+        await sync.start()
       }
-      await sync.start()
     }
   }
 
   /// Stops syncing and returns once every account has stopped. The store is consistent, and
-  /// the next ``start()`` resumes where sync stopped.
+  /// the next ``start()`` resumes where sync stopped. Releases the data directory's lock.
   public func stop() async {
     await lifecycle.run {
       await sync.stop()
+      syncLock?.release()
+      syncLock = nil
+    }
+  }
+
+  /// Runs `start` holding the data directory's lock, taking it unless this engine holds it
+  /// already. A lock taken here is released again when `start` fails.
+  private func whileHoldingSyncLock<T>(_ start: () async throws -> T) async throws -> T {
+    guard syncLock == nil, let lockedDirectory else { return try await start() }
+    let lock = try DataDirectoryLock(directory: lockedDirectory)
+    syncLock = lock
+    do {
+      return try await start()
+    } catch {
+      lock.release()
+      syncLock = nil
+      throw error
+    }
+  }
+
+  /// An engine that goes away while it syncs stops its accounts, and releases the data
+  /// directory's lock once they have stopped: never while one of them still runs.
+  deinit {
+    guard let syncLock else { return }
+    Task { [sync] in
+      await sync.stop()
+      syncLock.release()
     }
   }
 
@@ -240,14 +288,19 @@ extension MailEngine {
   ///
   /// - Returns: The accounts of `accounts` that sync: those this engine knows after the call.
   ///   Wait only for these; the others will never report a pass.
+  /// - Throws: As ``start()``: the data directory's lock is taken the same way.
   @discardableResult
   public func start(only accounts: Set<AccountID>) async throws -> Set<AccountID> {
-    let known = Set(await sync.accountIDs)
-    for account in try await database.accounts()
-    where accounts.contains(account.id) && !known.contains(account.id) {
-      await sync.add(account)
+    try await lifecycle.run {
+      try await whileHoldingSyncLock {
+        let known = Set(await sync.accountIDs)
+        for account in try await database.accounts()
+        where accounts.contains(account.id) && !known.contains(account.id) {
+          await sync.add(account)
+        }
+        await sync.start()
+        return accounts.intersection(await sync.accountIDs)
+      }
     }
-    await sync.start()
-    return accounts.intersection(await sync.accountIDs)
   }
 }
