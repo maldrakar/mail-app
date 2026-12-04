@@ -13,13 +13,16 @@ extension FakeMailServer {
 
   /// Chooses what sessions opened from now on report as their
   /// ``MailProvider/MailProviderSession/writeSupport``, and how they work: by default a move in
-  /// one step, and removals of chosen messages, as an IMAP server with MOVE and UIDPLUS.
+  /// one step, and removals of chosen messages, as an IMAP server with MOVE and UIDPLUS. A
+  /// support that does not remove chosen messages works as a server without UIDPLUS: its copies
+  /// and moves never report new UIDs, so its moves by copy leave their sources untouched.
   public func setWriteSupport(_ support: WriteSupport) {
     state.withLock { $0.writeSupport = support }
   }
 
-  /// Chooses whether copies and moves report the new UIDs (the default) or
-  /// ``MailProvider/NewUIDs/notReported``, as an IMAP server without UIDPLUS.
+  /// Chooses whether copies and moves report the new UIDs (the default, when there are any and
+  /// the write support allows) or ``MailProvider/NewUIDs/notReported``, as an IMAP server whose
+  /// COPYUID is missing or not trusted.
   public func setReportsNewUIDs(_ reports: Bool) {
     state.withLock { $0.reportsNewUIDs = reports }
   }
@@ -103,9 +106,13 @@ extension FakeMailServer {
     }
   }
 
-  /// What a session reports for a copy: the new UIDs, unless the server is set not to.
-  func newUIDs(_ copied: Copied) -> NewUIDs {
-    guard state.withLock({ $0.reportsNewUIDs }) else { return .notReported }
+  /// What a session with `support` reports for a copy, as an IMAP server would: the new UIDs,
+  /// unless the server is set not to, cannot (it does not remove chosen messages: no UIDPLUS,
+  /// so no COPYUID), or has none to name (nothing was copied).
+  func newUIDs(_ copied: Copied, _ support: WriteSupport) -> NewUIDs {
+    guard state.withLock({ $0.reportsNewUIDs }), support.removesChosenMessages,
+      !copied.uids.isEmpty
+    else { return .notReported }
     return .reported(validity: MailboxValidity(uidValidity: copied.validity), uids: copied.uids)
   }
 

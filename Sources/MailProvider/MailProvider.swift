@@ -252,9 +252,11 @@ public protocol MailProviderSession: Sendable {
   /// Moves the messages in `uids` to the mailbox `target`, and reports their new UIDs when the
   /// backend does (see ``NewUIDs``).
   ///
-  /// How depends on ``writeSupport``: in one step, or as a copy followed by a removal of the
-  /// copied messages from the source (which removes only messages the copy step proved are in
-  /// the target). UIDs that do not exist are skipped. An empty `uids` does nothing.
+  /// How depends on ``writeSupport``: in one step, or as a copy followed by a removal from the
+  /// source of only the messages the backend named as copied (see ``NewUIDs``). When it names
+  /// none, the move leaves the source untouched and says so (``MoveResult/Sources/untouched``):
+  /// a message is never removed from the source without proof that it is in the target. UIDs
+  /// that do not exist are skipped. An empty `uids` does nothing.
   ///
   /// **Lost answers.** When the call throws, any part of it may have happened on the server.
   /// With ``WriteSupport/Move/singleStep``, each message is either moved or still in the
@@ -293,7 +295,10 @@ public protocol MailProviderSession: Sendable {
   /// When the backend cannot remove chosen messages (``WriteSupport/removesChosenMessages`` is
   /// `false`), the messages are marked deleted (``MailModel/MessageFlags/deleted``) and the call
   /// throws ``MailProviderError/Kind/unsupported``: they stay in the mailbox, marked, rather
-  /// than removing other clients' deleted messages with them.
+  /// than removing other clients' deleted messages with them. Such a failure still changed the
+  /// server: the messages are now marked deleted, and a later copy or move of them carries that
+  /// mark into the target (remove it first with ``changeFlags(in:validity:uids:_:)`` when that
+  /// matters).
   ///
   /// - Throws: ``MailProviderError/Kind/mailboxReset`` (nothing changed) when the mailbox's
   ///   validity is no longer `validity`; ``MailProviderError/Kind/unsupported`` as above;

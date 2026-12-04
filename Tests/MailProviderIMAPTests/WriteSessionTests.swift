@@ -191,7 +191,7 @@ struct WriteSessionTests {
       result
         == MoveResult(
           newUIDs: .reported(validity: MailboxValidity(uidValidity: 9), uids: [1: 20, 2: 21]),
-          sourcesRemoved: true))
+          sources: .removed))
     await session.close()
     try await server.result()
   }
@@ -213,24 +213,75 @@ struct WriteSessionTests {
       result
         == MoveResult(
           newUIDs: .reported(validity: MailboxValidity(uidValidity: 9), uids: [1: 7, 2: 8, 4: 9]),
-          sourcesRemoved: true))
+          sources: .removed))
     await session.close()
     try await server.result()
   }
 
-  @Test func withoutUIDPLUSAMoveLeavesItsSourcesMarkedDeleted() async throws {
+  /// A COPYUID that names fewer sources than were asked for, all of which existed: only the
+  /// named ones are marked and removed; the other stays untouched in the source.
+  @Test func aMoveByCopyRemovesOnlyTheSourcesTheCOPYUIDNames() async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn(capabilities: "IMAP4rev1 UIDPLUS")
+      try await connection.answerSelect(count: 4, uidNext: 5)
+      try await connection.answer("UID COPY 3:4 \"Archive\"", "OK [COPYUID 77 3 10] copied")
+      try await connection.answer("UID STORE 3 +FLAGS.SILENT (\\Deleted)", "OK stored")
+      try await connection.answer("UID EXPUNGE 3", "* 3 EXPUNGE", "OK expunged")
+      try await connection.expectLogout()
+    }
+    let session = try await server.provider().openSession()
+    let result = try await session.moveMessages(
+      in: "INBOX", validity: validity, uids: [3...4], to: "Archive")
+    #expect(
+      result
+        == MoveResult(
+          newUIDs: .reported(validity: MailboxValidity(uidValidity: 77), uids: [3: 10]),
+          sources: .removed))
+    await session.close()
+    try await server.result()
+  }
+
+  /// A server with UIDPLUS but no MOVE answers the copy without a COPYUID, or with one that does
+  /// not add up (a source never asked for; fewer new UIDs than sources): nothing proves where
+  /// any message went, so nothing is marked or removed (record 0020, proof before removal).
+  @Test(arguments: [
+    "OK copied",
+    "OK [COPYUID 77 3,9 10:11] copied",
+    "OK [COPYUID 77 3:4 10] copied",
+  ])
+  func aMoveByCopyWithoutProofLeavesItsSourcesUntouched(copyAnswer: String) async throws {
+    let server = try await ScriptedIMAPServer.start { connection in
+      try await connection.signIn(capabilities: "IMAP4rev1 UIDPLUS")
+      try await connection.answerSelect(count: 4, uidNext: 5)
+      try await connection.answer("UID COPY 3:4 \"Archive\"", copyAnswer)
+      // No STORE, no EXPUNGE: the next command is LOGOUT.
+      try await connection.expectLogout()
+    }
+    let session = try await server.provider().openSession()
+    let result = try await session.moveMessages(
+      in: "INBOX", validity: validity, uids: [3...4], to: "Archive")
+    #expect(result == MoveResult(newUIDs: .notReported, sources: .untouched))
+    #expect(session.isUsable)
+    await session.close()
+    try await server.result()
+  }
+
+  /// Without UIDPLUS a move by copy cannot prove anything (a COPYUID sent anyway is not
+  /// relied on) and cannot remove chosen messages: it copies and leaves the sources untouched,
+  /// not even marked deleted.
+  @Test(arguments: ["OK copied", "OK [COPYUID 9 1:2 5:6] copied"])
+  func withoutUIDPLUSAMoveLeavesItsSourcesUntouched(copyAnswer: String) async throws {
     let server = try await ScriptedIMAPServer.start { connection in
       try await connection.signIn(capabilities: "IMAP4rev1")
       try await connection.answerSelect(count: 2, uidNext: 3)
-      try await connection.answer("UID COPY 1:2 \"Archive\"", "OK copied")
-      try await connection.answer("UID STORE 1:2 +FLAGS.SILENT (\\Deleted)", "OK stored")
-      // Never a plain EXPUNGE: the next command is LOGOUT.
+      try await connection.answer("UID COPY 1:2 \"Archive\"", copyAnswer)
+      // No STORE, and never a plain EXPUNGE: the next command is LOGOUT.
       try await connection.expectLogout()
     }
     let session = try await server.provider().openSession()
     let result = try await session.moveMessages(
       in: "INBOX", validity: validity, uids: [1...2], to: "Archive")
-    #expect(result == MoveResult(newUIDs: .notReported, sourcesRemoved: false))
+    #expect(result == MoveResult(newUIDs: .notReported, sources: .untouched))
     await session.close()
     try await server.result()
   }

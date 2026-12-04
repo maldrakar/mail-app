@@ -183,7 +183,8 @@ private func selectInbox(_ server: ScriptedServer) async throws -> IMAPConnectio
       var tag = try await session.expect("UID COPY 3:5 \"Archive\"")
       try await session.send(lines: "\(tag) OK [COPYUID 77 3:5 10:12] copied")
       tag = try await session.expect("UID COPY 3,5:6 \"Archive\"")
-      // Sets in any order, as RFC 4315 allows: they pair up in UID order.
+      // RFC 4315 lets the server list the UIDs in any order; the two lists pair up in the order
+      // listed (6 became 20, 3 became 21, 5 became 22), not in ascending UID order.
       try await session.send(lines: "\(tag) OK [COPYUID 77 6,3,5 20,21,22] copied")
       try await session.drain()
     }
@@ -192,9 +193,8 @@ private func selectInbox(_ server: ScriptedServer) async throws -> IMAPConnectio
     #expect(
       first == CopiedUIDs(destinationUIDValidity: 77, destinationUIDs: [3: 10, 4: 11, 5: 12]))
     let second = try await connection.copyMessages(uids: [3...3, 5...6], to: "Archive")
-    #expect(second?.destinationUIDValidity == 77)
-    #expect(second?.destinationUIDs.count == 3)
-    #expect(Set(second?.destinationUIDs.values.map { $0 } ?? []) == [20, 21, 22])
+    #expect(
+      second == CopiedUIDs(destinationUIDValidity: 77, destinationUIDs: [6: 20, 3: 21, 5: 22]))
     await connection.close()
     try await server.result()
   }

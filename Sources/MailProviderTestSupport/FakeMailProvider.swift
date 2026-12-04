@@ -199,7 +199,7 @@ final class FakeMailSession: MailProviderSession {
     in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
   ) async throws -> MoveResult {
     try Self.check(source: mailbox, target: target)
-    if uids.isEmpty { return MoveResult(newUIDs: .notReported, sourcesRemoved: true) }
+    if uids.isEmpty { return MoveResult(newUIDs: .notReported, sources: .removed) }
     let support = writeSupport
     return try await performWrite(.moveMessages(mailbox, uids: uids, to: target), .moveMessages) {
       stepDone in
@@ -208,21 +208,24 @@ final class FakeMailSession: MailProviderSession {
         let moved = try server.copy(
           from: mailbox, validity: validity, uids: uids, to: target, removingSources: true)
         try await stepDone()
-        return MoveResult(newUIDs: server.newUIDs(moved), sourcesRemoved: true)
+        return MoveResult(newUIDs: server.newUIDs(moved, support), sources: .removed)
       case .copyThenRemove:
         let copied = try server.copy(
           from: mailbox, validity: validity, uids: uids, to: target, removingSources: false)
         try await stepDone()
+        // As the IMAP provider: only the sources the copy's report names are marked and
+        // removed; without a report the source stays untouched.
+        let newUIDs = server.newUIDs(copied, support)
+        guard case .reported = newUIDs else {
+          return MoveResult(newUIDs: .notReported, sources: .untouched)
+        }
         let sources = MessageUIDSet(uids: copied.uids.keys)
         try server.storeFlags(
           in: mailbox, validity: validity, uids: sources, .deleted, [], adding: true)
         try await stepDone()
-        guard support.removesChosenMessages else {
-          return MoveResult(newUIDs: server.newUIDs(copied), sourcesRemoved: false)
-        }
         try server.expungeDeleted(in: mailbox, validity: validity, uids: sources)
         try await stepDone()
-        return MoveResult(newUIDs: server.newUIDs(copied), sourcesRemoved: true)
+        return MoveResult(newUIDs: newUIDs, sources: .removed)
       }
     }
   }
@@ -232,12 +235,13 @@ final class FakeMailSession: MailProviderSession {
   ) async throws -> NewUIDs {
     try Self.check(source: mailbox, target: target)
     if uids.isEmpty { return .notReported }
+    let support = writeSupport
     return try await performWrite(.copyMessages(mailbox, uids: uids, to: target), .copyMessages) {
       stepDone in
       let copied = try server.copy(
         from: mailbox, validity: validity, uids: uids, to: target, removingSources: false)
       try await stepDone()
-      return server.newUIDs(copied)
+      return server.newUIDs(copied, support)
     }
   }
 

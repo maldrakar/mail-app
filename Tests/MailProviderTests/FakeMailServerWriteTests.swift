@@ -46,7 +46,6 @@ struct FakeMailServerWriteTests {
   @Test(arguments: [
     WriteSupport(move: .singleStep, removesChosenMessages: true),
     WriteSupport(move: .copyThenRemove, removesChosenMessages: true),
-    WriteSupport(move: .copyThenRemove, removesChosenMessages: false),
   ])
   func aMoveReportsTheNewUIDs(support: WriteSupport) async throws {
     let server = FakeMailServer()
@@ -61,15 +60,30 @@ struct FakeMailServerWriteTests {
     #expect(
       result
         == MoveResult(
-          newUIDs: .reported(validity: archive.validity, uids: [1: 2, 3: 3]),
-          sourcesRemoved: support.removesChosenMessages))
+          newUIDs: .reported(validity: archive.validity, uids: [1: 2, 3: 3]), sources: .removed))
     #expect(server.uids(in: "Archive") == [1...3])
-    if support.removesChosenMessages {
-      #expect(server.uids(in: "INBOX") == [2...2])
-    } else {
-      #expect(server.uids(in: "INBOX") == [1...3])
-      #expect(server.header(uid: 1, in: "INBOX")?.flags == [.deleted])
-    }
+    #expect(server.uids(in: "INBOX") == [2...2])
+    await session.close()
+  }
+
+  /// Without a report of the new UIDs (no chosen removals, as without UIDPLUS; or a server set
+  /// not to report), a move by copy copies and leaves its sources untouched: not marked, not
+  /// removed.
+  @Test(arguments: [false, true])
+  func aMoveByCopyWithoutAReportLeavesTheSourcesUntouched(removesChosen: Bool) async throws {
+    let server = FakeMailServer()
+    server.setWriteSupport(
+      WriteSupport(move: .copyThenRemove, removesChosenMessages: removesChosen))
+    server.setReportsNewUIDs(!removesChosen)
+    server.appendMessages(2, to: "INBOX")
+    let (session, validity) = try await open(server)
+    let result = try await session.moveMessages(
+      in: "INBOX", validity: validity, uids: [1...2], to: "Archive")
+    #expect(result == MoveResult(newUIDs: .notReported, sources: .untouched))
+    #expect(server.uids(in: "Archive") == [1...2])
+    #expect(server.uids(in: "INBOX") == [1...2])
+    #expect(server.header(uid: 1, in: "INBOX")?.flags == [])
+    #expect(server.header(uid: 2, in: "INBOX")?.flags == [])
     await session.close()
   }
 
@@ -82,6 +96,24 @@ struct FakeMailServerWriteTests {
       in: "INBOX", validity: validity, uids: [1...2], to: "Archive")
     #expect(copied == .notReported)
     #expect(server.uids(in: "Archive") == [1...2])
+    #expect(server.uids(in: "INBOX") == [1...2])
+    await session.close()
+  }
+
+  /// As over IMAP, where no COPYUID can name an empty set: copying or moving only messages that
+  /// no longer exist reports nothing.
+  @Test func copyingNothingReportsNothing() async throws {
+    let server = FakeMailServer()
+    server.appendMessages(2, to: "INBOX")
+    server.appendMessages(1, to: "Archive")
+    let (session, validity) = try await open(server)
+    let copied = try await session.copyMessages(
+      in: "INBOX", validity: validity, uids: [5...6], to: "Archive")
+    #expect(copied == .notReported)
+    let moved = try await session.moveMessages(
+      in: "INBOX", validity: validity, uids: [5...6], to: "Archive")
+    #expect(moved == MoveResult(newUIDs: .notReported, sources: .removed))
+    #expect(server.uids(in: "Archive") == [1...1])
     #expect(server.uids(in: "INBOX") == [1...2])
     await session.close()
   }

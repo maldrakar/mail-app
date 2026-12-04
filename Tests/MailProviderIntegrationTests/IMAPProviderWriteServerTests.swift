@@ -64,7 +64,7 @@ extension IMAPProviderServerTests {
     #expect(
       result
         == MoveResult(
-          newUIDs: .reported(validity: targetValidity, uids: [2: 2, 3: 3]), sourcesRemoved: true))
+          newUIDs: .reported(validity: targetValidity, uids: [2: 2, 3: 3]), sources: .removed))
     #expect(try await session.messageUIDs(in: source, validity: validity) == [1...1])
     #expect(try await session.messageUIDs(in: target, validity: targetValidity) == [1...3])
     await session.close()

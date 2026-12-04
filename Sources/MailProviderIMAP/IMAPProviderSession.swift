@@ -244,7 +244,7 @@ final class IMAPProviderSession: MailProviderSession {
     in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
   ) async throws -> MoveResult {
     try Self.check(source: mailbox, target: target)
-    let nothing = MoveResult(newUIDs: .notReported, sourcesRemoved: true)
+    let nothing = MoveResult(newUIDs: .notReported, sources: .removed)
     if uids.isEmpty { return nothing }
     return try await perform("moving messages from \(mailbox) to \(target)") {
       let selected = try await openForWriting(mailbox, validity: validity)
@@ -255,23 +255,20 @@ final class IMAPProviderSession: MailProviderSession {
         let moved = try await naming(target) {
           try await connection.moveMessages(uids: ranges, to: targetPath)
         }
-        return MoveResult(newUIDs: Self.newUIDs(moved), sourcesRemoved: true)
+        return MoveResult(newUIDs: Self.newUIDs(moved), sources: .removed)
       case .copyThenRemove:
         let copied = try await naming(target) {
           try await connection.copyMessages(uids: ranges, to: targetPath)
         }
-        // The tagged OK proves the copy of every requested message that existed; COPYUID, when
-        // sent, names them. Only those are removed.
-        let sources =
-          copied.map { MessageUIDSet(uids: $0.destinationUIDs.keys) } ?? MessageUIDSet(ranges)
-        let newUIDs = Self.newUIDs(copied)
-        if sources.isEmpty { return MoveResult(newUIDs: newUIDs, sourcesRemoved: true) }
+        // Proof before removal (0020): only the sources a trusted COPYUID names are marked and
+        // removed. Without one (no UIDPLUS, a bare OK, or an answer that does not add up) the
+        // source is left untouched for the layer above to settle.
+        guard writeSupport.removesChosenMessages, let copied, !copied.destinationUIDs.isEmpty
+        else { return MoveResult(newUIDs: .notReported, sources: .untouched) }
+        let sources = MessageUIDSet(uids: copied.destinationUIDs.keys)
         try await connection.storeFlags(.add, flags: .deleted, uids: sources.ranges)
-        guard writeSupport.removesChosenMessages else {
-          return MoveResult(newUIDs: newUIDs, sourcesRemoved: false)
-        }
         try await connection.expunge(uids: sources.ranges)
-        return MoveResult(newUIDs: newUIDs, sourcesRemoved: true)
+        return MoveResult(newUIDs: Self.newUIDs(copied), sources: .removed)
       }
     }
   }

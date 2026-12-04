@@ -489,7 +489,7 @@ public final class FakeMailServer: Sendable {
   ///   removes);
   /// - ``Operation/moveMessages`` of kind ``MailProvider/WriteSupport/Move/singleStep``: the
   ///   move; of kind ``MailProvider/WriteSupport/Move/copyThenRemove``: the copy, marking the
-  ///   sources deleted, then removing them (when the server removes chosen messages);
+  ///   sources deleted, then removing them (the last two only when the copy reports new UIDs);
   /// - ``Operation/copyMessages``: the copy;
   /// - ``Operation/removeMessages``: marking deleted, then removing (when the server removes
   ///   chosen messages).
