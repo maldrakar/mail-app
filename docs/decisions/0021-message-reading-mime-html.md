@@ -21,7 +21,7 @@ Bodies are stored as raw RFC 5322 files (0018). To show one, the app must find i
 - Linux and the command-line client read mail exactly as the app does, and every rule is unit-tested in the fast check.
 - We write and maintain a MIME parser; real mail is messy, so it needs a corpus of odd messages in its tests.
 - Sanitising is the second line of defence: scripts are off and remote loads blocked by 0009 whatever the sanitiser misses, so a difference between SwiftSoup's parsing and WebKit's cannot run code, and cannot leak the IP address while remote images are off for that sender. Once the user allows them for a sender, that sender learns the address by design (0009).
-- HTML leaves the core already safe without a web view, so the command-line client's output, and later Linux, never load remote images unless asked.
+- Where there is no web view (the command-line client, and later Linux), the sanitiser is the only layer: it removes remote images unless asked for, and nothing catches what it misses.
 - Open: SwiftSoup's speed on very large newsletters is unmeasured in this project, and its own Linux CI runs Swift 6.0 and 6.1, not 6.2.
 - Open: which multi-byte charsets (Japanese, Chinese, Korean) Foundation decodes on Linux.
 - Rejected: MimeFoundation (MIT, a port of MimeKit) for now: young, one contributor, no tagged release, no Linux CI. Worth another look for S/MIME. DOMPurify needs JavaScript, which 0009 turns off, and does not run on Linux.
