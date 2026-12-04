@@ -4,9 +4,10 @@
 /// The rules, chosen to match what real mail needs rather than the strictest reading of RFC 2047:
 /// - Encoded-words are decoded wherever they appear, not only where RFC 2047 allows them (mailers
 ///   put them inside quoted display names and next to other text).
-/// - Whitespace between two adjacent encoded-words is dropped. Adjacent words in the same charset
-///   are joined as bytes before decoding, because mailers split one multi-byte UTF-8 character
-///   across two words.
+/// - Whitespace between two adjacent encoded-words is dropped when both are decoded. Adjacent
+///   words in the same charset are joined as bytes before decoding, because mailers split one
+///   multi-byte UTF-8 character across two words; when the joined bytes cannot be decoded, the
+///   words stay raw with the whitespace between them.
 /// - A word with an unknown charset, an unknown encoding, invalid Base64 or bytes that are invalid
 ///   in its charset is kept as its raw text; the rest of the value is still decoded. A charset is
 ///   known when the built-in tables (``Charset``) have it, or when `additional` decodes it.
@@ -22,16 +23,20 @@ package enum HeaderText {
     // decoding stays linear however many words a header joins.
     var pendingWord: PendingWord?
     var whitespaceAfterWord: [UInt8] = []
+    // Whether the last word flushed was decoded and only white space has come since.
+    var previousWordDecoded = false
     var scan = TextScan()
 
     func flushWord() {
       guard let word = pendingWord else { return }
       pendingWord = nil
-      if let text = decodeWord(word.bytes, charset: word.charset, additional: additional) {
-        output += text
-      } else {
-        output += plainText(word.raw)
+      let text = decodeWord(word.bytes, charset: word.charset, additional: additional)
+      // The white space before the word goes only when it and the word before it were decoded.
+      if text == nil || !word.followsDecodedWord {
+        output += plainText(word.leadingWhitespace)
       }
+      output += text ?? plainText(word.raw)
+      previousWordDecoded = text != nil
     }
     func flushText() {
       if !pendingText.isEmpty {
@@ -47,21 +52,25 @@ package enum HeaderText {
       {
         flushText()
         if let decoded = word.decoded {
-          // White space between two encoded-words is dropped.
-          whitespaceAfterWord.removeAll()
           if pendingWord?.charsetKey == word.charset.lowercased() {
+            // Kept in the raw text, in case the joined words cannot be decoded.
+            pendingWord?.raw.append(contentsOf: whitespaceAfterWord)
             pendingWord?.bytes.append(contentsOf: decoded)
             pendingWord?.raw.append(contentsOf: bytes[word.start..<word.end])
           } else {
+            let followsWord = pendingWord != nil
             flushWord()
             pendingWord = PendingWord(
               charset: word.charset, charsetKey: word.charset.lowercased(), bytes: decoded,
-              raw: Array(bytes[word.start..<word.end]))
+              raw: Array(bytes[word.start..<word.end]), leadingWhitespace: whitespaceAfterWord,
+              followsDecodedWord: followsWord && previousWordDecoded)
           }
+          whitespaceAfterWord.removeAll()
         } else {
           flushWord()
           output += plainText(whitespaceAfterWord + bytes[word.start..<word.end])
           whitespaceAfterWord.removeAll()
+          previousWordDecoded = false
         }
         index = word.end
         continue
@@ -75,6 +84,7 @@ package enum HeaderText {
           pendingText.append(contentsOf: whitespaceAfterWord)
           whitespaceAfterWord.removeAll()
         }
+        previousWordDecoded = false
         pendingText.append(byte)
       }
       index += 1
@@ -91,7 +101,12 @@ package enum HeaderText {
     /// `charset` in lower case, for comparing.
     var charsetKey: String
     var bytes: [UInt8]
+    /// The words as written, with the white space between them.
     var raw: [UInt8]
+    /// The white space between the word before and this one.
+    var leadingWhitespace: [UInt8] = []
+    /// Whether the word before was decoded (so the white space goes if this one is too).
+    var followsDecodedWord = false
   }
 
   /// Where the last search for an encoded-word's end stopped, so that a search starting inside
