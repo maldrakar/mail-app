@@ -332,6 +332,52 @@ extension MailDatabase {
     }
   }
 
+  // MARK: - The chosen Trash
+
+  /// The mailbox the user chose as an account's Trash (0020), or `nil`. The chosen Trash
+  /// stands in only for a server that marks no mailbox as Trash; it is forgotten when its
+  /// mailbox is deleted from the store.
+  ///
+  /// - Throws: ``MailStoreError/accountNotFound(_:)`` for an account that is not stored.
+  public func chosenTrash(of account: AccountID) async throws -> MailboxID? {
+    try await writer.read { db in
+      guard
+        let row = try Row.fetchOne(
+          db, sql: "SELECT trashMailboxId FROM account WHERE id = ?",
+          arguments: [account.rawValue.uuidString])
+      else { throw MailStoreError.accountNotFound(account) }
+      return (row["trashMailboxId"] as Int64?).map(MailboxID.init(rawValue:))
+    }
+  }
+
+  /// Chooses one of an account's mailboxes as its Trash, or clears the choice (`nil`).
+  ///
+  /// - Throws: ``MailStoreError/accountNotFound(_:)`` for an account that is not stored;
+  ///   ``MailStoreError/mailboxNotFound(_:)`` for an unknown mailbox;
+  ///   ``MailStoreError/invalidAction(_:)`` for another account's mailbox.
+  public func setChosenTrash(_ mailbox: MailboxID?, for account: AccountID) async throws {
+    try await writer.write { db in
+      if let mailbox {
+        guard
+          let owner = try String.fetchOne(
+            db, sql: "SELECT accountId FROM mailbox WHERE id = ?", arguments: [mailbox.rawValue])
+        else { throw MailStoreError.mailboxNotFound(mailbox) }
+        guard owner == account.rawValue.uuidString else {
+          guard
+            try Bool.fetchOne(
+              db, sql: "SELECT 1 FROM account WHERE id = ?",
+              arguments: [account.rawValue.uuidString]) != nil
+          else { throw MailStoreError.accountNotFound(account) }
+          throw MailStoreError.invalidAction("an account's Trash is one of its own mailboxes")
+        }
+      }
+      try db.execute(
+        sql: "UPDATE account SET trashMailboxId = ? WHERE id = ?",
+        arguments: [mailbox?.rawValue, account.rawValue.uuidString])
+      if db.changesCount == 0 { throw MailStoreError.accountNotFound(account) }
+    }
+  }
+
   /// The header of a stored message, also when the user removed it for good and it is no
   /// longer shown (a removal waiting behind a move): what the sending side matches the server's
   /// copy of a moved message against. `nil` when no such row exists.

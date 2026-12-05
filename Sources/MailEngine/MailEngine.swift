@@ -10,8 +10,9 @@ import MailSync
 /// every account into the local store, and where sync stands.
 ///
 /// Apps never talk to a mail server: they read the store (``database``) and observe it, and
-/// observe ``statusUpdates(bufferingPolicy:)``. Only the engine talks to servers, read-only in
-/// this stage.
+/// observe ``statusUpdates(bufferingPolicy:)``. Only the engine talks to servers. Apps change
+/// mail only through the engine's actions (`MailEngine+Actions.swift`), which change the store
+/// at once and send the change to the server after (0020).
 ///
 /// Secrets go to the credential store only (0012), never to the database or the status.
 ///
@@ -247,6 +248,25 @@ public actor MailEngine {
       syncLock = nil
       throw error
     }
+  }
+
+  /// Runs `body` with whether this process may send the queue of the user's actions now: it
+  /// holds the data directory's lock (it was started), or takes it for the run of `body` and
+  /// releases it after, or has no data directory to lock. `false` while another process, or
+  /// another engine of this process, holds it: that one syncs the store and sends the queue.
+  ///
+  /// - Throws: ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the lock
+  ///   file cannot be used; what `body` throws.
+  func whileMaySend<T>(_ body: (Bool) async throws -> T) async throws -> T {
+    guard syncLock == nil, let lockedDirectory else { return try await body(true) }
+    let lock: DataDirectoryLock
+    do {
+      lock = try DataDirectoryLock(directory: lockedDirectory)
+    } catch .busy {
+      return try await body(false)
+    }
+    defer { lock.release() }
+    return try await body(true)
   }
 
   /// An engine that goes away while it syncs stops its accounts, and releases the data

@@ -16,7 +16,7 @@ import Testing
         try ["account", "mailbox", "message"].filter { try db.tableExists($0) }
       )
     }
-    #expect(applied == ["v1", "v2", "v3", "v4", "v5"])
+    #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(completed)
     #expect(tables == ["account", "mailbox", "message"])
   }
@@ -50,7 +50,7 @@ import Testing
     // Opening a pool may create and drop a scratch table to set up WAL files, which bumps
     // `schema_version`; the schema itself and the applied migrations must not change.
     #expect(after.objects == before.objects)
-    #expect(after.migrations == ["v1", "v2", "v3", "v4", "v5"])
+    #expect(after.migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(try await reopened.accounts() == [account])
   }
 
@@ -99,7 +99,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -183,7 +183,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -266,18 +266,21 @@ import Testing
         }
       )
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(foreignKeyFailures == 0)
     #expect(integrity == ["ok"])
     // Everything but the rebuilt table itself is as before, its indexes and triggers included.
-    let isMessageTable = { (object: String) in object.hasPrefix("table message ") }
-    #expect(before.filter { !isMessageTable($0) }.allSatisfy(after.contains))
+    // v6 adds a column to the account table.
+    let isChangedTable = { (object: String) in
+      object.hasPrefix("table message ") || object.hasPrefix("table account ")
+    }
+    #expect(before.filter { !isChangedTable($0) }.allSatisfy(after.contains))
     let added = after.filter { !before.contains($0) }.map {
       $0.split(separator: " ").prefix(2).joined(separator: " ")
     }
     #expect(
       Set(added) == [
-        "table message", "index message_removed", "table pendingOperation",
+        "table account", "table message", "index message_removed", "table pendingOperation",
         "index pendingOperation_account",
         "index pendingOperation_message", "index pendingOperation_mailbox",
         "index pendingOperation_target", "index pendingOperation_flag", "table undoneAction",

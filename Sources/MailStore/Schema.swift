@@ -12,7 +12,19 @@ enum Schema {
     migrator.registerMigration("v3", migrate: v3)
     migrator.registerMigration("v4", migrate: v4)
     migrator.registerMigration("v5", migrate: v5)
+    migrator.registerMigration("v6", migrate: v6)
     return migrator
+  }
+
+  /// The Trash the user chose for an account whose server marks no mailbox as Trash (0020):
+  /// `account.trashMailboxId`, one of the account's mailboxes or `NULL`. Forgotten (`NULL`)
+  /// when that mailbox's row is deleted (the mailbox is gone from the server, or the account).
+  private static func v6(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        ALTER TABLE account ADD COLUMN trashMailboxId INTEGER
+          REFERENCES mailbox(id) ON DELETE SET NULL;
+        """)
   }
 
   /// A message of a move's target that the sending side keeps from being stored as a row of its

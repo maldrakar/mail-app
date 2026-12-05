@@ -579,6 +579,45 @@ import Testing
     #expect(try await Self.stored(s.store, s.id(2)) == nil)
   }
 
+  @Test func theChosenTrashIsOneOfTheAccountsMailboxesAndIsForgottenWithIt() async throws {
+    let s = try await Self.setUp()
+    #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
+    try await s.store.setChosenTrash(s.archive.id, for: s.account.id)
+    #expect(try await s.store.chosenTrash(of: s.account.id) == s.archive.id)
+
+    let other = Fixtures.account("Other")
+    try await s.store.createAccount(other)
+    let otherBoxes = try await s.store.upsertMailboxes(
+      [MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox)], for: other.id)
+    await #expect(
+      throws: MailStoreError.invalidAction("an account's Trash is one of its own mailboxes")
+    ) {
+      try await s.store.setChosenTrash(otherBoxes[0].id, for: s.account.id)
+    }
+    await #expect(throws: MailStoreError.mailboxNotFound(MailboxID(rawValue: 999))) {
+      try await s.store.setChosenTrash(MailboxID(rawValue: 999), for: s.account.id)
+    }
+    let unknown = AccountID()
+    await #expect(throws: MailStoreError.accountNotFound(unknown)) {
+      try await s.store.setChosenTrash(nil, for: unknown)
+    }
+    await #expect(throws: MailStoreError.accountNotFound(unknown)) {
+      try await s.store.chosenTrash(of: unknown)
+    }
+    #expect(try await s.store.chosenTrash(of: s.account.id) == s.archive.id)
+
+    // The mailbox is gone from the server.
+    try await s.store.upsertMailboxes(
+      [
+        MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+        MailboxDescriptor(path: "Trash", delimiter: "/", role: .trash),
+      ], for: s.account.id)
+    #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
+    try await s.store.setChosenTrash(s.trash.id, for: s.account.id)
+    try await s.store.setChosenTrash(nil, for: s.account.id)
+    #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
+  }
+
   // MARK: - Completing
 
   @Test func completingAMoveGivesTheMessageItsNewUID() async throws {

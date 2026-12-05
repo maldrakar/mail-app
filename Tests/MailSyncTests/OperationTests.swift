@@ -321,7 +321,13 @@ struct OperationSendingTests {
     let trashMessage = try await stored(harness.database, account, "Trash", uid: 1)
     let trash = try await mailboxID(harness.database, account, "Trash")
 
-    let operations = try await harness.engine.delete([inboxMessage.id, trashMessage.id])
+    // In the Trash, only once confirmed; refused, nothing is recorded.
+    await #expect(throws: MessageDeletionError(.removalNotConfirmed, account: account.id)) {
+      try await harness.engine.delete([inboxMessage.id, trashMessage.id])
+    }
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    let operations = try await harness.engine.delete(
+      [inboxMessage.id, trashMessage.id], confirmingRemoval: true)
     #expect(operations.count == 2)
     let queue = try await harness.database.pendingOperations(of: account.id)
     #expect(queue.map(\.kind) == [.move(to: trash), .remove])
@@ -452,10 +458,34 @@ struct OperationSendingTests {
     let account = try await syncedAccount(harness, server)
     let message = try await stored(harness.database, account, "INBOX", uid: 1)
     await #expect(throws: MessageDeletionError(.noTrash, account: account.id)) {
-      try await harness.engine.delete([message.id])
+      try await harness.engine.delete([message.id], confirmingRemoval: true)
     }
     #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
     #expect(try await harness.database.message(message.id) != nil)
+  }
+
+  /// Without a mailbox marked as Trash, the mailbox the user chose is the Trash; a mailbox
+  /// marked as Trash wins over the choice.
+  @Test func deleteUsesTheChosenTrashOnlyWithoutAMarkedOne() async throws {
+    let harness = try Harness()
+    let server = operationServer(mailboxes: [
+      FakeMailServer.mailbox("INBOX", role: .inbox), FakeMailServer.mailbox("Archive"),
+      FakeMailServer.mailbox("Bin"),
+    ])
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 1)
+    let bin = try await mailboxID(harness.database, account, "Bin")
+    try await harness.database.setChosenTrash(bin, for: account.id)
+    try await harness.engine.delete([message.id])
+    #expect(try await harness.database.message(message.id)?.mailboxID == bin)
+
+    server.addMailbox(FakeMailServer.mailbox("Trash", role: .trash))
+    try await harness.syncOnce(account)
+    let trash = try await mailboxID(harness.database, account, "Trash")
+    let other = try await stored(harness.database, account, "INBOX", uid: 2)
+    try await harness.engine.delete([other.id])
+    #expect(try await harness.database.message(other.id)?.mailboxID == trash)
+    #expect(try await harness.database.chosenTrash(of: account.id) == bin)
   }
 }
 

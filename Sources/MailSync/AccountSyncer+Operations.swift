@@ -338,6 +338,30 @@ extension AccountSyncer {
     await publishOperations()
   }
 
+  /// Sends the queue once outside the loop, on a session of its own that is closed after (see
+  /// ``SyncEngine/sendPendingOperationsNow(of:)``); while the loop runs, only asks it to send.
+  func sendOutsideLoop() async -> SyncEngine.ImmediateSend {
+    guard !isRunning else {
+      sendNow()
+      return .requested
+    }
+    // Not waited for: this send is asked for now.
+    operationRetryAttempt = 0
+    operationRetryAt = nil
+    do {
+      try await sendPendingOperations()
+    } catch let failure as AccountFailure {
+      operationIssue = SyncIssue(failure.error, reason: failure.reason)
+      await publishOperations()
+    } catch {
+      operationIssue = SyncIssue(
+        MailProviderError(.cancelled, "sending was stopped: \(error)", sessionEnded: true))
+      await publishOperations()
+    }
+    await closeSession()
+    return .attempted(operationIssue)
+  }
+
   /// Keeps the queue for another attempt after the usual backoff.
   private func backOff(_ issue: SyncIssue) {
     operationRetryAttempt += 1
