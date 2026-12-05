@@ -304,21 +304,25 @@
     /// A message in Shift_JIS with an ISO-2022-JP subject, a Big5 sender name and a GB18030
     /// attachment name reads as text, with no unknown charset.
     @Test func aMessageInTheseSetsReadsThroughTheParser() {
-      var data = Data(
-        ("From: =?Big5?B?pKSk5Q==?= <sender@example.test>\r\n"
-          + "Subject: =?ISO-2022-JP?B?GyRCN29MPiVGJTklSBsoQg==?=\r\n"
-          + "MIME-Version: 1.0\r\n"
-          + "Content-Type: multipart/mixed; boundary=b\r\n\r\n"
-          + "--b\r\n"
-          + "Content-Type: text/plain; charset=Shift_JIS\r\n"
-          + "Content-Transfer-Encoding: 8bit\r\n\r\n").utf8)
+      // Arrays, not `+` chains: newer compilers give up type-checking the long chains.
+      let head: [String] = [
+        "From: =?Big5?B?pKSk5Q==?= <sender@example.test>\r\n",
+        "Subject: =?ISO-2022-JP?B?GyRCN29MPiVGJTklSBsoQg==?=\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n",
+        "--b\r\n",
+        "Content-Type: text/plain; charset=Shift_JIS\r\n",
+        "Content-Transfer-Encoding: 8bit\r\n\r\n",
+      ]
+      let tail: [String] = [
+        "\r\n--b\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename*=GB18030''%D6%D0%CE%C4.txt\r\n\r\n",
+        "x\r\n--b--\r\n",
+      ]
+      var data = Data(head.joined().utf8)
       data.append(contentsOf: [150, 123, 149, 182, 130, 197, 130, 183, 129, 66])
-      data.append(
-        contentsOf: Array(
-          ("\r\n--b\r\n"
-            + "Content-Type: application/octet-stream\r\n"
-            + "Content-Disposition: attachment; filename*=GB18030''%D6%D0%CE%C4.txt\r\n\r\n"
-            + "x\r\n--b--\r\n").utf8))
+      data.append(contentsOf: Array(tail.joined().utf8))
       let parsed = MessageParser(additionalCharsets: decoder).parse(data)
       #expect(parsed.subject == "件名テスト")
       #expect(parsed.from.first?.name == "中文")
