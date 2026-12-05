@@ -126,13 +126,23 @@ extension AppModel {
   /// confirmed. The messages that move to the Trash and the confirmed ones are recorded apart,
   /// the confirmed ones last, so that a message that reached the Trash after the user was
   /// asked is never removed with them: the engine refuses it, and it is asked about.
+  ///
+  /// A message that a delete under way is carrying out is left to it (Delete chosen twice
+  /// quickly): deleting it again would find it in the Trash already, and ask to remove it for
+  /// good.
   private func delete(_ ids: [MessageID], confirmed: Set<MessageID>) async {
     guard let engine = actionEngine else {
       actionFailure = "Deleting could not be done: the mail store is not open."
       return
     }
+    let ids = ids.filter { !messagesBeingDeleted.contains($0) }
+    guard !ids.isEmpty else { return }
+    messagesBeingDeleted.formUnion(ids)
     actionsUnderWay += 1
-    defer { actionsUnderWay -= 1 }
+    defer {
+      actionsUnderWay -= 1
+      messagesBeingDeleted.subtract(ids)
+    }
     var remaining = ids
     // The engine checks again in the transaction that records; a message that moved to or
     // from the Trash, or a Trash that was forgotten, in between is planned again.

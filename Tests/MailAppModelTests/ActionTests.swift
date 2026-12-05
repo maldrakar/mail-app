@@ -274,6 +274,66 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// Delete chosen twice quickly: the second arrives while the first is carried out, its
+  /// message already in the Trash. It is left to the first: no question about removing it for
+  /// good, and the other messages of the second delete are deleted.
+  @Test func aSecondDeleteLeavesTheMessagesOfADeleteUnderWayToIt() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let id = list.messages[0].id
+    let other = list.messages[1].id
+    // The engine records each delete, then holds its return until the gate opens.
+    let returning = Gate()
+    returning.close()
+    var engine = try #require(model.actionEngine)
+    let recorded = engine.delete
+    engine.delete = { ids, confirming in
+      let result = try await recorded(ids, confirming)
+      await returning.pass()
+      return result
+    }
+    model.actionEngine = engine
+    fixture.recorder.clear()
+
+    let first = Task { await model.delete([id]) }
+    await returning.waitForArrivals(1)
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 1 }
+    await model.delete([id])
+    #expect(fixture.recorder.commands == [.delete([id], confirmingRemoval: false)])
+    // The second delete with another message: that one is deleted (its engine call arrives at
+    // the gate), and nothing is asked.
+    let second = Task { await model.delete([id, other]) }
+    while returning.arrivals < 2 && model.prompt == nil && !Task.isCancelled {
+      await Task.yield()
+    }
+    let asked = model.prompt
+    returning.open()
+    await first.value
+    await second.value
+    try #require(asked == nil, "asked: \(String(describing: asked))")
+    #expect(
+      fixture.recorder.commands == [
+        .delete([id], confirmingRemoval: false), .delete([other], confirmingRemoval: false),
+      ])
+    #expect(model.prompt == nil)
+    #expect(model.actionFailure == nil)
+    await until { list.messages.count == 1 }
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 2 }
+    await eventually { server.uids(in: "Trash").count == 2 && server.uids(in: "INBOX").count == 1 }
+    // Once it ended, the message is no longer being deleted: in the Trash, it is asked about.
+    await model.delete([id])
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.inTrash == [id])
+    model.cancelPrompt()
+    await model.stopSync()
+  }
+
   @Test func deletingInTheTrashRemovesForGoodOnlyOnceConfirmed() async throws {
     let fixture = try await synced { $0.appendMessages(2, to: "Trash") }
     let model = fixture.model
