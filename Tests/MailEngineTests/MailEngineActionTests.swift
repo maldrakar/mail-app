@@ -479,6 +479,11 @@ struct MailEngineActionTests {
     try await first.start()
     result = try await first.setRead(true, on: [ids[1]])
     #expect(result.delivery == [alice.account.id: .queued(nil)])
+    // Its sync sends it, then waits: its next look at the queue needs a request or the clock,
+    // which stays put. Otherwise it could still be sending when the other engine records, and
+    // send that action too.
+    _ = await first.sync.waitsForARequestOnly(alice.account.id)
+    #expect(Self.flags(alice.server, uid: 2, in: "INBOX")?.contains(.seen) == true)
 
     // Another engine on the same directory only records.
     let second = try engine()
