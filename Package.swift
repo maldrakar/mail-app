@@ -83,11 +83,12 @@ let package = Package(
       swiftSettings: strictSettings
     ),
     // The facade apps and the command-line client use: accounts with their credentials, sync,
-    // status. Portable; builds IMAP providers for real accounts.
+    // status, reading a message. Portable; builds IMAP providers for real accounts.
     .target(
       name: "MailEngine",
       dependencies: [
-        "MailCredentials", "MailModel", "MailProvider", "MailProviderIMAP", "MailStore", "MailSync",
+        "MailContent", "MailCredentials", "MailModel", "MailProvider", "MailProviderIMAP",
+        "MailStore", "MailSync",
       ],
       swiftSettings: strictSettings
     ),
@@ -177,8 +178,8 @@ let package = Package(
     .testTarget(
       name: "MailEngineTests",
       dependencies: [
-        "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailProviderTestSupport",
-        "MailStore", "MailSync",
+        "MailContent", "MailCredentials", "MailEngine", "MailModel", "MailProvider",
+        "MailProviderTestSupport", "MailStore", "MailSync",
       ],
       swiftSettings: strictSettings
     ),

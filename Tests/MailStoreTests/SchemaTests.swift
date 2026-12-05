@@ -16,7 +16,7 @@ import Testing
         try ["account", "mailbox", "message"].filter { try db.tableExists($0) }
       )
     }
-    #expect(applied == ["v1", "v2"])
+    #expect(applied == ["v1", "v2", "v3"])
     #expect(completed)
     #expect(tables == ["account", "mailbox", "message"])
   }
@@ -50,7 +50,7 @@ import Testing
     // Opening a pool may create and drop a scratch table to set up WAL files, which bumps
     // `schema_version`; the schema itself and the applied migrations must not change.
     #expect(after.objects == before.objects)
-    #expect(after.migrations == ["v1", "v2"])
+    #expect(after.migrations == ["v1", "v2", "v3"])
     #expect(try await reopened.accounts() == [account])
   }
 
@@ -99,7 +99,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2"])
+    #expect(migrations == ["v1", "v2", "v3"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -133,6 +133,76 @@ import Testing
     let record = try #require(await store.bodyRecord(of: page.messages[0].id))
     #expect(record.target.uid == 3 && record.target.uidValidity == 42)
     #expect(record.target.mailboxPath == "INBOX" && record.target.declaredSize == 1000)
+  }
+
+  /// A database left by the previous version (v2), holding accounts, mailboxes, messages and a
+  /// stored body, is upgraded in place: every row is kept, the body triggers still work, and
+  /// the new remote-image opt-in list starts empty and works.
+  @Test func v3UpgradesAV2DatabaseHoldingData() async throws {
+    let directory = Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let url = directory.appending(path: "mail.sqlite")
+    let account = Fixtures.account()
+    do {
+      let queue = try DatabaseQueue(path: url.path)
+      try Schema.migrator.migrate(queue, upTo: "v2")
+      try await queue.write { db in
+        try db.execute(
+          sql: """
+            INSERT INTO account (id, displayName, emailAddress, providerKind, incomingHost,
+              incomingPort, incomingSecurity, incomingUsername, outgoingHost, outgoingPort,
+              outgoingSecurity, outgoingUsername, bodyRetentionDays)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+          arguments: Rows.accountArguments(account))
+        try db.execute(
+          sql: """
+            INSERT INTO mailbox (id, accountId, path, delimiter, role, uidValidity, uidNext)
+            VALUES (7, ?, 'INBOX', '/', 'inbox', 42, 4)
+            """,
+          arguments: [account.id.rawValue.uuidString])
+        for uid in 1...3 {
+          try db.execute(
+            sql: """
+              INSERT INTO message (id, mailboxId, uid, subject, receivedDate, size, isSeen,
+                bodyState, bodySize, bodyDownloadedAt)
+              VALUES (?, 7, ?, ?, ?, 1000, ?, ?, ?, ?)
+              """,
+            arguments: [
+              10 + uid, uid, "Message \(uid)", 1_780_000_000_000 + uid, uid == 2,
+              uid == 3 ? "downloaded" : "notDownloaded", uid == 3 ? 1000 : nil,
+              uid == 3 ? 1_780_000_000_000 : nil,
+            ])
+        }
+      }
+    }
+
+    let store = try MailDatabase.open(at: url)
+    let migrations = try await store.writer.read { db in
+      try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
+    }
+    #expect(migrations == ["v1", "v2", "v3"])
+    #expect(try await store.accounts() == [account])
+    let summaries = try await store.mailboxes(of: account.id)
+    #expect(summaries.map(\.totalCount) == [3])
+    #expect(summaries.map(\.unreadCount) == [2])
+    let mailbox = try #require(summaries.first).id
+    let page = try await store.messages(in: mailbox, limit: 10)
+    #expect(page.messages.map(\.id.rawValue) == [13, 12, 11])
+    #expect(page.messages.map(\.header.subject) == ["Message 3", "Message 2", "Message 1"])
+    #expect(page.messages.map(\.bodyState) == [.downloaded, .notDownloaded, .notDownloaded])
+    let record = try #require(await store.bodyRecord(of: MessageID(rawValue: 13)))
+    #expect(record.state == .downloaded && record.size == 1000)
+
+    // The body triggers of v2 still list a deleted message's file.
+    try await store.removeMessages(uids: [3], in: mailbox)
+    #expect(try await Self.garbage(store) == [MessageID(rawValue: 13)])
+
+    #expect(try await store.remoteImageSenders() == [])
+    let sender = try #require(SenderAddress("news@example.com"))
+    try await store.setRemoteImagesAllowed(true, from: sender)
+    #expect(try await store.remoteImagesAllowed(from: sender))
   }
 
   /// Every way a stored body stops being valid lists its file for deletion, in the same
