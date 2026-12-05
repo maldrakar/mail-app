@@ -69,16 +69,19 @@ let package = Package(
     .target(
       name: "MailAppModel",
       dependencies: [
-        "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailStore", "MailSync",
+        "MailContent", "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailStore",
+        "MailSync",
       ],
       swiftSettings: strictSettings
     ),
-    // The app's SwiftUI views over MailAppModel, and its live environment (the Keychain, the
-    // app's container). Apple-only: its sources compile to nothing without SwiftUI.
+    // The app's SwiftUI views over MailAppModel, the web view that shows a message (0009), and
+    // its live environment (the Keychain, the app's container). Apple-only: its sources compile
+    // to nothing without SwiftUI.
     .target(
       name: "MailAppUI",
       dependencies: [
-        "MailAppModel", "MailCredentials", "MailCredentialsKeychain", "MailEngine", "MailModel",
+        "MailAppModel", "MailContent", "MailCredentials", "MailCredentialsKeychain", "MailEngine",
+        "MailModel",
       ],
       swiftSettings: strictSettings
     ),
@@ -173,6 +176,14 @@ let package = Package(
         // To hold a write transaction from a second connection while the store opens.
         .product(name: "GRDB", package: "GRDB.swift"),
       ],
+      swiftSettings: strictSettings
+    ),
+    // The web view's configuration, content rules and navigation policy (0009), without loading
+    // a page. Apple-only: empty without WebKit. `MailWebViewLoadTests` in it loads pages and
+    // runs only with MAIL_WEBVIEW_TESTS=1.
+    .testTarget(
+      name: "MailAppUITests",
+      dependencies: ["MailAppModel", "MailAppUI"],
       swiftSettings: strictSettings
     ),
     .testTarget(

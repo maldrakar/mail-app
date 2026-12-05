@@ -1,5 +1,6 @@
 // Apple-only (0019): without SwiftUI (Linux) this module is empty.
 #if canImport(SwiftUI)
+  import AppKit
   import Foundation
   import MailAppModel
   import MailCredentialsKeychain
@@ -14,6 +15,21 @@
     /// Creates the scene on `environment`, by default the app's live one.
     public init(environment: MailAppEnvironment = .live()) {
       _model = State(initialValue: AppModel(environment: environment))
+      Self.removeOnQuit(environment.openedAttachmentsDirectory)
+    }
+
+    /// The folders already set to be removed when the app quits.
+    @MainActor private static var removedOnQuit: Set<URL> = []
+
+    /// Removes `folder` (the temporary copies of opened attachments) when the app quits, even
+    /// with no window open. Opening the store removes what a run that did not quit left.
+    @MainActor private static func removeOnQuit(_ folder: URL?) {
+      guard let folder, removedOnQuit.insert(folder).inserted else { return }
+      NotificationCenter.default.addObserver(
+        forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+      ) { _ in
+        try? FileManager.default.removeItem(at: folder)
+      }
     }
 
     public var body: some Scene {
@@ -54,6 +70,7 @@
           service: "\(identifier).accounts", synchronizable: false,
           useDataProtectionKeychain: false))
       let store: StoreLocation
+      var openedAttachments: URL?
       if identifier.isEmpty {
         store = .unavailable(reason: "the app has no bundle identifier")
       } else if processEnvironment["APP_SANDBOX_CONTAINER_ID", default: ""].isEmpty {
@@ -63,8 +80,13 @@
       } else {
         store = .directory(
           URL.applicationSupportDirectory.appendingPathComponent(identifier, isDirectory: true))
+        // The container's own temporary folder (Data/tmp in the container).
+        openedAttachments = FileManager.default.temporaryDirectory.appendingPathComponent(
+          "Opened Attachments", isDirectory: true)
       }
-      return MailAppEnvironment(store: store, credentialStore: credentials)
+      var environment = MailAppEnvironment(store: store, credentialStore: credentials)
+      environment.openedAttachmentsDirectory = openedAttachments
+      return environment
     }
   }
 #endif

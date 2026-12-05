@@ -28,6 +28,15 @@ import Testing
     }
   }
 
+  /// The names opened, in order, from any thread.
+  final class OpenLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened: [String] = []
+
+    func append(_ name: String) { lock.withLock { opened.append(name) } }
+    var names: [String] { lock.withLock { opened } }
+  }
+
   let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
     "AttachmentFile-\(UUID().uuidString)", isDirectory: true)
   let pieces = [Data("first,".utf8), Data("second,".utf8), Data("third".utf8)]
@@ -94,6 +103,56 @@ import Testing
       #expect(Self.mode(file) == 0o600)
     }
     #expect(!names().contains(where: isTemporary))
+  }
+
+  /// A folder that refuses the temporary name (a sandboxed app given only the chosen file, by a
+  /// save panel) gets the file created exclusively under its name, and never in place of
+  /// anything.
+  @Test func aFolderThatRefusesTheTemporaryNameGetsTheFileDirectly() throws {
+    defer { try? FileManager.default.removeItem(at: folder) }
+    for code in [EPERM, EACCES] {
+      let opens = OpenLog()
+      let refusing: AttachmentFile.Opener = { path, flags, mode in
+        let name = URL(fileURLWithPath: String(cString: path)).lastPathComponent
+        opens.append(name)
+        if name.hasPrefix(AttachmentFile.temporaryPrefix) { return (-1, code) }
+        return AttachmentFile.systemOpen(path, flags, mode)
+      }
+      let file = folder.appendingPathComponent("notes-\(code).txt")
+      try AttachmentFile.create(at: file, from: { pieces }, open: refusing)
+      #expect(try Data(contentsOf: file) == content)
+      #expect(Self.mode(file) == 0o600)
+      #expect(opens.names.count == 2)
+      #expect(opens.names.last == file.lastPathComponent)
+
+      // Something at the name meanwhile (a save panel's placeholder, another program's file)
+      // is never replaced.
+      let theirs = folder.appendingPathComponent("theirs-\(code).txt")
+      let appearing: AttachmentFile.Opener = { path, flags, mode in
+        let name = URL(fileURLWithPath: String(cString: path)).lastPathComponent
+        if name.hasPrefix(AttachmentFile.temporaryPrefix) {
+          _ = FileManager.default.createFile(atPath: theirs.path, contents: Data("theirs".utf8))
+          return (-1, code)
+        }
+        return AttachmentFile.systemOpen(path, flags, mode)
+      }
+      #expect(throws: AttachmentSaveError(.alreadyExists, code: EEXIST)) {
+        try AttachmentFile.create(at: theirs, from: { pieces }, open: appearing)
+      }
+      #expect(try Data(contentsOf: theirs) == Data("theirs".utf8))
+    }
+    #expect(!names().contains(where: isTemporary))
+  }
+
+  /// Another failure to create the temporary name fails the save, with nothing left behind.
+  @Test func anotherFailureOfTheTemporaryNameLeavesNothing() throws {
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("notes.txt")
+    let failing: AttachmentFile.Opener = { _, _, _ in (-1, ENOSPC) }
+    #expect(throws: AttachmentSaveError(.failed, code: ENOSPC)) {
+      try AttachmentFile.create(at: file, from: { pieces }, open: failing)
+    }
+    #expect(names().isEmpty)
   }
 
   @Test func aFailedLinkLeavesNothing() throws {

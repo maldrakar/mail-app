@@ -62,6 +62,8 @@ public final class AppModel {
   public private(set) var selectedMailboxID: MailboxID?
   /// The messages of the selected mailbox, or `nil` when none is selected.
   public private(set) var messageList: MessageList?
+  /// The selected message, read for the reading view.
+  public let reader: MessageReader
   /// Where sync stands for each account, as the engine last reported it.
   private(set) var syncStatus = SyncStatus()
 
@@ -82,12 +84,14 @@ public final class AppModel {
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
     self.environment = environment
+    reader = MessageReader(copies: AttachmentCopies(root: environment.openedAttachmentsDirectory))
   }
 
   isolated deinit {
     statusTask?.cancel()
     for task in mailboxTasks.values { task.cancel() }
     messageList?.close()
+    reader.show(nil)
   }
 
   /// Opens the store (once), lists its accounts and their mailboxes, and starts sync. Calls
@@ -163,12 +167,27 @@ public final class AppModel {
     guard id != selectedMailboxID else { return }
     messageList?.close()
     messageList = nil
+    reader.show(nil)
     selectedMailboxID = id
     guard let id, let engine,
       let item = mailboxes.values.lazy.flatMap({ $0 }).first(where: { $0.id == id })
     else { return }
     messageList = MessageList(
       database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize)
+  }
+
+  /// Selects a message of the shown list (or none) and reads it for the reading view. Reading
+  /// changes no flag.
+  public func selectMessage(_ id: MessageID?) {
+    guard let messageList else { return }
+    if messageList.selection != id { messageList.selection = id }
+    reader.show(id)
+  }
+
+  /// Removes the temporary copies of opened attachments. The app calls it when it quits; the
+  /// store's open removes those an earlier run left.
+  public func removeOpenedAttachmentCopies() {
+    reader.removeTemporaryCopies()
   }
 
   /// A new, empty form to add an account with.
@@ -191,7 +210,10 @@ public final class AppModel {
     } else {
       storeState = .opening
       let environment = environment
+      let copies = reader.copies
       task = Task {
+        // What an earlier run of the app left (one that did not quit normally).
+        await copies.removeAllAwayFromCaller()
         let database = try await environment.openDatabase()
         return MailEngine(
           database: database, credentialStore: environment.credentialStore,
@@ -205,7 +227,10 @@ public final class AppModel {
     }
     do {
       let opened = try await task.value
-      if engine == nil { engine = opened }
+      if engine == nil {
+        engine = opened
+        reader.engine = ReadingEngine(opened)
+      }
       opening = nil
       return engine ?? opened
     } catch {
