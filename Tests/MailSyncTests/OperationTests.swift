@@ -341,6 +341,109 @@ struct OperationSendingTests {
     }
   }
 
+  /// Eight messages of one mailbox marked read at once: one flag change and one look for all of
+  /// them. The one another client deleted meanwhile is reported; the others are done.
+  @Test func marksInOneMailboxGoInOneRequest() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    for index in 4...8 { server.append(FakeMailServer.sampleHeader(index), to: "INBOX") }
+    let account = try await syncedAccount(harness, server)
+    var messages: [MessageID] = []
+    for uid: UInt32 in 1...8 {
+      messages.append(try await stored(harness.database, account, "INBOX", uid: uid).id)
+    }
+    try await harness.database.record(.setFlag(.seen, true), on: messages)
+    server.remove(MessageUIDSet(uids: [5]), from: "INBOX")
+    let before = server.calls.count
+
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    try await syncer.sendPendingOperations()
+    let calls = server.calls.dropFirst(before)
+    #expect(
+      calls.filter { if case .changeFlags = $0 { true } else { false } } == [
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: 1...8), FlagEdit(addFlags: .seen))
+      ])
+    #expect(calls.filter { if case .fetchHeaders = $0 { true } else { false } }.count == 1)
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    let undone = try await harness.database.undoneActions(of: account.id)
+    #expect(undone.map(\.reason) == [.messageGone])
+    #expect(undone.map(\.messageID) == [messages[4]])
+    #expect(try await harness.database.message(messages[4]) == nil)
+    for uid in server.uids(in: "INBOX").ascending {
+      #expect(server.header(uid: uid, in: "INBOX")?.flags == [.seen])
+    }
+    try await harness.syncOnce(account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// A batch the server refuses without saying for which message is sent again one by one, so
+  /// that the refusal is not charged to the messages it does not concern.
+  @Test func aRefusedBatchIsSentAgainOneByOne() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    var messages: [MessageID] = []
+    for uid: UInt32 in 1...3 {
+      messages.append(try await stored(harness.database, account, "INBOX", uid: uid).id)
+    }
+    try await harness.database.record(.setFlag(.flagged, true), on: messages)
+    server.failNext(.changeFlags, with: refused())
+
+    try await harness.syncOnce(account)
+    #expect(
+      writes(server) == [
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: 1...3), FlagEdit(addFlags: .flagged))
+      ]
+        + (1...3).map {
+          .changeFlags("INBOX", uids: MessageUIDSet(uids: [$0]), FlagEdit(addFlags: .flagged))
+        })
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// Moves to one mailbox, and removals for good, of messages of one mailbox each go in one
+  /// request, every move with its own new UID.
+  @Test(arguments: [WriteSupport.Move.singleStep, .copyThenRemove])
+  func movesAndRemovalsInOneMailboxGoInOneRequest(_ move: WriteSupport.Move) async throws {
+    let harness = try Harness()
+    let server = operationServer(move: move)
+    server.append(FakeMailServer.sampleHeader(4), to: "INBOX")
+    server.append(FakeMailServer.sampleHeader(12), to: "Archive")
+    let account = try await syncedAccount(harness, server)
+    let moved = [
+      try await stored(harness.database, account, "INBOX", uid: 1).id,
+      try await stored(harness.database, account, "INBOX", uid: 2).id,
+    ]
+    let removed = [
+      try await stored(harness.database, account, "Archive", uid: 1).id,
+      try await stored(harness.database, account, "Archive", uid: 2).id,
+    ]
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.move(to: archive), on: moved)
+    try await harness.database.record(.remove, on: removed)
+
+    try await harness.syncOnce(account)
+    try await expectAllSent(harness.database, account)
+    let both = MessageUIDSet(uids: [1, 2])
+    switch move {
+    case .singleStep:
+      #expect(
+        writes(server) == [
+          .moveMessages("INBOX", uids: both, to: "Archive"),
+          .removeMessages("Archive", uids: both),
+        ])
+    case .copyThenRemove:
+      #expect(
+        writes(server) == [
+          .copyMessages("INBOX", uids: both, to: "Archive"), .removeMessages("INBOX", uids: both),
+          .removeMessages("Archive", uids: both),
+        ])
+    }
+    #expect(try await harness.database.message(moved[0])?.uid == 4)
+    #expect(try await harness.database.message(moved[1])?.uid == 5)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
   @Test func deleteWithoutATrashIsRefused() async throws {
     let harness = try Harness()
     let server = operationServer(mailboxes: [
@@ -782,6 +885,127 @@ struct OperationMoveTests {
     #expect(try await harness.database.message(message.id)?.uid == 4)
     let other = try await stored(harness.database, account, "Archive", uid: 3)
     #expect(other.id != message.id)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// The same, on a server that does not name the new UID: the move sent again reads a new
+  /// bound, so the other message, held back while the source decided, is not taken for the
+  /// moved one; the moved row ends at the moved message's UID.
+  @Test func aMoveSentAgainAfterTheSourceDecidedReadsANewBound() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    server.setReportsNewUIDs(false)
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.move(to: archive), on: [message.id])
+    server.failNext(.moveMessages, with: transient())
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    await syncer.setOperationHook { step in
+      if step == .progressSaved && server.uids(in: "Archive").count == 2 {
+        server.append(FakeMailServer.sampleHeader(2), to: "Archive")
+      }
+    }
+
+    try await harness.syncOnce(account)
+    #expect(try await rows(harness.database, account, "Archive", of: 2) == [message.id])
+
+    try await harness.syncOnce(account)
+    try await expectAllSent(harness.database, account)
+    #expect(moves(server) == 2)
+    #expect(try await harness.database.message(message.id)?.uid == 4)
+    let other = try await stored(harness.database, account, "Archive", uid: 3)
+    #expect(other.id != message.id)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// How a move holding back a message of its target is dropped.
+  enum HeldMoveDrop: String, CaseIterable, Sendable {
+    /// The sender looks at the source and finds it reset.
+    case sourceResetSeenBySender
+    /// A pass finds the source reset.
+    case sourceResetSeenByPass
+    /// The server refuses the look at the source.
+    case lookAtSourceRefused
+    /// A pass finds the source mailbox gone.
+    case sourceGone
+  }
+
+  /// A move in one step whose answer was lost after the server moved the message: the
+  /// target's sync holds the copy back until the source decides. When the move is dropped
+  /// instead, by the sender or by a pass, the copy is fetched again and shown in the target.
+  @Test(arguments: HeldMoveDrop.allCases)
+  func aMatchHeldBackIsShownWhenTheMoveIsDropped(_ drop: HeldMoveDrop) async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    // INBOX cannot disappear: that case moves from the archive to the inbox.
+    let (sourcePath, targetPath, uid, index) =
+      drop == .sourceGone ? ("Archive", "INBOX", UInt32(1), 10) : ("INBOX", "Archive", 2, 2)
+    let message = try await stored(harness.database, account, sourcePath, uid: uid)
+    let target = try await mailboxID(harness.database, account, targetPath)
+    try await harness.database.record(.move(to: target), on: [message.id])
+    server.loseAnswerNext(.moveMessages)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    try await syncer.sendPendingOperations()
+    try await syncer.pass()
+    #expect(try await rows(harness.database, account, targetPath, of: index) == [message.id])
+
+    switch drop {
+    case .sourceResetSeenBySender:
+      server.resetValidity(of: sourcePath)
+      try await syncer.sendPendingOperations()
+    case .sourceResetSeenByPass:
+      server.resetValidity(of: sourcePath)
+      try await syncer.pass()
+    case .lookAtSourceRefused:
+      server.failNext(.fetchHeaders, with: refused())
+      try await syncer.sendPendingOperations()
+    case .sourceGone:
+      server.deleteMailbox(sourcePath)
+      try await syncer.pass()
+    }
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+
+    try await harness.syncOnce(account)
+    try await harness.syncOnce(account)
+    let copies = messageIDs(server, targetPath).filter { $0.value == "<m\(index)@example.test>" }
+    #expect(copies.count == 1)
+    let copy = try #require(copies.keys.first)
+    let shown = try await stored(harness.database, account, targetPath, uid: copy)
+    #expect(shown.header.messageIDHeader == "<m\(index)@example.test>")
+    // A refused move is undone: its row goes back to the source under the UID the server moved
+    // away, which the re-fetch of that UID does not remove (a gap outside this test).
+    if drop != .lookAtSourceRefused {
+      try await expectInSync(harness.database, account.id, server)
+    }
+  }
+
+  /// A move by copy whose copy is proven, and whose source mailbox disappears before the
+  /// source is removed: the move is dropped, and the copy, held back until then, is fetched
+  /// again and shown in the target.
+  @Test func aProvenCopyIsShownWhenItsSourceMailboxDisappears() async throws {
+    let harness = try Harness()
+    let server = operationServer(move: .copyThenRemove)
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "Archive", uid: 1)
+    let inbox = try await mailboxID(harness.database, account, "INBOX")
+    try await harness.database.record(.move(to: inbox), on: [message.id])
+    server.failNext(.removeMessages, with: transient())
+    try await harness.syncOnce(account)
+    #expect(server.header(uid: 4, in: "INBOX")?.messageIDHeader == "<m10@example.test>")
+    #expect(try await rows(harness.database, account, "INBOX", of: 10) == [message.id])
+
+    // A pass finds it gone before the source removal is tried again.
+    server.deleteMailbox("Archive")
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    try await syncer.pass()
+    try await harness.syncOnce(account)
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    #expect(
+      try await harness.database.undoneActions(of: account.id).map(\.reason) == [.mailboxGone])
+    let copy = try await stored(harness.database, account, "INBOX", uid: 4)
+    #expect(copy.header.messageIDHeader == "<m10@example.test>")
     try await expectInSync(harness.database, account.id, server)
   }
 

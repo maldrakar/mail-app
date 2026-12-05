@@ -165,15 +165,27 @@ extension MailDatabase {
   /// Stores what the sending side records about the steps it took for an operation (`nil`
   /// clears it), so that it can resume after a crash or a lost answer.
   ///
+  /// - Parameter held: For a move, the message of its target (by UID, with the target's
+  ///   validity) that the sending side keeps from being stored as a row of its own while the move
+  ///   is resolved: a proven copy whose source is still to be removed, or a match held back until
+  ///   the source decides. When the move is dropped, by the sending side or by the store, that
+  ///   message is fetched again (``refetchRequests(of:)``) in the same transaction, so that it is
+  ///   not left on the server without a row. `nil` holds nothing.
   /// - Returns: Whether the operation is still queued (when not, nothing changed).
   @discardableResult
-  package func setProgress(_ progress: String?, of operation: PendingOperationID) async throws
-    -> Bool
-  {
+  package func setProgress(
+    _ progress: String?, holding held: StoredUID? = nil, of operation: PendingOperationID
+  ) async throws -> Bool {
     try await writer.write { db in
       try db.execute(
-        sql: "UPDATE pendingOperation SET progress = ? WHERE id = ?",
-        arguments: [progress, operation.rawValue])
+        sql: """
+          UPDATE pendingOperation SET progress = ?, heldUid = ?, heldUidValidity = ?
+          WHERE id = ?
+          """,
+        arguments: [
+          progress, held.map { Int64($0.uid) }, held.map { Int64($0.uidValidity) },
+          operation.rawValue,
+        ])
       return db.changesCount > 0
     }
   }
@@ -278,7 +290,9 @@ extension MailDatabase {
   /// UID when the row stays with one; when the row is deleted, each UID the dropped operations
   /// recorded that is still valid (the message may not be gone after all), except for
   /// ``UndoReason/messageGone`` (the server just said it is), and every message of the mailbox
-  /// a move was to put it back in when its UID there was not known.
+  /// a move was to put it back in when its UID there was not known. So is the message a dropped
+  /// move held back in its target (see ``setProgress(_:holding:of:)``), whatever the reason:
+  /// the server may hold it there, and nothing else would store it.
   ///
   /// - Returns: The undone actions, newest first; empty when the operation is no longer queued.
   @discardableResult
@@ -372,6 +386,28 @@ extension MailDatabase {
     }
   }
 
+  /// Deletes the row of `mailbox` stored under `uid` (at that validity) when no operation is
+  /// pending on it, checked in the same transaction as the deletion: for the sending side, a
+  /// row an earlier sync stored for a message that is to become a moved row (a proven copy).
+  /// A row the user acted on meanwhile is kept.
+  ///
+  /// - Returns: Whether a row was deleted.
+  @discardableResult
+  package func removeMessageWithoutOperations(_ uid: StoredUID, in mailbox: MailboxID)
+    async throws -> Bool
+  {
+    try await writer.write { db in
+      try db.execute(
+        sql: """
+          DELETE FROM message
+          WHERE mailboxId = ? AND uid = ? AND uidValidity = ?
+            AND NOT EXISTS (SELECT 1 FROM pendingOperation WHERE messageId = message.id)
+          """,
+        arguments: [mailbox.rawValue, Int64(uid.uid), Int64(uid.uidValidity)])
+      return db.changesCount > 0
+    }
+  }
+
   /// Removes re-fetch requests that were served. Unknown ones are ignored.
   package func removeRefetchRequests(_ requests: [RefetchRequest]) async throws {
     try await writer.write { db in
@@ -441,6 +477,8 @@ extension MailDatabase {
     var targetMailboxID: Int64?
     var revision: Int
     var progress: String?
+    var heldUID: Int64?
+    var heldUIDValidity: Int64?
 
     init(_ row: Row) throws {
       let kindText: String = row["kind"]
@@ -460,6 +498,8 @@ extension MailDatabase {
       targetMailboxID = row["targetMailboxId"]
       revision = row["revision"]
       progress = row["progress"]
+      heldUID = row["heldUid"]
+      heldUIDValidity = row["heldUidValidity"]
     }
 
     func operation() throws -> PendingOperation {
@@ -555,6 +595,7 @@ extension MailDatabase {
     for op in dropped.reversed() {
       undone.append(try recordUndone(op, droppedBy: first.id, reason: reason, message, db))
     }
+    try releaseHeld(dropped, db)
     try db.execute(
       sql: "DELETE FROM pendingOperation WHERE messageId = ? AND id >= ?",
       arguments: [first.messageID, dropped.first?.id ?? first.id])
@@ -603,6 +644,22 @@ extension MailDatabase {
       try requestRefetch(mailbox: wholeMailboxRefetch, uid: 0, validity: nil, db)
     }
     return undone
+  }
+
+  /// Asks for the messages that the moves among `operations` held back in their targets (see
+  /// ``setProgress(_:holding:of:)``) to be fetched again, where the target still has the
+  /// validity they were held at: the operations are about to leave the queue, and nothing else
+  /// would store those messages.
+  static func releaseHeld(_ operations: some Sequence<OperationRow>, _ db: Database) throws {
+    for op in operations where op.kind == .move {
+      guard let uid = op.heldUID, let validity = op.heldUIDValidity,
+        let target = op.targetMailboxID,
+        try Int64.fetchOne(
+          db, sql: "SELECT uidValidity FROM mailbox WHERE id = ?", arguments: [target])
+          == validity
+      else { continue }
+      try requestRefetch(mailbox: target, uid: uid, validity: validity, db)
+    }
   }
 
   private static func requestRefetch(
@@ -672,6 +729,7 @@ extension MailDatabase {
     let operations = try operations(of: message, db)
     guard let first = operations.first else { return }
     if operations.contains(where: { $0.kind == .remove }) {
+      try releaseHeld(operations, db)
       try db.execute(sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [message])
     } else {
       try drop(from: first, reason: .messageGone, db)
@@ -738,6 +796,7 @@ extension MailDatabase {
       if first.kind == .move, !removed.contains(first.mailboxID) {
         try drop(from: first, reason: .targetMailboxGone, db)
       } else if operations.contains(where: { $0.kind == .remove }) {
+        try releaseHeld(operations, db)
         try db.execute(
           sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [message])
         try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message])

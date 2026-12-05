@@ -11,7 +11,24 @@ enum Schema {
     migrator.registerMigration("v2", migrate: v2)
     migrator.registerMigration("v3", migrate: v3)
     migrator.registerMigration("v4", migrate: v4)
+    migrator.registerMigration("v5", migrate: v5)
     return migrator
+  }
+
+  /// A message of a move's target that the sending side keeps from being stored as a row of its
+  /// own while the move is resolved (a proven copy whose source is still to be removed, or a
+  /// match held back until the source decides): `pendingOperation.heldUid` with the target's
+  /// validity it belongs to (`heldUidValidity`), both set or both `NULL`. When the move is
+  /// dropped, the store asks for that message to be fetched again, so that it is shown.
+  private static func v5(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        ALTER TABLE pendingOperation ADD COLUMN heldUid INTEGER
+          CHECK (heldUid BETWEEN 1 AND 4294967295);
+        ALTER TABLE pendingOperation ADD COLUMN heldUidValidity INTEGER
+          CHECK ((heldUid IS NULL) = (heldUidValidity IS NULL)
+            AND (heldUidValidity IS NULL OR heldUidValidity BETWEEN 0 AND 4294967295));
+        """)
   }
 
   /// The user's actions on messages, applied locally at once and queued for the server (0020).
