@@ -4,13 +4,22 @@ import MailEngine
 import MailModel
 import MailProvider
 import MailStore
+import MailSync
 import Observation
 
-/// The app's state: the local store and the accounts in it (every one of them, 0011).
+/// The app's state: the local store, the accounts in it (every one of them, 0011), each
+/// account's mailboxes and where its sync stands, and the message list of the selected mailbox.
 ///
-/// The store is opened away from the main actor (``open()``); nothing here blocks it. Views
-/// observe ``storeState`` and ``accounts``, and add accounts through an ``AddAccountForm``.
-/// Sync is not started yet: the app lists and adds accounts only.
+/// The store is opened away from the main actor (``open()``), and every read of it runs away
+/// from the main actor too: the accounts are read through the engine (an actor), mailboxes and
+/// messages through the store's observations, which fetch on the store's own threads and hand
+/// over the values. Nothing here blocks the main actor.
+///
+/// ## Sync
+/// ``open()`` starts sync once the store is open, which takes the data directory's lock (0018).
+/// When another process holds it (another copy of the app syncing the same container), sync is
+/// not started: ``syncState`` says so, the mail stored so far is still shown, and only
+/// ``startSync()`` tries again; nothing retries by itself.
 @MainActor
 @Observable
 public final class AppModel {
@@ -26,10 +35,38 @@ public final class AppModel {
     case failed(String)
   }
 
+  /// Where sync stands for the app as a whole; ``syncSummary(of:)`` tells it per account.
+  public enum SyncState: Hashable, Sendable {
+    /// Not started: the store is not open yet, or sync was stopped.
+    case notStarted
+    /// Being started.
+    case starting
+    /// Every account syncs.
+    case running
+    /// Another process syncs this store, so this one does not; the text says so.
+    case busy(String)
+    /// Sync could not be started for another reason; the text says why.
+    case failed(String)
+  }
+
   /// Where opening the store stands.
   public private(set) var storeState = StoreState.closed
   /// The stored accounts, in the order they were added.
   public private(set) var accounts: [Account] = []
+  /// Where sync stands for the app as a whole.
+  public private(set) var syncState = SyncState.notStarted
+  /// Each account's mailboxes, for the sidebar, once read. An account's mailboxes appear with
+  /// its first sync.
+  public private(set) var mailboxes: [AccountID: [MailboxItem]] = [:]
+  /// The selected mailbox, whose messages ``messageList`` shows.
+  public private(set) var selectedMailboxID: MailboxID?
+  /// The messages of the selected mailbox, or `nil` when none is selected.
+  public private(set) var messageList: MessageList?
+  /// Where sync stands for each account, as the engine last reported it.
+  private(set) var syncStatus = SyncStatus()
+
+  /// How many messages a page of a message list holds. Tests make it small.
+  @ObservationIgnored var messagePageSize = MessageList.defaultPageSize
 
   @ObservationIgnored private let environment: MailAppEnvironment
   @ObservationIgnored private var engine: MailEngine?
@@ -37,26 +74,112 @@ public final class AppModel {
   /// The sign-ins whose add is under way, from before the stored accounts are read until the
   /// add ends: a second add of the same sign-in is refused while the first runs.
   @ObservationIgnored private var signInsBeingAdded: Set<SignIn> = []
+  /// Hands the engine's status over to ``syncStatus``.
+  @ObservationIgnored private var statusTask: Task<Void, Never>?
+  /// Hand each account's mailboxes over to ``mailboxes``, one task per account.
+  @ObservationIgnored private var mailboxTasks: [AccountID: Task<Void, Never>] = [:]
 
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
     self.environment = environment
   }
 
-  /// Opens the store (once) and lists its accounts. Calls while it opens wait for the same
-  /// open; after a failure, the next call tries again.
+  isolated deinit {
+    statusTask?.cancel()
+    for task in mailboxTasks.values { task.cancel() }
+    messageList?.close()
+  }
+
+  /// Opens the store (once), lists its accounts and their mailboxes, and starts sync. Calls
+  /// while it opens wait for the same open; after a failure, the next call tries again.
+  ///
+  /// The work runs in a task of its own, which a cancel of the caller (the window's task, when
+  /// the window closes) does not reach: a cancelled read would show the store or sync as failed
+  /// although nothing failed.
   public func open() async {
+    await Task { await self.openAndStartSync() }.value
+  }
+
+  private func openAndStartSync() async {
     do {
-      _ = try await openedEngine()
+      let engine = try await openedEngine()
+      observeStatus(of: engine)
       try await reloadAccounts()
     } catch {
       storeState = .failed(AddAccountFailure(storing: error).message)
+      return
     }
+    if environment.startsSync, syncState == .notStarted { await startSync() }
+  }
+
+  /// Starts syncing every account, taking the data directory's lock. When another process
+  /// holds it, ``syncState`` becomes ``SyncState/busy(_:)`` and nothing syncs; call again to
+  /// try again. Does nothing before the store is open, or while sync runs or starts.
+  public func startSync() async {
+    guard let engine else { return }
+    switch syncState {
+    case .starting, .running: return
+    case .notStarted, .busy, .failed: break
+    }
+    syncState = .starting
+    do {
+      try await engine.start()
+      syncState = .running
+    } catch DataDirectoryLockError.busy {
+      syncState = .busy(
+        "Another copy of the app, or another program, is syncing this mail store, so this "
+          + "window does not sync. It shows the mail stored so far.")
+    } catch let error as DataDirectoryLockError {
+      syncState = .failed("Sync could not start: \(error.description).")
+    } catch is CancellationError {
+      // Nothing failed: the next open or Try Again starts it.
+      syncState = .notStarted
+    } catch {
+      syncState = .failed("Sync could not start. \(AddAccountFailure(storing: error).message)")
+    }
+  }
+
+  /// Stops syncing, returns once every account has stopped, and releases the data directory's
+  /// lock. ``startSync()`` starts again.
+  public func stopSync() async {
+    guard let engine, syncState == .running else { return }
+    await engine.stop()
+    syncState = .notStarted
+  }
+
+  /// Where sync stands for `account`, for the sidebar.
+  public func syncSummary(of account: AccountID) -> AccountSyncSummary {
+    switch syncState {
+    case .running:
+      AccountSyncSummary(syncStatus.accounts[account] ?? AccountSyncStatus())
+    case .notStarted, .starting, .busy, .failed:
+      .notSyncing
+    }
+  }
+
+  /// Selects a mailbox (or none) and shows its messages, newest first. Selecting the selected
+  /// one again keeps its list as it is.
+  public func selectMailbox(_ id: MailboxID?) {
+    guard id != selectedMailboxID else { return }
+    messageList?.close()
+    messageList = nil
+    selectedMailboxID = id
+    guard let id, let engine,
+      let item = mailboxes.values.lazy.flatMap({ $0 }).first(where: { $0.id == id })
+    else { return }
+    messageList = MessageList(
+      database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize)
   }
 
   /// A new, empty form to add an account with.
   public func makeAddAccountForm() -> AddAccountForm {
     AddAccountForm(model: self)
+  }
+
+  /// A form to enter a new password for `account`, when its password was rejected or is
+  /// missing (``AccountSyncSummary/needsPassword``).
+  public func makePasswordForm(for account: Account) -> PasswordForm {
+    PasswordForm(account: account, model: self)
   }
 
   /// The engine on the opened store, opening it first when needed.
@@ -75,7 +198,8 @@ public final class AppModel {
           providerFactory: { [credentials = environment.credentialStore] account in
             environment.makeProvider(account, credentials)
           },
-          bodiesDirectory: environment.dataDirectory)
+          clock: environment.clock, policy: environment.syncPolicy,
+          reportBug: environment.reportBug, bodiesDirectory: environment.dataDirectory)
       }
       opening = task
     }
@@ -90,10 +214,61 @@ public final class AppModel {
     }
   }
 
+  /// Follows the engine's status from now on (once).
+  private func observeStatus(of engine: MailEngine) {
+    guard statusTask == nil else { return }
+    let updates = engine.statusUpdates()
+    statusTask = Task { [weak self] in
+      for await status in updates {
+        guard let self else { return }
+        if syncStatus != status { syncStatus = status }
+      }
+    }
+  }
+
   private func reloadAccounts() async throws {
     guard let engine else { return }
-    accounts = try await engine.accounts()
+    let stored = try await engine.accounts()
+    accounts = stored
     storeState = .open
+    observeMailboxes(of: stored, in: engine.database)
+  }
+
+  /// Follows the mailboxes of each of `accounts` not followed yet.
+  private func observeMailboxes(of accounts: [Account], in database: MailDatabase) {
+    for account in accounts where mailboxTasks[account.id] == nil {
+      let id = account.id
+      let values = database.observeMailboxes(of: id)
+      mailboxTasks[id] = Task { [weak self] in
+        do {
+          for try await summaries in values {
+            self?.received(summaries, of: id)
+          }
+        } catch is CancellationError {
+        } catch {
+          self?.mailboxesFailed(of: id, error)
+        }
+      }
+    }
+  }
+
+  private func received(_ summaries: [MailboxSummary], of account: AccountID) {
+    let items = MailboxItem.items(summaries)
+    if mailboxes[account] != items { mailboxes[account] = items }
+    // A selected mailbox that is gone (deleted on the server) is no longer selected. Any other
+    // change (new mail, read state) leaves the selection and its list as they are.
+    if let selected = selectedMailboxID, messageList?.mailbox.accountID == account,
+      !items.contains(where: { $0.id == selected })
+    {
+      selectMailbox(nil)
+    }
+  }
+
+  /// Reading an account's mailboxes failed: the store is shown as failed, and ``open()``
+  /// follows them again.
+  private func mailboxesFailed(of account: AccountID, _ error: any Error) {
+    mailboxTasks[account] = nil
+    storeState = .failed(AddAccountFailure(storing: error).message)
   }
 
   /// Adds `account` with `secret` after checking that it signs in, as the command-line
@@ -109,7 +284,6 @@ public final class AppModel {
   func add(_ account: Account, secret: AccountSecret, preset: ProviderPreset?)
     async throws(AddAccountFailure)
   {
-    let server = Self.serverName(account.incoming)
     let signIn = SignIn(account)
     guard signInsBeingAdded.insert(signIn).inserted else {
       throw .beingAdded(email: account.emailAddress, server: account.incoming.host)
@@ -127,6 +301,54 @@ public final class AppModel {
       throw .alreadyAdded(email: account.emailAddress, server: account.incoming.host)
     }
 
+    try await checkSignIn(account, secret: secret, preset: preset)
+
+    do {
+      try await engine.addAccount(account, secret: secret)
+    } catch {
+      throw AddAccountFailure(storing: error)
+    }
+    // The account is stored, so it is listed even when the add was cancelled meanwhile (the
+    // sheet's Cancel): the list is read in a task of its own, which that cancel does not reach.
+    do {
+      try await Task { try await self.reloadAccounts() }.value
+    } catch {
+      storeState = .failed(AddAccountFailure(storing: error).message)
+    }
+  }
+
+  /// Replaces the password of a stored account after checking that it signs in, as the
+  /// command-line client's `account set-password` does: the secret is tried through a
+  /// credential store of its own, and stored (in the environment's credential store) only once
+  /// the server accepted it. The engine then forgets that the account waited for a password,
+  /// and syncs it at once.
+  func updatePassword(of id: AccountID, secret: AccountSecret) async throws(AddAccountFailure) {
+    let engine: MailEngine
+    let account: Account
+    do {
+      engine = try await openedEngine()
+      guard let stored = try await engine.accounts().first(where: { $0.id == id }) else {
+        throw MailStoreError.accountNotFound(id)
+      }
+      account = stored
+    } catch {
+      throw AddAccountFailure(storing: error)
+    }
+    try await checkSignIn(
+      account, secret: secret, preset: ProviderPreset.of(account.providerKind))
+    do {
+      try await engine.updateAccount(account, secret: secret)
+    } catch {
+      throw AddAccountFailure(storing: error)
+    }
+  }
+
+  /// Signs in once to `account`'s server with `secret`, held by a credential store of its own,
+  /// so that nothing is stored when the server refuses it.
+  private func checkSignIn(_ account: Account, secret: AccountSecret, preset: ProviderPreset?)
+    async throws(AddAccountFailure)
+  {
+    let server = Self.serverName(account.incoming)
     let probe = InMemoryCredentialStore([account.id: secret])
     do {
       _ = try await MailEngine.checkSignIn(environment.makeProvider(account, probe))
@@ -136,17 +358,6 @@ public final class AppModel {
       throw .cancelled
     } catch {
       throw .refused(server: server, detail: String(describing: error))
-    }
-
-    do {
-      try await engine.addAccount(account, secret: secret)
-    } catch {
-      throw AddAccountFailure(storing: error)
-    }
-    do {
-      try await reloadAccounts()
-    } catch {
-      storeState = .failed(AddAccountFailure(storing: error).message)
     }
   }
 

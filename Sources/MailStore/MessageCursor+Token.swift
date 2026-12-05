@@ -1,3 +1,5 @@
+import MailModel
+
 extension MessageCursor {
   /// The cursor as a short opaque string, for callers that hand it to someone else and get it
   /// back later (the command-line client prints it so that a script can ask for the next page).
@@ -13,5 +15,12 @@ extension MessageCursor {
       String(receivedDate) == parts[0], String(id) == parts[1]
     else { return nil }
     self.init(receivedDate: receivedDate, id: id)
+  }
+
+  /// The cursor just after `message`, a message read from the store: a page read after it
+  /// starts with the message that follows `message` in the newest-first order, whatever was
+  /// written since. (Such a page's `nextCursor`, when it ends at `message`, is this cursor.)
+  public init(after message: Message) {
+    self.init(receivedDate: Rows.millis(message.header.receivedDate), id: message.id.rawValue)
   }
 }
