@@ -11,6 +11,8 @@
   /// to the web view's frame).
   struct ReadingView: View {
     let reader: MessageReader
+    /// For the actions on the message shown (the header's context menu).
+    let model: AppModel
     @State private var ruleLists: MailWebView.RuleLists?
     @State private var ruleListFailure: String?
 
@@ -52,7 +54,7 @@
         }
       case .loaded(let message):
         LoadedMessageView(
-          reader: reader, message: message, ruleLists: ruleLists,
+          reader: reader, model: model, message: message, ruleLists: ruleLists,
           ruleListFailure: ruleListFailure)
       }
     }
@@ -62,6 +64,7 @@
   /// A message that was read: native chrome above its web view.
   private struct LoadedMessageView: View {
     let reader: MessageReader
+    let model: AppModel
     let message: ReadingMessage
     let ruleLists: MailWebView.RuleLists?
     let ruleListFailure: String?
@@ -71,6 +74,8 @@
       VStack(spacing: 0) {
         VStack(alignment: .leading, spacing: 10) {
           HeaderView(message: message)
+            // The message's own area keeps the web view's menu (copy and speech only).
+            .contextMenu { MessageActionsMenu(model: model, ids: [message.id]) }
           RemoteImagesNotice(reader: reader, message: message)
           if let failure = reader.settingFailure {
             Text(failure).font(.callout).foregroundStyle(.red).lineLimit(3)

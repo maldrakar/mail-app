@@ -495,24 +495,54 @@ struct MailboxesAndMessagesTests {
     #expect(
       message
         == "Another copy of the app, or another program, is syncing this mail store, so this "
-        + "window does not sync. It shows the mail stored so far.")
+        + "window does not sync. It shows the mail stored so far, and tries again every 30 "
+        + "seconds.")
     #expect(model.syncSummary(of: account.id).state == .notSyncing)
-    // Nothing signed in, and nothing waits to try again by itself.
+    // Nothing signed in; sync is tried again on the clock.
     #expect(servers.signIns.arrivals == signInsBefore)
-    #expect(servers.clock.sleeperDeadlines.isEmpty)
+    let retry = servers.clock.now.addingTimeInterval(AppModel.busyRetryInterval)
+    await servers.clock.waitForSleepers(1)
+    #expect(servers.clock.sleeperDeadlines == [retry])
 
-    // Trying again while the other process syncs changes nothing.
+    // Trying again while the other process syncs changes nothing, and so does the retry.
     await model.startSync()
     #expect(model.syncState == .busy(message))
     #expect(servers.signIns.arrivals == signInsBefore)
+    await servers.clock.waitForSleepers(1)
+    #expect(servers.clock.sleeperDeadlines == [retry])
+    servers.clock.advance(to: retry)
+    await servers.clock.waitForSleepers(1)
+    #expect(model.syncState == .busy(message))
+    #expect(servers.signIns.arrivals == signInsBefore)
 
-    // Once it stopped, sync starts.
+    // Once it stopped, the next retry starts sync.
     lock.release()
-    await model.startSync()
-    #expect(model.syncState == .running)
+    servers.clock.advance(by: .seconds(AppModel.busyRetryInterval))
+    await until { model.syncState == .running }
     await passes(model, account.id, atLeast: 1)
     _ = try await inbox(model, account.id, holding: 3)
     await model.stopSync()
+  }
+
+  /// A busy data directory that is stopped, or started by hand, is no longer retried.
+  @Test func aStoppedOrStartedSyncIsNotRetried() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let lock = try DataDirectoryLock(directory: directory.url)
+    let model = AppModel(environment: servers.environment(.directory(directory.url), syncing: true))
+    await model.open()
+    guard case .busy = model.syncState else {
+      Issue.record("unexpected sync state \(model.syncState)")
+      return
+    }
+    await servers.clock.waitForSleepers(1)
+    lock.release()
+    await model.startSync()
+    #expect(model.syncState == .running)
+    await model.stopSync()
+    // The retry ended with the start: moving the clock starts nothing.
+    servers.clock.advance(by: .seconds(AppModel.busyRetryInterval))
+    #expect(model.syncState == .notStarted)
   }
 
   // MARK: A new password

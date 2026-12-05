@@ -167,12 +167,12 @@ struct ReadingTests {
 
   // MARK: Reading
 
-  @Test func aStoredMessageIsShownWithoutTheNetworkAndKeepsItsFlags() async throws {
+  @Test func aStoredMessageIsShownWithoutFetchingItsBody() async throws {
     let fixture = try await synced()
     defer { fixture.directory.remove() }
     let reader = fixture.reader
     let id = try fixture.id("Newsletter")
-    let calls = fixture.server.calls.count
+    let fetched = fixture.fetchedBodies
 
     fixture.model.selectMessage(id)
     #expect(fixture.list.selection == id)
@@ -191,12 +191,8 @@ struct ReadingTests {
     #expect(document.contains("<b>reader</b>"))
     #expect(document.contains(ReadingDocument.head(remoteImages: false)))
     #expect(message.attachments.isEmpty)
-    #expect(fixture.server.calls.count == calls, "read from the store")
-
-    // Opening a message changes no flag, here or on the server.
-    #expect(!fixture.server.calls.contains { if case .changeFlags = $0 { true } else { false } })
-    #expect(fixture.server.header(uid: 1, in: "INBOX")?.flags.contains(.seen) == false)
-    #expect(fixture.list.messages.first { $0.id == id }?.header.flags.contains(.seen) == false)
+    #expect(fixture.fetchedBodies == fetched, "read from the store")
+    // Opening it marked it read (`ActionTests` covers how).
 
     // Selecting the same message again keeps it; selecting none, or another mailbox, empties
     // the view.

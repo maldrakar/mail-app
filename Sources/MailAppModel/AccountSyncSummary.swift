@@ -33,6 +33,12 @@ public struct AccountSyncSummary: Hashable, Sendable {
   /// Whether the account waits for a new password (it was rejected, or none is stored): the
   /// sidebar offers to enter one (``AppModel/makePasswordForm(for:)``).
   public var needsPassword: Bool
+  /// The user's changes not sent to the server yet (0020), as one line: "2 changes waiting to
+  /// be sent", or, after a failed attempt, "2 changes not sent yet; trying again soon"; `nil`
+  /// when none wait.
+  public var pendingChanges: String?
+  /// Why the last attempt to send the user's changes failed, when it did.
+  public var pendingIssue: String?
 
   /// Sync does not run in this app.
   static let notSyncing = AccountSyncSummary(
@@ -77,6 +83,16 @@ public struct AccountSyncSummary: Hashable, Sendable {
         text = "Sync stopped."
       }
       issue = Self.describe(found)
+    }
+    let operations = status.operations
+    if operations.pendingCount > 0 {
+      let count = operations.pendingCount == 1 ? "1 change" : "\(operations.pendingCount) changes"
+      if let failed = operations.issue {
+        pendingChanges = "\(count) not sent yet; trying again soon"
+        pendingIssue = Self.describe(failed)
+      } else {
+        pendingChanges = "\(count) waiting to be sent"
+      }
     }
   }
 

@@ -1,0 +1,545 @@
+import Foundation
+import MailEngine
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailStore
+import MailSync
+import Synchronization
+import Testing
+
+@testable import MailAppModel
+
+/// The user's actions on messages in the app (0020): each one's command to the engine, the
+/// list's change at once, mark read on open, delete with its confirmations and the choice of a
+/// Trash, moves within an account, and the report of undone actions. On an in-memory store and
+/// fake servers, with sync started on a clock only the test moves.
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct ActionTests {
+  private let servers = Servers()
+
+  /// What the model asked the engine, in order.
+  enum Command: Equatable {
+    case setRead(Bool, [MessageID])
+    case setFlagged(Bool, [MessageID])
+    case move([MessageID], [AccountID: MailboxID])
+    case delete([MessageID], confirmingRemoval: Bool)
+    case setChosenTrash(MailboxID?, AccountID)
+    case dismiss([UndoneActionID])
+  }
+
+  /// Records the commands the model gives the engine, and passes them on to it.
+  final class Recorder: Sendable {
+    private let recorded = Mutex<[Command]>([])
+
+    var commands: [Command] { recorded.withLock { $0 } }
+
+    func clear() { recorded.withLock { $0 = [] } }
+
+    func record(_ command: Command) { recorded.withLock { $0.append(command) } }
+
+    /// `engine`, recording every command that changes something.
+    func wrap(_ engine: ActionEngine) -> ActionEngine {
+      var wrapped = engine
+      wrapped.setRead = { [self] read, ids in
+        record(.setRead(read, ids))
+        return try await engine.setRead(read, ids)
+      }
+      wrapped.setFlagged = { [self] flagged, ids in
+        record(.setFlagged(flagged, ids))
+        return try await engine.setFlagged(flagged, ids)
+      }
+      wrapped.move = { [self] ids, targets in
+        record(.move(ids, targets))
+        return try await engine.move(ids, targets)
+      }
+      wrapped.delete = { [self] ids, confirming in
+        record(.delete(ids, confirmingRemoval: confirming))
+        return try await engine.delete(ids, confirming)
+      }
+      wrapped.setChosenTrash = { [self] mailbox, account in
+        record(.setChosenTrash(mailbox, account))
+        try await engine.setChosenTrash(mailbox, account)
+      }
+      wrapped.dismissUndoneActions = { [self] ids in
+        record(.dismiss(ids))
+        try await engine.dismissUndoneActions(ids)
+      }
+      return wrapped
+    }
+  }
+
+  /// A model syncing one account per host, each with `count` messages in its inbox, the
+  /// engine's commands recorded.
+  private struct Fixture {
+    let model: AppModel
+    let accounts: [Account]
+    /// Each account's server, in the order of `accounts`.
+    let servers: [FakeMailServer]
+    let recorder: Recorder
+  }
+
+  private func synced(
+    _ hosts: [String] = ["imap.example.test"], messages count: Int = 3,
+    setUp: (FakeMailServer) -> Void = { _ in }
+  ) async throws -> Fixture {
+    let model = AppModel(environment: servers.environment())
+    await model.open()
+    var accounts: [Account] = []
+    var added: [FakeMailServer] = []
+    for (index, host) in hosts.enumerated() {
+      let server = servers.add(host, password: "secret")
+      added.append(server)
+      setUp(server)
+      server.appendMessages(count, to: "INBOX")
+      let form = model.makeAddAccountForm()
+      form.emailAddress = "alice\(index)@example.test"
+      form.host = host
+      form.password = "secret"
+      await form.submit()
+      guard case .added(let account) = form.state else {
+        Issue.record("not added: \(form.state)")
+        throw CancellationError()
+      }
+      accounts.append(account)
+    }
+    await model.startSync()
+    for account in accounts {
+      await until { (model.syncStatus.accounts[account.id]?.finishedPasses ?? 0) >= 1 }
+      await until { model.mailboxes[account.id]?.first?.totalCount == count }
+    }
+    let recorder = Recorder()
+    model.actionEngine = recorder.wrap(try #require(model.actionEngine))
+    return Fixture(model: model, accounts: accounts, servers: added, recorder: recorder)
+  }
+
+  /// Selects `account`'s mailbox `name` and returns its list once its first page is read.
+  private func select(_ model: AppModel, _ account: Account, _ name: String) async throws
+    -> MessageList
+  {
+    let item = try mailbox(model, account, name)
+    model.selectMailbox(item.id)
+    let list = try #require(model.messageList)
+    await until { !list.isLoading }
+    return list
+  }
+
+  private func mailbox(_ model: AppModel, _ account: Account, _ name: String) throws
+    -> MailboxItem
+  {
+    try #require(model.mailboxes[account.id]?.first { $0.name == name }, "no mailbox \(name)")
+  }
+
+  /// Returns once every action has ended.
+  private func settled(_ model: AppModel) async {
+    await until { model.actionsUnderWay == 0 }
+  }
+
+  /// Returns once `condition` holds of the server, which sync changes on its own tasks.
+  private func eventually(_ condition: () -> Bool) async {
+    while !condition() {
+      if Task.isCancelled {
+        Issue.record("the server never got there")
+        return
+      }
+      await Task.yield()
+    }
+  }
+
+  /// Lets the periodic sync of every account run.
+  private func nextPeriodicSync() {
+    servers.clock.advance(by: SyncPolicy().periodicInterval)
+  }
+
+  private func flags(_ list: MessageList, _ id: MessageID) -> MessageFlags? {
+    list.messages.first { $0.id == id }?.header.flags
+  }
+
+  // MARK: Marking and flagging
+
+  @Test func markingAndFlaggingChangeTheListAtOnceAndSyncSendsThem() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let list = try await select(model, fixture.accounts[0], "Inbox")
+    let ids = list.messages.map(\.id)
+    #expect(ids.count == 3)
+    let both = [ids[0], ids[1]]
+    model.selectMessages(Set(both))
+    // Several selected: nothing is opened, nothing marked.
+    #expect(model.reader.messageID == nil)
+    #expect(list.selectedMessages.map(\.id) == both)
+    #expect(model.readActionMarksRead(Set(both)))
+    #expect(model.flagActionFlags(Set(both)))
+
+    // Sending waits at the sign-in; the list shows the change before the server has it.
+    servers.signIns.close()
+    await model.setRead(true, on: both)
+    #expect(fixture.recorder.commands == [.setRead(true, both)])
+    await until { both.allSatisfy { flags(list, $0)?.contains(.seen) == true } }
+    #expect(model.mailboxes[fixture.accounts[0].id]?.first?.unreadCount == 1)
+    #expect(!model.readActionMarksRead(Set(both)))
+    #expect(server.header(uid: 3, in: "INBOX")?.flags.contains(.seen) == false)
+    servers.signIns.open()
+    await eventually {
+      [UInt32(2), 3].allSatisfy {
+        server.header(uid: $0, in: "INBOX")?.flags.contains(.seen) == true
+      }
+    }
+
+    fixture.recorder.clear()
+    await model.setFlagged(true, on: [ids[2]])
+    await model.setRead(false, on: [ids[0]])
+    #expect(fixture.recorder.commands == [.setFlagged(true, [ids[2]]), .setRead(false, [ids[0]])])
+    await until {
+      flags(list, ids[2])?.contains(.flagged) == true
+        && flags(list, ids[0])?.contains(.seen) == false
+    }
+    #expect(!model.flagActionFlags([ids[2]]))
+    await eventually {
+      server.header(uid: 1, in: "INBOX")?.flags.contains(.flagged) == true
+        && server.header(uid: 3, in: "INBOX")?.flags.contains(.seen) == false
+    }
+    #expect(model.actionFailure == nil)
+    await model.stopSync()
+  }
+
+  // MARK: Opening marks read
+
+  @Test func openingAMessageMarksItReadAndUnreadWhileOpenStaysUnread() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let list = try await select(model, fixture.accounts[0], "Inbox")
+    let id = list.messages[0].id
+    let other = list.messages[1].id
+
+    model.selectMessage(id)
+    await settled(model)
+    #expect(fixture.recorder.commands == [.setRead(true, [id])])
+    await until { flags(list, id)?.contains(.seen) == true }
+
+    // Marked unread while it is open: it stays unread, through selecting it again and through
+    // the list's updates.
+    await model.setRead(false, on: [id])
+    await until { flags(list, id)?.contains(.seen) == false }
+    model.selectMessage(id)
+    model.selectMessages([id])
+    nextPeriodicSync()
+    await until { (model.syncStatus.accounts[fixture.accounts[0].id]?.finishedPasses ?? 0) >= 2 }
+    await settled(model)
+    #expect(flags(list, id)?.contains(.seen) == false)
+    #expect(fixture.recorder.commands == [.setRead(true, [id]), .setRead(false, [id])])
+
+    // Opened again (after another one), it is marked read again; a message already read is
+    // not marked.
+    model.selectMessage(other)
+    model.selectMessage(id)
+    await settled(model)
+    await until { flags(list, id)?.contains(.seen) == true }
+    #expect(
+      fixture.recorder.commands == [
+        .setRead(true, [id]), .setRead(false, [id]), .setRead(true, [other]), .setRead(true, [id]),
+      ])
+    fixture.recorder.clear()
+    model.selectMessage(other)
+    await settled(model)
+    #expect(fixture.recorder.commands.isEmpty)
+    await model.stopSync()
+  }
+
+  // MARK: Deleting
+
+  @Test func deleteMovesMessagesToTheTrashAtOnce() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let id = list.messages[0].id
+    model.selectMessage(id)
+    await settled(model)
+    fixture.recorder.clear()
+
+    await model.delete([id])
+    #expect(model.prompt == nil)
+    #expect(fixture.recorder.commands == [.delete([id], confirmingRemoval: false)])
+    // It leaves the list and the selection at once, and the Trash holds it.
+    #expect(list.selectedIDs.isEmpty)
+    #expect(model.reader.messageID == nil)
+    await until { list.messages.count == 2 }
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 1 }
+    await eventually { server.uids(in: "Trash").count == 1 && server.uids(in: "INBOX").count == 2 }
+    #expect(model.actionFailure == nil)
+    await model.stopSync()
+  }
+
+  @Test func deletingInTheTrashRemovesForGoodOnlyOnceConfirmed() async throws {
+    let fixture = try await synced { $0.appendMessages(2, to: "Trash") }
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 2 }
+    let trash = try await select(model, account, "Trash")
+    let inTrash = trash.messages.map(\.id)
+    let inbox = try await select(model, account, "Inbox")
+    let outside = inbox.messages[0].id
+    fixture.recorder.clear()
+
+    // A mixed selection (messages of the Trash and of the inbox): the confirmation names the
+    // ones in the Trash, and nothing is recorded until it is answered.
+    let mixed = inTrash + [outside]
+    await model.delete(mixed)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.messages == mixed)
+    #expect(confirmation.inTrash == inTrash)
+    #expect(confirmation.movingToTrash == 1)
+    #expect(confirmation.title == "Delete 2 Messages Permanently?")
+    #expect(
+      confirmation.message
+        == "2 of the 3 selected messages are in the Trash. Deleting them there removes them for "
+        + "good, on the server too. This cannot be undone. The other message moves to the Trash.")
+    #expect(fixture.recorder.commands.isEmpty)
+
+    // Cancelled: nothing happens.
+    model.cancelPrompt()
+    #expect(model.prompt == nil)
+    await settled(model)
+    #expect(fixture.recorder.commands.isEmpty)
+    #expect(server.uids(in: "Trash").count == 2)
+    #expect(inbox.messages.count == 3)
+
+    // Confirmed: the one outside moves to the Trash, the ones in it are removed for good, each
+    // asked of the engine apart, the confirmed ones last.
+    await model.delete(mixed)
+    guard case .confirmRemoval(let again) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(again == confirmation)
+    await model.confirmRemoval(again)
+    #expect(model.prompt == nil)
+    #expect(
+      fixture.recorder.commands == [
+        .delete([outside], confirmingRemoval: false), .delete(inTrash, confirmingRemoval: true),
+      ])
+    await until { inbox.messages.count == 2 }
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 1 }
+    await eventually { server.uids(in: "Trash").count == 1 && server.uids(in: "INBOX").count == 2 }
+
+    // A single message in the Trash: its own confirmation.
+    let moved = try await select(model, account, "Trash")
+    let last = try #require(moved.messages.first?.id)
+    await model.delete([last])
+    guard case .confirmRemoval(let single) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(single.title == "Delete 1 Message Permanently?")
+    #expect(
+      single.message
+        == "This message is in the Trash. Deleting it there removes it for good, on the server "
+        + "too. This cannot be undone.")
+    model.cancelPrompt()
+    #expect(model.actionFailure == nil)
+    await model.stopSync()
+  }
+
+  @Test func withoutATrashTheUserChoosesOneAndIsAskedAgainOnceItIsGone() async throws {
+    let fixture = try await synced { server in
+      server.deleteMailbox("Trash")
+      server.addMailbox(FakeMailServer.mailbox("Bin"))
+    }
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let ids = list.messages.map(\.id)
+    let bin = try mailbox(model, account, "Bin")
+    fixture.recorder.clear()
+
+    // Asked for a Trash among the account's mailboxes (not its inbox); nothing is recorded.
+    await model.delete([ids[0]])
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(choice.account == account.id)
+    #expect(choice.accountName == account.displayName)
+    #expect(choice.mailboxes.map(\.name) == ["Archive", "Bin", "Drafts", "Junk", "Sent"])
+    #expect(choice.suggested == bin.id)
+    #expect(fixture.recorder.commands.isEmpty)
+    model.cancelPrompt()
+    #expect(model.prompt == nil)
+
+    // Chosen: stored through the engine, and the delete goes on into it.
+    await model.delete([ids[0]])
+    guard case .chooseTrash(let again) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseTrash(bin.id, for: again)
+    #expect(model.prompt == nil)
+    #expect(
+      fixture.recorder.commands == [
+        .setChosenTrash(bin.id, account.id), .delete([ids[0]], confirmingRemoval: false),
+      ])
+    await until { list.messages.count == 2 }
+    await eventually { server.uids(in: "Bin").count == 1 }
+    // The next delete needs no question.
+    fixture.recorder.clear()
+    await model.delete([ids[1]])
+    #expect(model.prompt == nil)
+    #expect(fixture.recorder.commands == [.delete([ids[1]], confirmingRemoval: false)])
+    await eventually { server.uids(in: "Bin").count == 2 }
+
+    // The chosen mailbox is gone from the server: the choice is forgotten, and asked again.
+    server.deleteMailbox("Bin")
+    nextPeriodicSync()
+    await until { model.mailboxes[account.id]?.contains { $0.name == "Bin" } == false }
+    fixture.recorder.clear()
+    await model.delete([ids[2]])
+    guard case .chooseTrash(let third) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(third.suggested == nil)
+    #expect(fixture.recorder.commands.isEmpty)
+    model.cancelPrompt()
+    #expect(list.messages.map(\.id) == [ids[2]])
+    await model.stopSync()
+  }
+
+  // MARK: Moving
+
+  @Test func aMoveOffersTheMessagesOwnAccountOnly() async throws {
+    let fixture = try await synced(["imap.one.test", "imap.two.test"])
+    let model = fixture.model
+    let one = fixture.accounts[0]
+    let two = fixture.accounts[1]
+    let server = fixture.servers[0]
+    let list = try await select(model, one, "Inbox")
+    let id = list.messages[0].id
+
+    let targets = model.moveTargets(for: [id])
+    #expect(targets.map(\.account) == [one.id])
+    let target = try #require(targets.first)
+    #expect(target.accountName == one.displayName)
+    // The account's mailboxes, without the one the message is in.
+    #expect(target.mailboxes.map(\.name) == ["Archive", "Drafts", "Junk", "Sent", "Trash"])
+    #expect(target.mailboxes.allSatisfy { $0.accountID == one.id })
+    #expect(model.mailboxes[two.id]?.isEmpty == false)
+    #expect(model.moveTargets(for: []).isEmpty)
+
+    let archive = try mailbox(model, one, "Archive")
+    model.selectMessage(id)
+    await settled(model)
+    fixture.recorder.clear()
+    await model.move([id], to: archive)
+    #expect(fixture.recorder.commands == [.move([id], [one.id: archive.id])])
+    #expect(list.selectedIDs.isEmpty)
+    await until { list.messages.count == 2 }
+    await until { (try? mailbox(model, one, "Archive").totalCount) == 1 }
+    await eventually { server.uids(in: "Archive").count == 1 }
+
+    // A target of another account is refused by the engine, and nothing moves.
+    let otherInbox = try mailbox(model, two, "Inbox")
+    let next = list.messages[0].id
+    await model.move([next], to: otherInbox)
+    #expect(model.actionFailure?.hasPrefix("Moving could not be done.") == true)
+    #expect(list.messages.count == 2)
+    model.dismissActionFailure()
+    #expect(model.actionFailure == nil)
+    await model.stopSync()
+  }
+
+  // MARK: Reports
+
+  @Test func anUndoneActionIsReportedOnceUntilDismissed() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let id = list.messages[0].id
+    server.failNext(
+      .changeFlags, with: MailProviderError(.permanent, "refused", sessionEnded: false))
+
+    await model.setFlagged(true, on: [id])
+    await until { model.undoneActions.count == 1 }
+    let item = try #require(model.undoneActions.first)
+    #expect(item.messageID == id)
+    #expect(item.accountID == account.id)
+    #expect(item.subject == "Message 3")
+    #expect(item.text == "Flag was undone: the server refused it.")
+    // Undone in the list too.
+    await until { flags(list, id)?.contains(.flagged) == false }
+
+    // Further passes report it once, as it is.
+    nextPeriodicSync()
+    await until { (model.syncStatus.accounts[account.id]?.finishedPasses ?? 0) >= 2 }
+    #expect(model.undoneActions == [item])
+
+    await model.dismissUndoneActions([item.id])
+    #expect(model.undoneActions.isEmpty)
+    #expect(fixture.recorder.commands.last == .dismiss([item.id]))
+    nextPeriodicSync()
+    await until { (model.syncStatus.accounts[account.id]?.finishedPasses ?? 0) >= 3 }
+    #expect(model.undoneActions.isEmpty)
+    await model.stopSync()
+  }
+
+  @Test func anActionOnAMessageThatIsGoneIsReportedAndChangesNothing() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let gone = try #require(list.messages.first { $0.header.subject == "Message 1" }).id
+
+    server.remove(MessageUIDSet(uids: [1]), from: "INBOX")
+    nextPeriodicSync()
+    await until { list.messages.count == 2 }
+
+    await model.setRead(true, on: [gone])
+    #expect(
+      model.actionFailure
+        == "Marking as read could not be done: the message is no longer here (it was deleted "
+        + "or moved meanwhile). Nothing was changed.")
+    model.dismissActionFailure()
+    await model.delete([gone])
+    #expect(model.actionFailure?.hasPrefix("Deleting could not be done: the message") == true)
+    #expect(model.prompt == nil)
+    #expect(fixture.recorder.commands == [.setRead(true, [gone])])
+    #expect(list.messages.count == 2)
+    #expect(model.undoneActions.isEmpty)
+    await model.stopSync()
+  }
+
+  // MARK: Status
+
+  @Test func changesNotSentYetShowInTheAccountsStatus() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    #expect(model.syncSummary(of: account.id).pendingChanges == nil)
+    server.failNext(
+      .changeFlags, with: MailProviderError(.transient, "no answer", sessionEnded: true))
+
+    await model.setFlagged(true, on: [list.messages[0].id])
+    await until {
+      model.syncSummary(of: account.id).pendingChanges == "1 change not sent yet; trying again soon"
+    }
+    #expect(model.syncSummary(of: account.id).pendingIssue != nil)
+    let retry = try #require(model.syncStatus.accounts[account.id]?.operations.nextAttempt)
+    servers.clock.advance(to: retry)
+    await until { model.syncSummary(of: account.id).pendingChanges == nil }
+    #expect(server.header(uid: 3, in: "INBOX")?.flags.contains(.flagged) == true)
+    await model.stopSync()
+  }
+}
