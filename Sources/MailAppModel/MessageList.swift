@@ -1,0 +1,225 @@
+import Foundation
+import MailModel
+import MailStore
+import Observation
+
+/// The messages of one mailbox, newest first, read from the store a page at a time and kept up
+/// to date as sync writes.
+///
+/// ## Pages and updates
+/// The list never reads a whole mailbox: it starts with one page (``defaultPageSize``
+/// messages), and ``loadMore()`` adds the next one when the view reaches the end. Each page is
+/// a live query of the store (an observation, fetched on the store's threads, never on the main
+/// actor) that covers a fixed range of the list's order (received date, then identifier):
+/// from where the page before it ends, to the oldest message the page held when it was first
+/// read. Ranges follow each other without gap or overlap, so whatever sync writes lands in
+/// exactly one page: new mail at the top grows the first page (which asks for more rows when
+/// its range holds more than it asked for) instead of pushing messages out of the list, and a
+/// message removed on the server leaves its page.
+///
+/// Every write of the store makes each page's query run again, away from the main actor;
+/// only a page whose rows changed hands them over, and only then is ``messages`` rebuilt (on
+/// the main actor, in time linear in the messages loaded).
+///
+/// ## Selection
+/// The selection is a message's identifier, which the store never reuses: it stays as it is
+/// whatever the list's updates do, and the message keeps its identity (and so its row) when
+/// mail arrives above it.
+@MainActor
+@Observable
+public final class MessageList {
+  /// How many messages a page holds.
+  public static let defaultPageSize = 200
+
+  /// The mailbox whose messages these are.
+  public let mailbox: Mailbox
+  /// The messages loaded so far, newest first, each once.
+  public private(set) var messages: [Message] = []
+  /// The selected message, by its identity.
+  public var selection: MessageID?
+  /// Whether the first page is being read.
+  public private(set) var isLoading = true
+  /// Whether a page asked for by ``loadMore()`` is being read.
+  public private(set) var isLoadingMore = false
+  /// Whether the mailbox holds messages older than the ones loaded.
+  public private(set) var hasMore = false
+  /// Why the messages could not be read, if they could not.
+  public private(set) var failure: String?
+
+  /// One page: a range of the list's order and the rows the store holds in it.
+  private struct Page {
+    /// The page holds messages older than this; `nil` for the first page.
+    var start: MessageCursor?
+    /// The oldest message the page holds (inclusive), once fixed; `nil` while the page is the
+    /// mailbox's end.
+    var end: Key?
+    /// Where the next page starts: just after ``end``.
+    var next: MessageCursor?
+    /// How many rows the page's query asks for.
+    var limit: Int
+    /// The rows in the page's range, newest first.
+    var rows: [Message] = []
+    /// Whether the query delivered its first value.
+    var isLoaded = false
+    /// Tells the query's current values from those of a query it replaced.
+    var generation = 0
+  }
+
+  /// A position in the list's order: newer messages sort after older ones.
+  struct Key: Comparable {
+    var date: Date
+    var id: Int64
+
+    init(_ message: Message) {
+      date = message.header.receivedDate
+      id = message.id.rawValue
+    }
+
+    static func < (lhs: Key, rhs: Key) -> Bool {
+      lhs.date != rhs.date ? lhs.date < rhs.date : lhs.id < rhs.id
+    }
+  }
+
+  @ObservationIgnored private let database: MailDatabase
+  @ObservationIgnored private let pageSize: Int
+  @ObservationIgnored private var pages: [Page] = []
+  @ObservationIgnored private var tasks: [Task<Void, Never>?] = []
+  @ObservationIgnored private var generations = 0
+
+  init(database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize) {
+    self.database = database
+    self.mailbox = mailbox
+    self.pageSize = max(pageSize, 1)
+    addPage(start: nil)
+  }
+
+  isolated deinit {
+    close()
+  }
+
+  /// Reads the next page, when there is one and no page is being read. The view calls it when
+  /// it shows the last message.
+  public func loadMore() {
+    guard failure == nil, let last = pages.last, last.isLoaded, let next = last.next else {
+      return
+    }
+    isLoadingMore = true
+    addPage(start: next)
+  }
+
+  /// Stops following the store. The list stays as it is.
+  func close() {
+    for task in tasks { task?.cancel() }
+    tasks = Array(repeating: nil, count: tasks.count)
+  }
+
+  private func addPage(start: MessageCursor?) {
+    pages.append(Page(start: start, limit: pageSize))
+    tasks.append(nil)
+    observe(page: pages.count - 1)
+  }
+
+  /// Starts (or restarts, with the page's current limit) the query of a page.
+  private func observe(page index: Int) {
+    generations += 1
+    let generation = generations
+    pages[index].generation = generation
+    let values = database.observeMessages(
+      in: mailbox.id, after: pages[index].start, limit: pages[index].limit)
+    tasks[index]?.cancel()
+    tasks[index] = Task { [weak self] in
+      do {
+        for try await value in values {
+          self?.received(value, page: index, generation: generation)
+        }
+      } catch is CancellationError {
+      } catch {
+        self?.failed(error, page: index, generation: generation)
+      }
+    }
+  }
+
+  private func received(_ value: MessagePage, page index: Int, generation: Int) {
+    guard pages.indices.contains(index), pages[index].generation == generation else { return }
+    var page = pages[index]
+    var rows = value.messages
+    if let end = page.end {
+      let inRange = rows.prefix { Key($0) >= end }
+      // The query reached past the range, or the mailbox's end, or the range's last message:
+      // the range is complete. Otherwise it holds more than the query asks for (new mail):
+      // the page asks for twice as many and shows what it showed until those arrive, so that
+      // no message leaves the list meanwhile.
+      let complete =
+        inRange.count < rows.count || value.nextCursor == nil
+        || inRange.last.map { Key($0) == end } == true
+      guard complete else {
+        pages[index].limit += max(page.limit, pageSize)
+        observe(page: index)
+        return
+      }
+      rows = Array(inRange)
+    } else if let next = value.nextCursor, let last = rows.last {
+      // The page's range ends at its oldest row from now on: mail arriving later grows this
+      // page rather than pushing its rows out of the list.
+      page.end = Key(last)
+      page.next = next
+    }
+    page.rows = rows
+    page.isLoaded = true
+    pages[index] = page
+    if index == 0 { isLoading = false }
+    if index == pages.count - 1 { isLoadingMore = false }
+    rebuild()
+  }
+
+  private func failed(_ error: any Error, page index: Int, generation: Int) {
+    guard pages.indices.contains(index), pages[index].generation == generation else { return }
+    failure = "The messages could not be read. \(AddAccountFailure(storing: error).message)"
+    isLoading = false
+    isLoadingMore = false
+    close()
+  }
+
+  /// Joins the pages into ``messages``, each message once (a message whose date changed can
+  /// be in two pages for a moment).
+  private func rebuild() {
+    var seen = Set<MessageID>()
+    var joined: [Message] = []
+    joined.reserveCapacity(pages.reduce(0) { $0 + $1.rows.count })
+    for page in pages {
+      for message in page.rows where seen.insert(message.id).inserted {
+        joined.append(message)
+      }
+    }
+    if joined != messages { messages = joined }
+    let more = pages.last?.next != nil
+    if hasMore != more { hasMore = more }
+  }
+
+  // MARK: Showing a message in the list
+
+  /// Who sent a message: the first sender's name, or its address.
+  public static func sender(of message: Message) -> String {
+    guard let first = message.header.from.first else { return "(no sender)" }
+    if let name = first.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+      return name
+    }
+    return first.address
+  }
+
+  /// A message's subject, or "(no subject)".
+  public static func subject(of message: Message) -> String {
+    let subject = message.header.subject?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return subject.isEmpty ? "(no subject)" : subject
+  }
+
+  /// Whether a message is unread (it lacks the seen flag).
+  public static func isUnread(_ message: Message) -> Bool {
+    !message.header.flags.contains(.seen)
+  }
+
+  /// Whether a message is flagged.
+  public static func isFlagged(_ message: Message) -> Bool {
+    message.header.flags.contains(.flagged)
+  }
+}

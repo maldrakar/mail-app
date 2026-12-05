@@ -318,6 +318,26 @@ struct AddAccountTests {
     #expect(AddAccountFailure(storing: CancellationError()) == .cancelled)
   }
 
+  /// The sheet's Cancel arrives while the account is being stored: it is stored all the same,
+  /// so it is listed, and the store is not shown as failed.
+  @Test func aCancelOnceTheAccountIsBeingStoredStillListsIt() async throws {
+    servers.add("imap.example.test", password: "secret")
+    let model = await openModel()
+    let form = imapForm(model)
+    servers.credentials.writes.close()
+    let submit = Task { await form.submit() }
+    await servers.credentials.writes.waitForArrivals(1)
+    submit.cancel()
+    servers.credentials.writes.open()
+    await submit.value
+
+    #expect(model.storeState == .open)
+    let account = try #require(model.accounts.first)
+    #expect(model.accounts.count == 1)
+    #expect(form.state == .added(account))
+    #expect(servers.credentials.secrets == [account.id: .password("secret")])
+  }
+
   @Test func aStoreThatMayNotBeOpenedSaysWhy() async throws {
     let model = await openModel(.unavailable(reason: "the app is not running sandboxed"))
     #expect(
@@ -401,7 +421,7 @@ struct AddAccountTests {
     _ = try MailDatabase.open(at: file)
     let holder = try await WriteHolder(file)
 
-    var environment = servers.environment(.directory(directory.url))
+    var environment = servers.environment(.directory(directory.url), syncing: true)
     let (began, beginning) = AsyncStream<Void>.makeStream()
     environment.busyTimeout = 600
     environment.willOpen = { beginning.yield() }
@@ -418,6 +438,12 @@ struct AddAccountTests {
     await second.value
     #expect(model.storeState == .open)
     #expect(model.accounts.isEmpty)
+    // Sync started once the store was open, and holds the data directory's lock.
+    #expect(model.syncState == .running)
+    #expect(throws: DataDirectoryLockError.self) {
+      try DataDirectoryLock(directory: directory.url)
+    }
+    await model.stopSync()
   }
 
   @Test func aStoreThatCannotBeOpenedSaysSoAndOpensLater() async throws {

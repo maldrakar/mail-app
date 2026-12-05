@@ -2,8 +2,9 @@ import MailCredentials
 import MailProvider
 import MailStore
 
-/// Why adding an account failed. Nothing was stored: no account, no secret. The message never
-/// contains the secret (providers remove it from every error they report).
+/// Why adding an account, or replacing its password, failed. Nothing was stored: no account,
+/// no secret (a replaced password stays as it was). The message never contains the secret
+/// (providers remove it from every error they report).
 public enum AddAccountFailure: Error, Hashable, Sendable {
   /// The same address on the same server with the same user name is already added.
   case alreadyAdded(email: String, server: String)

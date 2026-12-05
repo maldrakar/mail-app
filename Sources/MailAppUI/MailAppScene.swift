@@ -5,8 +5,9 @@
   import MailCredentialsKeychain
   import SwiftUI
 
-  /// The app's scene: one window listing the accounts. The app's entry point (in `App/`) shows
-  /// it and holds nothing else.
+  /// The app's scene: one window with the accounts, their mailboxes and the messages of the
+  /// selected one. Opening it opens the store and starts sync. The app's entry point (in
+  /// `App/`) shows it and holds nothing else.
   public struct MailAppScene: Scene {
     @State private var model: AppModel
 
@@ -17,13 +18,14 @@
 
     public var body: some Scene {
       // A fixed identifier: without one, the saved window state is keyed by the view's type,
-      // and an update that changes the type opens no window at the next launch.
+      // and an update that changes the type opens no window at the next launch. It keeps the
+      // name it had when the window listed accounts only, so that saved state still matches.
       WindowGroup(id: "accounts") {
-        AccountsView(model: model)
+        MainView(model: model)
           .task { await model.open() }
-          .frame(minWidth: 420, minHeight: 300)
+          .frame(minWidth: 760, minHeight: 400)
       }
-      .defaultSize(width: 640, height: 440)
+      .defaultSize(width: 1_000, height: 640)
     }
   }
 
