@@ -39,7 +39,7 @@ struct MailEngineBodyTests {
     }
 
     var bodies: URL { container.appendingPathComponent("Bodies") }
-    var store: URL { bodies.appendingPathComponent("MailBodies") }
+    var store: URL { bodies.appendingPathComponent("MailBodies.noindex") }
 
     func accountFiles(_ id: AccountID) -> [String] {
       let folder = store.appendingPathComponent(id.rawValue.uuidString.lowercased())

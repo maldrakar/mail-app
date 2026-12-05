@@ -78,9 +78,9 @@ struct BodyStoreSafetyTests {
     try await expectBodiesConsistent(harness.database, account, server, folder)
   }
 
-  /// A `MailBodies` directory without the marker (not made by the store, or its marker was
-  /// removed): nothing in it is deleted, even files named as the store names them, no body is
-  /// stored in it, and the problem is reported.
+  /// A `MailBodies.noindex` directory without the marker (not made by the store, or its marker
+  /// was removed): nothing in it is deleted, even files named as the store names them, no body
+  /// is stored in it, and the problem is reported.
   @Test func aStoreDirectoryWithoutItsMarkerIsNotTouched() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
@@ -188,7 +188,9 @@ struct BodyStoreSafetyTests {
       }
       try await group.waitForAll()
     }
-    #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["MailBodies"])
+    #expect(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        == [BodyStore.storeDirectoryName])
     #expect(folder.files.isEmpty)
   }
 

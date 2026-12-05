@@ -194,7 +194,7 @@ struct CommandContext: Sendable {
   }
 
   /// Where message bodies are stored: the data directory, in which the engine keeps them in a
-  /// directory of its own (`MailBodies`, owner-only).
+  /// directory of its own (`MailBodies.noindex`, owner-only).
   var bodiesDirectory: URL { dataDirectory }
 
   /// An engine over `database` whose providers sign in with `store`, storing message bodies in
