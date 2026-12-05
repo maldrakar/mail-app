@@ -161,9 +161,10 @@ import Testing
         try? FileManager.default.removeItem(atPath: path)
         try? FileManager.default.removeItem(atPath: path + ".tmp")
       }
-      FileManager.default.createFile(
-        atPath: path + ".tmp", contents: Data("old".utf8),
-        attributes: [.posixPermissions: 0o644])
+      #expect(
+        FileManager.default.createFile(
+          atPath: path + ".tmp", contents: Data("old".utf8),
+          attributes: [.posixPermissions: 0o644]))
       try await InsecureTestCredentialStore(path: path).setSecret(.password("pw"), for: AccountID())
       #expect(permissions(try FileManager.default.attributesOfItem(atPath: path)) == 0o600)
       #expect(!FileManager.default.fileExists(atPath: path + ".tmp"))

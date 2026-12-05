@@ -25,7 +25,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 
 ## Pieces
 
-### A. Message reading in the core (in progress)
+### A. Message reading in the core (done)
 
 - Outcome: a new portable module `MailContent` parses a stored raw message, mapped rather than loaded (0021): decoded headers, the body to show (HTML of an alternative, else text, format=flowed), inline parts by Content-ID, attachments with name, type and size decoded only on request, nested messages as attachments. Charset and header-text decoding move there from `MailIMAP`; `MIMEStructure` moves to `MailModel`.
 - Touches: `Package.swift`; new `Sources/MailContent`, `Tests/MailContentTests`; `Sources/MailIMAP/Charset.swift`, `HeaderText.swift`, `MIMEStructure.swift`, `FetchAssembly.swift` (moved or re-pointed); `Sources/MailModel`; the known limitation "The MIME structure type lives in the IMAP module" is removed.
@@ -34,7 +34,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: no Apple API in `MailContent`; charsets beyond the built-in tables go through an interface with an Apple implementation in Apple-only code. Settles 0021's open point on which multi-byte charsets Foundation decodes on Linux: the `linux` job runs a test per charset (ISO-2022-JP, Shift_JIS, GB18030, Big5, EUC-KR) and the result is written in the pull request and in `docs/known-limitations.md`.
 - Exclusive: none.
 
-### B. HTML sanitiser
+### B. HTML sanitiser (done)
 
 - Outcome: `MailContent` turns a message's HTML into sanitised HTML with the allow-list of 0021, taking the remote-image choice as input and reporting whether remote images were removed.
 - Touches: `Package.swift`, `Package.resolved` (SwiftSoup, pinned `exact:` like swift-nio-imap); `Sources/MailContent` (new files only); `Tests/MailContentTests`.
@@ -43,7 +43,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: licence check of SwiftSoup (MIT) and of everything it pulls in, in the pull request. Settles 0021's two SwiftSoup open points: the `linux` job on Swift 6.2 passing is the first; the second is a measurement (not a timed test) of sanitising a 1 MB and a 5 MB newsletter on macOS, release build, written in the pull request.
 - Exclusive: none.
 
-### C. Provider write operations
+### C. Provider write operations (done)
 
 - Outcome: the provider interface can add and remove flags and keywords, move messages (returning new identifiers when the backend reports them) and remove messages for good, each with the mailbox validity (0020's interface bullet; needed whatever the owner decides on the rest of 0020). The IMAP provider implements them; the fakes support them.
 - Touches: `Sources/MailProvider/MailProvider.swift` (+ new result types); `Sources/MailIMAP/IMAPConnection+Operations.swift`, `IMAPConnection.swift`, `ResponseBridge.swift`, `IMAPResults.swift` (SELECT, UID STORE, UID MOVE, UID COPY, UID EXPUNGE, COPYUID and the untagged expunge/VANISHED answers while selected read-write); `Sources/MailProviderIMAP`; `Sources/MailProviderTestSupport` (both files); `Tests/MailIMAPTests`, `Tests/MailProviderIMAPTests`, `Tests/MailProviderTests`, `Tests/MailIMAPIntegrationTests`, `Tests/MailProviderIntegrationTests`; `scripts/mail-test-server.sh` if needed (below). Must not touch the files A moves.
@@ -55,10 +55,10 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 ### D1. Pending operations in the store (blocked on 0020)
 
 - Outcome: a schema migration and store API by which one transaction changes a message locally and queues the operation; every sync write re-applies pending operations on top; dropping an operation undoes it and its dependants and records the undone actions for reporting.
-- Touches: `Sources/MailStore/Schema.swift` (migration v3), `MailDatabase.swift`, `Rows.swift`, `StoreTypes.swift`, a new `MailDatabase+Operations.swift`; `Sources/MailModel/Message.swift` (UID becomes optional on a stored message); every user of a stored message's UID in `MailSync`, `MailEngine` and `MailCLI` (compile fixes only); `Tests/MailStoreTests`.
+- Touches: `Sources/MailStore/Schema.swift` (migration v4), `MailDatabase.swift`, `Rows.swift`, `StoreTypes.swift`, a new `MailDatabase+Operations.swift`; `Sources/MailModel/Message.swift` (UID becomes optional on a stored message); every user of a stored message's UID in `MailSync`, `MailEngine` and `MailCLI` (compile fixes only); `Tests/MailStoreTests`.
 - Depends on: the owner accepting 0020. Not with E2 (both add a migration).
-- Done check: `scripts/check.sh`; `swift test --filter MailStoreTests` covers: v3 migrates a v2 database with messages and stored bodies, keeping ids, bodies and the body-garbage triggers working; a message row with no UID in its mailbox is allowed, and two such rows in one mailbox too; an identifier is stored only with its validity; recording an action changes the row and queues the operation atomically (a failing write leaves neither); flag actions on one flag of one message merge into the last action; each sync write (`writeMessages`, `applyFlagChanges`, `removeMessages`, `resetMailbox`) on a message with a pending operation keeps the local change; dropping an operation restores the recorded flags, puts a moved message back in its source, deletes the row of a message gone from the server, drops every later operation on the same message newest first in the same transaction, records each undone action with its message, and marks the messages for a targeted re-fetch; the unchanged-mailbox count and stored-UID ranges ignore rows without a UID; unread counts follow the local state.
-- Constraints: a migration is never edited once merged; SQLite cannot drop `NOT NULL` from `message.uid`, so v3 rebuilds the table and must recreate its indexes and the body triggers (larger than it looks). Changes the store's statement that only sync writes mail data.
+- Done check: `scripts/check.sh`; `swift test --filter MailStoreTests` covers: v4 migrates a v3 database with messages and stored bodies, keeping ids, bodies and the body-garbage triggers working; a message row with no UID in its mailbox is allowed, and two such rows in one mailbox too; an identifier is stored only with its validity; recording an action changes the row and queues the operation atomically (a failing write leaves neither); flag actions on one flag of one message merge into the last action; each sync write (`writeMessages`, `applyFlagChanges`, `removeMessages`, `resetMailbox`) on a message with a pending operation keeps the local change; dropping an operation restores the recorded flags, puts a moved message back in its source, deletes the row of a message gone from the server, drops every later operation on the same message newest first in the same transaction, records each undone action with its message, and marks the messages for a targeted re-fetch; the unchanged-mailbox count and stored-UID ranges ignore rows without a UID; unread counts follow the local state.
+- Constraints: a migration is never edited once merged; SQLite cannot drop `NOT NULL` from `message.uid`, so v4 rebuilds the table and must recreate its indexes and the body triggers (larger than it looks). Changes the store's statement that only sync writes mail data.
 - Exclusive: none.
 
 ### D2. Sync sends the queue (blocked on 0020)
@@ -79,7 +79,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: Gmail's delete must be a move to the Trash-role mailbox (0020); confirming it on a real Gmail account needs the owner (questions below).
 - Exclusive: the integration run.
 
-### E1. Engine set-up for interactive clients
+### E1. Engine set-up for interactive clients (done)
 
 - Outcome: the "one syncing process" lock (0018) moves from the command-line client into the core and is taken by whatever starts sync; the store and engine can be opened without blocking the caller's thread.
 - Touches: `Sources/MailCLI/DataDirectory.swift` (lock removed, uses the core's), `Sources/MailEngine` (new `DataDirectoryLock`, an async open), `Sources/MailStore/MailDatabase.swift` (async open, if done there); `Tests/MailEngineTests`, `Tests/MailCLITests`; `docs/known-limitations.md` ("Two syncing engines on one store", "Opening the database can block").
@@ -88,7 +88,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: `flock` is portable; no Apple API. The lock still holds only on a local disk.
 - Exclusive: none.
 
-### E2. Reading a message through the engine
+### E2. Reading a message through the engine (done)
 
 - Outcome: `MailEngine` returns a readable message by id (fetching the body on demand, through A and B) with sanitised HTML for a given remote-image choice, opens an attachment as a stream or saves it to a file, and keeps the per-sender remote-image opt-in.
 - Touches: `Sources/MailEngine` (new `MailEngine+Reading.swift`), `Package.swift` (`MailEngine` depends on `MailContent`), `Sources/MailStore` (migration for the opt-in list; not with D1 or D3); `Tests/MailEngineTests`, `Tests/MailStoreTests`.
@@ -97,7 +97,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: open point settled here: the opt-in is keyed by sender address across accounts (recommended) or per account; record which in the pull request. It is a setting that 0010 will sync later; no iCloud now.
 - Exclusive: none.
 
-### F1. Command-line client: reading
+### F1. Command-line client: reading (done)
 
 - Outcome: `show` gains text and sanitised HTML output (`--remote-images` to keep them), and the client lists attachments and saves one or all (0021); JSON output for each.
 - Touches: `Sources/MailCLI` (`ShowCommand.swift`, a new `AttachmentCommands.swift`, `MailCLI.swift`, `HumanText.swift` or `TextWidth.swift`), `Tests/MailCLITests`, `Tests/MailCLIIntegrationTests`, `docs/cli.md`.
@@ -115,17 +115,17 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: settles 0020's open point on `show` marking read (the owner's answer, below).
 - Exclusive: the integration run.
 
-### G. App skeleton
+### G. App skeleton (done)
 
 - Outcome: an app that starts sandboxed, ad hoc signed, lists accounts and adds one with an app password (presets as in the command-line client), storing its data in its own container (0019).
 - Touches: `Package.swift` (targets `MailAppModel`, portable with Observation, and `MailAppUI`, Apple-only, compiling to nothing without SwiftUI; test target `MailAppModelTests`); new top-level `App/` (`App/MailApp.xcodeproj` in `project.pbxproj` format with file-system-synchronised folders, `App/MailApp/` with entry point, `Info.plist`, entitlements, assets); `scripts/check.sh` (lint line gains `App`); `.github/workflows/ci.yml` (job `app`); presets move from `MailCLI/Presets.swift` to a portable target both clients use (touches `MailCLI`).
 - Depends on: E1. Not blocked.
 - Done check: `scripts/check.sh` (now building `MailAppUI` and testing `MailAppModelTests` on macOS); the `linux` CI job builds and runs `MailAppModelTests`, which settles 0019's Observation-on-Linux point; `xcodebuild -project App/MailApp.xcodeproj -scheme MailApp -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build` succeeds, also as CI job `app`; locally, an ad hoc build (`CODE_SIGN_IDENTITY=-`) gives `codesign -d --entitlements - MailApp.app` with exactly `com.apple.security.app-sandbox`, `com.apple.security.network.client` and `com.apple.security.files.user-selected.read-write`, and hardened runtime in `codesign -dv`. `MailAppModelTests` cover the add-account flow on an in-memory store with a fake provider: validation, a rejected password, a duplicate, two accounts listed. Launched once with `open`, the app creates its store under `~/Library/Containers/<bundle id>/`.
-- Also settles (results in the pull request, limitations in `docs/known-limitations.md`): 0019's open point on Keychain prompts after each ad hoc rebuild (rebuild twice, report what was asked); 0022's Spotlight check, which 0022 puts in the first app pull request: write a body file holding a unique word, `mdimport` it, and `mdfind` that word must find nothing, for the app's container and the command-line client's directory; if found, prevent it in the core's body store and test the prevention.
+- Also settles (done; results in the pull request, limitations in `docs/known-limitations.md`): 0019's open point on Keychain prompts after each ad hoc rebuild (rebuild twice, report what was asked); 0022's Spotlight check, which 0022 puts in the first app pull request: write a body file holding a unique word, `mdimport` it, and `mdfind` that word must find nothing, for the app's container and the command-line client's directory; if found, prevent it in the core's body store and test the prevention.
 - Constraints: no project generator; no signing team; no network but the mail servers; UI tests, if any, only in CI.
 - Exclusive: Xcode builds and running the app.
 
-### H. App: mailboxes and messages
+### H. App: mailboxes and messages (done)
 
 - Outcome: the app starts sync (taking the lock), shows each account with its mailboxes and unread counts, a flat newest-first message list paged from the store and updated as sync writes, sync status per account, and a way to enter a new password when one is rejected.
 - Touches: `Sources/MailAppModel`, `Sources/MailAppUI`, `Tests/MailAppModelTests`.
@@ -134,7 +134,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: the store observation is in-process only; that suffices while app and command-line client keep separate stores.
 - Exclusive: Xcode builds and running the app.
 
-### I. App: reading view
+### I. App: reading view (done)
 
 - Outcome: a selected message shows in a web view configured as 0009 says, with attachments opened (in the default app, from a temporary copy) and saved (save panel), and the per-sender remote-image opt-in with the warning text 0009 requires.
 - Touches: `Sources/MailAppModel`, `Sources/MailAppUI` (new web view and reading files), `Tests/MailAppModelTests`.
@@ -163,7 +163,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 
 Each step starts when the pieces it depends on have merged.
 
-1. A (running), C, E1. C and A both touch `MailIMAP` in different files; merge A first.
+1. A (done), C, E1. C and A both touch `MailIMAP` in different files; merge A first.
 2. B (after A), G (after E1), D1 (after A, as both touch `MailModel`; only once 0020 is accepted, otherwise H takes this slot).
 3. E2 (after B and D1: both add a migration), H (after G), D2 (after C and D1).
 4. F1 (after E2), I (after E2 and H), D3 (after D2). F1 and D3 stagger their integration runs.
@@ -176,16 +176,16 @@ Without 0020, every piece but D1 to D3, F2 and J still runs, and reading works i
 
 | Record | Open point | Piece |
 |---|---|---|
-| 0018 | the core does not enforce one syncing process | E1 |
-| 0019 | Keychain and container prompts after ad hoc rebuilds | G |
-| 0019 | Observation on Linux | G |
+| 0018 | the core does not enforce one syncing process | E1 (settled) |
+| 0019 | Keychain and container prompts after ad hoc rebuilds | G (settled) |
+| 0019 | Observation on Linux | G (settled) |
 | 0019, 0022 | app group container, team, shared store | not this stage (needs a team) |
 | 0020 | whether `show` marks read | F2 (owner) |
-| 0021 | multi-byte charsets on Linux | A |
-| 0021 | SwiftSoup speed; its Linux CI on Swift 6.2 | B |
-| 0022 | body files not indexed by Spotlight | G |
+| 0021 | multi-byte charsets on Linux | A (settled) |
+| 0021 | SwiftSoup speed; its Linux CI on Swift 6.2 | B (settled) |
+| 0022 | body files not indexed by Spotlight | G (settled) |
 | (new) | how another process's action wakes the syncing process | D2 |
-| (new) | per-sender opt-in keyed by address or by account | E2 |
+| (new) | per-sender opt-in keyed by address or by account | E2 (settled) |
 
 ## Questions for the owner
 

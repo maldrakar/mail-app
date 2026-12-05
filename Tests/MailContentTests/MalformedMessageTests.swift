@@ -244,7 +244,7 @@ struct MalformedMessageTests {
     for _ in 0..<2_000 {
       let bytes = fuzzer.input()
       let parsed = MessageParser().parse(Data(bytes))
-      for part in parsed.attachments + parsed.inlineParts {
+      for part in parsed.attachments {
         #expect(part.contentRange.upperBound <= bytes.count)
         _ = part.decodedData()
         _ = MessageParser().parse(part)

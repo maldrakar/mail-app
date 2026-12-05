@@ -41,7 +41,11 @@ public struct SenderAddress: Hashable, Sendable, Comparable, CustomStringConvert
     while domain.hasSuffix(".") { domain.removeLast() }
     let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
     guard !local.isEmpty, !domain.isEmpty, !labels.contains(where: \.isEmpty) else { return nil }
-    self.address = (local + "@" + domain).precomposedStringWithCanonicalMapping
+    // Lower case and canonical composition can make an address longer (`İ` becomes `i̇`): the
+    // limit holds for what is kept, too.
+    let normalised = (local + "@" + domain).precomposedStringWithCanonicalMapping
+    guard normalised.utf8.count <= Self.maximumBytes else { return nil }
+    self.address = normalised
   }
 
   /// A stored address, as it was stored (it was normalised when stored).

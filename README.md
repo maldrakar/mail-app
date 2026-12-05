@@ -8,11 +8,11 @@ The working name is `mail-app`; it may change.
 
 ## Status
 
-Stage 1 is done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server. There is no graphical app yet. Stage 2, reading mail on macOS and acting on it, is next. See [ROADMAP.md](ROADMAP.md) for the stages.
+Stage 1 is done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server. Stage 2, reading mail on macOS and acting on it, is in progress: the command-line client and an early macOS app read mail; acting on it is not built yet. See [ROADMAP.md](ROADMAP.md) for the stages.
 
 ## Command-line client
 
-Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, writes a message's raw content (fetching it when it is not stored), and checks that the local copy matches the server. It does not decode messages (MIME) or send mail yet. It runs on macOS; passwords are kept in the macOS login keychain only.
+Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, shows a message as text (fetching it when it is not stored), saves its attachments, and checks that the local copy matches the server. It does not send mail or change messages yet. It runs on macOS; passwords are kept in the macOS login keychain only.
 
 Gmail currently needs an [app password](https://myaccount.google.com/apppasswords) (2-Step Verification must be on); signing in with your Google account comes in a later stage. iCloud, Yandex, Mail.ru and Fastmail also need app passwords.
 
@@ -24,7 +24,9 @@ $BIN account add --email you@gmail.com   # asks for the app password without ech
 $BIN sync                                # one pass over every account; --watch keeps going
 $BIN mailboxes                           # mailboxes with roles and message counts
 $BIN messages --limit 20                 # the unified inbox, newest first, with each message's ID
-$BIN show 1234 | less                    # a message's raw content (RFC 5322), by its ID
+$BIN show 1234                           # a message as text (headers, text, attachments), by its ID
+$BIN show 1234 --raw | less              # its raw content (RFC 5322), as the server sent it
+$BIN attachment save 1234 --all          # save its attachments into the current directory
 $BIN sync --bodies                       # one pass, then wait until the bodies are downloaded
 $BIN account set-retention you@gmail.com 30   # keep bodies of the last 30 days (or: all)
 $BIN verify --deep                       # does every mailbox match the server right now?
@@ -39,7 +41,7 @@ Things to know:
 - IMAP servers are reached over TLS (port 993); STARTTLS is not supported yet.
 - `sync --watch` and other commands that change the data can't run twice at once on the same data directory; reading commands and `show` work alongside them.
 - Message bodies are stored as files next to the database (in `MailBodies.noindex`, which Spotlight does not index); `status` shows how much disk they use. With Gmail, a message that is in another folder too is also in All Mail, so its body is stored twice.
-- `show` writes the message as the sender's server sent it, which can include terminal escape sequences, so it refuses to write to a terminal: pipe it to a pager or use `--output FILE`.
+- `show` writes a message as text made safe for a terminal. `show --raw` (the message as the server sent it) and `show --html` (its sanitised HTML) can include terminal escape sequences, so they refuse to write to a terminal: pipe them to a pager or use `--output FILE`.
 
 ## Principles
 
@@ -54,7 +56,7 @@ Things to know:
 
 - [ROADMAP.md](ROADMAP.md): the stages, as outcomes, and where the project is now.
 - [docs/decisions/](docs/decisions/README.md): architectural decision records, with the reasoning and their status.
-- [docs/known-limitations.md](docs/known-limitations.md): what the sync core and the command-line client knowingly leave open.
+- [docs/known-limitations.md](docs/known-limitations.md): what the sync core, the command-line client and the macOS app knowingly leave open.
 - [docs/performance.md](docs/performance.md): speed measurements of the sync core, and how to repeat them.
 - [CLAUDE.md](CLAUDE.md): rules for agent sessions working on this repository.
 

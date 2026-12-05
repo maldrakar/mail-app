@@ -100,8 +100,32 @@ struct MailEngineReadingTests {
     --x--
     """)
 
+  /// HTML with two related images: one it shows, one only its source seems to name.
+  static let relatedImages = wire(
+    """
+    From: carol@example.test
+    Subject: Pictures
+    Content-Type: multipart/related; boundary=rel
+
+    --rel
+    Content-Type: text/html; charset=utf-8
+
+    <p><img src="cid:&lt;shown@x&gt;"><img srcset="cid:unshown@x 1x"></p>
+    --rel
+    Content-Type: image/png; name=shown.png
+    Content-ID: <shown@x>
+
+    PNG
+    --rel
+    Content-Type: image/png; name=unshown.png
+    Content-ID: <unshown@x>
+
+    PNG
+    --rel--
+    """)
+
   /// The fixtures as they are on the server, UIDs from 1 in this order.
-  static let fixtures = [newsletter, withAttachments, twoSenders, malformed]
+  static let fixtures = [newsletter, withAttachments, twoSenders, malformed, relatedImages]
 
   static func wire(_ text: String) -> Data {
     Data((text.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n").utf8)
@@ -226,6 +250,23 @@ struct MailEngineReadingTests {
     #expect(html.html.contains("<p>Hello <b>reader</b>"))
     #expect(html.problems.isEmpty)
     #expect(opened.attachments.isEmpty)
+  }
+
+  /// An image is listed as an attachment unless the sanitised HTML shows it, whatever the
+  /// remote-image choice; the web view's lookup finds both.
+  @Test func onlyImagesTheSanitisedHTMLShowsAreLeftOutOfTheAttachments() async throws {
+    let directory = Directory()
+    defer { directory.remove() }
+    try await directory.syncFixtures(age: 1)
+    let engine = try directory.engine()
+    let id = try await directory.messageID(uid: 5, in: engine.database)
+    for choice in [RemoteImageChoice.blocked, .allowed] {
+      let opened = try await engine.readMessage(id, remoteImages: choice)
+      #expect(opened.inlineParts.map(\.fileName) == ["shown.png"])
+      #expect(opened.attachments.map(\.fileName) == ["unshown.png"])
+      #expect(opened.content.part(contentID: "<shown@x>")?.fileName == "shown.png")
+      #expect(opened.content.part(contentID: "unshown@x")?.fileName == "unshown.png")
+    }
   }
 
   @Test func aMissingBodyIsFetchedOnDemandAndThenRead() async throws {
@@ -464,7 +505,7 @@ struct MailEngineReadingTests {
   @Test func readingChangesNoFlag() async throws {
     let directory = Directory()
     defer { directory.remove() }
-    // Message 1 is stored; message 2 is fetched when read.
+    // Message 1 is stored; the message appended after the fixtures is fetched when read.
     try await directory.syncFixtures(age: 1)
     let downloaded = directory.fetchedBodies
     let old = Data("Subject: Old\r\nContent-Type: text/plain\r\n\r\nOld.\r\n".utf8)
@@ -479,13 +520,14 @@ struct MailEngineReadingTests {
     await syncing.stop()
 
     let engine = try directory.engine()
-    for uid: UInt32 in [1, 5] {
+    let appended = UInt32(Self.fixtures.count + 1)
+    for uid: UInt32 in [1, appended] {
       let id = try await directory.messageID(uid: uid, in: engine.database)
       _ = try await engine.readMessage(id)
       #expect(try await engine.database.message(id)?.header.flags == [])
       #expect(directory.server.header(uid: uid, in: "INBOX")?.flags == [])
     }
-    #expect(directory.fetchedBodies == downloaded + [5])
+    #expect(directory.fetchedBodies == downloaded + [appended])
     #expect(!directory.server.calls.contains { if case .changeFlags = $0 { true } else { false } })
   }
 

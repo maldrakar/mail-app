@@ -56,9 +56,9 @@ struct ServerAnsweredTests {
     #expect(
       result.output.contains(
         "alice@example.test: INBOX: failed: Some message headers in INBOX on "
-          + "imap.example.test:993 are too large or unreadable (20 met in this pass, each "
-          + "ending the connection); what arrived is stored, and the next sync goes on with "
-          + "the rest."), "\(result.output)")
+          + "imap.example.test:993 are too large or unreadable (20 met in one fetch of "
+          + "headers, each ending the connection); what arrived is stored, and the next sync "
+          + "goes on with the rest."), "\(result.output)")
     expectNotWordedAsTheNetwork(result.output)
 
     let json = await harness.run(["sync", "--json"])

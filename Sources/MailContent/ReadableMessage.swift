@@ -23,11 +23,17 @@ public struct ReadableMessage: Sendable {
   public let html: String?
   /// The plain-text body, decoded, with LF line breaks and format=flowed unfolded.
   public let plainText: String?
-  /// Parts that the HTML body shows in place: the other parts of a multipart/related that have
-  /// a Content-ID (find them with ``part(contentID:)``).
-  public let inlineParts: [MessagePart]
-  /// Every other part: attachments, attached messages, and parts that cannot be shown as text.
+  /// The parts the HTML body can show in place: the images among the other parts of a
+  /// multipart/related whose root is the body, with a Content-ID, not marked as attachments.
+  /// Which of them it does show is known once the HTML is sanitised: see
+  /// ``parts(showing:)``.
+  public let inlineCandidates: [MessagePart]
+  /// Every part that is not the body, in the order of the message: attachments, attached
+  /// messages, parts that cannot be shown as text, and the ``inlineCandidates``, which are
+  /// listed too until it is known that the HTML shows them (``parts(showing:)``).
   public let attachments: [MessagePart]
+  /// For each of ``attachments``, whether it is one of the ``inlineCandidates``.
+  private let isCandidate: [Bool]
   /// What went wrong while reading; empty for a well-formed message.
   public let problems: [ParseProblem]
 
@@ -57,8 +63,9 @@ public struct ReadableMessage: Sendable {
     messageID = first("message-id").map(plain).flatMap { $0.isEmpty ? nil : $0 }
     html = selection.html
     plainText = selection.plainText
-    inlineParts = selection.inlineParts
-    attachments = selection.attachments
+    attachments = selection.parts.map(\.part)
+    isCandidate = selection.parts.map(\.mayBeInline)
+    inlineCandidates = selection.parts.filter(\.mayBeInline).map(\.part)
     problems = selection.problems
   }
 
@@ -90,9 +97,60 @@ public struct ReadableMessage: Sendable {
     return headerFields.filter { $0.name.lowercased() == key }
   }
 
-  /// The part with this Content-ID, among the inline parts and the attachments. Takes the ID
-  /// as a message gives it (`<id>`), bare, or as a `cid:` address (percent-encoded, RFC 2392).
+  /// The part with this Content-ID, among the inline candidates first, then the other parts.
+  /// Takes the ID as a message gives it (`<id>`), bare, or as a `cid:` address
+  /// (percent-encoded, RFC 2392). The exact ID wins over one that differs in case.
   public func part(contentID: String) -> MessagePart? {
+    partIndex(Self.key(contentID)).map { attachments[$0] }
+  }
+
+  /// The inline parts and the attachments, once the sanitised HTML says which images it
+  /// shows: `addresses` is ``SanitizedHTML/inlineImages``. An inline candidate is an inline
+  /// part when one of the addresses names it (as ``part(contentID:)``, which the web view
+  /// uses, finds it); every other part is an attachment, in the order of the message. So no
+  /// part is ever neither shown nor listed (an image a `<style>` element shows is both).
+  public func parts(showing addresses: Set<String>) -> (
+    inline: [MessagePart], attachments: [MessagePart]
+  ) {
+    guard !addresses.isEmpty, !inlineCandidates.isEmpty else { return ([], attachments) }
+    var exact: [String: Int] = [:]
+    var folded: [String: Int] = [:]
+    for index in lookupOrder {
+      guard let id = attachments[index].contentID else { continue }
+      if exact[id] == nil { exact[id] = index }
+      if folded[id.lowercased()] == nil { folded[id.lowercased()] = index }
+    }
+    var shown = Set<Int>()
+    for address in addresses {
+      let id = Self.key(address)
+      if let index = exact[id] ?? folded[id.lowercased()], isCandidate[index] {
+        shown.insert(index)
+      }
+    }
+    var inline: [MessagePart] = []
+    var listed: [MessagePart] = []
+    for (index, part) in attachments.enumerated() {
+      if shown.contains(index) { inline.append(part) } else { listed.append(part) }
+    }
+    return (inline, listed)
+  }
+
+  /// The indices of ``attachments`` in the order ``part(contentID:)`` searches them.
+  private var lookupOrder: [Int] {
+    attachments.indices.filter { isCandidate[$0] } + attachments.indices.filter { !isCandidate[$0] }
+  }
+
+  /// The index of the part ``part(contentID:)`` finds for `id` (a ``key(_:)``).
+  private func partIndex(_ id: String) -> Int? {
+    let order = lookupOrder
+    if let index = order.first(where: { attachments[$0].contentID == id }) { return index }
+    let folded = id.lowercased()
+    return order.first { attachments[$0].contentID?.lowercased() == folded }
+  }
+
+  /// A Content-ID as given: bare, `<id>`, or a `cid:` address (percent-encoded); without the
+  /// scheme and one pair of angle brackets.
+  private static func key(_ contentID: String) -> String {
     var id = contentID.trimmingASCIIWhitespace()
     if id.lowercased().hasPrefix("cid:") {
       id = String(id.dropFirst(4))
@@ -101,9 +159,7 @@ public struct ReadableMessage: Sendable {
     if id.hasPrefix("<"), id.hasSuffix(">"), id.count >= 2 {
       id = String(id.dropFirst().dropLast())
     }
-    let candidates = inlineParts + attachments
-    return candidates.first { $0.contentID == id }
-      ?? candidates.first { $0.contentID?.lowercased() == id.lowercased() }
+    return id
   }
 }
 
@@ -258,8 +314,9 @@ struct BodySelection {
   var problems: [ParseProblem]
   var html: String?
   var plainText: String?
-  var inlineParts: [MessagePart] = []
-  var attachments: [MessagePart] = []
+  /// Every part that is not the body, in the order of the message, and whether it is an inline
+  /// candidate (``ReadableMessage/inlineCandidates``).
+  var parts: [(part: MessagePart, mayBeInline: Bool)] = []
 
   init(
     bytes: UnsafeRawBufferPointer, source: Data, additional: (any CharsetDecoder)?,
@@ -299,7 +356,7 @@ struct BodySelection {
       if node.subtype == "html" { html = text } else { plainText = text }
       return true
     }
-    attachments.append(part(node))
+    parts.append((part(node), false))
     return false
   }
 
@@ -332,8 +389,11 @@ struct BodySelection {
     return supplied
   }
 
-  /// The root part (named by the `start` parameter, else the first) is the body; the others
-  /// with a Content-ID are inline parts.
+  /// The root part (named by the `start` parameter, else the first) is the body. Another part
+  /// may be shown in place only when it can be: an image with a Content-ID, not marked as an
+  /// attachment (an inline candidate, which the sanitised HTML may or may not show). Every
+  /// other part is only an attachment, so that nothing is hidden that no client shows: a PDF
+  /// with a Content-ID, say.
   private mutating func related(_ node: PartNode, wantsBody: Bool) -> Bool {
     let children = node.children
     guard !children.isEmpty else { return false }
@@ -341,8 +401,10 @@ struct BodySelection {
     let rootIndex = start.flatMap { id in children.firstIndex { $0.contentID == id } } ?? 0
     let supplied = visit(children[rootIndex], wantsBody: wantsBody)
     for (index, child) in children.enumerated() where index != rootIndex {
-      if !child.isSplitMultipart, child.contentID != nil, !isAttachment(child) {
-        inlineParts.append(part(child))
+      if supplied, !child.isSplitMultipart, child.type == "image", !isAttachment(child),
+        child.contentID != nil
+      {
+        parts.append((part(child), true))
       } else {
         _ = visit(child, wantsBody: false)
       }
