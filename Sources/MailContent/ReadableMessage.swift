@@ -23,8 +23,9 @@ public struct ReadableMessage: Sendable {
   public let html: String?
   /// The plain-text body, decoded, with LF line breaks and format=flowed unfolded.
   public let plainText: String?
-  /// Parts that the HTML body shows in place: the other parts of a multipart/related that have
-  /// a Content-ID (find them with ``part(contentID:)``).
+  /// Parts that the HTML body shows in place: the images among the other parts of a
+  /// multipart/related whose Content-ID the HTML refers to with a `cid:` address, unless marked
+  /// as attachments (find them with ``part(contentID:)``).
   public let inlineParts: [MessagePart]
   /// Every other part: attachments, attached messages, and parts that cannot be shown as text.
   public let attachments: [MessagePart]
@@ -260,6 +261,8 @@ struct BodySelection {
   var plainText: String?
   var inlineParts: [MessagePart] = []
   var attachments: [MessagePart] = []
+  /// The Content-IDs ``html`` refers to, once read (the body is chosen once).
+  private var referenced: Set<String>?
 
   init(
     bytes: UnsafeRawBufferPointer, source: Data, additional: (any CharsetDecoder)?,
@@ -332,8 +335,11 @@ struct BodySelection {
     return supplied
   }
 
-  /// The root part (named by the `start` parameter, else the first) is the body; the others
-  /// with a Content-ID are inline parts.
+  /// The root part (named by the `start` parameter, else the first) is the body. Another part
+  /// is an inline part only when it can be shown in place: an image, not marked as an
+  /// attachment, whose Content-ID the HTML body refers to (``ContentReferences``). Every other
+  /// part is an attachment, so that nothing is hidden that no client shows: a PDF with a
+  /// Content-ID, or an image the HTML never shows.
   private mutating func related(_ node: PartNode, wantsBody: Bool) -> Bool {
     let children = node.children
     guard !children.isEmpty else { return false }
@@ -341,13 +347,24 @@ struct BodySelection {
     let rootIndex = start.flatMap { id in children.firstIndex { $0.contentID == id } } ?? 0
     let supplied = visit(children[rootIndex], wantsBody: wantsBody)
     for (index, child) in children.enumerated() where index != rootIndex {
-      if !child.isSplitMultipart, child.contentID != nil, !isAttachment(child) {
+      if supplied, !child.isSplitMultipart, child.type == "image", !isAttachment(child),
+        let id = child.contentID, referencedContentIDs().contains(id.lowercased())
+      {
         inlineParts.append(part(child))
       } else {
         _ = visit(child, wantsBody: false)
       }
     }
     return supplied
+  }
+
+  /// The Content-IDs the HTML body refers to (``ContentReferences``), read once.
+  private mutating func referencedContentIDs() -> Set<String> {
+    if let referenced { return referenced }
+    guard let html else { return [] }
+    let found = ContentReferences.contentIDs(in: html)
+    referenced = found
+    return found
   }
 
   private func isAttachment(_ node: PartNode) -> Bool {

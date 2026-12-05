@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import MailContent
 import MailEngine
 import MailModel
 import Synchronization
@@ -53,8 +54,9 @@ struct AttachmentListCommand: RunnableCommand {
     discussion: """
       The message is named by its id, as `messages --json` prints it. Each attachment is shown \
       with its number (for `attachment save`), the name it is saved under, its type and its \
-      size (estimated before decoding). Parts that the HTML shows in place (images with a \
-      Content-ID) are not listed.
+      size (estimated before decoding). Images that the HTML shows in place (an image in the \
+      HTML's multipart/related whose Content-ID the HTML refers to with a cid: address) are \
+      not listed; every other part is.
       """)
 
   @OptionGroup var global: GlobalOptions
@@ -125,6 +127,10 @@ struct AttachmentSaveCommand: RunnableCommand {
       An existing file is never replaced without --force, and then never through a symbolic \
       link: the link itself is replaced. Without --force, when any file to save exists, \
       nothing is saved.
+
+      On macOS each file is quarantined (marked as downloaded, as a mail app marks an \
+      attachment), so that Gatekeeper checks an app or script in it before it first runs; a \
+      file that cannot be marked is not saved.
       """)
 
   @OptionGroup var global: GlobalOptions
@@ -253,7 +259,10 @@ struct AttachmentSaveCommand: RunnableCommand {
       let engine = read.engine
       let jobs = selected.map { offset in
         let part = attachments[offset]
-        return SaveJob(info: infos[offset]) { try await engine.saveAttachment(part, to: $0) }
+        return SaveJob(info: infos[offset]) {
+          // Marked on macOS before the file has its name (see ``Quarantine``).
+          try await engine.saveAttachment(part, to: $0, preparing: Quarantine.mark)
+        }
       }
       try await Self.saveAll(jobs, in: folder, replacing: replacing) { file in
         saved.append(file)
@@ -341,6 +350,8 @@ struct AttachmentSaveCommand: RunnableCommand {
         throw CLIError(
           .failed, "Cannot save \(target.path): \(RawFile.Failure(code: error.code)).")
       }
+    } catch let failure as Quarantine.Failure {
+      throw Quarantine.error(failure, saving: target.path)
     }
     guard replacing else { return }
     if rename(file.path, target.path) != 0 {
@@ -371,22 +382,20 @@ struct FileIdentity: Hashable, Sendable {
 
 // MARK: - Names
 
-/// The name an attachment is saved under. The sender chooses an attachment's name, so it is
-/// made safe for any directory it is saved into: a single file name (never a path), never
-/// hidden, never empty, `.` or `..`, never a name Windows reserves, at most ``maximumBytes``
-/// bytes, without control characters, invisible characters or direction marks, and with the
-/// characters other systems forbid replaced.
+/// The names a message's attachments are saved under: each made safe by the core
+/// (``MailContent/AttachmentFileName``), and numbered where two would share a name.
 enum AttachmentName {
-  /// The longest name, in UTF-8 bytes (file systems allow 255), numbered ones included.
-  static let maximumBytes = 200
+  /// The longest name, in UTF-8 bytes, numbered ones included.
+  static let maximumBytes = AttachmentFileName.maximumBytes
 
-  /// The names of the attachments of one message, each made safe (``safe(_:index:mediaType:)``)
-  /// and distinct: a name another attachment took already (as ``key(_:)`` compares them) gets
-  /// a number, `name (2).pdf`.
+  /// The names of the attachments of one message, each made safe
+  /// (``MailContent/AttachmentFileName/safe(_:index:mediaType:)``) and distinct: a name another
+  /// attachment took already (as ``key(_:)`` compares them) gets a number, `name (2).pdf`.
   static func names(_ attachments: [(fileName: String?, mediaType: String)]) -> [String] {
     var taken: Set<String> = []
     return attachments.enumerated().map { offset, attachment in
-      let base = safe(attachment.fileName, index: offset + 1, mediaType: attachment.mediaType)
+      let base = AttachmentFileName.safe(
+        attachment.fileName, index: offset + 1, mediaType: attachment.mediaType)
       var name = base
       var number = 2
       while !taken.insert(key(name)).inserted {
@@ -400,88 +409,10 @@ enum AttachmentName {
   /// `name` with a number before its extension, `name (2).pdf`, cut to stay within
   /// ``maximumBytes``.
   static func numbered(_ name: String, _ number: Int) -> String {
-    let (stem, suffix) = split(name)
+    let (stem, suffix) = AttachmentFileName.split(name)
     let ending = " (\(number))" + suffix
-    let cut = prefix(stem, bytes: maximumBytes - ending.utf8.count)
+    let cut = AttachmentFileName.prefix(stem, bytes: maximumBytes - ending.utf8.count)
     return (cut.isEmpty ? "attachment" : cut) + ending
-  }
-
-  /// A safe name for an attachment called `fileName` (`nil` when it has none), number `index`.
-  static func safe(_ fileName: String?, index: Int, mediaType: String) -> String {
-    var scalars = String.UnicodeScalarView()
-    for scalar in (fileName ?? "").unicodeScalars {
-      switch scalar.value {
-      case 0x2F, 0x5C:  // A path separator: only what follows the last one is kept.
-        scalars.removeAll()
-      case 0x00...0x1F, 0x7F...0x9F, 0x061C, 0x115F, 0x1160, 0x180E, 0x200B...0x200F,
-        0x2028...0x202E, 0x2060...0x206F, 0x3164, 0xFEFF, 0xFFA0, 0xE0000...0xE0FFF:
-        continue
-      case _ where scalar.properties.isDefaultIgnorableCodePoint:
-        // Invisible: soft hyphens, variation selectors, fillers and the like.
-        continue
-      case 0x22, 0x2A, 0x3A, 0x3C, 0x3E, 0x3F, 0x7C:  // " * : < > ? |
-        scalars.append("_")
-      default:
-        scalars.append(scalar)
-      }
-    }
-    var name = trimmed(String(scalars))
-    guard !name.isEmpty else { return fallback(index: index, mediaType: mediaType) }
-    if isReserved(name) { name = "_" + name }
-    return shortened(name)
-  }
-
-  /// `name` without white space and dots at either end (no hidden file, no `.` or `..`).
-  private static func trimmed(_ name: String) -> String {
-    let scalars = Array(name.unicodeScalars)
-    func trimmable(_ scalar: Unicode.Scalar) -> Bool {
-      scalar == "." || scalar.properties.isWhitespace
-    }
-    guard let first = scalars.firstIndex(where: { !trimmable($0) }),
-      let last = scalars.lastIndex(where: { !trimmable($0) })
-    else { return "" }
-    return String(String.UnicodeScalarView(scalars[first...last]))
-  }
-
-  /// Device names Windows reserves, with or without an extension.
-  private static func isReserved(_ name: String) -> Bool {
-    let stem = name.split(separator: ".", maxSplits: 1).first.map(String.init) ?? name
-    let upper = stem.trimmingCharacters(in: .whitespaces).uppercased()
-    if ["CON", "PRN", "AUX", "NUL"].contains(upper) { return true }
-    guard upper.count == 4, upper.hasPrefix("COM") || upper.hasPrefix("LPT"),
-      let digit = upper.last, ("1"..."9").contains(digit)
-    else { return false }
-    return true
-  }
-
-  /// `name` cut to ``maximumBytes``, its extension kept.
-  private static func shortened(_ name: String) -> String {
-    guard name.utf8.count > maximumBytes else { return name }
-    let (stem, suffix) = split(name)
-    let cut = prefix(stem, bytes: maximumBytes - suffix.utf8.count)
-    return (cut.isEmpty ? "attachment" : cut) + suffix
-  }
-
-  /// The longest start of `text` of at most `bytes` UTF-8 bytes (whole scalars), without white
-  /// space or dots at either end.
-  private static func prefix(_ text: String, bytes limit: Int) -> String {
-    var kept = String.UnicodeScalarView()
-    var bytes = 0
-    for scalar in text.unicodeScalars {
-      bytes += UTF8.width(scalar)
-      if bytes > limit { break }
-      kept.append(scalar)
-    }
-    return trimmed(String(kept))
-  }
-
-  /// A name's stem and its extension with the dot (`""` when it has none, or one over 16
-  /// bytes).
-  private static func split(_ name: String) -> (stem: String, suffix: String) {
-    guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return (name, "") }
-    let suffix = String(name[dot...])
-    guard suffix.utf8.count <= 17 else { return (name, "") }
-    return (String(name[..<dot]), suffix)
   }
 
   /// What two names have in common when a file system may take them for one file.
@@ -491,24 +422,14 @@ enum AttachmentName {
   /// folding: `ß` and `ss` are one name) and after canonical normalisation. This key is
   /// coarser: compatibility normalisation (NFKC, which also makes ligatures such as `ﬁ`,
   /// full-width and other compatibility forms their plain letters), then full case folding,
-  /// approximated by upper-casing and lower-casing again (`ß` to `ss`, `ς` to `σ`, `ſ` to `s`,
-  /// `µ` to `μ`, `ﬁ` to `fi`; dotless `ı` and `i` become one too), then NFKC again. Two names
-  /// with different keys are thereby different on these file systems as far as their rules
-  /// are known; ``AttachmentSaveCommand/saveAll(_:in:replacing:saved:)`` still never replaces a
-  /// file it saved, whatever the file system's rules.
+  /// approximated by lower-casing, upper-casing and lower-casing again (`ß` to `ss`, and capital
+  /// `ẞ`, which lower-cases to `ß`, too; `ς` to `σ`, `ſ` to `s`, `µ` to `μ`, `ﬁ` to `fi`;
+  /// dotless `ı` and `i` become one too), then NFKC again. Two names with different keys are
+  /// thereby different on these file systems as far as their rules are known;
+  /// ``AttachmentSaveCommand/saveAll(_:in:replacing:saved:)`` still never replaces a file it
+  /// saved, whatever the file system's rules.
   static func key(_ name: String) -> String {
-    name.precomposedStringWithCompatibilityMapping.uppercased().lowercased()
+    name.precomposedStringWithCompatibilityMapping.lowercased().uppercased().lowercased()
       .precomposedStringWithCompatibilityMapping
-  }
-
-  /// The name of an attachment without one: `attachment-INDEX`, with an extension for common
-  /// types.
-  private static func fallback(index: Int, mediaType: String) -> String {
-    let extensions = [
-      "application/pdf": ".pdf", "application/zip": ".zip", "image/png": ".png",
-      "image/jpeg": ".jpg", "image/gif": ".gif", "text/plain": ".txt", "text/html": ".html",
-      "text/calendar": ".ics", "message/rfc822": ".eml", "message/global": ".eml",
-    ]
-    return "attachment-\(index)\(extensions[mediaType] ?? "")"
   }
 }

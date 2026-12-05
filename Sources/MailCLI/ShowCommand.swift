@@ -535,8 +535,9 @@ final class FetchProgress: Sendable {
   }
 }
 
-/// A file written with `--output`: created owner-only (0600); an existing file is replaced
-/// only when asked, and then atomically (a temporary file renamed over it).
+/// A file written with `--output`: created owner-only (0600) and, on macOS, quarantined
+/// (``Quarantine``); an existing file is replaced only when asked, and then atomically (a
+/// temporary file renamed over it).
 enum OutputFile {
   /// Whether something exists at `url` (a link counts, whatever it points to).
   static func exists(_ url: URL) -> Bool {
@@ -586,6 +587,12 @@ enum OutputFile {
       // The mode asked for is reduced by the umask; set it exactly.
       guard fchmod(descriptor, 0o600) == 0 else {
         throw CLIError(.failed, "Cannot protect \(written): \(RawFile.Failure(code: errno)).")
+      }
+      // Whatever the format, it is the sender's content (see ``Quarantine``).
+      do {
+        try Quarantine.mark(descriptor)
+      } catch let failure as Quarantine.Failure {
+        throw Quarantine.error(failure, saving: target)
       }
       try RawFile.copy(from: source) { chunk in
         do {

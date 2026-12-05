@@ -620,25 +620,35 @@ struct ReadingTests {
 
   // MARK: Pieces
 
+  /// The names are the command-line client's (the core's cleaner, whose cases are in
+  /// `MailContentTests`), with an extension added for a few types when there is none.
   @Test func attachmentNamesAreMadeSafe() {
-    #expect(
-      AttachmentNames.safeFileName("report.pdf", mediaType: "application/pdf") == "report.pdf")
-    #expect(
-      AttachmentNames.safeFileName("../../etc/passwd", mediaType: "text/plain") == "_.._etc_passwd")
-    #expect(AttachmentNames.safeFileName("a\\b:c", mediaType: "x/y") == "a_b_c")
-    #expect(AttachmentNames.safeFileName(".hidden", mediaType: "x/y") == "hidden")
-    #expect(AttachmentNames.safeFileName("..", mediaType: "x/y") == "Attachment")
-    #expect(AttachmentNames.safeFileName(nil, mediaType: "image/png") == "Attachment.png")
-    #expect(AttachmentNames.safeFileName("invoice", mediaType: "application/pdf") == "invoice.pdf")
-    // Controls and bidirectional overrides cannot hide or reorder the extension.
-    #expect(
-      AttachmentNames.safeFileName("photo\u{202E}gpj.app", mediaType: "x/y") == "photo gpj.app")
-    #expect(
-      AttachmentNames.safeFileName("a\u{0}b\u{7}c\n d.txt", mediaType: "x/y") == "a b c d.txt")
-    let long = AttachmentNames.safeFileName(
-      String(repeating: "é", count: 300) + ".pdf", mediaType: "application/pdf")
-    #expect(long.utf8.count <= 255)
+    func safe(_ name: String?, _ type: String = "x/y", index: Int = 1) -> String {
+      AttachmentNames.safeFileName(name, index: index, mediaType: type)
+    }
+    #expect(safe("report.pdf", "application/pdf") == "report.pdf")
+    #expect(safe("../../etc/passwd", "text/plain") == "passwd.txt")
+    #expect(safe("a/../../b.pdf") == "b.pdf")
+    #expect(safe("a\\b:c") == "b_c")
+    #expect(safe(".hidden") == "hidden")
+    #expect(safe("..", index: 2) == "attachment-2")
+    #expect(safe(nil, "image/png", index: 3) == "attachment-3.png")
+    #expect(safe(nil, "image/heic") == "attachment-1.heic")
+    #expect(safe("invoice", "application/pdf") == "invoice.pdf")
+    // Controls, bidirectional overrides and other invisible characters cannot hide or reorder
+    // the extension, so they cannot make a program look like a document either.
+    #expect(safe("photo\u{202E}gpj.app") == "photogpj.app")
+    #expect(safe("a\u{0}b\u{7}c\n d.txt") == "abc d.txt")
+    #expect(safe("report.pdf\u{3164}") == "report.pdf")
+    #expect(safe("x.command\u{FE0F}") == "x.command")
+    #expect(AttachmentNames.runsOrInstalls(safe("x.command\u{FE0F}")))
+    let long = safe(String(repeating: "é", count: 300) + ".pdf", "application/pdf")
+    #expect(long.utf8.count <= 200)
     #expect(long.hasSuffix("é.pdf"))
+    // One long grapheme cluster is cut between its scalars, never to a hidden name.
+    let cluster = safe("a" + String(repeating: "\u{0301}", count: 300) + ".pdf")
+    #expect(cluster.unicodeScalars.first == "a" && cluster.hasSuffix(".pdf"))
+    #expect(cluster.utf8.count <= 200)
   }
 
   @Test func typesThatRunProgramsAreNotOpened() {

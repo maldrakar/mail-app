@@ -129,6 +129,19 @@ extension MailEngine {
     try AttachmentFile.create(at: file, from: { attachment.decodedChunks() })
   }
 
+  /// ``saveAttachment(_:to:)``, calling `preparing` with the descriptor of each file it creates
+  /// before anything is written to it and, for the temporary file, before it gets its final
+  /// name: a caller that marks the file (an extended attribute such as macOS's quarantine) does
+  /// it there, so that the file is never under its name unmarked. An error `preparing` throws
+  /// ends the save as any other failure does (nothing is left behind) and is passed on as it is.
+  ///
+  /// - Throws: ``AttachmentSaveError``, `CancellationError`, or what `preparing` throws.
+  public nonisolated func saveAttachment(
+    _ attachment: MessagePart, to file: URL, preparing: (Int32) throws -> Void
+  ) async throws {
+    try AttachmentFile.create(at: file, from: { attachment.decodedChunks() }, preparing: preparing)
+  }
+
   // MARK: Remote images
 
   /// Allows, or stops allowing, remote images in the messages from `sender`, in every account.
@@ -287,43 +300,59 @@ enum AttachmentFile {
   static let temporarySuffix = ".partial"
 
   /// Writes the content `chunks` makes (once, or twice on a file system without hard links)
-  /// as a new file at `url`.
+  /// as a new file at `url`, calling `preparing` with each file's descriptor before writing to
+  /// it (``MailEngine/saveAttachment(_:to:preparing:)``).
   static func create<Chunks: Sequence<Data>>(
-    at url: URL, from chunks: () -> Chunks, link: Linker = systemLink, open: Opener = systemOpen
+    at url: URL, from chunks: () -> Chunks, link: Linker = systemLink, open: Opener = systemOpen,
+    preparing: (Int32) throws -> Void = { _ in }
   ) throws {
     // Fails early without writing anything; `link` decides, should something appear meanwhile.
     if try exists(url) { throw AttachmentSaveError(.alreadyExists, code: EEXIST) }
     let temporary = url.deletingLastPathComponent().appendingPathComponent(
       temporaryPrefix + UUID().uuidString + temporarySuffix)
-    let created: stat
+    let descriptor: Int32
     do {
-      created = try writeNew(temporary, chunks(), open: open)
+      descriptor = try writeNew(temporary, chunks(), open: open, preparing: preparing)
     } catch let error as AttachmentSaveError
       where error.kind == .failed && temporaryRefused.contains(error.code)
     {
       // The exclusive create decides, should something appear at `url` meanwhile.
-      _ = try writeNew(url, chunks(), open: open)
+      try finish(writeNew(url, chunks(), open: open, preparing: preparing), of: url)
       return
     }
-    let code = try path(of: temporary) { from in try path(of: url) { to in link(from, to) } }
-    removeIfCreated(temporary, created)
+    let code: Int32
+    do {
+      code = try path(of: temporary) { from in try path(of: url) { to in link(from, to) } }
+    } catch {
+      removeIfOpen(temporary, descriptor)
+      _ = close(descriptor)
+      throw error
+    }
+    // The temporary name goes while the file is still open: its inode number cannot pass to
+    // another file before that.
+    removeIfOpen(temporary, descriptor)
     switch code {
     case 0:
+      try finish(descriptor, of: url)
       syncFolder(of: url)
     case EEXIST:
+      _ = close(descriptor)
       throw AttachmentSaveError(.alreadyExists, code: EEXIST)
     case _ where linkUnsupported.contains(code):
-      _ = try writeNew(url, chunks(), open: open)
+      _ = close(descriptor)
+      try finish(writeNew(url, chunks(), open: open, preparing: preparing), of: url)
     default:
+      _ = close(descriptor)
       throw AttachmentSaveError(.failed, code: code)
     }
   }
 
-  /// Creates `url` exclusively, writes `chunks` to it and flushes it; deletes it again on any
-  /// failure or cancellation. Returns what it created.
-  private static func writeNew(_ url: URL, _ chunks: some Sequence<Data>, open: Opener) throws
-    -> stat
-  {
+  /// Creates `url` exclusively, calls `preparing` with its descriptor, writes `chunks` to it
+  /// and flushes it; deletes it again on any failure or cancellation. Returns its descriptor,
+  /// still open, for the caller to close (``finish(_:of:)``).
+  private static func writeNew(
+    _ url: URL, _ chunks: some Sequence<Data>, open: Opener, preparing: (Int32) throws -> Void
+  ) throws -> Int32 {
     // errno is read before the path's buffer is released, which may change it.
     let (descriptor, openError) = try path(of: url) { path in
       open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -331,27 +360,42 @@ enum AttachmentFile {
     guard descriptor >= 0 else {
       throw AttachmentSaveError(openError == EEXIST ? .alreadyExists : .failed, code: openError)
     }
-    var created = stat()
-    var isOpen = true
     do {
-      guard fstat(descriptor, &created) == 0 else {
-        throw AttachmentSaveError(.failed, code: errno)
-      }
       // The mode asked for is reduced by the umask; make it exact.
       guard fchmod(descriptor, 0o600) == 0 else { throw AttachmentSaveError(.failed, code: errno) }
+      try preparing(descriptor)
       for chunk in chunks {
         try Task.checkCancellation()
         try chunk.withUnsafeBytes { try writeAll(descriptor, $0) }
       }
       guard fsync(descriptor) == 0 else { throw AttachmentSaveError(.failed, code: errno) }
-      isOpen = false
-      guard close(descriptor) == 0 else { throw AttachmentSaveError(.failed, code: errno) }
     } catch {
-      if isOpen { _ = close(descriptor) }
-      removeIfCreated(url, created)
+      removeIfOpen(url, descriptor)
+      _ = close(descriptor)
       throw error
     }
-    return created
+    return descriptor
+  }
+
+  /// Closes `descriptor`, of the new file at `url`. When closing fails (a write the file system
+  /// reports only then), the file is deleted, compared through a duplicate descriptor that
+  /// keeps it open meanwhile, and the failure thrown.
+  private static func finish(_ descriptor: Int32, of url: URL) throws {
+    let keeper = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+    guard keeper >= 0 else {
+      let code = errno
+      removeIfOpen(url, descriptor)
+      _ = close(descriptor)
+      throw AttachmentSaveError(.failed, code: code)
+    }
+    if close(descriptor) == 0 {
+      _ = close(keeper)
+      return
+    }
+    let code = errno
+    removeIfOpen(url, keeper)
+    _ = close(keeper)
+    throw AttachmentSaveError(.failed, code: code)
   }
 
   private static func writeAll(_ descriptor: Int32, _ bytes: UnsafeRawBufferPointer) throws {
@@ -396,12 +440,15 @@ enum AttachmentFile {
     }
   }
 
-  /// Deletes the file at `url` if it is still the one created (`created`, when known): never a
-  /// file that replaced it meanwhile.
-  private static func removeIfCreated(_ url: URL, _ created: stat) {
+  /// Deletes the file at `url` if it is still the one open as `descriptor`: never a file that
+  /// replaced it meanwhile. The caller keeps the descriptor open until this returns, so that
+  /// the file's device and inode numbers cannot pass to another file before they are compared.
+  static func removeIfOpen(_ url: URL, _ descriptor: Int32) {
+    var created = stat()
+    guard fstat(descriptor, &created) == 0 else { return }
     try? path(of: url) { path in
       var current = stat()
-      guard lstat(path, &current) == 0, created.st_ino != 0, current.st_dev == created.st_dev,
+      guard lstat(path, &current) == 0, current.st_dev == created.st_dev,
         current.st_ino == created.st_ino
       else { return }
       _ = unlink(path)

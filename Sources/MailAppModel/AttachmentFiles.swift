@@ -13,30 +13,16 @@ import MailEngine
 
 /// File names for attachments, which come from the sender.
 public enum AttachmentNames {
-  /// The longest file name, in UTF-8 bytes, that file systems take.
-  static let maximumBytes = 255
-
-  /// A file name made from the sender's `name` that names one file in a folder, visible, and
-  /// that shows what it is:
-  /// - control characters, Unicode format characters (bidirectional controls, zero-width
-  ///   characters) and line or paragraph separators become spaces, so the name cannot hide or
-  ///   reorder its extension; runs of white space become one space;
-  /// - path separators (`/`, `\` and `:`, which Finder shows as `/`) become `_`;
-  /// - leading dots (a hidden file, `.` and `..`) and white space, and trailing dots and white
-  ///   space, are removed;
-  /// - an empty result becomes "Attachment";
-  /// - a name without an extension gets the one of its media type, for a few common types
-  ///   (``extensions``);
-  /// - a name longer than 255 bytes is shortened, keeping its extension.
-  public static func safeFileName(_ name: String?, mediaType: String) -> String {
-    var text = ReadingMessage.displayText(name ?? "")
-    text = String(
-      text.unicodeScalars.map { "/\\:".unicodeScalars.contains($0) ? "_" : Character($0) })
-    while let first = text.first, first == "." || first == " " { text.removeFirst() }
-    while let last = text.last, last == "." || last == " " { text.removeLast() }
-    if text.isEmpty { text = "Attachment" }
-    if pathExtension(text) == nil, let known = extensions[mediaType] { text += "." + known }
-    return shortened(text)
+  /// A file name made from the sender's `name` for the `index`-th attachment of its message
+  /// (from 1), which names one file in a folder, visible, and shows what it is: the name the
+  /// command-line client saves it under (``MailContent/AttachmentFileName``: never a path,
+  /// hidden or reserved, nothing invisible that could hide or reorder its extension, at most
+  /// 200 bytes; `attachment-INDEX` when nothing is left), and then, when it has no extension,
+  /// the one of its media type for a few common types (``extensions``).
+  public static func safeFileName(_ name: String?, index: Int, mediaType: String) -> String {
+    let safe = AttachmentFileName.safe(name, index: index, mediaType: mediaType)
+    guard pathExtension(safe) == nil, let known = extensions[mediaType] else { return safe }
+    return safe + "." + known
   }
 
   /// The extensions given to a name that has none, by media type.
@@ -51,24 +37,6 @@ public enum AttachmentNames {
     guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return nil }
     let found = name[name.index(after: dot)...].lowercased()
     return found.isEmpty ? nil : found
-  }
-
-  /// `name` cut to ``maximumBytes`` bytes of UTF-8 on a character boundary, its extension
-  /// (up to 16 bytes) kept.
-  private static func shortened(_ name: String) -> String {
-    guard name.utf8.count > maximumBytes else { return name }
-    var stem = name
-    var suffix = ""
-    if let dot = name.lastIndex(of: "."), dot != name.startIndex {
-      let candidate = String(name[dot...])
-      if candidate.utf8.count <= 16 {
-        suffix = candidate
-        stem = String(name[..<dot])
-      }
-    }
-    while stem.utf8.count + suffix.utf8.count > maximumBytes { stem.removeLast() }
-    while let last = stem.last, last == "." || last == " " { stem.removeLast() }
-    return stem + suffix
   }
 
   /// The extensions of files that run programs or install or change something when opened,
