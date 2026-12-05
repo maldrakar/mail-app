@@ -2,6 +2,7 @@ import Dispatch
 import Foundation
 import MailContent
 import MailEngine
+import Synchronization
 
 #if canImport(Darwin)
   import Darwin
@@ -233,10 +234,21 @@ final class FileWorkExecutor: TaskExecutor {
 
 /// The temporary copies of attachments opened in their default app: each in a folder of its
 /// own (mode 0700) under one folder in the app's container, written owner-only (0600) under
-/// its safe name; all removed when the app quits and when it starts next.
+/// its safe name.
+///
+/// Every copy of the app shares that folder, so only the one that holds the store's lock (the
+/// one that syncs) removes what others left: those of an earlier run once it has the lock
+/// (``removeLeftovers()``), and all of them when it quits; a copy of the app without the lock
+/// removes only its own (``removeOwn()``).
 final class AttachmentCopies: Sendable {
+  /// The name the folder had before it was kept out of Spotlight; a folder under that name
+  /// beside ``root`` is removed with the leftovers.
+  static let formerFolderName = "Opened Attachments"
+
   /// The folder holding every copy; `nil` when this app opens no attachments.
   let root: URL?
+  /// The names of the folders under ``root`` that this object made.
+  private let own = Mutex<Set<String>>([])
 
   init(root: URL?) {
     self.root = root
@@ -249,8 +261,11 @@ final class AttachmentCopies: Sendable {
     guard let root else {
       throw AttachmentFailure("Attachments cannot be opened here: the app has no folder for them.")
     }
+    let name = UUID().uuidString
+    // Noted before the folder exists, so that ``removeLeftovers()`` never takes it.
+    own.withLock { _ = $0.insert(name) }
     return try await FileWorkExecutor.run {
-      let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+      let folder = root.appendingPathComponent(name, isDirectory: true)
       try Self.makeOwnerOnlyFolder(root)
       try Self.makeOwnerOnlyFolder(folder)
       let file = folder.appendingPathComponent(item.name, isDirectory: false)
@@ -259,16 +274,45 @@ final class AttachmentCopies: Sendable {
     }
   }
 
-  /// Removes every copy. Safe to call at any time; a copy still open in another app is gone
-  /// for it too.
+  /// Removes every copy, those of other copies of the app included. Safe to call at any time;
+  /// a copy still open in another app is gone for it too.
   func removeAll() {
     guard let root else { return }
+    own.withLock { $0.removeAll() }
     try? FileManager.default.removeItem(at: root)
   }
 
-  /// ``removeAll()``, away from the caller's actor.
-  @concurrent func removeAllAwayFromCaller() async {
-    removeAll()
+  /// Removes the copies this object made, and only those.
+  func removeOwn() {
+    guard let root else { return }
+    let names = own.withLock { names in
+      defer { names.removeAll() }
+      return names
+    }
+    for name in names {
+      try? FileManager.default.removeItem(at: root.appendingPathComponent(name, isDirectory: true))
+    }
+  }
+
+  /// Removes every copy but those this object made (what an earlier run left), and the folder
+  /// under its former name.
+  func removeLeftovers() {
+    guard let root else { return }
+    let manager = FileManager.default
+    if root.lastPathComponent != Self.formerFolderName {
+      try? manager.removeItem(
+        at: root.deletingLastPathComponent().appendingPathComponent(
+          Self.formerFolderName, isDirectory: true))
+    }
+    let names = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+    for name in names where !own.withLock({ $0.contains(name) }) {
+      try? manager.removeItem(at: root.appendingPathComponent(name))
+    }
+  }
+
+  /// ``removeLeftovers()``, away from the caller's actor.
+  @concurrent func removeLeftoversAwayFromCaller() async {
+    removeLeftovers()
   }
 
   /// Creates `folder` owner-only, or makes an existing one owner-only.

@@ -14,21 +14,25 @@
 
     /// Creates the scene on `environment`, by default the app's live one.
     public init(environment: MailAppEnvironment = .live()) {
-      _model = State(initialValue: AppModel(environment: environment))
-      Self.removeOnQuit(environment.openedAttachmentsDirectory)
+      let model = AppModel(environment: environment)
+      _model = State(initialValue: model)
+      Self.removeOnQuit(environment.openedAttachmentsDirectory, of: model)
     }
 
     /// The folders already set to be removed when the app quits.
     @MainActor private static var removedOnQuit: Set<URL> = []
 
-    /// Removes `folder` (the temporary copies of opened attachments) when the app quits, even
-    /// with no window open. Opening the store removes what a run that did not quit left.
-    @MainActor private static func removeOnQuit(_ folder: URL?) {
+    /// Removes `folder`'s temporary copies of opened attachments when the app quits, even with
+    /// no window open: all of them while `model` (the first model made, the one the scene's
+    /// state keeps) holds the store's lock, otherwise its own only
+    /// (``MailAppModel/AppModel/removeOpenedAttachmentCopies()``). The first start of sync
+    /// removes what an earlier run left.
+    @MainActor private static func removeOnQuit(_ folder: URL?, of model: AppModel) {
       guard let folder, removedOnQuit.insert(folder).inserted else { return }
       NotificationCenter.default.addObserver(
         forName: NSApplication.willTerminateNotification, object: nil, queue: .main
       ) { _ in
-        try? FileManager.default.removeItem(at: folder)
+        MainActor.assumeIsolated { model.removeOpenedAttachmentCopies() }
       }
     }
 
@@ -80,9 +84,10 @@
       } else {
         store = .directory(
           URL.applicationSupportDirectory.appendingPathComponent(identifier, isDirectory: true))
-        // The container's own temporary folder (Data/tmp in the container).
+        // The container's own temporary folder (Data/tmp in the container); `.noindex` keeps
+        // the copies out of Spotlight.
         openedAttachments = FileManager.default.temporaryDirectory.appendingPathComponent(
-          "Opened Attachments", isDirectory: true)
+          "Opened Attachments.noindex", isDirectory: true)
       }
       var environment = MailAppEnvironment(store: store, credentialStore: credentials)
       environment.openedAttachmentsDirectory = openedAttachments

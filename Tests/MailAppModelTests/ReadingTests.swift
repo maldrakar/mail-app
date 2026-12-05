@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import MailStore
 import MailSync
 import Synchronization
 import Testing
@@ -109,7 +110,7 @@ struct ReadingTests {
 
     var reader: MessageReader { model.reader }
     var openedAttachments: URL {
-      directory.url.appendingPathComponent("Opened Attachments", isDirectory: true)
+      directory.url.appendingPathComponent("Opened Attachments.noindex", isDirectory: true)
     }
 
     func id(_ subject: String) throws -> MessageID {
@@ -134,7 +135,7 @@ struct ReadingTests {
     }
     var environment = servers.environment(.directory(directory.url))
     environment.openedAttachmentsDirectory = directory.url.appendingPathComponent(
-      "Opened Attachments", isDirectory: true)
+      "Opened Attachments.noindex", isDirectory: true)
     let model = AppModel(environment: environment)
     await model.open()
     let form = model.makeAddAccountForm()
@@ -529,6 +530,21 @@ struct ReadingTests {
     #expect(try permissions(atPath: fixture.openedAttachments.path) == 0o700)
     let second = try await reader.temporaryCopy(of: data)
     #expect(second != copy)
+    // Another copy of the app's folder: gone with the leftovers, kept by a removal of this
+    // model's own copies.
+    let theirs = fixture.openedAttachments.appendingPathComponent("theirs", isDirectory: true)
+    try FileManager.default.createDirectory(at: theirs, withIntermediateDirectories: false)
+    reader.copies.removeLeftovers()
+    #expect(!FileManager.default.fileExists(atPath: theirs.path))
+    #expect(try Data(contentsOf: copy) == Self.attachmentBytes)
+    #expect(try Data(contentsOf: second) == Self.attachmentBytes)
+    try FileManager.default.createDirectory(at: theirs, withIntermediateDirectories: false)
+    reader.copies.removeOwn()
+    #expect(!FileManager.default.fileExists(atPath: copy.path))
+    #expect(!FileManager.default.fileExists(atPath: second.path))
+    #expect(FileManager.default.fileExists(atPath: theirs.path))
+    // Sync runs, so the model holds the lock: everything goes when the app quits.
+    #expect(fixture.model.syncState == .running)
     fixture.model.removeOpenedAttachmentCopies()
     #expect(!FileManager.default.fileExists(atPath: fixture.openedAttachments.path))
 
@@ -604,18 +620,47 @@ struct ReadingTests {
     #expect(isFolder.boolValue)
   }
 
-  @Test func copiesLeftByAnEarlierRunAreRemovedWhenTheStoreOpens() async throws {
+  /// The folder of opened copies is shared by every copy of the app: what an earlier run left
+  /// is removed only once this model holds the store's lock, and only then does quitting remove
+  /// every copy. The folder under its former name goes with the leftovers.
+  @Test func copiesLeftByAnEarlierRunAreRemovedOnceTheLockIsHeld() async throws {
     let directory = TemporaryDirectory()
     defer { directory.remove() }
-    let opened = directory.url.appendingPathComponent("Opened Attachments", isDirectory: true)
-    try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: true)
-    try Data("left".utf8).write(to: opened.appendingPathComponent("left.pdf"))
-    var environment = servers.environment()
+    let opened = directory.url.appendingPathComponent(
+      "Opened Attachments.noindex", isDirectory: true)
+    let former = directory.url.appendingPathComponent(
+      AttachmentCopies.formerFolderName, isDirectory: true)
+    let left = opened.appendingPathComponent("left", isDirectory: true)
+    for folder in [left, former] {
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try Data("left".utf8).write(to: folder.appendingPathComponent("left.pdf"))
+    }
+    let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+
+    // Another copy of the app syncs the store: what is there may be its own, in use.
+    let lock = try DataDirectoryLock(directory: directory.url)
+    var environment = servers.environment(.directory(directory.url), syncing: true)
     environment.openedAttachmentsDirectory = opened
     let model = AppModel(environment: environment)
     await model.open()
     #expect(model.storeState == .open)
-    #expect(!FileManager.default.fileExists(atPath: opened.path))
+    guard case .busy = model.syncState else {
+      Issue.record("unexpected sync state \(model.syncState)")
+      return
+    }
+    #expect(exists(left) && exists(former))
+    model.removeOpenedAttachmentCopies()
+    #expect(exists(left) && exists(former), "quitting without the lock leaves them")
+
+    // Once the other copy stopped, this one takes the lock and removes them.
+    lock.release()
+    await model.startSync()
+    #expect(model.syncState == .running)
+    #expect(exists(opened) && !exists(left) && !exists(former))
+    try FileManager.default.createDirectory(at: left, withIntermediateDirectories: true)
+    model.removeOpenedAttachmentCopies()
+    #expect(!exists(opened), "quitting with the lock removes every copy")
+    await model.stopSync()
   }
 
   // MARK: Pieces
@@ -707,6 +752,36 @@ struct ReadingTests {
     #expect(listed.count == ReadingMessage.maximumAddresses + 1)
     #expect(listed.last == "and 70 more")
     #expect(ReadingMessage.addresses(Array(many.prefix(3))).count == 3)
+  }
+
+  /// The list's rows clean and bound the sender and the subject as the reading view does: a
+  /// bidirectional override cannot reorder a row, and a huge subject never reaches its cell.
+  @Test func listRowsAreCleanedAndBoundedAsTheReadingView() {
+    func row(subject: String?, from: [EmailAddress]) -> Message {
+      Message(
+        id: MessageID(rawValue: 1), accountID: AccountID(), mailboxID: MailboxID(rawValue: 1),
+        header: MessageHeader(
+          uid: 1, subject: subject, from: from, receivedDate: Date(timeIntervalSince1970: 0)),
+        bodyState: .notDownloaded)
+    }
+    let spoofed = row(
+      subject: "Invoice \u{202E}fdp.exe\u{202C}\n  due",
+      from: [EmailAddress(name: "Ann\u{202E}nnA", address: "ann@example.test")])
+    #expect(MessageList.subject(of: spoofed) == "Invoice fdp.exe due")
+    #expect(MessageList.sender(of: spoofed) == "Ann nnA")
+
+    let huge = row(
+      subject: String(repeating: "s", count: 100_000),
+      from: [EmailAddress(name: String(repeating: "n", count: 100_000), address: "n@example.test")])
+    #expect(MessageList.subject(of: huge) == String(repeating: "s", count: 1_000) + "…")
+    #expect(MessageList.sender(of: huge) == String(repeating: "n", count: 200) + "…")
+
+    let addressOnly = row(
+      subject: "\u{200B} \u{2028}",
+      from: [EmailAddress(name: "\u{200F}", address: "a@" + String(repeating: "d", count: 900))])
+    #expect(MessageList.subject(of: addressOnly) == "(no subject)")
+    #expect(MessageList.sender(of: addressOnly) == "a@" + String(repeating: "d", count: 398) + "…")
+    #expect(MessageList.sender(of: row(subject: nil, from: [])) == "(no sender)")
   }
 
   @Test func documentsPutTheAppsHeadFirst() {
