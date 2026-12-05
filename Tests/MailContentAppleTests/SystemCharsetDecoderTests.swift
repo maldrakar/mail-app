@@ -54,6 +54,43 @@
       #expect(decoder.decode([], charset: sample.charset) == "")
     }
 
+    /// Sets whose CoreFoundation names iconv does not know (the Mac sets) or that CoreFoundation
+    /// cannot convert (VISCII, JOHAB). Samples made with Python's codecs, but for Mac Hebrew and
+    /// Mac Thai (their letters are where ISO-8859-8 and TIS-620 have them) and VISCII (RFC 1456).
+    static let iconvNamedSamples: [(charset: String, bytes: [UInt8], text: String)] = [
+      ("x-mac-cyrillic", [143, 240, 232, 226, 180, 242], "Привіт"),
+      ("x-mac-ukrainian", [162, 224, 237, 238, 234], "Ґанок"),
+      ("x-mac-greek", [182, 236, 236, 192, 228, 225], "Ελλάδα"),
+      ("x-mac-ce", [252, 151, 100, 144], "Łódź"),
+      ("x-mac-centraleurroman", [252, 151, 100, 144], "Łódź"),
+      ("x-mac-turkish", [220, 115, 116, 97, 110, 98, 117, 108], "İstanbul"),
+      ("x-mac-icelandic", [222, 151, 114, 221, 117, 114], "Þórður"),
+      ("x-mac-croatian", [200, 97, 107, 111, 118, 101, 99], "Čakovec"),
+      ("x-mac-romanian", [175, 116, 105, 105, 110, 223, 190], "Știință"),
+      ("x-mac-arabic", [211, 228, 199, 229], "سلام"),
+      ("x-mac-hebrew", [0xF9, 0xEC, 0xE5, 0xED], "שלום"),
+      ("x-mac-thai", [202, 199, 209, 202, 180, 213], "สวัสดี"),
+      ("VISCII", [0x02, 0x80, 0xE9], "ẲẠé"),
+      ("JOHAB", [208, 101, 138, 130, 180, 225], "한국어"),
+      ("windows-1361", [208, 101, 138, 130, 180, 225], "한국어"),
+    ]
+
+    @Test(arguments: iconvNamedSamples.indices)
+    func decodesSetsIconvNamesItsOwnWay(_ index: Int) {
+      let sample = Self.iconvNamedSamples[index]
+      #expect(decoder.decode(sample.bytes, charset: sample.charset) == sample.text)
+      #expect(decoder.decode(sample.bytes, charset: sample.charset.uppercased()) == sample.text)
+      #expect(decoder.decode([], charset: sample.charset) == "")
+    }
+
+    /// Invalid bytes in them become U+FFFD, as in every other set.
+    @Test func invalidBytesInSetsIconvNamesItsOwnWayAreReplaced() {
+      // 0xFF is no character in Mac Thai, 0x80 starts none in JOHAB.
+      #expect(decoder.decode([202, 0xFF, 199], charset: "x-mac-thai") == "ส\u{FFFD}ว")
+      #expect(decoder.decode([208, 101, 0x80, 0x41], charset: "JOHAB") == "한\u{FFFD}A")
+      #expect(decoder.decode([0x41, 0x1B, 0x42], charset: "VISCII") == "A\u{FFFD}B")
+    }
+
     /// KOI8-U is built in, so mail never reaches this decoder with it; where both read it, they
     /// agree on every byte.
     @Test func aBuiltInSetReadsAsTheBuiltInTableReadsIt() throws {
@@ -124,6 +161,24 @@
       #expect(
         decoder.decode([0, 0x41, 0xD8, 0x00, 0, 0x42, 0], charset: "UTF-16") == "A\u{FFFD}B\u{FFFD}"
       )
+    }
+
+    /// An invalid UTF-32 code unit (a surrogate, a value beyond U+10FFFF, or one cut off at the
+    /// end) is one U+FFFD, as an invalid code unit is in UTF-16.
+    @Test func anInvalidUTF32CodeUnitIsOneReplacementCharacter() {
+      let replaced: [(bytes: [UInt8], charset: String, text: String)] = [
+        ([0, 0x11, 0, 0], "UTF-32", "\u{FFFD}"),
+        ([0xFF, 0xFF, 0xFF, 0xFF], "UTF-32", "\u{FFFD}"),
+        ([0, 0, 0xD8, 0], "UTF-32", "\u{FFFD}"),
+        ([0, 0, 0, 0x41, 0x7F, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0x42], "UTF-32BE", "A\u{FFFD}B"),
+        ([0x41, 0, 0, 0, 0, 0, 0x11, 0, 0x42, 0, 0, 0], "UTF-32LE", "A\u{FFFD}B"),
+        ([0xFF, 0xFE, 0, 0, 0, 0, 0x11, 0, 0x41, 0, 0, 0], "UTF-32", "\u{FFFD}A"),
+        ([0, 0, 0, 0x41, 0, 0x11, 0, 0, 0, 0x01, 0xF6], "UTF-32", "A\u{FFFD}\u{FFFD}"),
+        ([0, 0, 0, 0x1B, 0, 0x11, 0, 0, 0, 0x01, 0xF6, 0x00], "UTF-32", "\u{FFFD}\u{FFFD}😀"),
+      ]
+      for (bytes, charset, text) in replaced {
+        #expect(decoder.decode(bytes, charset: charset) == text, "\(charset) \(bytes)")
+      }
     }
 
     /// US-ASCII under a name the built-in tables lack refuses eight-bit bytes, as the built-in
@@ -213,7 +268,8 @@
       let everyByte = (0...255).map { UInt8($0) }
       let others = [
         "UTF-16", "UTF-16LE", "UTF-32", "Big5-HKSCS", "ISO-2022-JP-2", "ISO-2022-CN",
-        "HZ-GB-2312", "EUC-TW", "windows-874", "KOI8-U",
+        "HZ-GB-2312", "EUC-TW", "windows-874", "KOI8-U", "x-mac-cyrillic", "x-mac-thai",
+        "VISCII", "JOHAB",
       ]
       for charset in Self.hostileCharsets + others {
         let text = decoder.decode(everyByte, charset: charset)
@@ -224,9 +280,10 @@
 
     // MARK: Hostile input
 
-    /// The sets hostile input is decoded in: the multi-byte and stateful sets mail uses.
+    /// The sets hostile input is decoded in: the multi-byte and stateful sets mail uses, and
+    /// JOHAB, which iconv alone converts.
     static let hostileCharsets = [
-      "ISO-2022-JP", "Shift_JIS", "EUC-JP", "GB18030", "Big5", "EUC-KR", "ISO-2022-KR",
+      "ISO-2022-JP", "Shift_JIS", "EUC-JP", "GB18030", "Big5", "EUC-KR", "ISO-2022-KR", "JOHAB",
     ]
 
     /// Each input byte gives at most one character (U+FFFD when invalid), of at most four

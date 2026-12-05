@@ -126,13 +126,16 @@
       #expect(opened == [link])
     }
 
-    @Test func inlinePartAddressesNameTheirContentID() throws {
-      let url = try #require(URL(string: "cid:part1.abc%40example.com"))
-      #expect(InlinePartHandler.contentID(of: url) == "part1.abc@example.com")
-      #expect(InlinePartHandler.contentID(of: try #require(URL(string: "CID:x"))) == "x")
-      #expect(InlinePartHandler.contentID(of: try #require(URL(string: "cid:"))) == nil)
+    /// The handler looks a part up by the address as written: the lookup takes the scheme off
+    /// once, so `cid:cid:x` asks for the Content-ID `cid:x`, not `x`.
+    @Test func inlinePartAddressesAreLookedUpAsWritten() throws {
+      for address in ["cid:part1.abc%40example.com", "CID:x", "cid:cid:x", "cid:%3Cx%3E"] {
+        let url = try #require(URL(string: address))
+        #expect(InlinePartHandler.address(of: url) == address)
+      }
+      #expect(InlinePartHandler.address(of: try #require(URL(string: "cid:"))) == nil)
       #expect(
-        InlinePartHandler.contentID(of: try #require(URL(string: "https://example.com/"))) == nil)
+        InlinePartHandler.address(of: try #require(URL(string: "https://example.com/"))) == nil)
     }
 
     @Test func theContextMenuKeepsOnlyItemsThatStayOnTheMac() {

@@ -11,14 +11,17 @@
   /// - Names: a name that CoreFoundation's IANA registry knows, in any case (`ISO-2022-JP`,
   ///   `Shift_JIS`, `SJIS`, `x-sjis`, `EUC-JP`, `GB18030`, `GBK`, `GB2312`, `Big5`,
   ///   `Big5-HKSCS`, `EUC-KR`, `ks_c_5601-1987`, `windows-874`, `UTF-16` and many more), and
-  ///   that the system's iconv opens too (it decodes invalid text). UTF-7 and its aliases are
-  ///   refused, as browsers refuse them: its base64 runs can hide any text behind ASCII. Names
-  ///   iconv knows and CoreFoundation does not (its own `JAVA`, `C99`, `*-INTERNAL` and the
-  ///   machine-byte-order forms, the locale's `char` and `wchar_t`) are never used. An RFC 2231
-  ///   language suffix (`*ja`) is dropped; names with other characters than ASCII letters,
-  ///   digits and `-_.:+`, or longer than 64 bytes, are refused, so a sender's name never
-  ///   selects a converter option (`//IGNORE`) or a file. A refused or unknown name gives
-  ///   `nil`; no charset is ever guessed in its place.
+  ///   that the system's iconv opens too (it decodes invalid text), under that name or under
+  ///   iconv's own name for the set: the Mac sets CoreFoundation calls `x-mac-cyrillic`,
+  ///   `x-mac-ce` and so on. VISCII and JOHAB, which CoreFoundation names but cannot convert,
+  ///   are converted by iconv alone. UTF-7 and its aliases are refused, as browsers refuse
+  ///   them: its base64 runs can hide any text behind ASCII. Names iconv knows and
+  ///   CoreFoundation does not (its own `JAVA`, `C99`, `*-INTERNAL` and the machine-byte-order
+  ///   forms, the locale's `char` and `wchar_t`) are never used. An RFC 2231 language suffix
+  ///   (`*ja`) is dropped; names with other characters than ASCII letters, digits and `-_.:+`,
+  ///   or longer than 64 bytes, are refused, so a sender's name never selects a converter
+  ///   option (`//IGNORE`) or a file. A refused or unknown name gives `nil`; no charset is
+  ///   ever guessed in its place.
   /// - Labels: as the WHATWG Encoding Standard reads them, as browsers and most mail programs
   ///   do: `Shift_JIS` and its aliases as Windows-31J, `EUC-KR` and its aliases as Windows-949,
   ///   `GB2312` and `GBK` as GB18030, `Big5` as Windows-950, `greek`, `hebrew` and `arabic` as
@@ -33,12 +36,13 @@
   /// - US-ASCII under a name the built-in tables lack refuses eight-bit bytes (`nil`), as the
   ///   built-in US-ASCII does, rather than reading them as Latin-1.
   /// - Invalid bytes: the text is always decoded, never refused. Text that is valid in its set
-  ///   is converted by CoreFoundation. Otherwise the system's iconv converts it, and each byte
-  ///   it cannot convert (one that starts no character, or a character cut off at the end)
-  ///   becomes U+FFFD, decoding going on at the next byte (the next code unit in UTF-16 and
-  ///   UTF-32). That is the built-in policy for a UTF-8 body, and it keeps a message readable
-  ///   around a bad byte. iconv's GB18030 lacks the four-byte characters beyond the Basic
-  ///   Multilingual Plane (emoji, rare ideographs); they are decoded here.
+  ///   is converted by CoreFoundation. Otherwise the system's iconv converts it (UTF-32 is
+  ///   read here), and each byte it cannot convert (one that starts no character, or a
+  ///   character cut off at the end) becomes U+FFFD, decoding going on at the next byte (the
+  ///   next code unit in UTF-16 and UTF-32). That is the built-in policy for a UTF-8 body, and
+  ///   it keeps a message readable around a bad byte. iconv's GB18030 lacks the four-byte
+  ///   characters beyond the Basic Multilingual Plane (emoji, rare ideographs); they are
+  ///   decoded here.
   /// - Stateful sets (ISO-2022-JP, -KR, -CN): the converters consume their escape sequences.
   ///   An ESC (U+001B) that is left (a malformed or unknown escape sequence, or a stray ESC in
   ///   any set) becomes U+FFFD, so a terminal escape sequence never reaches the text through
@@ -66,11 +70,18 @@
       if let canonical = CFStringConvertEncodingToIANACharSetName(encoding) {
         names.insert(canonical as String, at: 0)
       }
+      if let name = Self.iconvNames[encoding] { names.append(name) }
       guard let converter = Self.converter(names) else { return nil }
       defer { _ = iconv_close(converter) }
       // CoreFoundation drops a code unit cut off at the end without a word.
-      if input.count % unit == 0, let text = Self.strict(input, encoding: encoding) {
+      if input.count % unit == 0, CFStringIsEncodingAvailable(encoding),
+        let text = Self.strict(input, encoding: encoding)
+      {
         return Self.finished(text)
+      }
+      if unit == 4 {
+        let bigEndian = encoding == CFStringBuiltInEncodings.UTF32BE.rawValue
+        return Self.finished(Self.lossyUTF32(input, bigEndian: bigEndian))
       }
       let gb18030 = encoding == CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
       return Self.lossy(input, converter: converter, gb18030: gb18030, unit: unit)
@@ -133,12 +144,27 @@
       }
     }
 
-    /// The CoreFoundation encoding named `name`, when it knows one, can convert it, and it is
-    /// not refused.
+    /// iconv's names for sets whose CoreFoundation names it does not know: the Mac sets (whose
+    /// tables in both agree), and VISCII and JOHAB, which CoreFoundation cannot convert.
+    static let iconvNames: [CFStringEncoding: String] = {
+      let names: [(CFStringEncodings, String)] = [
+        (.macCyrillic, "MacCyrillic"), (.macUkrainian, "MacUkraine"), (.macGreek, "MacGreek"),
+        (.macCentralEurRoman, "MacCentralEurope"), (.macTurkish, "MacTurkish"),
+        (.macIcelandic, "MacIceland"), (.macCroatian, "MacCroatian"),
+        (.macRomanian, "MacRomania"), (.macArabic, "MacArabic"), (.macHebrew, "MacHebrew"),
+        (.macThai, "MacThai"), (.VISCII, "VISCII"), (.windowsKoreanJohab, "JOHAB"),
+      ]
+      var table: [CFStringEncoding: String] = [:]
+      for (encoding, name) in names { table[CFStringEncoding(encoding.rawValue)] = name }
+      return table
+    }()
+
+    /// The CoreFoundation encoding named `name`, when it knows one, can convert it (or iconv
+    /// can, under ``iconvNames``), and it is not refused.
     static func coreFoundationEncoding(named name: String) -> CFStringEncoding? {
       let encoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
       guard encoding != kCFStringEncodingInvalidId, encoding != utf7,
-        CFStringIsEncodingAvailable(encoding)
+        CFStringIsEncodingAvailable(encoding) || iconvNames[encoding] != nil
       else { return nil }
       return encoding
     }
@@ -278,6 +304,31 @@
       // A leading byte-order mark is not text.
       let mark = output.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
       return withoutEscape(output[mark...])
+    }
+
+    /// The text of UTF-32 `bytes`, with U+FFFD for each code unit that is no Unicode scalar
+    /// value (a surrogate, or beyond U+10FFFF) and for a code unit cut off at the end. Not
+    /// through iconv, which writes such a unit out as `?` or as an invalid UTF-8 sequence of
+    /// up to six bytes, each of which would read as a U+FFFD of its own.
+    private static func lossyUTF32(_ bytes: ArraySlice<UInt8>, bigEndian: Bool) -> String {
+      var scalars = String.UnicodeScalarView()
+      bytes.withUnsafeBufferPointer { input in
+        var offset = 0
+        while offset + 4 <= input.count {
+          let units = (
+            UInt32(input[offset]), UInt32(input[offset + 1]), UInt32(input[offset + 2]),
+            UInt32(input[offset + 3])
+          )
+          let value =
+            bigEndian
+            ? units.0 << 24 | units.1 << 16 | units.2 << 8 | units.3
+            : units.3 << 24 | units.2 << 16 | units.1 << 8 | units.0
+          scalars.append(Unicode.Scalar(value) ?? replacement)
+          offset += 4
+        }
+        if offset < input.count { scalars.append(replacement) }
+      }
+      return String(scalars)
     }
 
     /// The character beyond the Basic Multilingual Plane that the four GB18030 bytes at

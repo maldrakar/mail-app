@@ -353,6 +353,28 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
     }
   }
 
+  /// The web view asks for an image by its address as written: the lookup takes the scheme off
+  /// once, as the sorting of inline images does, so `cid:cid:x` names the Content-ID `cid:x`.
+  /// Without such a part it is a missing image like any other, and the part `x` is listed.
+  @Test func anAddressLosesItsSchemeOnce() throws {
+    let both = related(
+      html: "<img src=\"cid:cid:x\">",
+      [
+        "Content-Type: image/png\nContent-ID: <x>\n\nX",
+        "Content-Type: image/png\nContent-ID: <cid:x>\n\nC",
+      ])
+    #expect(both.part(contentID: "cid:cid:x")?.contentID == "cid:x")
+    #expect(both.part(contentID: "cid:x")?.contentID == "x")
+    #expect(shown(both).inline.map(\.contentID) == ["cid:x"])
+    #expect(shown(both).attachments.map(\.contentID) == ["x"])
+
+    let missing = related(
+      html: "<img src=\"cid:cid:x\">", ["Content-Type: image/png\nContent-ID: <x>\n\nX"])
+    #expect(missing.part(contentID: "cid:cid:x") == nil)
+    #expect(shown(missing).inline.isEmpty)
+    #expect(shown(missing).attachments.map(\.contentID) == ["x"])
+  }
+
   @Test func alternativeWithRelatedHTMLAndNestedInMixed() throws {
     let parsed = parse(
       message(
