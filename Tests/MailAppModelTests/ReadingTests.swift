@@ -8,6 +8,14 @@ import Testing
 
 @testable import MailAppModel
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#endif
+
 /// The reading view's model: a selected message read through the engine, fetched on demand
 /// when its body is not stored, its remote images as the user set for its sender (0009), its
 /// attachments opened from temporary copies or saved. On a store in a temporary data directory
@@ -540,16 +548,20 @@ struct ReadingTests {
     }
     #expect(try Data(contentsOf: other) == Data("theirs".utf8))
 
-    // The file chosen to be replaced is.
+    // The file chosen to be replaced is: noted twice, untouched in between, it is the same.
     let chosen = ConfirmedItem(at: other)
     guard case .file = chosen else {
       Issue.record("not a file: \(chosen)")
       return
     }
+    #expect(ConfirmedItem(at: other) == chosen)
     try await reader.save(data, to: other, replacing: chosen)
     #expect(try Data(contentsOf: other) == Self.attachmentBytes)
 
-    // But not when another file took its place meanwhile.
+    // But not when another file took its place meanwhile: one created after the chosen one
+    // was removed. Linux may give it the freed inode number at once, and its change time may
+    // fall in the same tick of the file system's clock; it differs in size here (5 bytes
+    // against 3,000), so it is told apart whatever the inode and the clock do.
     let replaced = ConfirmedItem(at: other)
     try FileManager.default.removeItem(at: other)
     try Data("newer".utf8).write(to: other)
@@ -558,6 +570,18 @@ struct ReadingTests {
       try await reader.save(data, to: other, replacing: replaced)
     }
     #expect(try Data(contentsOf: other) == Data("newer".utf8))
+
+    // Nor when a file made beside it was renamed over it: another inode by construction (both
+    // existed at once), and of the same size.
+    let overwritten = ConfirmedItem(at: other)
+    let beside = fixture.directory.url.appendingPathComponent("beside.bin")
+    try Data("later".utf8).write(to: beside)
+    #expect(rename(beside.path, other.path) == 0)
+    #expect(ConfirmedItem(at: other) != overwritten)
+    await #expect(throws: AttachmentFailure.self) {
+      try await reader.save(data, to: other, replacing: overwritten)
+    }
+    #expect(try Data(contentsOf: other) == Data("later".utf8))
 
     // A folder or a link confirmed in the panel is refused, saying so, and left as it is.
     let chosenFolder = fixture.directory.url.appendingPathComponent(
@@ -572,7 +596,7 @@ struct ReadingTests {
       }
       #expect(failure?.message.contains("is a folder or a link") == true)
     }
-    #expect(try Data(contentsOf: other) == Data("newer".utf8))
+    #expect(try Data(contentsOf: other) == Data("later".utf8))
     #expect(
       try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == other.path)
     var isFolder: ObjCBool = false

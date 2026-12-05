@@ -112,10 +112,48 @@ public enum AttachmentNames {
   }
 }
 
-/// A file's identity on its device, to tell whether a path still names the file it named.
+/// A regular file as it was when noted, to tell whether a path still names that file, unchanged.
+///
+/// Device and inode alone do not tell: a file system may give a new file the inode number of
+/// one removed just before (Linux file systems do so at once), so a file created at the name
+/// after the note would pass for the noted one. The identity therefore also holds the file's
+/// size, its status-change time to the nanosecond the file system keeps, and its creation
+/// (birth) time where `stat` reports one (Darwin). Two notes of a file nothing touched in
+/// between are equal. Any change to the file in between, even to the same inode (a write, a
+/// change of mode, owner or extended attributes, another link, a rename), sets its change time
+/// and so counts as another file: whatever relies on the identity then refuses, which is the
+/// safe side.
+///
+/// What it cannot promise: a file created at the same name after the noted one was removed,
+/// within one tick of the file system's clock, that gets the freed inode number and has the
+/// same size is not told apart. Linux keeps change times at the kernel's clock tick (a few
+/// milliseconds) on most file systems and `stat` reports no creation time there; file systems
+/// with coarse times (FAT and exFAT, whose inode numbers may follow the directory entry) widen
+/// that tick.
 public struct FileIdentity: Hashable, Sendable {
+  /// A time as `stat` reports it: seconds since 1970 and nanoseconds.
+  struct Time: Hashable, Sendable {
+    let seconds: Int64
+    let nanoseconds: Int64
+
+    init(seconds: Int64, nanoseconds: Int64) {
+      self.seconds = seconds
+      self.nanoseconds = nanoseconds
+    }
+
+    fileprivate init(_ time: timespec) {
+      seconds = Int64(time.tv_sec)
+      nanoseconds = Int64(time.tv_nsec)
+    }
+  }
+
   let device: UInt64
   let inode: UInt64
+  let size: Int64
+  /// When the file's data or status last changed.
+  let changed: Time
+  /// When the file was created, where `stat` reports it; `nil` elsewhere.
+  let born: Time?
 
   /// The identity of the regular file at `url` (a symbolic link is not followed), or `nil`
   /// when there is none or it is something else (a folder, a link).
@@ -124,9 +162,26 @@ public struct FileIdentity: Hashable, Sendable {
     self = identity
   }
 
+  init(device: UInt64, inode: UInt64, size: Int64, changed: Time, born: Time?) {
+    self.device = device
+    self.inode = inode
+    self.size = size
+    self.changed = changed
+    self.born = born
+  }
+
   fileprivate init(_ status: stat) {
-    device = UInt64(truncatingIfNeeded: status.st_dev)
-    inode = UInt64(truncatingIfNeeded: status.st_ino)
+    #if canImport(Darwin)
+      let changed = Time(status.st_ctimespec)
+      let born: Time? = Time(status.st_birthtimespec)
+    #else
+      let changed = Time(status.st_ctim)
+      let born: Time? = nil
+    #endif
+    self.init(
+      device: UInt64(truncatingIfNeeded: status.st_dev),
+      inode: UInt64(truncatingIfNeeded: status.st_ino), size: Int64(status.st_size),
+      changed: changed, born: born)
   }
 }
 
@@ -137,7 +192,8 @@ public enum ConfirmedItem: Hashable, Sendable {
   /// Nothing, or nothing the app could see (a sandboxed app may not look into a folder before
   /// the panel returns): nothing is replaced.
   case nothing
-  /// A regular file: it is replaced, while the place still names it.
+  /// A regular file: it is replaced, while the place still names it, unchanged
+  /// (``FileIdentity``).
   case file(FileIdentity)
   /// A folder, a symbolic link or another kind of item: it is never replaced.
   case notAFile
