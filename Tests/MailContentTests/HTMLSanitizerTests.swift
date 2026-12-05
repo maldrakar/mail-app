@@ -38,6 +38,8 @@ enum SanitizerFixtures {
     "<a href='data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg=='>x</a>",
     "<a href='file:///etc/passwd'>x</a>",
     "<a href='ftp://example.com/'>x</a>",
+    "<a href=\"https:javascript:alert(1)\">x</a>",
+    "<a href=\"http:\\\\evil.example\">x</a>",
     "<a href='//evil.example/'>x</a>",
     "<a href='relative/page.html'>x</a>",
     "<a href='https://example.com/a?b=1&amp;c=2'>ok</a><a href='mailto:a@example.com'>m</a>",
@@ -167,6 +169,27 @@ enum SanitizerFixtures {
     "",
     "plain text, no tags",
     "<html><body><p>Hi</p></body></html><p>after</p>",
+    // Error recovery (the first pass's tree-building rules)
+    "<p><font face=Arial>text</p><p>more",
+    "<b><i>x</b>y</i>",
+    "<b>a<div>b</b>c</div>",
+    "<b id=1><table><tr><td></b></td></tr></table>x",
+    "<i><i><a>x<a>y",
+    "<a href=#1>x<a href=#2>y",
+    "<div><b id=1><b id=2><b id=3></div><div>x</div><div>y</div>",
+    "<span><span><li>x<li>y",
+    "<ul><li>a<li>b</ul><dl><dt>t<dd>d</dl>",
+    "<h1>a<h2>b</h1>c",
+    "<table><span>x</span><tr><td>y",
+    "<table><td>a<table><tr><td>b</table>c</table>",
+    "<button>a<button>b</button>c",
+    "<select><option>a<option>b</select>c",
+    "<svg><p>breaks out</p></svg>",
+    "<svg><foreignObject><p>inside</p></foreignObject></svg>after",
+    "<x-script>alert(1)</x-script><x-img src=x onerror=alert(1)><x-b>t</x-b>",
+    "a&am<!-- -->p;b",
+    "<pre>\nfirst line</pre><xmp><b>&amp;</b></xmp>",
+    "<p title=\"a\" title=\"b\" TITLE=c>x</p><div id='\"quoted\"'>y</div>",
     "<html><head><style>p{color:red}</style></head><body bgcolor=\"#ffffff\" text=\"#000000\"><table width=\"600\" cellpadding=\"0\"><tr><td align=\"center\" style=\"padding:10px\"><a href=\"https://example.com/\"><img src=\"https://t.example/logo.png\" alt=\"Logo\" width=\"100\"></a></td></tr></table></body></html>",
   ]
 }
@@ -249,7 +272,17 @@ enum SanitizerFixtures {
     // White space a browser ignores is removed; the address is kept as the browser reads it.
     #expect(
       sanitise("<a href=' HTTPS://exa\tmple.com/\n'>x</a>").html
-        == sanitisedDocument(body: "<a href=\"HTTPS://example.com/\">x</a>"))
+        == sanitisedDocument(body: "<a href=\"https://example.com/\">x</a>"))
+    // A browser's URL parser skips any slashes and backslashes after `http:` and `https:`.
+    #expect(
+      sanitise("<a href='https:javascript:alert(1)'>x</a><a href='http:\\\\evil.example'>y</a>")
+        .html
+        == sanitisedDocument(
+          body: "<a href=\"https://javascript:alert(1)\">x</a>"
+            + "<a href=\"http://evil.example\">y</a>"))
+    #expect(
+      sanitise("<img src='https:/\\t.example/a.png'>", .allowed).html
+        == sanitisedDocument(body: "<img src=\"https://t.example/a.png\" />"))
   }
 
   // MARK: Embedded documents, forms, head
@@ -347,11 +380,38 @@ enum SanitizerFixtures {
     #expect(!result.html.contains("evil.example"))
   }
 
-  @Test func theBlockedMarkerSurvivesASecondPassButCannotBeForged() {
+  @Test func theBlockedMarkerIsOnlyWhereNoAddressIsKeptAndIsAlwaysCounted() {
+    // A marked image without an address (as an earlier pass leaves it) keeps the marker and is
+    // counted, so a second pass agrees with the first on the images.
+    let first = sanitise("<img src=https://t.example/a.png alt=a><img src=cid:b>")
+    let second = sanitise(first.html)
+    #expect(second.html == first.html)
+    #expect(first.blockedRemoteImages == 1 && second.blockedRemoteImages == 1)
+    // A marker the sender wrote cannot be told from ours: kept, and counted.
     #expect(
       sanitise("<img data-mail-remote-image=blocked alt=a><img data-mail-remote-image=x>").html
         == sanitisedDocument(body: "<img data-mail-remote-image=\"blocked\" alt=\"a\" /><img />"))
-    #expect(sanitise("<img data-mail-remote-image=blocked>").blockedRemoteImages == 0)
+    #expect(sanitise("<img data-mail-remote-image=blocked>").blockedRemoteImages == 1)
+    // Never beside an address that is kept, before or after the address, nor counted then.
+    for policy in [RemoteImagePolicy.blocked, .allowed] {
+      let local = sanitise(
+        "<img data-mail-remote-image=blocked src=cid:a><img src=cid:b data-mail-remote-image=blocked>",
+        policy)
+      #expect(local.html == sanitisedDocument(body: "<img src=\"cid:a\" /><img src=\"cid:b\" />"))
+      #expect(local.blockedRemoteImages == 0)
+    }
+    let allowed = sanitise(
+      "<img src=https://t.example/x data-mail-remote-image=blocked>"
+        + "<img data-mail-remote-image=blocked src=https://t.example/y>", .allowed)
+    #expect(
+      allowed.html
+        == sanitisedDocument(
+          body: "<img src=\"https://t.example/x\" /><img src=\"https://t.example/y\" />"))
+    #expect(allowed.blockedRemoteImages == 0)
+    // A removed address and the sender's marker on one image count once.
+    let both = sanitise("<img data-mail-remote-image=blocked src=https://t.example/x>")
+    #expect(both.html == sanitisedDocument(body: "<img data-mail-remote-image=\"blocked\" />"))
+    #expect(both.blockedRemoteImages == 1)
   }
 
   // MARK: Foreign content and mutation XSS
@@ -394,9 +454,10 @@ enum SanitizerFixtures {
     #expect(
       sanitise("<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript>").html
         == sanitisedDocument(body: ""))
+    // An `img` ends SVG content, as in a browser: an HTML image, without its handler.
     #expect(
       sanitise("<svg><style><img src=x onerror=alert(1)></style></svg>").html
-        == sanitisedDocument(body: ""))
+        == sanitisedDocument(body: "<img />"))
     #expect(
       sanitise("<math><mtext><table><mglyph><style><img src=x onerror=alert(1)>").html
         == sanitisedDocument(body: ""))

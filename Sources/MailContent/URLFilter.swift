@@ -2,7 +2,8 @@
 ///
 /// An address is read the way a browser's URL parser reads it (after the HTML parser has decoded
 /// entities): leading and trailing C0 controls and spaces are ignored, and tabs and line breaks
-/// anywhere are removed. What is kept is that cleaned form, so the browser sees exactly the
+/// anywhere are removed. What is kept is that cleaned form, with `http` and `https` addresses
+/// written as the URL parser reads them (``web(_:scheme:)``), so the browser sees exactly the
 /// address that was checked. Any other control character, or a scheme that is not made only of
 /// ASCII letters, digits, `+`, `-` and `.`, rejects the address.
 enum URLFilter {
@@ -32,7 +33,17 @@ enum URLFilter {
     guard let cleaned = clean(raw), !cleaned.isEmpty else { return nil }
     if cleaned.hasPrefix("#") { return cleaned }
     guard let scheme = scheme(of: cleaned), linkSchemes.contains(scheme) else { return nil }
-    return cleaned
+    return scheme == "mailto" ? cleaned : web(cleaned, scheme: scheme)
+  }
+
+  /// An `http` or `https` address in the form a browser's URL parser gives it: the scheme in
+  /// lower case followed by `//`, whatever slashes and backslashes followed the colon (the parser
+  /// skips any number of either before the host, so `https:example.com` and
+  /// `http:\\example.com` mean `https://example.com` and `http://example.com`).
+  static func web(_ address: String, scheme: String) -> String {
+    let rest = address.unicodeScalars.dropFirst(scheme.unicodeScalars.count + 1)
+      .drop { $0 == "/" || $0 == "\\" }
+    return scheme + "://" + String(String.UnicodeScalarView(rest))
   }
 
   /// What the image address is, cleaned.
@@ -44,7 +55,7 @@ enum URLFilter {
     case "data":
       return isRasterData(cleaned) ? .local(cleaned) : .rejected
     case "http", "https":
-      return .remote(cleaned)
+      return .remote(web(cleaned, scheme: scheme))
     default:
       return .rejected
     }

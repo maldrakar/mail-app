@@ -12,15 +12,20 @@ public enum RemoteImagePolicy: Sendable, Hashable {
 
 /// Turns a message's HTML into HTML that is safe to show (0021).
 ///
-/// The HTML is parsed by SwiftSoup as a browser would parse it, a new document is built from the
-/// parsed tree with only what the allow-lists keep (``HTMLAllowList``, ``URLFilter``,
-/// ``CSSSanitizer``), and that new document is serialised by SwiftSoup. Nothing of the input
-/// text is copied by string operations, so what a browser parses from the output is what was
-/// checked. In a web view the result is the second line of defence (0009 turns scripts and
-/// remote loads off); where there is none, as in the command-line client, it is the only one.
+/// Two passes. The first (``HTMLNormalizer``) tokenises the HTML as the HTML standard does and
+/// builds its tree with the standard's main rules, in time linear in the input, writing it out
+/// well nested, at most ``Limits/maximumDepth`` deep, with only allowed elements and attributes.
+/// SwiftSoup parses that (also in linear time, as it holds no errors to recover from), a new
+/// document is built from the parsed tree with only what the allow-lists keep
+/// (``HTMLAllowList``, ``URLFilter``, ``CSSSanitizer``), and that new document is serialised by
+/// SwiftSoup. Nothing of the input text reaches the output by string operations, so what a
+/// browser parses from the output is what was checked. In a web view the result is the second
+/// line of defence (0009 turns scripts and remote loads off); where there is none, as in the
+/// command-line client, it is the only one.
 ///
-/// Sanitising never fails: input beyond ``Limits`` still yields safe output (its text, never the
-/// raw HTML), and the result says which limit was reached.
+/// Sanitising never fails and its time is linear in the input: input beyond ``Limits`` still
+/// yields safe output (its text, never the raw HTML), and the result says which limit was
+/// reached.
 public struct HTMLSanitizer: Sendable {
   /// The largest input, in UTF-8 bytes, that is parsed as HTML. Larger input is shown as text.
   public static let defaultMaximumInputBytes = 10 * 1_024 * 1_024
@@ -61,14 +66,16 @@ public struct HTMLSanitizer: Sendable {
       return textOnly(fallbackText ?? RoughText.extract(html), problem: .inputTooLarge)
     }
     do {
-      let source = try SwiftSoup.parseHTML(html, "")
+      let normalized = HTMLNormalizer(maximumDepth: limits.maximumDepth).normalize(html)
+      let source = try SwiftSoup.parseHTML(normalized.html, "")
       var builder = CleanTreeBuilder(
         maximumDepth: limits.maximumDepth, remoteImagesAllowed: remoteImages == .allowed)
       let output = try builder.build(from: source)
+      let depthLimitReached = normalized.depthLimitReached || builder.depthLimitReached
       return SanitizedHTML(
         html: try Self.serialise(output),
         blockedRemoteImages: builder.blockedRemoteImages,
-        problems: builder.depthLimitReached ? [.depthLimitReached] : [])
+        problems: depthLimitReached ? [.depthLimitReached] : [])
     } catch {
       return textOnly(fallbackText ?? RoughText.extract(html), problem: .unreadable)
     }
@@ -104,9 +111,16 @@ public struct HTMLSanitizer: Sendable {
 public struct SanitizedHTML: Sendable, Hashable {
   /// The sanitised HTML: a whole document (`<html><head>...</head><body>...</body></html>`).
   public let html: String
-  /// How many remote image addresses were removed because remote images are blocked (`img`
-  /// sources and CSS background and list images). Images whose places can be shown carry
-  /// `data-mail-remote-image="blocked"` and keep their `alt`, `width` and `height`.
+  /// How many remote image addresses were removed because remote images are blocked: CSS
+  /// background and list images removed by this pass, and `img` elements that carry
+  /// `data-mail-remote-image="blocked"` (keeping their `alt`, `width` and `height`).
+  ///
+  /// The marker means that this pass, or an earlier one, removed a remote address from that
+  /// image: it is never on an image that keeps an address, and every marked image is counted. A
+  /// second pass over sanitised output therefore counts the marked images again, but not the
+  /// CSS images the first pass removed, which leave no trace. A sender can write the marker on
+  /// an image without an address, and that cannot be told from ours: a UI shows the marker as
+  /// a place only, and takes the count as the fact.
   public let blockedRemoteImages: Int
   /// What limited the result; empty when the whole HTML was sanitised.
   public let problems: [SanitizerProblem]
@@ -184,7 +198,7 @@ private struct CleanTreeBuilder {
       }
       // Comments, doctypes and processing instructions are dropped.
       guard let element = node as? Element else { continue }
-      let name = element.tagNameNormal()
+      let name = Self.sourceName(of: element)
       if HTMLAllowList.removedWithContent.contains(name) { continue }
       if name == "style" {
         if depth <= maximumDepth {
@@ -213,6 +227,14 @@ private struct CleanTreeBuilder {
     }
   }
 
+  /// The name an element had before ``HTMLNormalizer`` renamed it. Names without the prefix are
+  /// the parser's own (`html`, `head`, `body`) and `style`.
+  private static func sourceName(of element: Element) -> String {
+    let name = element.tagNameNormal()
+    guard name.hasPrefix(HTMLNormalizer.prefix) else { return name }
+    return String(name.dropFirst(HTMLNormalizer.prefix.count))
+  }
+
   /// A `<style>` element with its CSS sanitised, or nothing when no rule is kept.
   private mutating func copyStyle(_ element: Element, into parent: Element) throws {
     let text = element.getChildNodes().map { node -> String in
@@ -231,6 +253,9 @@ private struct CleanTreeBuilder {
     throws
   {
     guard let attributes = source.getAttributes() else { return }
+    // Whether this pass removed a remote image address, or the source carried the marker.
+    var removedRemoteImage = false
+    var markedBySource = false
     for attribute in attributes {
       let key = attribute.getKey().lowercased()
       guard HTMLAllowList.allows(key, on: name) else { continue }
@@ -246,7 +271,7 @@ private struct CleanTreeBuilder {
           if css.remoteImagesAllowed {
             try copy.attr(key, address)
           } else {
-            blockedImages += 1
+            removedRemoteImage = true
             try copy.attr(HTMLAllowList.blockedImageAttribute, HTMLAllowList.blockedImageValue)
           }
         case .rejected:
@@ -256,10 +281,20 @@ private struct CleanTreeBuilder {
         let declarations = css.declarations(value)
         if !declarations.isEmpty { try copy.attr(key, declarations) }
       case HTMLAllowList.blockedImageAttribute:
-        if value == HTMLAllowList.blockedImageValue { try copy.attr(key, value) }
+        // Never kept beside an address: removed below when one is.
+        if value == HTMLAllowList.blockedImageValue {
+          markedBySource = true
+          if !copy.hasAttr(key) { try copy.attr(key, value) }
+        }
       default:
         try copy.attr(key, value)
       }
+    }
+    guard name == "img", removedRemoteImage || markedBySource else { return }
+    if copy.hasAttr("src") {
+      try copy.removeAttr(HTMLAllowList.blockedImageAttribute)
+    } else {
+      blockedImages += 1
     }
   }
 }
