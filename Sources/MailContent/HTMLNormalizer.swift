@@ -13,16 +13,26 @@
 ///
 /// - only elements on ``HTMLAllowList/elements``, renamed ``prefix``*name* so that SwiftSoup
 ///   treats each as an unknown element (constant work, no error recovery), and `style` with its
-///   raw text; everything else is dropped, with its content when it is on
+///   raw text up to (not including) the first end tag a parser would take as its end;
+///   everything else is dropped, with its content when it is on
 ///   ``HTMLAllowList/removedWithContent``;
-/// - only allowed attributes, the first of each name, double-quoted;
-/// - text as it came, with `<` escaped: character references are left for SwiftSoup to decode;
+/// - the first `body` start tag, for its attributes;
+/// - only allowed attributes, the first of each name, double-quoted with `"` escaped;
+/// - text as it came, with `<` escaped: character references are left for SwiftSoup to decode,
+///   and an empty comment keeps two pieces of text from joining into one;
 /// - an end tag for every start tag written, in order, never more than `maximumDepth` deep.
 ///
-/// It decides the tree's shape, never what is safe: the second pass checks everything again.
+/// So the only text of the sender's that reaches SwiftSoup is text without `<`, attribute values
+/// without `"` and style sheets without their end tag: SwiftSoup reads exactly the tags written
+/// here, however the input was meant to confuse a tokeniser. It decides the tree's shape, never
+/// what is safe: the second pass checks every element, attribute and style again.
 /// Formatting elements a browser would reopen are reopened at most
 /// ``maximumReopenedFormattingElements`` at a time (per table cell), and within a budget of
 /// written bytes the size of the input, so the output stays proportional to the input.
+///
+/// Every loop of the pass adds its iterations to ``Result/steps`` (tokens, elements pushed and
+/// popped, entries of the formatting list looked at, attributes read), so that tests can check
+/// that its work stays proportional to the input without timing it.
 struct HTMLNormalizer {
   /// The prefix of every element name written, except `style` and `body`. Short, as it is
   /// written twice per element; no HTML element's name starts with it, and a sender's own
@@ -35,18 +45,20 @@ struct HTMLNormalizer {
   /// How deep written elements may nest.
   let maximumDepth: Int
 
-  /// The rewritten HTML, and whether elements were dropped because they nested too deep.
+  /// The rewritten HTML, whether elements were dropped because they nested too deep, and the
+  /// work done (see above).
   struct Result {
     let html: String
     let depthLimitReached: Bool
+    let steps: Int
   }
 
   func normalize(_ html: String) -> Result {
     var pass = Pass(input: Array(html.utf8), maximumDepth: maximumDepth)
     pass.run()
     return Result(
-      html: String(decoding: pass.output, as: UTF8.self), depthLimitReached: pass.depthLimitReached
-    )
+      html: String(decoding: pass.output, as: UTF8.self), depthLimitReached: pass.depthLimitReached,
+      steps: pass.steps)
   }
 }
 
@@ -87,6 +99,7 @@ private struct Pass {
   let maximumDepth: Int
   var output: [UInt8] = []
   var depthLimitReached = false
+  var steps = 0
 
   private var position = 0
   private var stack: [Frame] = []
@@ -114,6 +127,7 @@ private struct Pass {
 
   mutating func run() {
     while position < input.count {
+      steps += 1
       let start = position
       while position < input.count, input[position] != Byte.lessThan { position += 1 }
       if position > start { text(start..<position) }
@@ -235,6 +249,7 @@ private struct Pass {
         if index < input.count, input[index] == Byte.greaterThan { return (name, true, index + 1) }
         continue
       }
+      steps += 1
       let nameStart = index
       index += 1
       while index < input.count, !Byte.endsAttributeName(input[index]) { index += 1 }
@@ -369,9 +384,13 @@ private struct Pass {
     case _ where Names.skippedRawText.contains(name):
       position = rawTextEnd(name, from: position)
     case "a":
+      // A link opened inside a link closes it. When a block was opened inside the first link,
+      // a browser moves that block out of it; the block cannot be moved once written, so the
+      // first link stays open around it, and the web view, reading the nested links, moves the
+      // block out as a browser does.
       if let index = lastFormattingEntry(named: "a") {
         let id = formatting[index].id
-        if let frame = formatting[index].frame { pop(to: frame) }
+        if let frame = formatting[index].frame, frame >= (top?.special ?? -1) { pop(to: frame) }
         if let index = formattingIndex(of: id) { formatting.remove(at: index) }
       }
       pushFormatting(name)
@@ -417,10 +436,18 @@ private struct Pass {
     case _ where Names.void.contains(name):
       reconstructFormatting()
       void(name)
-    case "button", "select":
+    case "button":
       if let index = topmost(name), index >= (top?.defaultScope ?? -1) { pop(to: index) }
       reconstructFormatting()
       push(name)
+    case "select":
+      // A `select` inside a `select` ends it, and opens nothing.
+      if let index = topmost(name), index >= (top?.defaultScope ?? -1) {
+        pop(to: index)
+      } else {
+        reconstructFormatting()
+        push(name)
+      }
     case "option", "optgroup":
       if top?.name == "option" { pop() }
       push(name)
@@ -450,6 +477,14 @@ private struct Pass {
       break
     case "li":
       if let index = topmost(name), index >= (top?.listScope ?? -1) { pop(to: index) }
+    case "p":
+      // Without an open paragraph, a browser inserts an empty one.
+      if let index = topmost(name), index >= (top?.defaultScope ?? -1) {
+        pop(to: index)
+      } else {
+        push(name, withAttributes: false)
+        pop()
+      }
     case _ where Names.headings.contains(name):
       if let index = topmost("#h"), index >= (top?.defaultScope ?? -1) { pop(to: index) }
     case _
@@ -505,6 +540,7 @@ private struct Pass {
     _ name: String, withAttributes: Bool = true, rendered: [UInt8]? = nil, foreign: Bool = false,
     integrationPoint: Bool = false
   ) -> Int {
+    steps += 1
     let index = stack.count
     let suppressing = HTMLAllowList.removedWithContent.contains(name)
     var written = false
@@ -549,6 +585,7 @@ private struct Pass {
   }
 
   private mutating func pop() {
+    steps += 1
     let frame = stack.removeLast()
     positions[frame.name]?.removeLast()
     if Names.headings.contains(frame.name) { positions["#h"]?.removeLast() }
@@ -561,6 +598,7 @@ private struct Pass {
       formatting[index].frame = nil
     }
     if frame.marker, let marker = markers.popLast() {
+      steps += formatting.count - marker
       formatting.removeSubrange(marker...)
     }
   }
@@ -588,18 +626,20 @@ private struct Pass {
 
   private var lastMarker: Int { markers.last ?? -1 }
 
-  private func lastFormattingEntry(named name: String) -> Int? {
+  private mutating func lastFormattingEntry(named name: String) -> Int? {
     var index = formatting.count - 1
     while index > lastMarker {
+      steps += 1
       if formatting[index].name == name { return index }
       index -= 1
     }
     return nil
   }
 
-  private func formattingIndex(of id: Int) -> Int? {
+  private mutating func formattingIndex(of id: Int) -> Int? {
     var index = formatting.count - 1
     while index > lastMarker {
+      steps += 1
       if formatting[index].id == id { return index }
       index -= 1
     }
@@ -628,8 +668,12 @@ private struct Pass {
       return
     }
     var first = formatting.count - 1
-    while first > lastMarker + 1, formatting[first - 1].frame == nil { first -= 1 }
+    while first > lastMarker + 1, formatting[first - 1].frame == nil {
+      steps += 1
+      first -= 1
+    }
     for index in first..<formatting.count {
+      steps += 1
       let entry = formatting[index]
       let cost = entry.attributes.count + 2 * (entry.name.utf8.count + HTMLNormalizer.prefix.count)
       guard cost <= reopeningBudget else {

@@ -111,16 +111,15 @@ public struct HTMLSanitizer: Sendable {
 public struct SanitizedHTML: Sendable, Hashable {
   /// The sanitised HTML: a whole document (`<html><head>...</head><body>...</body></html>`).
   public let html: String
-  /// How many remote image addresses were removed because remote images are blocked: CSS
-  /// background and list images removed by this pass, and `img` elements that carry
-  /// `data-mail-remote-image="blocked"` (keeping their `alt`, `width` and `height`).
+  /// How many remote image addresses were removed because remote images are blocked: `img`
+  /// sources, and CSS background and list images.
   ///
-  /// The marker means that this pass, or an earlier one, removed a remote address from that
-  /// image: it is never on an image that keeps an address, and every marked image is counted. A
-  /// second pass over sanitised output therefore counts the marked images again, but not the
-  /// CSS images the first pass removed, which leave no trace. A sender can write the marker on
-  /// an image without an address, and that cannot be told from ours: a UI shows the marker as
-  /// a place only, and takes the count as the fact.
+  /// Each `img` whose remote address was removed carries `data-mail-remote-image="blocked"` and
+  /// keeps its `alt`, `width` and `height`. Only the sanitiser writes that marker (a marker in
+  /// the input is dropped, like any attribute off the allow-list), so a UI can trust both the
+  /// marker and the count: the sender can forge neither. Sanitising the output again therefore
+  /// drops the markers and counts nothing for them, as it can no longer tell them from a
+  /// sender's.
   public let blockedRemoteImages: Int
   /// What limited the result; empty when the whole HTML was sanitised.
   public let problems: [SanitizerProblem]
@@ -253,9 +252,6 @@ private struct CleanTreeBuilder {
     throws
   {
     guard let attributes = source.getAttributes() else { return }
-    // Whether this pass removed a remote image address, or the source carried the marker.
-    var removedRemoteImage = false
-    var markedBySource = false
     for attribute in attributes {
       let key = attribute.getKey().lowercased()
       guard HTMLAllowList.allows(key, on: name) else { continue }
@@ -271,7 +267,7 @@ private struct CleanTreeBuilder {
           if css.remoteImagesAllowed {
             try copy.attr(key, address)
           } else {
-            removedRemoteImage = true
+            blockedImages += 1
             try copy.attr(HTMLAllowList.blockedImageAttribute, HTMLAllowList.blockedImageValue)
           }
         case .rejected:
@@ -280,21 +276,9 @@ private struct CleanTreeBuilder {
       case "style":
         let declarations = css.declarations(value)
         if !declarations.isEmpty { try copy.attr(key, declarations) }
-      case HTMLAllowList.blockedImageAttribute:
-        // Never kept beside an address: removed below when one is.
-        if value == HTMLAllowList.blockedImageValue {
-          markedBySource = true
-          if !copy.hasAttr(key) { try copy.attr(key, value) }
-        }
       default:
         try copy.attr(key, value)
       }
-    }
-    guard name == "img", removedRemoteImage || markedBySource else { return }
-    if copy.hasAttr("src") {
-      try copy.removeAttr(HTMLAllowList.blockedImageAttribute)
-    } else {
-      blockedImages += 1
     }
   }
 }

@@ -210,7 +210,12 @@ enum SanitizerFixtures {
     for policy in [RemoteImagePolicy.blocked, .allowed] {
       let once = sanitise(input, policy)
       let twice = sanitise(once.html, policy)
-      #expect(twice.html == once.html, "\(input)")
+      // Except for the marks on blocked remote images, which only the sanitiser writes: the
+      // second pass takes them for a sender's and drops them.
+      let unmarked = once.html.replacingOccurrences(
+        of: " data-mail-remote-image=\"blocked\"", with: "")
+      #expect(twice.html == unmarked, "\(input)")
+      #expect(sanitise(twice.html, policy).html == twice.html, "\(input)")
     }
   }
 
@@ -380,18 +385,14 @@ enum SanitizerFixtures {
     #expect(!result.html.contains("evil.example"))
   }
 
-  @Test func theBlockedMarkerIsOnlyWhereNoAddressIsKeptAndIsAlwaysCounted() {
-    // A marked image without an address (as an earlier pass leaves it) keeps the marker and is
-    // counted, so a second pass agrees with the first on the images.
-    let first = sanitise("<img src=https://t.example/a.png alt=a><img src=cid:b>")
-    let second = sanitise(first.html)
-    #expect(second.html == first.html)
-    #expect(first.blockedRemoteImages == 1 && second.blockedRemoteImages == 1)
-    // A marker the sender wrote cannot be told from ours: kept, and counted.
-    #expect(
-      sanitise("<img data-mail-remote-image=blocked alt=a><img data-mail-remote-image=x>").html
-        == sanitisedDocument(body: "<img data-mail-remote-image=\"blocked\" alt=\"a\" /><img />"))
-    #expect(sanitise("<img data-mail-remote-image=blocked>").blockedRemoteImages == 1)
+  @Test func theBlockedMarkerIsWrittenOnlyByTheSanitiser() {
+    // A marker in the input is dropped and not counted, whatever it is on.
+    let forged = sanitise(
+      "<img data-mail-remote-image=blocked alt=a><img data-mail-remote-image=x>"
+        + "<p data-mail-remote-image=blocked>t</p>")
+    #expect(forged.html == sanitisedDocument(body: "<img alt=\"a\" /><img /><p>t</p>"))
+    #expect(forged.blockedRemoteImages == 0)
+    #expect(!forged.hasBlockedRemoteImages)
     // Never beside an address that is kept, before or after the address, nor counted then.
     for policy in [RemoteImagePolicy.blocked, .allowed] {
       let local = sanitise(
@@ -408,10 +409,29 @@ enum SanitizerFixtures {
         == sanitisedDocument(
           body: "<img src=\"https://t.example/x\" /><img src=\"https://t.example/y\" />"))
     #expect(allowed.blockedRemoteImages == 0)
-    // A removed address and the sender's marker on one image count once.
+    // A removed address and the sender's marker on one image: one marker, counted once.
     let both = sanitise("<img data-mail-remote-image=blocked src=https://t.example/x>")
     #expect(both.html == sanitisedDocument(body: "<img data-mail-remote-image=\"blocked\" />"))
     #expect(both.blockedRemoteImages == 1)
+    // Sanitising the output again drops the markers, which it cannot tell from a sender's.
+    let first = sanitise("<img src=https://t.example/a.png alt=a><img src=cid:b>")
+    #expect(first.blockedRemoteImages == 1)
+    let second = sanitise(first.html)
+    #expect(second.html == sanitisedDocument(body: "<img alt=\"a\" /><img src=\"cid:b\" />"))
+    #expect(second.blockedRemoteImages == 0)
+  }
+
+  @Test func theOutputCheckRejectsLinksABrowserWouldRepair() {
+    for link in [
+      "https:javascript:alert(1)", "http:\\\\evil.example", "https:///evil.example",
+      "http://\\evil.example", "https:evil.example", "javascript:alert(1)", "http://",
+      "//evil.example", "data:text/html,x",
+    ] {
+      #expect(!SanitizerOutputCheck.isSafeLink(link), "\(link)")
+      #expect(!SanitizerOutputCheck.isSafeImage(link, remoteImagesAllowed: true), "\(link)")
+    }
+    #expect(SanitizerOutputCheck.isSafeLink("https://example.com/"))
+    #expect(SanitizerOutputCheck.isSafeImage("https://t.example/a.png", remoteImagesAllowed: true))
   }
 
   // MARK: Foreign content and mutation XSS

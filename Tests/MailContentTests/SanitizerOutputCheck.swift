@@ -5,14 +5,41 @@ import SwiftSoup
 /// Checks sanitised output the way a browser would meet it: the output is parsed again, and
 /// every element, attribute and piece of CSS of the parsed tree is checked.
 ///
-/// Not fully independent of the sanitiser: elements and attributes are checked against
-/// ``HTMLAllowList``, and CSS is read with the sanitiser's own ``CSSTokenizer``. What is written
-/// here on its own: the address rules (``isSafeLink(_:)``, ``isSafeImage(_:remoteImagesAllowed:)``),
-/// the list of CSS functions a browser may meet (``cssFunctions``), and a crude second CSS check
-/// on the text itself, with CSS escapes and comments undone by a few lines of its own
-/// (``crudeCSSViolations(_:remoteImagesAllowed:)``), so that a tokeniser fault that hides a load
-/// from both the sanitiser and the first check is still caught.
+/// Written independently of the sanitiser's code: its own lists of the elements and attributes
+/// that cannot run code or load anything (``inertElements``, ``inertAttributes``), its own
+/// address rules (``isSafeLink(_:)``, ``isSafeImage(_:remoteImagesAllowed:)``), its own list of
+/// the CSS functions a browser may meet (``cssFunctions``), and a crude CSS check on the text
+/// itself, with CSS escapes and comments undone by a few lines of its own
+/// (``crudeCSSViolations(_:remoteImagesAllowed:)``). The one piece shared with the sanitiser is
+/// the CSS tokeniser (``CSSTokenizer``) of the finer CSS check; a tokeniser fault that hid a load
+/// from both would still be caught by the crude check.
 enum SanitizerOutputCheck {
+  /// Elements that neither run code, embed another document, load anything by themselves nor
+  /// change how the parser reads what follows (`style` is checked on its own).
+  static let inertElements: Set<String> = [
+    "html", "head", "body", "a", "abbr", "acronym", "address", "article", "aside", "b", "bdi",
+    "bdo", "big", "blockquote", "br", "caption", "center", "cite", "code", "col", "colgroup", "dd",
+    "del", "details", "dfn", "div", "dl", "dt", "em", "figcaption", "figure", "font", "footer",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i", "img", "ins", "kbd", "li", "main",
+    "mark", "nav", "ol", "p", "pre", "q", "rp", "rt", "ruby", "s", "samp", "section", "small",
+    "span", "strike", "strong", "style", "sub", "summary", "sup", "table", "tbody", "td", "tfoot",
+    "th", "thead", "time", "tr", "tt", "u", "ul", "var", "wbr",
+  ]
+
+  /// Attributes that hold no address and run nothing (`href`, `src` and `style` are checked on
+  /// their own, and so is ``remoteImageMarker``).
+  static let inertAttributes: Set<String> = [
+    "abbr", "align", "alink", "alt", "bgcolor", "border", "cellpadding", "cellspacing", "class",
+    "color", "colspan", "datetime", "dir", "face", "frame", "headers", "height", "hspace", "id",
+    "lang", "link", "name", "noshade", "nowrap", "open", "reversed", "rowspan", "rules", "scope",
+    "size", "span", "start", "summary", "text", "title", "type", "valign", "value", "vlink",
+    "vspace", "width",
+  ]
+
+  /// The sanitiser's mark on an image whose remote address it removed: only on an `img` without
+  /// `src`, only with this value.
+  static let remoteImageMarker = (name: "data-mail-remote-image", value: "blocked")
+
   /// The CSS functions a browser may meet in sanitised output: colours, maths, transforms,
   /// gradients, and the selector functions; `url` is checked on its own.
   static let cssFunctions: Set<String> = [
@@ -28,18 +55,22 @@ enum SanitizerOutputCheck {
   static func violations(_ html: String, remoteImagesAllowed: Bool = false) throws -> [String] {
     let document = try SwiftSoup.parseHTML(html)
     var found: [String] = []
-    let structure: Set<String> = ["#root", "html", "head", "body"]
     for element in try document.getAllElements() {
       let name = element.tagNameNormal()
-      if !HTMLAllowList.elements.contains(name) && !structure.contains(name) {
+      if !inertElements.contains(name) && name != "#root" {
         found.append("element <\(name)>")
       }
       for attribute in element.getAttributes() ?? Attributes() {
         let key = attribute.getKey().lowercased()
         let value = attribute.getValue()
         if key.hasPrefix("on") { found.append("event handler \(key) on <\(name)>") }
-        if !HTMLAllowList.allows(key, on: name) { found.append("attribute \(key) on <\(name)>") }
         switch key {
+        case _ where inertAttributes.contains(key):
+          break
+        case remoteImageMarker.name:
+          if name != "img" || value != remoteImageMarker.value || element.hasAttr("src") {
+            found.append("marker \(key)=\(value) on <\(name)>")
+          }
         case "href":
           if !isSafeLink(value) { found.append("link \(value)") }
         case "src":
@@ -49,7 +80,7 @@ enum SanitizerOutputCheck {
         case "style":
           found += cssViolations(value, remoteImagesAllowed: remoteImagesAllowed)
         default:
-          break
+          found.append("attribute \(key) on <\(name)>")
         }
       }
       if name == "style" {
@@ -62,14 +93,26 @@ enum SanitizerOutputCheck {
 
   /// A link a browser may follow: `http`, `https`, `mailto`, or a fragment. The value is the
   /// parsed (entity-decoded) attribute, so it must already be clean: no white space or control
-  /// characters at all.
+  /// characters at all, and an `http` or `https` address written out in full (`https://` and a
+  /// host), leaving nothing for a browser's URL parser to repair: `https:javascript:x`,
+  /// `http:\\host` and `https:///host` are not accepted.
   static func isSafeLink(_ value: String) -> Bool {
     guard !value.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) else {
       return false
     }
     let lower = value.lowercased()
-    return lower.hasPrefix("http://") || lower.hasPrefix("https://")
-      || lower.hasPrefix("mailto:") || lower.hasPrefix("#")
+    if lower.hasPrefix("mailto:") || lower.hasPrefix("#") { return true }
+    return isFullWebAddress(lower)
+  }
+
+  /// Whether `address` (in lower case) starts with `http://` or `https://` and then a host:
+  /// neither a further slash nor a backslash.
+  static func isFullWebAddress(_ address: String) -> Bool {
+    for prefix in ["http://", "https://"] where address.hasPrefix(prefix) {
+      guard let first = address.dropFirst(prefix.count).first else { return false }
+      return first != "/" && first != "\\"
+    }
+    return false
   }
 
   /// An image address that loads nothing remote (or, when allowed, only from http(s)).
@@ -83,8 +126,7 @@ enum SanitizerOutputCheck {
       let type = lower.dropFirst("data:".count).prefix { $0 != ";" && $0 != "," }
       return type != "image/svg+xml" && lower.contains(",")
     }
-    if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return remoteImagesAllowed }
-    return false
+    return remoteImagesAllowed && isFullWebAddress(lower)
   }
 
   /// What is wrong with a piece of CSS as a browser reads it.

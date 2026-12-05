@@ -1,3 +1,4 @@
+import SwiftSoup
 import Testing
 
 @testable import MailContent
@@ -8,9 +9,19 @@ import Testing
 @Suite struct HTMLNormalizerTests {
   /// Checks the first pass's output: only renamed elements (and `style`, `body`, empty
   /// comments), every end tag matching the last open start tag, never deeper than
-  /// `maximumDepth`, nothing left open. Returns the deepest nesting seen, and what is wrong
-  /// (`nil` when nothing is).
-  static func structure(of html: String, maximumDepth: Int) -> (depth: Int, problem: String?) {
+  /// `maximumDepth`, nothing left open, no `<` in text. Returns the deepest nesting seen, every
+  /// element written with its depth (in order), and what is wrong (`nil` when nothing is).
+  static func structure(of html: String, maximumDepth: Int) -> (
+    depth: Int, elements: [String], problem: String?
+  ) {
+    var elements: [String] = []
+    let (depth, problem) = structure(of: html, maximumDepth: maximumDepth, into: &elements)
+    return (depth, elements, problem)
+  }
+
+  private static func structure(of html: String, maximumDepth: Int, into elements: inout [String])
+    -> (depth: Int, problem: String?)
+  {
     let bytes = Array(html.utf8)
     let prefix = Array(("<" + HTMLNormalizer.prefix).utf8)
     let endPrefix = Array(("</" + HTMLNormalizer.prefix).utf8)
@@ -39,11 +50,19 @@ import Testing
         index += 7
       } else if starts(Array("<style>".utf8), at: index) {
         guard open.count < maximumDepth else { return (deepest, "style beyond the limit") }
-        let close = Array("</style>".utf8)
+        // The first end tag a parser would take as the style's end must be the one written.
         var end = index + 7
-        while end < bytes.count, !starts(close, at: end) { end += 1 }
-        guard end < bytes.count else { return (deepest, "unclosed style") }
-        index = end + close.count
+        while end + 8 <= bytes.count {
+          let candidate = String(decoding: bytes[end..<end + 8], as: UTF8.self).lowercased()
+          if candidate.hasPrefix("</style"),
+            [" ", "\t", "\n", "\r", "\u{0C}", "/", ">"].contains(candidate.last)
+          {
+            break
+          }
+          end += 1
+        }
+        guard starts(Array("</style>".utf8), at: end) else { return (deepest, "style end") }
+        index = end + 8
       } else if starts(Array("<body".utf8), at: index) {
         index = after(UInt8(ascii: ">"), from: index)
       } else if starts(endPrefix, at: index) {
@@ -60,6 +79,7 @@ import Testing
         }
         let name = String(decoding: bytes[(index + prefix.count)..<nameEnd], as: UTF8.self)
         guard HTMLAllowList.elements.contains(name) else { return (deepest, "element \(name)") }
+        elements.append("\(open.count) \(name)")
         open.append(name)
         deepest = max(deepest, open.count)
         guard open.count <= maximumDepth else { return (deepest, "deeper than the limit") }
@@ -76,27 +96,133 @@ import Testing
 
   // MARK: Hostile input
 
-  @Test(arguments: HostileShape.all) func hostileShapesAreWrittenWellNestedAndProportionate(
-    shape: HostileShape
-  ) throws {
-    let input = shape.build(3_000)
-    let maximumDepth = HTMLSanitizer.defaultMaximumDepth
-    let normalized = HTMLNormalizer(maximumDepth: maximumDepth).normalize(input)
-    let structure = Self.structure(of: normalized.html, maximumDepth: maximumDepth)
-    #expect(structure.problem == nil, "\(shape.name)")
-    // Elements reopened after blocks are within a budget the size of the input; each start
-    // tag adds at most its matching end tag.
-    #expect(normalized.html.utf8.count <= 3 * input.utf8.count + 100, "\(shape.name)")
-    #expect(normalized.depthLimitReached == (structure.depth == maximumDepth), "\(shape.name)")
-
-    let result = sanitise(input)
-    #expect(result.problems.allSatisfy { $0 == .depthLimitReached }, "\(shape.name)")
-    #expect(try SanitizerOutputCheck.violations(result.html).isEmpty, "\(shape.name)")
+  /// The elements of SwiftSoup's reading of the first pass's output, each with its depth among
+  /// them, in document order: the same list as ``structure(of:maximumDepth:)`` gives when
+  /// SwiftSoup reads the output exactly as the first pass wrote it.
+  static func parsedElements(of html: String) throws -> [String] {
+    var elements: [String] = []
+    var stack: [(Element, Int)] = try SwiftSoup.parseHTML(html).children().array().reversed()
+      .map { ($0, 0) }
+    while let (element, depth) = stack.popLast() {
+      let name = element.tagNameNormal()
+      var childDepth = depth
+      if name.hasPrefix(HTMLNormalizer.prefix) {
+        elements.append("\(depth) \(name.dropFirst(HTMLNormalizer.prefix.count))")
+        childDepth += 1
+      }
+      stack += element.children().array().reversed().map { ($0, childDepth) }
+    }
+    return elements
   }
 
-  @Test(arguments: SanitizerFixtures.all) func fixturesAreWrittenWellNested(input: String) {
+  /// The most steps the first pass may take per input byte, and the most bytes the first pass
+  /// and the whole sanitiser may write per input byte, whatever the input.
+  static let stepsPerByte = 4
+  static let normalizedBytesPerByte = 3
+  static let sanitisedBytesPerByte = 4
+
+  /// The guard against work more than linear in the input, without timing anything: for every
+  /// hostile shape, at a size where quadratic work would be hundreds of steps per byte, the
+  /// first pass's steps and output, and the sanitiser's output, stay within a constant per
+  /// input byte, and the cost per byte does not grow from a quarter of that size. What the first
+  /// pass writes is well nested and at most the depth limit deep, so that SwiftSoup reads it with
+  /// constant work per tag (every end tag closes the current element; nothing it holds is a
+  /// formatting element it would reopen).
+  @Test(arguments: HostileShape.all) func workStaysProportionalToTheInput(shape: HostileShape)
+    throws
+  {
+    let maximumDepth = HTMLSanitizer.defaultMaximumDepth
+    var costs: [Double] = []
+    for count in [2_000, 8_000] {
+      let input = shape.build(count)
+      let bytes = input.utf8.count
+      let normalized = HTMLNormalizer(maximumDepth: maximumDepth).normalize(input)
+      let label = "\(shape.name) x\(count): \(normalized.steps) steps for \(bytes) bytes"
+      #expect(normalized.steps <= Self.stepsPerByte * bytes + 100, "\(label)")
+      #expect(
+        normalized.html.utf8.count <= Self.normalizedBytesPerByte * bytes + 100, "\(label)")
+      let structure = Self.structure(of: normalized.html, maximumDepth: maximumDepth)
+      #expect(structure.problem == nil, "\(label)")
+      #expect(normalized.depthLimitReached == (structure.depth == maximumDepth), "\(label)")
+      costs.append(Double(normalized.steps) / Double(bytes))
+
+      let result = sanitise(input)
+      #expect(
+        result.html.utf8.count <= Self.sanitisedBytesPerByte * bytes + 200,
+        "\(label): \(result.html.utf8.count) bytes written")
+      #expect(result.problems.allSatisfy { $0 == .depthLimitReached }, "\(label)")
+      #expect(try SanitizerOutputCheck.violations(result.html).isEmpty, "\(label)")
+    }
+    #expect(costs[1] <= costs[0] * 1.25 + 0.1, "\(shape.name): steps per byte \(costs)")
+  }
+
+  @Test(arguments: SanitizerFixtures.all) func fixturesAreWrittenWellNested(input: String) throws {
     let normalized = HTMLNormalizer(maximumDepth: 8).normalize(input)
-    #expect(Self.structure(of: normalized.html, maximumDepth: 8).problem == nil, "\(input)")
+    let structure = Self.structure(of: normalized.html, maximumDepth: 8)
+    #expect(structure.problem == nil, "\(input)")
+    #expect(try Self.parsedElements(of: normalized.html) == structure.elements, "\(input)")
+  }
+
+  /// Random sequences of the markup that tokenisers disagree about: whatever the first pass
+  /// reads, SwiftSoup reads its output as the tree it wrote, and the sanitiser's output is safe
+  /// and does not change when sanitised again.
+  @Test func randomMarkupIsWrittenAsItIsRead() throws {
+    let pieces = [
+      "<b>", "</b>", "<i id=\"a\">", "</i>", "<a href=\"https://e.com/?a=1&amp;b\">", "</a>",
+      "<p>", "</p>", "<div title='x\"y'>", "</div>", "<table>", "<tr>", "<td>", "</td>",
+      "</table>", "<li>", "<ul>", "</ul>", "<h1>", "</h2>", "<font color=red>", "</font>",
+      "<span class=c", ">", "/>", "<br>", "</br>", "<img src=cid:a alt=\"<b>\">",
+      "<img src=https://t.example/a.png>", "<style>", "</style>", "</STYLE ", "<script>",
+      "</script>", "<textarea>", "</textarea>", "<title>", "</title>", "<xmp>", "</xmp>",
+      "<noscript>", "</noscript>", "<svg>", "</svg>", "<math>", "<mtext>", "<foreignObject>",
+      "<![CDATA[", "]]>", "<!--", "-->", "--!>", "<!doctype html>", "<?xml?>", "<x-b>", "</x-b>",
+      "<x-script>", "<select>", "<option>", "<button>", "<template>", "</template>",
+      "<plaintext>", "&amp;", "&lt;", "&", "amp;", "&#x3c;", "&#0;", "\u{0}", "<", ">", "\"",
+      "'", "=", " ", "text", "Привет", "<o:p>", "</o:p>", "<body bgcolor=red>", "</body>",
+      "<html>", "<head>", "</head>", "<caption>", "<col>", "<colgroup>", "<tbody>", "<th>",
+      "<dd>", "<dt>", "<center>", "<pre>\n", "<p style='color:red'>", "<a name=x>",
+    ]
+    var generator = SeededGenerator(seed: 0x5EED)
+    for round in 0..<400 {
+      var input = ""
+      for _ in 0..<Int.random(in: 1...60, using: &generator) {
+        input += pieces.randomElement(using: &generator)!
+      }
+      let normalized = HTMLNormalizer(maximumDepth: 8).normalize(input)
+      let structure = Self.structure(of: normalized.html, maximumDepth: 8)
+      #expect(structure.problem == nil, "\(round): \(input)")
+      #expect(
+        try Self.parsedElements(of: normalized.html) == structure.elements, "\(round): \(input)")
+      for policy in [RemoteImagePolicy.blocked, .allowed] {
+        let once = sanitise(input, policy)
+        #expect(
+          try SanitizerOutputCheck.violations(once.html, remoteImagesAllowed: policy == .allowed)
+            .isEmpty, "\(round): \(input) -> \(once.html)")
+        let unmarked = once.html.replacingOccurrences(
+          of: " data-mail-remote-image=\"blocked\"", with: "")
+        #expect(sanitise(once.html, policy).html == unmarked, "\(round): \(input)")
+      }
+    }
+  }
+
+  @Test func theFirstPassWritesOnlyWhatItsReaderCannotMisread() {
+    func normalize(_ html: String) -> String {
+      HTMLNormalizer(maximumDepth: 256).normalize(html).html
+    }
+    // Attribute values double-quoted, quotes escaped, character references left to the parser.
+    #expect(
+      normalize("<p title='a\"b&amp;c' class=x CLASS=y onclick=z>t")
+        == "<x-p title=\"a&quot;b&amp;c\" class=\"x\">t</x-p>")
+    // `<` in text escaped; `&` kept for the parser to decode.
+    #expect(normalize("a<1 &lt; b") == "a&lt;1 &lt; b")
+    // A style ends where a parser ends it, whatever case and what follows the name.
+    #expect(
+      normalize("<style>a</stylex>b</STYLE\tc>d") == "<style>a</stylex>b</style>d")
+    #expect(normalize("<style>a</style") == "<style>a</style</style>")
+    // NUL: kept in text (the parser drops it), and a tag name holding it is not an allowed one.
+    #expect(normalize("a\u{0}b<b\u{0}>c</b\u{0}>") == "a\u{0}bc")
+    // A sender's own `x-` elements are not taken for the first pass's.
+    #expect(normalize("<x-b>t</x-b><x-style>u</x-style>") == "tu")
   }
 
   @Test func aFloodOfFormattingElementsStopsAtTheDepthLimit() throws {
@@ -186,6 +312,8 @@ import Testing
 
   @Test func removedElementsEndWhereABrowserEndsThem() {
     #expect(sanitise("<button>a<button>b</button>c").html == sanitisedDocument(body: "c"))
+    // A `select` inside a `select` ends it.
+    #expect(sanitise("<select>a<select>b<select>c").html == sanitisedDocument(body: "b"))
     #expect(
       sanitise("<div><select><option>a</div>b").html == sanitisedDocument(body: "<div></div>b"))
     #expect(sanitise("<svg><g><p>out</p></g></svg>").html == sanitisedDocument(body: "<p>out</p>"))

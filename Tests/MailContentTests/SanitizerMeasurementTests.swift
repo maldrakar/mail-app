@@ -4,7 +4,7 @@ import Testing
 
 /// How long sanitising takes on newsletter-like HTML of 1 MB and 5 MB (0021's open point on
 /// SwiftSoup's speed), and on hostile shapes (``HostileShape``) at the repetition counts in
-/// `MAIL_SANITIZER_MEASURE_COUNTS` (by default 20,000 and the largest within 10 MB). A
+/// `MAIL_SANITIZER_MEASURE_COUNTS` (by default the largest within the input limit and half of it). A
 /// measurement, not a check: it runs only when asked for, in a release build, and prints its
 /// numbers.
 ///
@@ -84,17 +84,24 @@ struct SanitizerMeasurementTests {
   }
 
   /// The repetition counts the hostile shapes are measured at: `MAIL_SANITIZER_MEASURE_COUNTS`, a
-  /// comma-separated list in which `max` stands for the largest count within the input size
-  /// limit. By default 20,000 and `max`.
+  /// comma-separated list of counts, in which `max` stands for the largest count within the
+  /// input size limit and `max/N` for that divided by `N`. By default `max/2` and `max`, so that
+  /// the two times show whether doubling the input doubles the time.
   static var counts: [String] {
-    let list = ProcessInfo.processInfo.environment["MAIL_SANITIZER_MEASURE_COUNTS"] ?? "20000,max"
+    let list = ProcessInfo.processInfo.environment["MAIL_SANITIZER_MEASURE_COUNTS"] ?? "max/2,max"
     return list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+  }
+
+  static func repetitions(_ count: String, of shape: HostileShape) -> Int? {
+    guard count.hasPrefix("max") else { return Int(count) }
+    let largest = shape.largestCount(within: HTMLSanitizer.defaultMaximumInputBytes)
+    guard let divisor = Int(count.dropFirst("max/".count)) else { return largest }
+    return largest / divisor
   }
 
   @Test(arguments: HostileShape.all) func sanitiseHostileShape(shape: HostileShape) {
     for count in Self.counts {
-      let repetitions = count == "max" ? shape.largestCount(within: 10 * 1_024 * 1_024) : Int(count)
-      guard let repetitions else { continue }
+      guard let repetitions = Self.repetitions(count, of: shape) else { continue }
       let html = shape.build(repetitions)
       var result: SanitizedHTML?
       let time = ContinuousClock().measure { result = HTMLSanitizer().sanitize(html) }
@@ -107,7 +114,9 @@ struct SanitizerMeasurementTests {
 }
 
 /// An input shape that makes an HTML tree builder do more than linear work if nothing bounds it:
-/// many elements kept open at once, which later tokens search through or rebuild.
+/// many elements kept open at once, which later tokens search through or rebuild. The first two
+/// are the shapes that took SwiftSoup alone 146 s (40,000 repetitions, 469 KB) and 12.5 s
+/// (140 KB).
 struct HostileShape: Sendable, CustomTestStringConvertible {
   let name: String
   let build: @Sendable (Int) -> String

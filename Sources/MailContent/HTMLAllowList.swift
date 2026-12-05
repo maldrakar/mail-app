@@ -42,7 +42,7 @@ enum HTMLAllowList {
     "details": ["open"],
     "font": ["color", "face", "size"],
     "hr": ["color", "noshade", "size", "width"],
-    "img": ["alt", "border", "height", "hspace", "src", "vspace", "width", blockedImageAttribute],
+    "img": ["alt", "border", "height", "hspace", "src", "vspace", "width"],
     "ins": ["datetime"],
     "li": ["type", "value"],
     "ol": ["reversed", "start", "type"],
@@ -66,8 +66,9 @@ enum HTMLAllowList {
     "ul": ["type"],
   ]
 
-  /// Marks an image whose remote address was removed (value ``blockedImageValue``), so that a
-  /// UI can show the place and offer to load images.
+  /// Marks an image whose remote address the sanitiser removed (value ``blockedImageValue``), so
+  /// that a UI can show the place and offer to load images. Not on the allow-list: only the
+  /// sanitiser writes it, a marker in the input is dropped, so a sender cannot forge it.
   static let blockedImageAttribute = "data-mail-remote-image"
   /// The value of ``blockedImageAttribute``.
   static let blockedImageValue = "blocked"
