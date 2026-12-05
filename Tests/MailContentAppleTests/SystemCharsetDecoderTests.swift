@@ -269,7 +269,7 @@
       let others = [
         "UTF-16", "UTF-16LE", "UTF-32", "Big5-HKSCS", "ISO-2022-JP-2", "ISO-2022-CN",
         "HZ-GB-2312", "EUC-TW", "windows-874", "KOI8-U", "x-mac-cyrillic", "x-mac-thai",
-        "VISCII", "JOHAB",
+        "x-mac-hebrew", "x-mac-arabic", "VISCII", "JOHAB",
       ]
       for charset in Self.hostileCharsets + others {
         let text = decoder.decode(everyByte, charset: charset)

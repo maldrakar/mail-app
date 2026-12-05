@@ -14,8 +14,10 @@
   ///   that the system's iconv opens too (it decodes invalid text), under that name or under
   ///   iconv's own name for the set: the Mac sets CoreFoundation calls `x-mac-cyrillic`,
   ///   `x-mac-ce` and so on. VISCII and JOHAB, which CoreFoundation names but cannot convert,
-  ///   are converted by iconv alone. UTF-7 and its aliases are refused, as browsers refuse
-  ///   them: its base64 runs can hide any text behind ASCII. Names iconv knows and
+  ///   are converted by iconv alone, and so are Mac Hebrew and Mac Arabic (`x-mac-hebrew`,
+  ///   `x-mac-arabic`), where CoreFoundation adds direction overrides around spaces and
+  ///   punctuation. UTF-7 and its aliases are refused, as browsers refuse them: its base64
+  ///   runs can hide any text behind ASCII. Names iconv knows and
   ///   CoreFoundation does not (its own `JAVA`, `C99`, `*-INTERNAL` and the machine-byte-order
   ///   forms, the locale's `char` and `wchar_t`) are never used. An RFC 2231 language suffix
   ///   (`*ja`) is dropped; names with other characters than ASCII letters, digits and `-_.:+`,
@@ -36,13 +38,13 @@
   /// - US-ASCII under a name the built-in tables lack refuses eight-bit bytes (`nil`), as the
   ///   built-in US-ASCII does, rather than reading them as Latin-1.
   /// - Invalid bytes: the text is always decoded, never refused. Text that is valid in its set
-  ///   is converted by CoreFoundation. Otherwise the system's iconv converts it (UTF-32 is
-  ///   read here), and each byte it cannot convert (one that starts no character, or a
-  ///   character cut off at the end) becomes U+FFFD, decoding going on at the next byte (the
-  ///   next code unit in UTF-16 and UTF-32). That is the built-in policy for a UTF-8 body, and
-  ///   it keeps a message readable around a bad byte. iconv's GB18030 lacks the four-byte
-  ///   characters beyond the Basic Multilingual Plane (emoji, rare ideographs); they are
-  ///   decoded here.
+  ///   is converted by CoreFoundation, but for the sets iconv alone converts. Otherwise the
+  ///   system's iconv converts it (UTF-32 is read here), and each byte it cannot convert (one
+  ///   that starts no character, or a character cut off at the end) becomes U+FFFD, decoding
+  ///   going on at the next byte (the next code unit in UTF-16 and UTF-32). That is the
+  ///   built-in policy for a UTF-8 body, and it keeps a message readable around a bad byte.
+  ///   iconv's GB18030 lacks the four-byte characters beyond the Basic Multilingual Plane
+  ///   (emoji, rare ideographs); they are decoded here.
   /// - Stateful sets (ISO-2022-JP, -KR, -CN): the converters consume their escape sequences.
   ///   An ESC (U+001B) that is left (a malformed or unknown escape sequence, or a stray ESC in
   ///   any set) becomes U+FFFD, so a terminal escape sequence never reaches the text through
@@ -75,7 +77,7 @@
       defer { _ = iconv_close(converter) }
       // CoreFoundation drops a code unit cut off at the end without a word.
       if input.count % unit == 0, CFStringIsEncodingAvailable(encoding),
-        let text = Self.strict(input, encoding: encoding)
+        !Self.iconvOnly.contains(encoding), let text = Self.strict(input, encoding: encoding)
       {
         return Self.finished(text)
       }
@@ -144,8 +146,13 @@
       }
     }
 
-    /// iconv's names for sets whose CoreFoundation names it does not know: the Mac sets (whose
-    /// tables in both agree), and VISCII and JOHAB, which CoreFoundation cannot convert.
+    /// iconv's names for sets whose CoreFoundation names it does not know: the Mac sets, and
+    /// VISCII and JOHAB, which CoreFoundation cannot convert. Each byte of the other Mac sets
+    /// reads alike in both, where both convert it (iconv refuses DEL in most of them). Mac
+    /// Hebrew and Mac Arabic do not (``iconvOnly``): CoreFoundation wraps spaces and
+    /// punctuation in direction overrides (U+202D or U+202E, then U+202C) and writes a Hebrew
+    /// ligature as three characters, so 73 and 72 of their 256 byte values read differently
+    /// there, as up to three characters each, where iconv reads one.
     static let iconvNames: [CFStringEncoding: String] = {
       let names: [(CFStringEncodings, String)] = [
         (.macCyrillic, "MacCyrillic"), (.macUkrainian, "MacUkraine"), (.macGreek, "MacGreek"),
@@ -158,6 +165,14 @@
       for (encoding, name) in names { table[CFStringEncoding(encoding.rawValue)] = name }
       return table
     }()
+
+    /// Sets that CoreFoundation could convert but iconv alone does: Mac Hebrew and Mac Arabic,
+    /// which CoreFoundation reads with characters added (see ``iconvNames``), up to three for
+    /// one byte. iconv gives one character per byte.
+    static let iconvOnly: Set<CFStringEncoding> = [
+      CFStringEncoding(CFStringEncodings.macHebrew.rawValue),
+      CFStringEncoding(CFStringEncodings.macArabic.rawValue),
+    ]
 
     /// The CoreFoundation encoding named `name`, when it knows one, can convert it (or iconv
     /// can, under ``iconvNames``), and it is not refused.
