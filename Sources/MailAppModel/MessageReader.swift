@@ -258,10 +258,13 @@ struct ReadingEngine: Sendable {
 }
 
 extension ReadingEngine {
-  /// The engine's own methods.
-  init(_ engine: MailEngine) {
+  /// The engine's own methods; messages are read with `additionalCharsets` for the charsets
+  /// the built-in tables lack.
+  init(_ engine: MailEngine, additionalCharsets: (any CharsetDecoder)? = nil) {
+    let options = MessageReadingOptions(additionalCharsets: additionalCharsets)
     readMessage = { id, images, progress in
-      try await engine.readMessage(id, remoteImages: images, progress: progress)
+      try await engine.readMessage(
+        id, remoteImages: images, options: options, progress: progress)
     }
     setRemoteImagesAllowed = { allowed, sender in
       try await engine.setRemoteImagesAllowed(allowed, for: sender)

@@ -3,6 +3,7 @@
   import AppKit
   import Foundation
   import MailAppModel
+  import MailContentApple
   import MailCredentialsKeychain
   import SwiftUI
 
@@ -51,7 +52,8 @@
 
   extension MailAppEnvironment {
     /// The app's environment: the store in the Application Support directory of the app's
-    /// container (the app is sandboxed, 0019), secrets in the login keychain, servers over IMAP.
+    /// container (the app is sandboxed, 0019), secrets in the login keychain, servers over IMAP,
+    /// the charsets the built-in tables lack decoded by the system (`SystemCharsetDecoder`).
     ///
     /// The data directory is named after the bundle identifier, so it is never the
     /// command-line client's (`mail-app`), even outside the sandbox. A process that is not
@@ -91,6 +93,7 @@
       }
       var environment = MailAppEnvironment(store: store, credentialStore: credentials)
       environment.openedAttachmentsDirectory = openedAttachments
+      environment.additionalCharsets = SystemCharsetDecoder()
       return environment
     }
   }

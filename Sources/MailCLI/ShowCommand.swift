@@ -420,7 +420,10 @@ struct NamedMessage: Sendable {
     let (id, account) = (id, account)
     let opened: OpenedMessage
     do {
-      opened = try await engine.readMessage(id, remoteImages: remoteImages) {
+      opened = try await engine.readMessage(
+        id, remoteImages: remoteImages,
+        options: MessageReadingOptions(additionalCharsets: context.environment.additionalCharsets)
+      ) {
         progress.report($0)
       }
     } catch let error as BodyFetchError where error.storeBusy {

@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import MailContent
 import MailModel
 import MailStore
 
@@ -313,15 +314,18 @@ struct MessagesCommand: RunnableCommand {
     }
 
     let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    // Encoded-words that sync kept as written (charsets the built-in tables lack) are decoded.
+    let charsets = context.environment.additionalCharsets
     if context.json {
       let infos = page.messages.map { message in
-        MessageInfo(
+        let header = StoredHeaderText.decode(message.header, additionalCharsets: charsets)
+        return MessageInfo(
           id: message.id.description, account: message.accountID.description,
           mailbox: paths[message.mailboxID] ?? "", uid: message.header.uid,
           date: message.header.receivedDate, sentDate: message.header.sentDate,
-          from: message.header.from.map(JSONOutput.Address.init),
-          to: message.header.to.map(JSONOutput.Address.init),
-          cc: message.header.cc.map(JSONOutput.Address.init), subject: message.header.subject,
+          from: header.from.map(JSONOutput.Address.init),
+          to: header.to.map(JSONOutput.Address.init),
+          cc: header.cc.map(JSONOutput.Address.init), subject: header.subject,
           flags: JSONOutput.flagNames(message.header.flags),
           keywords: message.header.keywords.sorted(), size: message.header.size,
           messageId: message.header.messageIDHeader)
@@ -345,7 +349,7 @@ struct MessagesCommand: RunnableCommand {
     ]
     var table = Table(columns: columns)
     for message in page.messages {
-      let header = message.header
+      let header = StoredHeaderText.decode(message.header, additionalCharsets: charsets)
       var row = [
         Cell(message.id.description), Cell(context.formatDate(header.receivedDate)),
         Cell(Self.flagLetters(header.flags), header.flags.contains(.seen) ? nil : .bold),

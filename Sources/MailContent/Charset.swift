@@ -18,19 +18,31 @@ package enum Charset: Sendable {
     if let star = name.firstIndex(of: "*") { name = String(name[..<star]) }
     name = String(name.map { $0 == "_" ? "-" : $0 })
     switch name {
-    case "utf-8", "utf8": self = .utf8
-    case "us-ascii", "ascii", "ansi-x3.4-1968", "iso646-us": self = .ascii
-    case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "l1", "iso-ir-100", "cp819":
+    // Every IANA alias of each set is here (with `_` read as `-`), so that no other decoder is
+    // asked for a set these tables own.
+    case "utf-8", "utf8", "csutf8": self = .utf8
+    case "us-ascii", "ascii", "ansi-x3.4-1968", "iso646-us", "iso-ir-6", "ansi-x3.4-1986",
+      "iso-646.irv:1991", "us", "ibm367", "cp367", "csascii":
+      self = .ascii
+    case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "l1", "iso-ir-100", "cp819",
+      "iso-8859-1:1987", "ibm819", "csisolatin1":
       self = .latin1
-    case "iso-8859-15", "iso8859-15", "latin-9", "latin9": self = .table(Self.latin9)
-    case "windows-1251", "cp1251", "x-cp1251", "win-1251": self = .table(Self.windows1251)
-    case "windows-1252", "cp1252", "x-cp1252", "win-1252": self = .table(Self.windows1252)
-    case "windows-1250", "cp1250", "x-cp1250": self = .table(Self.windows1250)
-    case "koi8-r", "koi8r", "koi8": self = .table(Self.koi8R)
-    case "koi8-u", "koi8u": self = .table(Self.koi8U)
-    case "iso-8859-5", "iso8859-5", "cyrillic": self = .table(Self.isoCyrillic)
-    case "iso-8859-2", "iso8859-2", "latin2", "latin-2": self = .table(Self.latin2)
-    case "ibm866", "cp866", "866": self = .table(Self.ibm866)
+    case "iso-8859-15", "iso8859-15", "latin-9", "latin9", "csiso885915":
+      self = .table(Self.latin9)
+    case "windows-1251", "cp1251", "x-cp1251", "win-1251", "cswindows1251":
+      self = .table(Self.windows1251)
+    case "windows-1252", "cp1252", "x-cp1252", "win-1252", "cswindows1252":
+      self = .table(Self.windows1252)
+    case "windows-1250", "cp1250", "x-cp1250", "cswindows1250": self = .table(Self.windows1250)
+    case "koi8-r", "koi8r", "koi8", "cskoi8r": self = .table(Self.koi8R)
+    case "koi8-u", "koi8u", "cskoi8u": self = .table(Self.koi8U)
+    case "iso-8859-5", "iso8859-5", "cyrillic", "iso-8859-5:1988", "iso-ir-144",
+      "csisolatincyrillic":
+      self = .table(Self.isoCyrillic)
+    case "iso-8859-2", "iso8859-2", "latin2", "latin-2", "iso-8859-2:1987", "iso-ir-101", "l2",
+      "csisolatin2":
+      self = .table(Self.latin2)
+    case "ibm866", "cp866", "866", "csibm866": self = .table(Self.ibm866)
     default: return nil
     }
   }

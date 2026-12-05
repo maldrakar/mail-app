@@ -16,7 +16,23 @@
 package enum HeaderText {
   /// Decodes a raw header value. `additional` decodes the charsets the built-in tables lack.
   package static func decode(_ raw: [UInt8], additional: (any CharsetDecoder)? = nil) -> String {
-    let bytes = unfold(raw)
+    decode(unfolded: unfold(raw), additional: additional, builtIn: true)
+  }
+
+  /// Decodes the encoded-words that header text decoded with the built-in tables only kept as
+  /// written because their charset is not built in (``StoredHeaderText``). Words in a built-in
+  /// charset stay as they are: they were decoded already, or are invalid. Nothing is unfolded.
+  package static func decodeRemainingWords(_ text: [UInt8], additional: any CharsetDecoder)
+    -> String
+  {
+    decode(unfolded: text, additional: additional, builtIn: false)
+  }
+
+  /// Decodes unfolded header text; with `builtIn` off, only words in charsets the built-in
+  /// tables lack are decoded (by `additional`).
+  private static func decode(
+    unfolded bytes: [UInt8], additional: (any CharsetDecoder)?, builtIn: Bool
+  ) -> String {
     var output = ""
     var pendingText: [UInt8] = []  // raw bytes not yet appended
     // Adjacent words in one charset are collected here, appended in place (never copied), so
@@ -48,7 +64,8 @@ package enum HeaderText {
     var index = 0
     while index < bytes.count {
       if bytes[index] == UInt8(ascii: "="),
-        let word = encodedWord(in: bytes, at: index, additional: additional, &scan)
+        let word = encodedWord(
+          in: bytes, at: index, additional: additional, builtIn: builtIn, &scan)
       {
         flushText()
         if let decoded = word.decoded {
@@ -146,7 +163,8 @@ package enum HeaderText {
   /// Parses `=?charset?encoding?text?=` starting at `start`, or returns `nil` when there is no
   /// well-formed encoded-word there. `decoded` is `nil` when the encoding or its text is invalid.
   private static func encodedWord(
-    in bytes: [UInt8], at start: Int, additional: (any CharsetDecoder)?, _ scan: inout TextScan
+    in bytes: [UInt8], at start: Int, additional: (any CharsetDecoder)?, builtIn: Bool,
+    _ scan: inout TextScan
   ) -> EncodedWord? {
     let question = UInt8(ascii: "?")
     guard start + 1 < bytes.count, bytes[start + 1] == question else { return nil }
@@ -180,7 +198,9 @@ package enum HeaderText {
     let end = index + 2
     // A word in an unknown charset counts as malformed: it stays raw.
     // With `additional`, any charset may be known; a word it cannot decode stays raw when flushed.
-    let known = Charset(name: charset) != nil || additional != nil
+    // Without `builtIn`, a word in a built-in charset counts as unknown: it stays raw.
+    let isBuiltIn = Charset(name: charset) != nil
+    let known = builtIn ? isBuiltIn || additional != nil : !isBuiltIn && additional != nil
     let decoded: [UInt8]? =
       switch known ? encoding : 0 {
       case UInt8(ascii: "b"): Base64.decode(text)

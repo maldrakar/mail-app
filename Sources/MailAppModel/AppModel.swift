@@ -182,7 +182,8 @@ public final class AppModel {
       let item = mailboxes.values.lazy.flatMap({ $0 }).first(where: { $0.id == id })
     else { return }
     messageList = MessageList(
-      database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize)
+      database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize,
+      additionalCharsets: environment.additionalCharsets)
   }
 
   /// Selects a message of the shown list (or none) and reads it for the reading view. Reading
@@ -241,7 +242,7 @@ public final class AppModel {
       let opened = try await task.value
       if engine == nil {
         engine = opened
-        reader.engine = ReadingEngine(opened)
+        reader.engine = ReadingEngine(opened, additionalCharsets: environment.additionalCharsets)
       }
       opening = nil
       return engine ?? opened

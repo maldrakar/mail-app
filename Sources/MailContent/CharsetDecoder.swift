@@ -6,7 +6,11 @@
 /// names. An implementation over the platform's converters belongs in platform code (0017).
 public protocol CharsetDecoder: Sendable {
   /// The text of `bytes` in the charset named `charset` (a MIME name as the message gives it,
-  /// in any case), or `nil` when the charset is unknown or the bytes are invalid in it.
+  /// in any case), or `nil` when the charset is unknown. For bytes that are invalid in the
+  /// charset, an implementation either returns `nil` too or, better, text with U+FFFD in their
+  /// place, as the built-in decoding of a UTF-8 body does: `nil` makes a body fall back to
+  /// UTF-8 or Windows-1252 (reported as an unknown charset) and leaves an encoded-word as
+  /// written.
   func decode(_ bytes: [UInt8], charset: String) -> String?
 }
 

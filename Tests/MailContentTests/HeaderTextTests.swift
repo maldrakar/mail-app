@@ -82,6 +82,23 @@ import Testing
     #expect(decode("=?utf-8?q?a?= =?utf-8?q?b?= =?iso-8859-1?q?c?=") == "abc")
   }
 
+  /// Every IANA alias of a built-in set is built in, so that no additional decoder reads it
+  /// differently (as Latin-1 for an alias of US-ASCII).
+  @Test func everyIANAAliasOfABuiltInSetIsBuiltIn() {
+    let aliases = [
+      "csUTF8", "iso-ir-6", "ANSI_X3.4-1986", "ISO_646.irv:1991", "us", "IBM367", "cp367",
+      "csASCII", "ISO_8859-1:1987", "IBM819", "csISOLatin1", "csISO885915", "cswindows1250",
+      "cswindows1251", "cswindows1252", "csKOI8R", "csKOI8U", "ISO_8859-5:1988", "iso-ir-144",
+      "csISOLatinCyrillic", "ISO_8859-2:1987", "iso-ir-101", "l2", "csISOLatin2", "csIBM866",
+    ]
+    for alias in aliases {
+      #expect(Charset(name: alias) != nil, "\(alias)")
+    }
+    // An alias of US-ASCII refuses eight-bit bytes as US-ASCII does, and the body falls back.
+    #expect(Charset(name: "us")?.decode([0x41, 0xE9]) == nil)
+    #expect(decode("=?us?Q?a=E9?=") == "=?us?Q?a=E9?=")
+  }
+
   @Test func languageSuffixAndAliasesAreAccepted() {
     #expect(decode("=?UTF-8*ru?Q?=D0=B4=D0=B0?=") == "да")
     #expect(decode("=?cp1251?Q?=E4=E0?=") == "да")
