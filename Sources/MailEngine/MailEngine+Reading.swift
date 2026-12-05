@@ -296,12 +296,13 @@ enum AttachmentFile {
   /// Creates `url` exclusively, writes `chunks` to it and flushes it; deletes it again on any
   /// failure or cancellation. Returns what it created.
   private static func writeNew(_ url: URL, _ chunks: some Sequence<Data>) throws -> stat {
-    let descriptor = try path(of: url) { path -> Int32 in
-      open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    // errno is read before the path's buffer is released, which may change it.
+    let (descriptor, openError) = try path(of: url) { path -> (Int32, Int32) in
+      let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      return (descriptor, descriptor < 0 ? errno : 0)
     }
     guard descriptor >= 0 else {
-      let code = errno
-      throw AttachmentSaveError(code == EEXIST ? .alreadyExists : .failed, code: code)
+      throw AttachmentSaveError(openError == EEXIST ? .alreadyExists : .failed, code: openError)
     }
     var created = stat()
     var isOpen = true

@@ -3,6 +3,14 @@ import Testing
 
 @testable import MailContent
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#endif
+
 /// How long sanitising takes on newsletter-like HTML of 1 MB and 5 MB (0021's open point on
 /// SwiftSoup's speed), and on hostile shapes (``HostileShape``) at the repetition counts in
 /// `MAIL_SANITIZER_MEASURE_COUNTS` (by default the largest within the input limit and half of it). A

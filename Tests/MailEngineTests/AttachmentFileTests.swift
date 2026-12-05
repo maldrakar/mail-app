@@ -74,7 +74,7 @@ import Testing
     let file = folder.appendingPathComponent("notes.txt")
     let watched = Watched(pieces: pieces) {
       if !FileManager.default.fileExists(atPath: file.path) {
-        FileManager.default.createFile(atPath: file.path, contents: Data("theirs".utf8))
+        #expect(FileManager.default.createFile(atPath: file.path, contents: Data("theirs".utf8)))
       }
     }
     #expect(throws: AttachmentSaveError(.alreadyExists, code: EEXIST)) {
