@@ -68,10 +68,17 @@ final class ScriptedServer: Sendable {
     return server
   }
 
-  /// Waits for the script to end and rethrows its error.
+  /// Waits for the script to end and rethrows its error. Cancelling the caller (as a test's time
+  /// limit does) stops the script: waiting for a task's value ignores cancellation, so a script
+  /// waiting for a client that never comes would otherwise outlive the time limit and hang the
+  /// whole test run instead of failing that one test.
   func result() async throws {
     let task = self.task.withLock { $0 }
-    try await task?.value
+    try await withTaskCancellationHandler {
+      try await task?.value
+    } onCancel: {
+      task?.cancel()
+    }
   }
 
   /// Stops the script (for scripts that stall on purpose).

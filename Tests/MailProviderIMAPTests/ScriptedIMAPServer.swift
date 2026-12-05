@@ -66,10 +66,16 @@ final class ScriptedIMAPServer: Sendable {
     return server
   }
 
-  /// Waits for the script to end and rethrows its error.
+  /// Waits for the script to end and rethrows its error. Cancelling the caller (as a test's time
+  /// limit does) stops the script, so a script that waits forever fails its test at the time
+  /// limit instead of hanging the whole test run.
   func result() async throws {
     let task = self.task.withLock { $0 }
-    try await task?.value
+    try await withTaskCancellationHandler {
+      try await task?.value
+    } onCancel: {
+      task?.cancel()
+    }
   }
 
   /// A provider for alice/secret on this server, over plaintext loopback.
