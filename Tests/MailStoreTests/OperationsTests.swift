@@ -162,7 +162,7 @@ import Testing
     #expect(try await Self.stored(s.store, s.id(3))?.isRemoved == true)
     #expect(try await s.store.message(s.id(3)) == nil)
     let pending = try await s.store.pendingOperations(of: s.account.id)
-    #expect(pending.map(\.id) == queued + move + remove)
+    try #require(pending.map(\.id) == queued + move + remove)
     #expect(pending[1].kind == .move(to: s.archive.id) && pending[1].mailboxID == s.inbox.id)
     #expect(pending[1].uid == StoredUID(uid: 2, uidValidity: 7))
     #expect(pending[2].kind == .remove && pending[2].uid == StoredUID(uid: 3, uidValidity: 7))
@@ -179,7 +179,7 @@ import Testing
     #expect(second == first && third.first == first.first && third.count == 2)
 
     let pending = try await s.store.pendingOperations(of: s.account.id)
-    #expect(pending.map(\.id) == third + other)
+    try #require(pending.map(\.id) == third + other)
     #expect(pending[0].kind == .setFlag(.seen, value: true, previousValue: false))
     #expect(pending[0].revision == 2)
     #expect(pending[1].kind == .setFlag(.flagged, value: true, previousValue: false))
@@ -351,7 +351,8 @@ import Testing
     let remove = try await s.store.record(.remove, on: [s.id(1)])
     let unrelated = try await s.store.record(.setFlag(.seen, true), on: [s.id(2)])
     // Queued behind the move, without a UID in the archive yet.
-    #expect(try await s.store.pendingOperations(of: s.account.id)[2].uid == nil)
+    let queuedUIDs = try await s.store.pendingOperations(of: s.account.id).map(\.uid)
+    #expect(Array(queuedUIDs.dropFirst(2).prefix(2)) == [nil, nil])
 
     let undone = try await s.store.dropOperation(move[0], reason: .refused)
     #expect(undone.map(\.operationID) == remove + flagged + move)
@@ -371,6 +372,7 @@ import Testing
     let returned = try await s.store.dropOperation(move[0], reason: .messageGone)
 
     let listed = try await s.store.undoneActions(of: s.account.id)
+    try #require(listed.count == 2)
     #expect(listed == returned)
     let sender = [EmailAddress(name: "Sender", address: "sender@example.com")]
     let received = Fixtures.baseDate.addingTimeInterval(60)
@@ -412,6 +414,7 @@ import Testing
         == [1, 2, 3].map {
           RefetchRequest(mailboxID: s.inbox.id, uid: StoredUID(uid: $0, uidValidity: 7))
         })
+    try #require(!requests.isEmpty)
     try await s.store.removeRefetchRequests([requests[0]])
     #expect(try await s.store.refetchRequests(of: s.account.id) == Array(requests.dropFirst()))
     // A reset's full fetch covers them.
@@ -440,7 +443,8 @@ import Testing
     #expect(moved.mailbox == s.archive.id && moved.uid == 3 && moved.uidValidity == 9)
     #expect(moved.flags == .seen)
     let pending = try await s.store.pendingOperations(of: s.account.id)
-    #expect(pending.map(\.id) == seen && pending[0].uid == StoredUID(uid: 3, uidValidity: 9))
+    #expect(pending.map(\.id) == seen)
+    #expect(pending.first?.uid == StoredUID(uid: 3, uidValidity: 9))
 
     // A later action merged since the send keeps the operation queued.
     try await s.store.record(.setFlag(.seen, true), on: [s.id(1)])
