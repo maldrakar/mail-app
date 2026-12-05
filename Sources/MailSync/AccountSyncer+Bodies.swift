@@ -149,8 +149,9 @@ extension AccountSyncer {
   }
 
   /// Downloads queued bodies until the queue is empty, the next pass is due at `deadline` or
-  /// asked for, an on-demand fetch waits, or a failure ends the run (see the type's
-  /// documentation). Settles what the run saw: failures before the first byte, and the backoff.
+  /// asked for, an on-demand fetch or a send of the user's changes waits, or a failure ends the
+  /// run (see the type's documentation). Settles what the run saw: failures before the first
+  /// byte, and the backoff.
   ///
   /// - Parameter afterSuccessfulPass: Whether the pass before this run succeeded, and no run
   ///   since it counted that as evidence.
@@ -173,7 +174,10 @@ extension AccountSyncer {
         end = .interrupted
         break
       }
-      if onDemandRunning > 0 {
+      if onDemandRunning > 0
+        || (operationsMayInterrupt && operationsDue(at: context.clock.now))
+      {
+        // An on-demand fetch, or the user's changes, go first.
         end = .interrupted
         break
       }

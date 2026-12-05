@@ -136,12 +136,15 @@ public struct AccountSyncStatus: Hashable, Sendable {
   public var mailboxes: [MailboxSyncStatus]
   /// Where the background download of message bodies stands.
   public var bodies: BodyDownloadStatus
+  /// Where sending the user's changes stands (0020).
+  public var operations: PendingOperationsStatus
 
   /// Creates a status value.
   public init(
     activity: Activity = .stopped, lastSuccessfulSync: Date? = nil, nextSync: Date? = nil,
     finishedPasses: Int = 0, mailboxes: [MailboxSyncStatus] = [],
-    bodies: BodyDownloadStatus = BodyDownloadStatus()
+    bodies: BodyDownloadStatus = BodyDownloadStatus(),
+    operations: PendingOperationsStatus = PendingOperationsStatus()
   ) {
     self.activity = activity
     self.lastSuccessfulSync = lastSuccessfulSync
@@ -149,6 +152,7 @@ public struct AccountSyncStatus: Hashable, Sendable {
     self.finishedPasses = finishedPasses
     self.mailboxes = mailboxes
     self.bodies = bodies
+    self.operations = operations
   }
 
   /// The status of the mailbox at `path`, if it is listed.
@@ -205,6 +209,29 @@ public struct BodyDownloadStatus: Hashable, Sendable {
     self.failedCount = failedCount
     self.completedRuns = completedRuns
     self.storageIssue = storageIssue
+  }
+}
+
+/// Where sending one account's queue of the user's changes stands (0020), as the syncing
+/// process last saw it. Actions undone because they could not be sent are reported by the store
+/// (``MailStore/MailDatabase/undoneActions(of:)``), not here.
+public struct PendingOperationsStatus: Hashable, Sendable {
+  /// Operations in the queue: recorded and not yet confirmed by the server. Counted when the
+  /// syncing process last went through the queue.
+  public var pendingCount: Int
+  /// Why the last attempt to send stopped, when it was a failure that may pass (no network, a
+  /// server that does not answer); `nil` once an attempt went through. The queue is kept and
+  /// sent again at ``nextAttempt``, or with the next pass. A failure that needs the user (a
+  /// rejected password) is the account's own ``AccountSyncStatus/Activity/needsAttention(_:)``.
+  public var issue: SyncIssue?
+  /// When the queue is sent again after ``issue``, unless a pass comes first.
+  public var nextAttempt: Date?
+
+  /// Creates a status value.
+  public init(pendingCount: Int = 0, issue: SyncIssue? = nil, nextAttempt: Date? = nil) {
+    self.pendingCount = pendingCount
+    self.issue = issue
+    self.nextAttempt = nextAttempt
   }
 }
 

@@ -19,6 +19,14 @@ import MailStore
 /// interruption at any point leaves a state from which the next pass reaches the same result.
 /// What remains to fetch is always computed from the stored UIDs (the provider's resume rule:
 /// requested minus delivered), never from the last UID received.
+///
+/// ## The user's changes (0020)
+/// Before anything else, at an unchanged validity, a sync serves the targeted re-fetches that
+/// dropped operations asked for, and looks for the messages of moves into the mailbox that wait
+/// for it; both ignore the unchanged-mailbox shortcut and the new-mail floor. Every batch it
+/// stores is matched against the moves into the mailbox first, so the server's copy of a moved
+/// message resolves the move instead of being stored a second time (see
+/// `AccountSyncer+Operations.swift`).
 extension AccountSyncer {
   /// The progress cursor of an unfinished first sync.
   static let initialSyncMarker = "initial-sync/1"
@@ -32,7 +40,22 @@ extension AccountSyncer {
     }
     var state = try await database.syncState(of: mailbox.id)
     var known = MessageUIDSet()
+    var storedCount = storedCount
+    if let validity = current.uidValidity {
+      try await prepareMoveResolution(
+        into: mailbox, validity: validity, storedValidity: state.uidValidity)
+    }
+    defer {
+      moveCandidates[mailbox.id] = nil
+      heldBack[mailbox.id] = nil
+    }
     if state.uidValidity != nil && state.uidValidity == current.uidValidity {
+      // Targeted work first; the stored count is stale after it.
+      let refetched = try await serveRefetchRequests(
+        in: mailbox, validity: status.validity, state: state)
+      let lookedUp = try await lookUpAwaitingMoves(
+        in: mailbox, validity: status.validity, state: state)
+      if refetched || lookedUp { storedCount = nil }
       if let storedCount, Self.isUnchanged(state, status: status, storedCount: storedCount) {
         return
       }
@@ -367,7 +390,8 @@ extension AccountSyncer {
     async throws
   {
     try Task.checkCancellation()
-    try await database.writeMessages(batch, to: mailbox.id, syncState: state)
+    let unmatched = try await resolveMoves(in: batch, into: mailbox)
+    try await database.writeMessages(unmatched, to: mailbox.id, syncState: state)
     if var current = progress, current.path == mailbox.path {
       current.stored += batch.count
       progress = current

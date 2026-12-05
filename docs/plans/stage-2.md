@@ -184,7 +184,7 @@ Each step starts when the pieces it depends on have merged.
 | 0021 | multi-byte charsets on Linux | A (settled) |
 | 0021 | SwiftSoup speed; its Linux CI on Swift 6.2 | B (settled) |
 | 0022 | body files not indexed by Spotlight | G (settled) |
-| (new) | how another process's action wakes the syncing process | D2 |
+| (new) | how another process's action wakes the syncing process | D2 (settled: while idle after a successful pass, the syncing process reads its queue from the store every `pendingOperationCheckInterval`, 5 seconds by default, on the sync clock, and sends when it changed; no connection otherwise) |
 | (new) | per-sender opt-in keyed by address or by account | E2 (settled) |
 
 ## Questions for the owner

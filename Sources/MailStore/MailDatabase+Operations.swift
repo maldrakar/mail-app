@@ -318,6 +318,23 @@ extension MailDatabase {
     }
   }
 
+  /// The header of a stored message, also when the user removed it for good and it is no
+  /// longer shown (a removal waiting behind a move): what the sending side matches the server's
+  /// copy of a moved message against. `nil` when no such row exists.
+  package func storedHeader(of message: MessageID) async throws -> MessageHeader? {
+    try await writer.read { db in
+      try Row.fetchOne(
+        db,
+        sql: """
+          SELECT \(Rows.messageSelection)
+          FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE message.id = ?
+          """,
+        arguments: [message.rawValue]
+      ).map { try Rows.message($0, JSONDecoder()).header }
+    }
+  }
+
   /// The re-fetches dropped operations asked for in an account's mailboxes, by mailbox and
   /// UID (every message of a mailbox first).
   package func refetchRequests(of account: AccountID) async throws -> [RefetchRequest] {
@@ -341,6 +358,17 @@ extension MailDatabase {
               uid: UInt32(truncatingIfNeeded: uid), uidValidity: UInt32(truncatingIfNeeded: $0))
           })
       }
+    }
+  }
+
+  /// Asks for the message with `uid` in `mailbox` to be fetched again (``refetchRequests(of:)``):
+  /// for the sending side, a message it knows the server holds there that is not stored (an
+  /// original whose removal after a proven copy failed, or a message of a move's target held
+  /// back as the move's match until the move's outcome was known).
+  package func requestRefetch(_ uid: StoredUID, in mailbox: MailboxID) async throws {
+    try await writer.write { db in
+      try Self.requestRefetch(
+        mailbox: mailbox.rawValue, uid: Int64(uid.uid), validity: Int64(uid.uidValidity), db)
     }
   }
 

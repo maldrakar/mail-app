@@ -16,6 +16,8 @@ extension SyncPolicy {
       batchSize: 10, retryBaseDelay: .seconds(5), retryMaximumDelay: .seconds(60),
       retryJitter: 0.5, periodicInterval: .seconds(300))
     policy.bodyRetryMaximumDelay = .seconds(60)
+    // Tests of the check for actions recorded by another process turn it on.
+    policy.pendingOperationCheckInterval = nil
     return policy
   }()
 }
