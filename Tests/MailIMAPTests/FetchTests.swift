@@ -411,7 +411,17 @@ let headerTail =
       try await IMAPConnection.connect(server.configuration(connect: .milliseconds(300)))
     }
     #expect(clock.now - start >= .milliseconds(300))
-    try await server.result()
+    // On a loaded machine the deadline can pass before the client reaches the server: swift-nio
+    // resolves even an IP address on a dispatch queue first, and its connect gives up at the same
+    // deadline. The script would then wait for a connection forever (this once hung a whole test
+    // run); stopping it ends that wait with a cancellation. When the client did connect, it has
+    // closed, so the script ends anyway.
+    server.stop()
+    do {
+      try await server.result()
+    } catch is CancellationError {
+      // Stopped while waiting for a connection that never came.
+    }
   }
 
   /// `connectTimeout` is one deadline for connecting, the TLS handshake and the greeting: a
