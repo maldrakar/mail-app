@@ -16,9 +16,13 @@
 
     @ViewBuilder private var content: some View {
       if let failure = list.failure {
-        ContentUnavailableView(
-          "The Messages Could Not Be Read", systemImage: "exclamationmark.triangle",
-          description: Text(failure))
+        ContentUnavailableView {
+          Label("The Messages Could Not Be Read", systemImage: "exclamationmark.triangle")
+        } description: {
+          Text(failure)
+        } actions: {
+          Button("Try Again") { list.retry() }
+        }
       } else if list.isLoading {
         ProgressView()
       } else if list.messages.isEmpty {

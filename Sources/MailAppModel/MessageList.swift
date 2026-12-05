@@ -11,8 +11,9 @@ import Observation
 /// messages), and ``loadMore()`` adds the next one when the view reaches the end. Each page is
 /// a live query of the store (an observation, fetched on the store's threads, never on the main
 /// actor) that covers a fixed range of the list's order (received date, then identifier):
-/// from where the page before it ends, to the oldest message the page held when it was first
-/// read. Ranges follow each other without gap or overlap, so whatever sync writes lands in
+/// from where the page before it ends, to the oldest message the page showed once the mailbox
+/// held more than the page (until then, the last page is open at the mailbox's end). Ranges
+/// follow each other without gap or overlap, so whatever sync writes lands in
 /// exactly one page: new mail at the top grows the first page (which asks for more rows when
 /// its range holds more than it asked for) instead of pushing messages out of the list, and a
 /// message removed on the server leaves its page.
@@ -59,6 +60,8 @@ public final class MessageList {
     var limit: Int
     /// The rows in the page's range, newest first.
     var rows: [Message] = []
+    /// Whether the store holds messages older than the page's range.
+    var hasOlder = false
     /// Whether the query delivered its first value.
     var isLoaded = false
     /// Tells the query's current values from those of a query it replaced.
@@ -100,11 +103,22 @@ public final class MessageList {
   /// Reads the next page, when there is one and no page is being read. The view calls it when
   /// it shows the last message.
   public func loadMore() {
-    guard failure == nil, let last = pages.last, last.isLoaded, let next = last.next else {
+    guard failure == nil, let last = pages.last, last.isLoaded, last.hasOlder, let next = last.next
+    else {
       return
     }
     isLoadingMore = true
     addPage(start: next)
+  }
+
+  /// After a failed read (``failure``), reads every loaded page again and follows the store
+  /// again; the messages shown stay until the pages answer. Does nothing otherwise.
+  public func retry() {
+    guard failure != nil else { return }
+    failure = nil
+    isLoading = !(pages.first?.isLoaded ?? false)
+    isLoadingMore = pages.count > 1 && pages.last?.isLoaded == false
+    for index in pages.indices { observe(page: index) }
   }
 
   /// Stops following the store. The list stays as it is.
@@ -143,6 +157,13 @@ public final class MessageList {
     guard pages.indices.contains(index), pages[index].generation == generation else { return }
     var page = pages[index]
     var rows = value.messages
+    // A page still open at the mailbox's end that holds more than it asks for: its range ends
+    // from now on at the oldest message it showed (or, before it showed any, at the oldest it
+    // holds now), so that mail sorting above its rows grows it rather than pushing them out.
+    if page.end == nil, value.nextCursor != nil, let last = page.rows.last ?? rows.last {
+      page.end = Key(last)
+      page.next = MessageCursor(after: last)
+    }
     if let end = page.end {
       let inRange = rows.prefix { Key($0) >= end }
       // The query reached past the range, or the mailbox's end, or the range's last message:
@@ -153,16 +174,15 @@ public final class MessageList {
         inRange.count < rows.count || value.nextCursor == nil
         || inRange.last.map { Key($0) == end } == true
       guard complete else {
-        pages[index].limit += max(page.limit, pageSize)
+        page.limit += max(page.limit, pageSize)
+        pages[index] = page
         observe(page: index)
         return
       }
       rows = Array(inRange)
-    } else if let next = value.nextCursor, let last = rows.last {
-      // The page's range ends at its oldest row from now on: mail arriving later grows this
-      // page rather than pushing its rows out of the list.
-      page.end = Key(last)
-      page.next = next
+      page.hasOlder = value.nextCursor != nil || inRange.count < rows.count
+    } else {
+      page.hasOlder = false
     }
     page.rows = rows
     page.isLoaded = true
@@ -192,7 +212,7 @@ public final class MessageList {
       }
     }
     if joined != messages { messages = joined }
-    let more = pages.last?.next != nil
+    let more = pages.last.map { $0.next != nil && $0.hasOlder } ?? false
     if hasMore != more { hasMore = more }
   }
 

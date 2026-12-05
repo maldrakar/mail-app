@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import MailModel
 import MailProvider
 import MailProviderTestSupport
@@ -199,6 +200,112 @@ struct MailboxesAndMessagesTests {
     await model.stopSync()
   }
 
+  /// A header received `seconds` after the sample headers' base date (Message `i` is at
+  /// `i * 60`).
+  private func header(_ subject: String, at seconds: Double) -> MessageHeader {
+    var header = FakeMailServer.sampleHeader(1)
+    header.subject = subject
+    header.messageIDHeader = "<\(subject.replacingOccurrences(of: " ", with: "-"))@example.test>"
+    header.receivedDate = Date(timeIntervalSince1970: 1_780_000_000 + seconds)
+    return header
+  }
+
+  @Test func aFirstPageOpenAtTheMailboxsEndKeepsItsRowsWhenNewMailFillsIt() async throws {
+    let server = servers.add("imap.example.test", password: "secret")
+    server.appendMessages(5, to: "INBOX")
+    let model = await openModel(pageSize: 5)
+    let account = try await add(model, "alice@example.test", at: "imap.example.test")
+    await model.startSync()
+    await passes(model, account.id, atLeast: 1)
+    let list = try await select(model, try await inbox(model, account.id, holding: 5))
+    #expect(subjects(list) == samples(5, through: 1))
+    #expect(!list.hasMore)
+    let oldest = try #require(list.messages.last?.id)
+    list.selection = oldest
+
+    for index in 6...7 { server.append(FakeMailServer.sampleHeader(index), to: "INBOX") }
+    nextPeriodicSync()
+    await until { model.messageList?.messages.first?.header.subject == "Message 7" }
+
+    #expect(subjects(list) == samples(7, through: 1))
+    #expect(list.selection == oldest)
+    #expect(list.messages.last?.id == oldest)
+    #expect(!list.hasMore)
+    // Asking for more finds nothing older.
+    list.loadMore()
+    #expect(!list.isLoadingMore)
+    #expect(list.messages.count == 7)
+    await model.stopSync()
+  }
+
+  @Test func aLastPageOpenAtTheMailboxsEndKeepsItsRowsWhenMailSortsAmongThem() async throws {
+    let server = servers.add("imap.example.test", password: "secret")
+    server.appendMessages(8, to: "INBOX")
+    let model = await openModel(pageSize: 5)
+    let account = try await add(model, "alice@example.test", at: "imap.example.test")
+    await model.startSync()
+    await passes(model, account.id, atLeast: 1)
+    let list = try await select(model, try await inbox(model, account.id, holding: 8))
+    await loadMore(list)
+    #expect(subjects(list) == samples(8, through: 1))
+    #expect(!list.hasMore)
+    let oldest = try #require(list.messages.last?.id)
+    list.selection = oldest
+
+    // Mail dated between Message 2 and Message 3 (another client moved it here): the second
+    // page, still open at the mailbox's end, now holds more than a page.
+    for index in 1...3 {
+      server.append(header("Between \(index)", at: 120 + Double(index) * 10), to: "INBOX")
+    }
+    nextPeriodicSync()
+    await until {
+      model.messageList?.messages.contains { $0.header.subject == "Between 1" } == true
+    }
+
+    #expect(
+      subjects(list)
+        == samples(8, through: 3) + ["Between 3", "Between 2", "Between 1"]
+        + samples(2, through: 1))
+    #expect(list.selection == oldest)
+    #expect(list.messages.last?.id == oldest)
+    #expect(!list.hasMore)
+    await model.stopSync()
+  }
+
+  @Test func aListThatCouldNotBeReadIsReadAgain() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let server = servers.add("imap.example.test", password: "secret")
+    server.appendMessages(3, to: "INBOX")
+    let model = await openModel(.directory(directory.url))
+    let account = try await add(model, "alice@example.test", at: "imap.example.test")
+    await model.startSync()
+    await passes(model, account.id, atLeast: 1)
+    let inbox = try await inbox(model, account.id, holding: 3)
+    await model.stopSync()
+
+    // Another connection takes the messages' table away, so reading the list fails.
+    let file = directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+    let other = try DatabaseQueue(path: file.path)
+    try await other.write { try $0.execute(sql: "ALTER TABLE message RENAME TO message_away") }
+    let list = try await select(model, inbox)
+    let failure = try #require(list.failure)
+    #expect(failure.hasPrefix("The messages could not be read."))
+    #expect(list.messages.isEmpty)
+    // Asking for more does nothing while it failed.
+    list.loadMore()
+    #expect(!list.isLoadingMore)
+
+    try await other.write { try $0.execute(sql: "ALTER TABLE message_away RENAME TO message") }
+    list.retry()
+    #expect(list.failure == nil)
+    #expect(list.isLoading)
+    await until { !list.isLoading }
+    #expect(list.failure == nil)
+    #expect(subjects(list) == samples(3, through: 1))
+    #expect(model.messageList === list)
+  }
+
   @Test func theSelectionSurvivesUpdatesOfTheListAndTheMailboxes() async throws {
     let server = servers.add("imap.example.test", password: "secret")
     let uids = server.appendMessages(30, to: "INBOX")
@@ -389,6 +496,32 @@ struct MailboxesAndMessagesTests {
   }
 
   // MARK: Opening
+
+  /// The window's task is cancelled when the window closes, perhaps while the store opens or
+  /// sync starts: the open goes on all the same, and nothing is shown as failed.
+  @Test func anOpenWhoseCallerIsCancelledStillOpensAndStartsSync() async throws {
+    let server = servers.add("imap.example.test", password: "secret")
+    server.appendMessages(2, to: "INBOX")
+    let model = AppModel(environment: servers.environment(syncing: true))
+    let closed = Task { await model.open() }
+    closed.cancel()
+    await closed.value
+    #expect(model.storeState == .open)
+    #expect(model.syncState == .running)
+
+    // Once an account is stored and sync was stopped, a cancelled open starts it again.
+    let account = try await add(model, "alice@example.test", at: "imap.example.test")
+    await model.stopSync()
+    #expect(model.syncState == .notStarted)
+    let closedAgain = Task { await model.open() }
+    closedAgain.cancel()
+    await closedAgain.value
+    #expect(model.storeState == .open)
+    #expect(model.syncState == .running)
+    await passes(model, account.id, atLeast: 1)
+    _ = try await inbox(model, account.id, holding: 2)
+    await model.stopSync()
+  }
 
   /// The open itself is proven not to hold the main actor by
   /// `AddAccountTests.openingTheStoreLeavesTheMainActorFree`; this one shows that a model that

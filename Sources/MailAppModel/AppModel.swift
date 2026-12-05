@@ -92,7 +92,15 @@ public final class AppModel {
 
   /// Opens the store (once), lists its accounts and their mailboxes, and starts sync. Calls
   /// while it opens wait for the same open; after a failure, the next call tries again.
+  ///
+  /// The work runs in a task of its own, which a cancel of the caller (the window's task, when
+  /// the window closes) does not reach: a cancelled read would show the store or sync as failed
+  /// although nothing failed.
   public func open() async {
+    await Task { await self.openAndStartSync() }.value
+  }
+
+  private func openAndStartSync() async {
     do {
       let engine = try await openedEngine()
       observeStatus(of: engine)
@@ -123,6 +131,9 @@ public final class AppModel {
           + "window does not sync. It shows the mail stored so far.")
     } catch let error as DataDirectoryLockError {
       syncState = .failed("Sync could not start: \(error.description).")
+    } catch is CancellationError {
+      // Nothing failed: the next open or Try Again starts it.
+      syncState = .notStarted
     } catch {
       syncState = .failed("Sync could not start. \(AddAccountFailure(storing: error).message)")
     }
