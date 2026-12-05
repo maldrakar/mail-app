@@ -142,7 +142,7 @@ public final class ManualSyncClock: SyncClock {
 
 extension Duration {
   /// The duration in seconds, as a `TimeInterval`.
-  var timeInterval: TimeInterval {
+  package var timeInterval: TimeInterval {
     let (seconds, attoseconds) = components
     return TimeInterval(seconds) + TimeInterval(attoseconds) / 1e18
   }

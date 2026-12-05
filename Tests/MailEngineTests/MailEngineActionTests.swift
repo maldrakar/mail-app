@@ -77,6 +77,44 @@ struct MailEngineActionTests {
     server.header(uid: uid, in: path)?.flags
   }
 
+  /// An engine on its own data directory, so it takes the directory's lock as a process does.
+  /// `lockWait` is how long it waits for another holder of the lock (none by default).
+  private static func directoryEngine(
+    _ url: URL, _ facade: Facade, lockWait: Duration = .zero
+  ) throws -> MailEngine {
+    var policy = SyncPolicy(batchSize: 10)
+    policy.sendLockWait = lockWait
+    return MailEngine(
+      database: try MailDatabase.open(at: url.appendingPathComponent("mail.sqlite")),
+      credentialStore: facade.credentials,
+      providerFactory: facade.accounts.factory(facade.credentials), clock: facade.clock,
+      random: { 0 }, policy: policy, reportBug: { Issue.record("bug: \($0)") },
+      bodiesDirectory: url)
+  }
+
+  /// Waits until something sleeps on `clock`, or `task` ends first. Whether something slept: a
+  /// test fails at once, rather than waiting forever, when the engine never waits.
+  private static func sleeper<T: Sendable>(
+    on clock: ManualSyncClock, before task: Task<T, any Error>
+  ) async -> Bool {
+    let (events, event) = AsyncStream<Bool>.makeStream()
+    Task {
+      await clock.waitForSleepers()
+      event.yield(true)
+    }
+    Task {
+      _ = try? await task.value
+      event.yield(false)
+    }
+    for await slept in events { return slept }
+    return false
+  }
+
+  private static func temporaryDirectory() -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent(
+      "MailEngineActions-\(UUID().uuidString)", isDirectory: true)
+  }
+
   // MARK: Each action, on two accounts at once
 
   /// An engine that is not started sends each action now and returns once it is sent.
@@ -368,18 +406,10 @@ struct MailEngineActionTests {
   // MARK: Sent, queued, or left for the syncing process
 
   @Test func anActionIsSentQueuedOrLeftForTheSyncingProcess() async throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent(
-      "MailEngineActions-\(UUID().uuidString)", isDirectory: true)
+    let url = Self.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: url) }
     let facade = try Facade()
-    func engine() throws -> MailEngine {
-      MailEngine(
-        database: try MailDatabase.open(at: url.appendingPathComponent("mail.sqlite")),
-        credentialStore: facade.credentials,
-        providerFactory: facade.accounts.factory(facade.credentials), clock: facade.clock,
-        random: { 0 }, policy: SyncPolicy(batchSize: 10),
-        reportBug: { Issue.record("bug: \($0)") }, bodiesDirectory: url)
-    }
+    func engine() throws -> MailEngine { try Self.directoryEngine(url, facade) }
     let first = try engine()
     let alice = try await Self.synced(["alice"], facade, engine: first)[0]
     let db = first.database
@@ -415,6 +445,170 @@ struct MailEngineActionTests {
     #expect(Self.flags(alice.server, uid: 3, in: "INBOX")?.contains(.flagged) == true)
     #expect(Self.flags(alice.server, uid: 2, in: "INBOX")?.contains(.seen) == true)
     #expect(try await second.database.pendingOperations(of: alice.account.id).isEmpty)
+  }
+
+  /// A process that took the lock to send looks at every account's queue once more before it
+  /// lets go, and sends what another process recorded and left to it.
+  @Test func aShortSendAlsoSendsWhatAnotherProcessLeftToIt() async throws {
+    let url = Self.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let facade = try Facade()
+    let engine = try Self.directoryEngine(url, facade)
+    let synced = try await Self.synced(["alice", "bob"], facade, engine: engine)
+    let (alice, bob) = (synced[0], synced[1])
+    let db = engine.database
+    // Recorded by another process, which found the lock held and left it.
+    let bobs = try await Self.message(db, bob.account, "INBOX", uid: 1)
+    try await db.record(.setFlag(.flagged, true), on: [bobs])
+
+    let alices = try await Self.message(db, alice.account, "INBOX", uid: 1)
+    let result = try await engine.setRead(true, on: [alices])
+    #expect(result.delivery == [alice.account.id: .sent(undone: [])])
+    #expect(Self.flags(alice.server, uid: 1, in: "INBOX")?.contains(.seen) == true)
+    #expect(Self.flags(bob.server, uid: 1, in: "INBOX")?.contains(.flagged) == true)
+    #expect(try await db.pendingOperations(of: bob.account.id).isEmpty)
+  }
+
+  /// A process that finds the lock held waits for it a little, on the engine's clock: a short
+  /// send that ends meanwhile lets it send; a holder that stays gets the action.
+  @Test func aProcessWaitsBrieflyForTheLockBeforeLeavingTheAction() async throws {
+    let url = Self.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let facade = try Facade()
+    let engine = try Self.directoryEngine(url, facade, lockWait: .seconds(2))
+    let alice = try await Self.synced(["alice"], facade, engine: engine)[0]
+    let db = engine.database
+    let first = try await Self.message(db, alice.account, "INBOX", uid: 1)
+    let second = try await Self.message(db, alice.account, "INBOX", uid: 2)
+
+    // Another process's short send holds the lock, and ends within the wait.
+    let shortSend = try DataDirectoryLock(directory: url)
+    let sent = Task { try await engine.setRead(true, on: [first]) }
+    #expect(await Self.sleeper(on: facade.clock, before: sent))
+    shortSend.release()
+    facade.clock.advance(to: try #require(facade.clock.sleeperDeadlines.first))
+    #expect(try await sent.value.delivery == [alice.account.id: .sent(undone: [])])
+    #expect(Self.flags(alice.server, uid: 1, in: "INBOX")?.contains(.seen) == true)
+
+    // A holder that stays past the wait: the action is left to it.
+    let holder = try DataDirectoryLock(directory: url)
+    defer { holder.release() }
+    let left = Task { try await engine.setFlagged(true, on: [second]) }
+    #expect(await Self.sleeper(on: facade.clock, before: left))
+    facade.clock.advance(by: .seconds(3))
+    #expect(try await left.value.delivery == [alice.account.id: .leftForSyncingProcess])
+    #expect(Self.flags(alice.server, uid: 2, in: "INBOX")?.contains(.flagged) == false)
+    #expect(try await db.pendingOperations(of: alice.account.id).count == 1)
+  }
+
+  /// In a started engine, a request to send now does not wait for the backoff of a failure.
+  @Test func sendingNowSkipsTheBackoffOfASyncingAccount() async throws {
+    let facade = try Facade()
+    let alice = try await Self.synced(["alice"], facade, keepStarted: true)[0]
+    let id = try await Self.message(facade.database, alice.account, "INBOX", uid: 1)
+    alice.server.failNext(
+      .changeFlags, with: MailProviderError(.transient, "no answer", sessionEnded: true))
+    let result = try await facade.engine.setRead(true, on: [id])
+    #expect(result.delivery == [alice.account.id: .queued(nil)])
+    _ = await facade.waitUntil { $0.accounts[alice.account.id]?.operations.nextAttempt != nil }
+    let now = facade.clock.now
+
+    let delivery = try await facade.engine.sendPendingActions()
+    #expect(delivery == [alice.account.id: .queued(nil)])
+    _ = await facade.waitUntil {
+      $0.accounts[alice.account.id]?.operations == PendingOperationsStatus()
+    }
+    #expect(Self.flags(alice.server, uid: 1, in: "INBOX")?.contains(.seen) == true)
+    #expect(facade.clock.now == now)
+    await facade.engine.stop()
+  }
+
+  /// A call records every account's operations in one transaction, checked in it: a target
+  /// gone between the call and its turn refuses the whole call.
+  @Test func aMoveOfTwoAccountsIsRecordedWhollyOrNotAtAll() async throws {
+    let facade = try Facade()
+    let synced = try await Self.synced(["alice", "bob"], facade)
+    let (alice, bob) = (synced[0].account, synced[1].account)
+    let db = facade.database
+    let engine = facade.engine
+    let ids = [
+      try await Self.message(db, alice, "INBOX", uid: 1),
+      try await Self.message(db, bob, "INBOX", uid: 1),
+    ]
+    let bobsArchive = try await Self.mailbox(db, bob, "Archive")
+    let targets = [alice.id: try await Self.mailbox(db, alice, "Archive"), bob.id: bobsArchive]
+
+    // Another step of the engine runs, so the move waits for its turn.
+    let (gate, open) = AsyncStream<Void>.makeStream()
+    let (entered, enter) = AsyncStream<Void>.makeStream()
+    let blocker = Task {
+      await engine.lifecycle.run {
+        enter.yield()
+        for await _ in gate {}
+      }
+    }
+    for await _ in entered { break }
+    let move = Task { try await engine.move(ids, to: targets) }
+    await engine.lifecycle.waitUntilWaiting(1)
+    // Bob's Archive goes (a sync of another process) before the move's turn.
+    let kept = try await db.mailboxes(of: bob.id).filter { $0.mailbox.path != "Archive" }
+    try await db.upsertMailboxes(
+      kept.map {
+        MailboxDescriptor(
+          path: $0.mailbox.path, delimiter: $0.mailbox.delimiter, role: $0.mailbox.role)
+      }, for: bob.id)
+    open.finish()
+    await blocker.value
+
+    await #expect(throws: MailStoreError.mailboxNotFound(bobsArchive)) { try await move.value }
+    let inbox = try await Self.mailbox(db, alice, "INBOX")
+    #expect(try await db.pendingOperations(of: alice.id).isEmpty)
+    #expect(try await db.message(ids[0])?.mailboxID == inbox)
+    #expect(synced[0].server.uids(in: "Archive").isEmpty)
+  }
+
+  /// Sending an account's queue now does not make a later start sync it.
+  @Test func anAccountOnlySentForIsNotStarted() async throws {
+    let facade = try Facade()
+    let synced = try await Self.synced(["alice", "bob"], facade)
+    let (alice, bob) = (synced[0].account, synced[1].account)
+    // A process that knows no account yet (the command-line client).
+    let engine = MailEngine(
+      database: facade.database, credentialStore: facade.credentials,
+      providerFactory: facade.accounts.factory(facade.credentials), clock: facade.clock,
+      random: { 0 }, policy: SyncPolicy(batchSize: 10), reportBug: { Issue.record("bug: \($0)") })
+    let bobs = try await Self.message(facade.database, bob, "INBOX", uid: 1)
+    #expect(try await engine.setRead(true, on: [bobs]).delivery == [bob.id: .sent(undone: [])])
+
+    #expect(try await engine.start(only: [alice.id]) == [alice.id])
+    #expect(await engine.sync.isSyncing(alice.id))
+    #expect(await !engine.sync.isSyncing(bob.id))
+    #expect(await engine.sync.accountIDs == [alice.id])
+    await engine.stop()
+  }
+
+  /// With both a mailbox the server marks as Trash and one the user chose, delete uses the
+  /// marked one (0020).
+  @Test func theMarkedTrashWinsOverTheChosenOne() async throws {
+    let facade = try Facade()
+    let synced = try await Self.synced(
+      ["alice"], facade,
+      mailboxes: FakeMailServer.standardMailboxes + [FakeMailServer.mailbox("Bin")])
+    let alice = synced[0]
+    let db = facade.database
+    let bin = try await Self.mailbox(db, alice.account, "Bin")
+    try await facade.engine.setChosenTrash(bin, for: alice.account.id)
+    let first = try await Self.message(db, alice.account, "INBOX", uid: 1)
+
+    try await facade.engine.delete([first])
+    #expect(alice.server.uids(in: "Trash") == MessageUIDSet(uids: [1]))
+    #expect(alice.server.uids(in: "Bin").isEmpty)
+    #expect(
+      try await db.message(first)?.mailboxID == (try await Self.mailbox(db, alice.account, "Trash"))
+    )
+    await #expect(throws: MessageDeletionError(.removalNotConfirmed, account: alice.account.id)) {
+      try await facade.engine.delete([first])
+    }
   }
 
   /// An action the server refuses while sending now comes back as sent, with the undone action.

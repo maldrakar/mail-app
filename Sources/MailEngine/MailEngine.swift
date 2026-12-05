@@ -43,6 +43,9 @@ public actor MailEngine {
   private let lockedDirectory: URL?
   /// The data directory's lock, held from a start to the next stop.
   private var syncLock: DataDirectoryLock?
+  /// The engine's clock and policy, which the wait for another process's send uses.
+  let clock: any SyncClock
+  let policy: SyncPolicy
 
   /// Creates an engine with a provider factory of your own (tests pass fakes).
   ///
@@ -97,6 +100,8 @@ public actor MailEngine {
     self.credentials = credentialStore
     self.deleteAccountRows = { [database] id in try await database.deleteAccount(id) }
     self.lockedDirectory = bodiesDirectory
+    self.clock = clock
+    self.policy = policy
     self.sync = SyncEngine(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
       policy: policy, reportBug: reportBug, bodiesDirectory: bodiesDirectory)
@@ -250,23 +255,55 @@ public actor MailEngine {
     }
   }
 
-  /// Runs `body` with whether this process may send the queue of the user's actions now: it
-  /// holds the data directory's lock (it was started), or takes it for the run of `body` and
-  /// releases it after, or has no data directory to lock. `false` while another process, or
-  /// another engine of this process, holds it: that one syncs the store and sends the queue.
+  /// Whether this process may send the queue of the user's actions now.
+  enum SendAccess {
+    /// It holds the data directory's lock (it was started), or has no data directory to lock.
+    case held
+    /// It took the lock for one call; the caller releases it.
+    case taken(DataDirectoryLock)
+    /// Another process, or another engine of this process, holds it.
+    case busy
+  }
+
+  /// Takes the data directory's lock for one send unless this engine holds it, without waiting.
   ///
   /// - Throws: ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the lock
-  ///   file cannot be used; what `body` throws.
-  func whileMaySend<T>(_ body: (Bool) async throws -> T) async throws -> T {
-    guard syncLock == nil, let lockedDirectory else { return try await body(true) }
-    let lock: DataDirectoryLock
+  ///   file cannot be used.
+  func sendAccess() throws(DataDirectoryLockError) -> SendAccess {
+    guard syncLock == nil, let lockedDirectory else { return .held }
     do {
-      lock = try DataDirectoryLock(directory: lockedDirectory)
+      return .taken(try DataDirectoryLock(directory: lockedDirectory))
     } catch .busy {
-      return try await body(false)
+      return .busy
     }
-    defer { lock.release() }
-    return try await body(true)
+  }
+
+  /// How often ``waitForSendLock()`` tries the lock again.
+  static let sendLockRetryInterval: TimeInterval = 0.1
+
+  /// Waits on the engine's clock, at most ``MailSync/SyncPolicy/sendLockWait``, for the data
+  /// directory's lock that another process holds, and takes it. `nil` when it is still held
+  /// then, or the wait is cancelled.
+  ///
+  /// - Throws: ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the lock
+  ///   file cannot be used.
+  func waitForSendLock() async throws(DataDirectoryLockError) -> DataDirectoryLock? {
+    guard let lockedDirectory else { return nil }
+    let deadline = clock.now.addingTimeInterval(policy.sendLockWait.timeInterval)
+    while clock.now < deadline {
+      let next = clock.now.addingTimeInterval(Self.sendLockRetryInterval)
+      do {
+        try await clock.sleep(until: min(next, deadline))
+      } catch {
+        return nil
+      }
+      do {
+        return try DataDirectoryLock(directory: lockedDirectory)
+      } catch .busy {
+        continue
+      }
+    }
+    return nil
   }
 
   /// An engine that goes away while it syncs stops its accounts, and releases the data
@@ -304,8 +341,9 @@ extension MailEngine {
   /// Starts syncing only the stored accounts in `accounts`; the others are not synced by this
   /// engine. For a command-line run that syncs one account (`sync --account`).
   ///
-  /// Accounts this engine already knows (added through it, or by an earlier start) start too.
-  /// Identifiers of accounts that are not stored (removed meanwhile, for example) are ignored.
+  /// Accounts this engine already knows (added through it, or by an earlier start) start too;
+  /// an account whose queue an action only sent is not one of them. Identifiers of accounts
+  /// that are not stored (removed meanwhile, for example) are ignored.
   ///
   /// - Returns: The accounts of `accounts` that sync: those this engine knows after the call.
   ///   Wait only for these; the others will never report a pass.

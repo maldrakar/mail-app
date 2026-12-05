@@ -39,33 +39,43 @@ public struct ActionResult: Hashable, Sendable {
 /// remove for good. Each takes messages by the store's identifier, of one account or of
 /// several (each message names its account, 0011).
 ///
-/// An action changes the store at once and queues an operation per message and flag, in one
-/// transaction per kind of action and account; then it is sent to the server:
+/// An action changes the store at once and queues an operation per message and flag, the whole
+/// call in one transaction (all its accounts and kinds of action, checked in it: when anything
+/// is refused, nothing is recorded); then it is sent to the server:
 ///
 /// - In a process that syncs the account (a started engine), the account's sync sends it soon:
 ///   ``ActionDelivery/queued(_:)``.
 /// - In a process that does not sync the account but may (no other process holds the data
 ///   directory's lock; see ``init(database:credentialStore:providerFactory:clock:random:policy:reportBug:bodiesDirectory:)``),
-///   the action sends the account's whole queue now and returns once it is sent:
-///   ``ActionDelivery/sent(undone:)``, or ``ActionDelivery/queued(_:)`` for what stayed. The
-///   lock is held while the action runs, and released after unless the engine was started.
-///   This is the command-line client's case.
-/// - In a process while another one syncs the store, the action is only recorded:
-///   ``ActionDelivery/leftForSyncingProcess``. The syncing process finds it in the queue.
+///   the action sends the queue of each of its accounts now, the accounts at the same time,
+///   and returns once they are sent: ``ActionDelivery/sent(undone:)``, or
+///   ``ActionDelivery/queued(_:)`` for what stayed. The lock is held while the action runs, and
+///   released after unless the engine was started. Before releasing it, the process looks once
+///   more at every account's queue, and sends those that hold operations another process
+///   recorded meanwhile (see below). This is the command-line client's case.
+/// - In a process while another one holds the lock, the action is recorded, and the process
+///   waits for the lock, at most ``MailSync/SyncPolicy/sendLockWait`` on the engine's clock:
+///   another short send usually ends within it, and the action is then sent as above. Otherwise
+///   ``ActionDelivery/leftForSyncingProcess``: the holder finds it in the queue (a syncing
+///   process with its check of the queue, a short send with its last look).
 ///
 /// An action the server cannot apply is undone in the store and reported until dismissed
 /// (``undoneActionUpdates(of:)``, ``dismissUndoneActions(_:)``). Where sending stands, per
 /// account, is in the status (``MailSync/AccountSyncStatus/operations``): the operations in
-/// the queue, and the failure that keeps them there.
+/// the queue, and the failure that keeps them there. The failure is known only to the process
+/// that sends: in another process, the status shows the operations in the queue (once it
+/// reads it) and the report the actions undone, not why the queue waits.
 ///
 /// Every action runs as one step with ``start()``, ``stop()`` and the account operations: a
-/// send now delays them until it ends.
+/// send now, and the wait for another process's lock, delay them until it ends (see
+/// `docs/known-limitations.md`).
 ///
 /// - Throws (every action): ``MailStore/MailStoreError/messageNotFound(_:)`` for a message that
-///   is not shown (never stored, deleted, removed for good, or its account removed), before
-///   anything is recorded; the store's errors;
-///   ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the data directory's
-///   lock file cannot be used, before anything is recorded.
+///   is not shown (never stored, deleted, removed for good, or its account removed); the
+///   store's errors; ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the
+///   data directory's lock file cannot be used. Before anything is recorded, except for an
+///   unusable lock file found while waiting for another process's lock: the action is then
+///   recorded, and sent by the next send or sync.
 extension MailEngine {
   // MARK: Actions
 
@@ -96,39 +106,28 @@ extension MailEngine {
   /// Moves messages of several accounts, each to its own account's mailbox in `targets`.
   ///
   /// - Throws: Also ``MailStore/MailStoreError/invalidAction(_:)`` for a message whose account
-  ///   has no target in `targets`, or whose target is not one of that account's mailboxes;
-  ///   nothing is recorded then.
+  ///   has no target in `targets`, or whose target is another account's mailbox, and
+  ///   ``MailStore/MailStoreError/mailboxNotFound(_:)`` for a target that is not stored (gone
+  ///   by the time the call records); nothing is recorded then, for any account.
   @discardableResult
   public func move(_ messages: [MessageID], to targets: [AccountID: MailboxID]) async throws
     -> ActionResult
   {
-    var groups: [(target: MailboxID, messages: [MessageID])] = []
-    for message in messages {
-      let account = try await accountOf(message)
-      guard let target = targets[account] else {
-        throw MailStoreError.invalidAction("no target mailbox for account \(account)")
+    try await act(on: messages) {
+      try await sync.record(on: messages) { place in
+        guard let target = targets[place.accountID] else {
+          throw MailStoreError.invalidAction("no target mailbox for account \(place.accountID)")
+        }
+        return .move(to: target)
       }
-      guard try await database.mailboxes(of: account).contains(where: { $0.id == target }) else {
-        throw MailStoreError.invalidAction("a message can only move within its account")
-      }
-      if let index = groups.firstIndex(where: { $0.target == target }) {
-        groups[index].messages.append(message)
-      } else {
-        groups.append((target, [message]))
-      }
-    }
-    return try await act(on: messages) {
-      var recorded: [PendingOperationID] = []
-      for group in groups {
-        recorded += try await sync.record(.move(to: group.target), on: group.messages)
-      }
-      return recorded
     }
   }
 
   /// Deletes messages as the user means it (0020): a message outside its account's Trash
   /// moves to the Trash; a message in the Trash is removed for good, only when
-  /// `confirmingRemoval` says the user confirmed that.
+  /// `confirmingRemoval` says the user confirmed that. `confirmingRemoval` applies to the
+  /// whole call: the caller asks the user about every message of it that is in its Trash
+  /// (0020), or passes `false` and asks once the call is refused.
   ///
   /// An account's Trash is the mailbox its server marks as Trash; only when it marks none, the
   /// mailbox the user chose (``setChosenTrash(_:for:)``). The server's mark wins over the
@@ -148,8 +147,8 @@ extension MailEngine {
     }
   }
 
-  /// Removes messages for good, wherever they are, without going through the Trash. Callers
-  /// confirm it with the user first: there is no way back.
+  /// Removes messages for good, wherever they are, without going through the Trash. Call it
+  /// only after the client asked the user and the user confirmed (0020): there is no way back.
   @discardableResult
   public func removeForGood(_ messages: [MessageID]) async throws -> ActionResult {
     try await act(on: messages) { try await sync.record(.remove, on: messages) }
@@ -158,12 +157,13 @@ extension MailEngine {
   /// Sends the queue of the user's actions now, for one account or every stored account, in
   /// a process that does not sync them: one that recorded actions while it could not send them
   /// (offline, or while another process synced), or that waits for an earlier failure to pass.
-  /// In a started engine, the accounts that sync are only asked to send at once.
+  /// In a started engine, the accounts that sync are asked to send at once, without waiting for
+  /// the backoff of an earlier failure.
   ///
   /// - Returns: For each account, as for an action: ``ActionDelivery/sent(undone:)`` when the
   ///   queue is empty after (with the actions this send undid), ``ActionDelivery/queued(_:)``
-  ///   when operations stay in it, ``ActionDelivery/leftForSyncingProcess`` while another
-  ///   process syncs the store.
+  ///   when operations stay in it (`nil` for an account that syncs here, which sends them
+  ///   now), ``ActionDelivery/leftForSyncingProcess`` while another process holds the lock.
   /// - Throws: ``MailStore/MailStoreError/accountNotFound(_:)`` for an account that is not
   ///   stored (never added, or removed); the store's errors; the lock's as for an action.
   @discardableResult
@@ -180,9 +180,7 @@ extension MailEngine {
       } else {
         accounts = try await database.accounts().map(\.id)
       }
-      return try await whileMaySend { maySend in
-        try await deliver(accounts, operations: nil, maySend: maySend)
-      }
+      return try await recordAndSend(accounts, askingSyncing: true) { [] }.delivery
     }
   }
 
@@ -235,65 +233,144 @@ extension MailEngine {
     on messages: [MessageID], _ record: () async throws -> [PendingOperationID]
   ) async throws -> ActionResult {
     try await lifecycle.run {
+      // Each message's account, read before recording: a message removed for good is no
+      // longer shown after. The store checks again, in the transaction that records.
       var accounts: [AccountID] = []
       for message in messages {
-        let account = try await accountOf(message)
-        if !accounts.contains(account) { accounts.append(account) }
+        guard let found = try await database.message(message) else {
+          throw MailStoreError.messageNotFound(message)
+        }
+        if !accounts.contains(found.accountID) { accounts.append(found.accountID) }
       }
-      return try await whileMaySend { maySend in
-        let operations = try await record()
-        let delivery = try await deliver(
-          accounts, operations: Set(operations), maySend: maySend)
-        return ActionResult(operations: operations, delivery: delivery)
-      }
+      let (operations, delivery) = try await recordAndSend(
+        accounts, askingSyncing: false, record)
+      return ActionResult(operations: operations, delivery: delivery)
     }
   }
 
-  /// The account of a message that is shown.
-  ///
-  /// - Throws: ``MailStore/MailStoreError/messageNotFound(_:)`` otherwise.
-  private func accountOf(_ message: MessageID) async throws -> AccountID {
-    guard let found = try await database.message(message) else {
-      throw MailStoreError.messageNotFound(message)
+  /// Records with `record`, then sends the queues of `accounts` where this process may (see the
+  /// extension's documentation), and says what became of the operations recorded (of the whole
+  /// queue when `record` records nothing). With `askingSyncing`, the accounts that sync here
+  /// are asked to send now, without waiting for a backoff (their sync was asked to send soon
+  /// when the action was recorded).
+  private func recordAndSend(
+    _ accounts: [AccountID], askingSyncing: Bool,
+    _ record: () async throws -> [PendingOperationID]
+  ) async throws -> (operations: [PendingOperationID], delivery: [AccountID: ActionDelivery]) {
+    let access = try sendAccess()
+    let operations: [PendingOperationID]
+    do {
+      operations = try await record()
+    } catch {
+      if case .taken(let lock) = access { lock.release() }
+      throw error
     }
-    return found.accountID
+    let lock: DataDirectoryLock?
+    switch access {
+    case .held:
+      lock = nil
+    case .taken(let taken):
+      lock = taken
+    case .busy:
+      // Recorded first: a holder that sends looks at the queues once more before it lets go.
+      guard let taken = try await waitForSendLock() else {
+        return (
+          operations,
+          Dictionary(uniqueKeysWithValues: accounts.map { ($0, .leftForSyncingProcess) })
+        )
+      }
+      lock = taken
+    }
+    defer { lock?.release() }
+    let wanted = operations.isEmpty ? nil : Set(operations)
+    let sent = try await Self.send(
+      accounts, operations: wanted, askingSyncing: askingSyncing, sync: sync, database: database)
+    if lock != nil {
+      // Another process that recorded actions while this one held the lock left them to it.
+      try await sendWhatOthersLeft(after: sent)
+    }
+    return (operations, sent.mapValues(\.delivery))
   }
 
-  /// Sends the queues of `accounts` now where this process may and the account does not sync
-  /// here, and says what became of `operations` (`nil`: of the whole queue).
-  private func deliver(
-    _ accounts: [AccountID], operations: Set<PendingOperationID>?, maySend: Bool
-  ) async throws -> [AccountID: ActionDelivery] {
-    var delivery: [AccountID: ActionDelivery] = [:]
-    for id in accounts {
-      guard maySend else {
-        delivery[id] = .leftForSyncingProcess
-        continue
+  /// What sending one account's queue came to.
+  private struct AccountSend: Sendable {
+    var delivery: ActionDelivery
+    /// The operations, with their revisions, in the queue right after it was sent; `nil` when
+    /// this process did not send it.
+    var left: Set<[Int64]>?
+  }
+
+  private static func state(_ operation: PendingOperation) -> [Int64] {
+    [operation.id.rawValue, Int64(operation.revision)]
+  }
+
+  /// Sends the queues of `accounts` at the same time (0011), and says what became of
+  /// `operations` (`nil`: of the whole queue).
+  private static func send(
+    _ accounts: [AccountID], operations: Set<PendingOperationID>?, askingSyncing: Bool,
+    sync: SyncEngine, database: MailDatabase
+  ) async throws -> [AccountID: AccountSend] {
+    try await withThrowingTaskGroup(of: (AccountID, AccountSend).self) { group in
+      for id in accounts {
+        group.addTask {
+          (
+            id,
+            try await send(
+              id, operations: operations, askingSyncing: askingSyncing, sync: sync,
+              database: database)
+          )
+        }
       }
-      // Its sync was asked to send when the action was recorded.
-      guard !(await sync.isSyncing(id)), let account = try await database.account(id) else {
-        delivery[id] = .queued(nil)
-        continue
-      }
-      let undoneBefore = Set(try await database.undoneActions(of: id).map(\.id))
-      let issue: SyncIssue?
-      switch await sync.sendPendingOperationsNow(of: account) {
-      case .requested:
-        delivery[id] = .queued(nil)
-        continue
-      case .attempted(let left):
-        issue = left
-      }
-      let pending = try await database.pendingOperations(of: id).map(\.id)
-      if pending.contains(where: { operations?.contains($0) ?? true }) {
-        delivery[id] = .queued(issue)
-        continue
-      }
-      let undone = try await database.undoneActions(of: id).filter {
-        !undoneBefore.contains($0.id) && (operations?.contains($0.operationID) ?? true)
-      }
-      delivery[id] = .sent(undone: undone)
+      var sent: [AccountID: AccountSend] = [:]
+      for try await (id, result) in group { sent[id] = result }
+      return sent
     }
-    return delivery
+  }
+
+  private static func send(
+    _ id: AccountID, operations: Set<PendingOperationID>?, askingSyncing: Bool,
+    sync: SyncEngine, database: MailDatabase
+  ) async throws -> AccountSend {
+    guard let account = try await database.account(id) else {
+      return AccountSend(delivery: .queued(nil))
+    }
+    if await sync.isSyncing(id) {
+      if askingSyncing { await sync.sendPendingOperations(of: id) }
+      return AccountSend(delivery: .queued(nil))
+    }
+    let undoneBefore = Set(try await database.undoneActions(of: id).map(\.id))
+    let issue: SyncIssue?
+    switch await sync.sendPendingOperationsNow(of: account) {
+    case .requested:
+      return AccountSend(delivery: .queued(nil))
+    case .attempted(let left):
+      issue = left
+    }
+    let pending = try await database.pendingOperations(of: id)
+    let left = Set(pending.map(state))
+    if pending.contains(where: { operations?.contains($0.id) ?? true }) {
+      return AccountSend(delivery: .queued(issue), left: left)
+    }
+    let undone = try await database.undoneActions(of: id).filter {
+      !undoneBefore.contains($0.id) && (operations?.contains($0.operationID) ?? true)
+    }
+    return AccountSend(delivery: .sent(undone: undone), left: left)
+  }
+
+  /// The last look before the lock is released: sends, at the same time, the queues of every
+  /// account that holds an operation it did not hold right after this process sent it (or that
+  /// this process did not send at all). Once only: what is recorded after this look is left to
+  /// the next process that sends.
+  private func sendWhatOthersLeft(after sent: [AccountID: AccountSend]) async throws {
+    var due: [AccountID] = []
+    for account in try await database.accounts() {
+      let queue = try await database.pendingOperations(of: account.id).map(Self.state)
+      guard !queue.isEmpty else { continue }
+      if let left = sent[account.id]?.left, queue.allSatisfy(left.contains) { continue }
+      due.append(account.id)
+    }
+    guard !due.isEmpty else { return }
+    _ = try await Self.send(
+      due, operations: nil, askingSyncing: false, sync: sync, database: database)
   }
 }

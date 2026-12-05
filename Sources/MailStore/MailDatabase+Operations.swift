@@ -55,6 +55,66 @@ extension MailDatabase {
     }
   }
 
+  /// Applies to each of `messages` the action `plan` chooses for it from where it is, as
+  /// ``record(_:on:)`` does, all in one transaction: `plan` sees each message's place as it is
+  /// in that transaction, and when it throws (or recording fails), nothing is changed and
+  /// nothing queued. For an action that depends on the message, or several actions in one call
+  /// (a delete, a move of several accounts' messages).
+  ///
+  /// The operations are queued by action, in the order each action first came, and in the order
+  /// of `messages` within an action: the queue's consecutive operations then do the same thing.
+  ///
+  /// - Returns: The operations queued or merged into, in order.
+  /// - Throws: What `plan` throws; otherwise as ``record(_:on:)``.
+  @discardableResult
+  public func record(
+    on messages: [MessageID],
+    planning plan: @escaping @Sendable (MessagePlace) throws -> MessageAction
+  ) async throws -> [PendingOperationID] {
+    try await writer.write { db in
+      var groups: [(action: MessageAction, messages: [MessageID])] = []
+      for message in messages {
+        let action = try plan(try Self.place(of: message, db))
+        if let index = groups.firstIndex(where: { $0.action == action }) {
+          groups[index].messages.append(message)
+        } else {
+          groups.append((action, [message]))
+        }
+      }
+      var recorded: [PendingOperationID] = []
+      for group in groups {
+        for message in group.messages { recorded += try Self.record(group.action, on: message, db) }
+      }
+      return recorded
+    }
+  }
+
+  /// Where a message shown is, with its account's Trash.
+  private static func place(of message: MessageID, _ db: Database) throws -> MessagePlace {
+    guard
+      let row = try Row.fetchOne(
+        db,
+        sql: """
+          SELECT message.mailboxId AS mailboxId, mailbox.accountId AS accountId,
+            account.trashMailboxId AS chosenTrash,
+            (SELECT id FROM mailbox AS trash
+              WHERE trash.accountId = mailbox.accountId AND trash.role = 'trash'
+              ORDER BY trash.path LIMIT 1) AS markedTrash
+          FROM message
+          JOIN mailbox ON mailbox.id = message.mailboxId
+          JOIN account ON account.id = mailbox.accountId
+          WHERE message.id = ? AND message.isRemoved = 0
+          """,
+        arguments: [message.rawValue]),
+      let account = UUID(uuidString: row["accountId"])
+    else { throw MailStoreError.messageNotFound(message) }
+    let trash = (row["markedTrash"] as Int64?) ?? (row["chosenTrash"] as Int64?)
+    return MessagePlace(
+      message: message, accountID: AccountID(rawValue: account),
+      mailboxID: MailboxID(rawValue: row["mailboxId"]),
+      trash: trash.map(MailboxID.init(rawValue:)))
+  }
+
   private static func record(_ action: MessageAction, on message: MessageID, _ db: Database)
     throws -> [PendingOperationID]
   {
