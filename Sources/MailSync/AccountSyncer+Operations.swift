@@ -256,6 +256,11 @@ extension AccountSyncer {
     operationHook = hook
   }
 
+  /// For tests: sets ``queueRunHook``.
+  func setQueueRunHook(_ hook: (@Sendable () async -> Void)?) {
+    queueRunHook = hook
+  }
+
   /// Whether a send is due between passes at `now`.
   func operationsDue(at now: Date) -> Bool {
     operationsRequested && (operationRetryAt.map { now >= $0 } ?? true)
@@ -276,7 +281,12 @@ extension AccountSyncer {
 
   /// The queue's operations and their revisions, in order.
   func queueSignature() async throws -> [Int64] {
-    try await database.pendingOperations(of: id).flatMap { [$0.id.rawValue, Int64($0.revision)] }
+    Self.signature(of: try await database.pendingOperations(of: id))
+  }
+
+  /// The operations of `queue` and their revisions, in order.
+  static func signature(of queue: [PendingOperation]) -> [Int64] {
+    queue.flatMap { [$0.id.rawValue, Int64($0.revision)] }
   }
 
   /// Sends the queue between passes.
@@ -319,8 +329,12 @@ extension AccountSyncer {
     operationsRequested = false
     // The queue as it stands, actions of another process included.
     await publishOperations()
+    // The queue as the run last read it, when it found nothing more to send. Reading it again
+    // after the run would count an action recorded meanwhile by another process as seen, and
+    // the check (``checkForNewOperations()``) would not find it.
+    var left: [Int64]?
     do {
-      try await sendQueue()
+      left = try await sendQueue()
       operationRetryAttempt = 0
       operationRetryAt = nil
       operationIssue = nil
@@ -344,7 +358,13 @@ extension AccountSyncer {
             kind: .transient, detail: "the local store failed: \(error)", localFailure: local))
       }
     }
-    lastQueueSignature = try? await queueSignature()
+    await queueRunHook?()
+    // After a failure, the send is asked for again anyway (see `backOff(_:)`).
+    if let left {
+      lastQueueSignature = left
+    } else {
+      lastQueueSignature = try? await queueSignature()
+    }
     await publishOperations()
   }
 
@@ -393,7 +413,9 @@ extension AccountSyncer {
     }
   }
 
-  private func sendQueue() async throws {
+  /// - Returns: The signature (``signature(of:)``) of the queue as it last read it, when it
+  ///   found nothing more to send.
+  private func sendQueue() async throws -> [Int64] {
     var waiting = Set<MessageID>()
     // Each operation in each state is sent at most once per run, whatever happens.
     var sent = Set<[Int64]>()
@@ -409,10 +431,9 @@ extension AccountSyncer {
     while true {
       try Task.checkCancellation()
       // A message's earliest operation comes first in the queue.
-      let ready = try await database.pendingOperations(of: id).filter {
-        !waiting.contains($0.messageID)
-      }
-      guard let operation = ready.first else { return }
+      let queue = try await database.pendingOperations(of: id)
+      let ready = queue.filter { !waiting.contains($0.messageID) }
+      guard let operation = ready.first else { return Self.signature(of: queue) }
       guard sent.insert(state(operation)).inserted else {
         waiting.insert(operation.messageID)
         continue

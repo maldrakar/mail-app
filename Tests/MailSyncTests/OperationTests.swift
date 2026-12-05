@@ -1390,4 +1390,45 @@ struct OperationLoopTests {
     await harness.engine.stop()
     #expect(try await harness.database.pendingOperations(of: id).isEmpty)
   }
+
+  /// An action another process records just as a run of the queue ends, after the run's last
+  /// look at the queue, is not taken for one the run has seen: the next check finds and sends
+  /// it.
+  @Test func anActionRecordedAsARunOfTheQueueEndsIsFoundByTheNextCheck() async throws {
+    var policy = SyncPolicy.testing
+    policy.pendingOperationCheckInterval = .seconds(5)
+    let harness = try Harness(policy: policy)
+    let server = operationServer()
+    let account = try await harness.addAccount(server: server)
+    await harness.engine.start()
+    _ = await harness.waitForPasses(account, 1)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    let start = harness.clock.now
+    #expect(await syncer.waitUntilWaiting() == start.addingTimeInterval(5))
+
+    let first = try await stored(harness.database, account, "INBOX", uid: 1)
+    let second = try await stored(harness.database, account, "INBOX", uid: 2)
+    let database = harness.database
+    await syncer.setQueueRunHook {
+      await syncer.setQueueRunHook(nil)
+      _ = try? await database.record(.setFlag(.seen, true), on: [second.id])
+    }
+    try await harness.database.record(.setFlag(.seen, true), on: [first.id])
+    // The check finds the first action and sends it; the loop then waits for the next check.
+    harness.clock.advance(by: .seconds(5))
+    await harness.clock.waitForSleepers()
+    #expect(await syncer.waitUntilWaiting() == start.addingTimeInterval(10))
+    #expect(server.header(uid: 1, in: "INBOX")?.flags == [.seen])
+    let id = account.id
+    #expect(try await harness.database.pendingOperations(of: id).count == 1)
+    #expect(server.header(uid: 2, in: "INBOX")?.flags == [])
+
+    harness.clock.advance(by: .seconds(5))
+    await harness.clock.waitForSleepers()
+    // The next check finds the second action and sends it.
+    #expect(await syncer.waitUntilWaiting() == start.addingTimeInterval(15))
+    #expect(server.header(uid: 2, in: "INBOX")?.flags == [.seen])
+    #expect(try await harness.database.pendingOperations(of: id).isEmpty)
+    await harness.engine.stop()
+  }
 }

@@ -616,8 +616,8 @@ struct ActionRun: Sendable {
     context.printLine(result.operations.isEmpty ? "Nothing to change." : summary)
     for delivery in deliveries { delivery.print(context) }
     if let failure = outcome.failure {
-      context.printLine(
-        "Not recorded: \(DeletePlan.named(outcome.notRecorded)). \(failure.message)", style: .red)
+      // An error, beside what was recorded: on standard error.
+      context.note("Not recorded: \(DeletePlan.named(outcome.notRecorded)). \(failure.message)")
     }
     if undone {
       context.note(

@@ -545,6 +545,46 @@ struct MailboxesAndMessagesTests {
     #expect(model.syncState == .notStarted)
   }
 
+  /// Stopping the model while it waits to retry a busy data directory ends the retry; a start
+  /// that finds the directory busy again waits for a retry of its own.
+  @Test func stoppingWhileBusyEndsTheRetryAndABusyStartSchedulesAnother() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let lock = try DataDirectoryLock(directory: directory.url)
+    let model = AppModel(environment: servers.environment(.directory(directory.url), syncing: true))
+    await model.open()
+    guard case .busy(let message) = model.syncState else {
+      Issue.record("unexpected sync state \(model.syncState)")
+      return
+    }
+    await servers.clock.waitForSleepers(1)
+    #expect(
+      servers.clock.sleeperDeadlines
+        == [servers.clock.now.addingTimeInterval(AppModel.busyRetryInterval)])
+
+    // Stopped while it waits: the retry no longer sleeps on the clock, so moving the clock,
+    // even once the other process let go, starts nothing.
+    await model.stopSync()
+    #expect(servers.clock.sleeperDeadlines.isEmpty)
+    lock.release()
+    servers.clock.advance(by: .seconds(AppModel.busyRetryInterval))
+    #expect(servers.clock.sleeperDeadlines.isEmpty)
+    #expect(model.syncState == .busy(message))
+
+    // Busy again at the next start: another retry waits on the clock, and starts sync once the
+    // other process let go.
+    let again = try DataDirectoryLock(directory: directory.url)
+    await model.startSync()
+    #expect(model.syncState == .busy(message))
+    await servers.clock.waitForSleepers(1)
+    let retry = servers.clock.now.addingTimeInterval(AppModel.busyRetryInterval)
+    #expect(servers.clock.sleeperDeadlines == [retry])
+    again.release()
+    servers.clock.advance(to: retry)
+    await until { model.syncState == .running }
+    await model.stopSync()
+  }
+
   // MARK: A new password
 
   @Test func aRejectedPasswordIsShownAndAReplacedPasswordClearsIt() async throws {

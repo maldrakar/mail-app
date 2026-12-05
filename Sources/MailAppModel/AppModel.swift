@@ -115,6 +115,8 @@ public final class AppModel {
   @ObservationIgnored private var undoneByAccount: [AccountID: [UndoneAction]] = [:]
   /// Entries dismissed here whose removal the report has not shown yet.
   @ObservationIgnored var dismissedUndone: Set<UndoneActionID> = []
+  /// The messages a delete under way is carrying out; another delete leaves them to it.
+  @ObservationIgnored var messagesBeingDeleted: Set<MessageID> = []
 
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
