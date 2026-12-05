@@ -584,6 +584,60 @@ struct ActionCommandTests {
     #expect(!wrote(alice) && !wrote(bob))
   }
 
+  /// When the second part of a delete fails, the first stays recorded and the second part's
+  /// messages are unchanged; the command exits 1 and names them (`error`, `notRecorded`).
+  @Test func aFailedSecondPartLeavesTheFirstRecorded() async throws {
+    let alice = server()
+    let bob = server(mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let a = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    let b = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+
+    let result = try await deleteFailingInItsSecondPart(
+      harness, ["delete", "--for-good", a, b, "--json"])
+    #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")
+    let document = try json(result.output)
+    #expect((document["error"] as? [String: Any])?["code"] as? String == "busy", "\(document)")
+    #expect(document["notRecorded"] as? [String] == [b])
+    #expect(document["interrupted"] as? Bool == false)
+    let delivered = try deliveries(result.output)
+    #expect(delivered["alice@example.test"]?["movedToTrash"] as? Int == 1)
+    #expect(delivered["bob@example.test"] == nil)
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
+    #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 0)
+    #expect(try await ids(harness, "bob@example.test")["Message 1"] == b)
+    #expect(!wrote(alice) && !wrote(bob))
+  }
+
+  /// SIGINT between the two parts of a delete: the first stays recorded, the second is not
+  /// recorded; the command exits 130 and names its messages (`error`, `notRecorded`).
+  @Test func anInterruptBetweenThePartsLeavesTheFirstRecorded() async throws {
+    let alice = server()
+    let bob = server(mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let a = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    let b = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+
+    // Another process syncs: the first part is recorded, then waits on the clock for the send
+    // lock, where the interrupt comes.
+    let lock = try DataDirectoryLock(directory: harness.dataDirectory)
+    defer { lock.release() }
+    let running = Task { await harness.run(["delete", "--for-good", a, b, "--json"]) }
+    await harness.clock.waitForSleepers(1)
+    #expect(harness.interrupt(), "the command listens while it records")
+    let result = await running.value
+    #expect(result.status == ExitStatus.interrupted, "\(result.output)\(result.errors)")
+    let document = try json(result.output)
+    #expect(document["interrupted"] as? Bool == true)
+    #expect(
+      (document["error"] as? [String: Any])?["code"] as? String == "interrupted", "\(document)")
+    #expect(document["notRecorded"] as? [String] == [b])
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
+    #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 0)
+    #expect(try await ids(harness, "bob@example.test")["Message 1"] == b)
+    #expect(!wrote(alice) && !wrote(bob))
+  }
+
   @Test func aMarkedTrashWinsOverTrashOption() async throws {
     let alice = server()
     let harness = try await synced(["alice@example.test": alice])
