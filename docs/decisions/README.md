@@ -44,3 +44,4 @@ This folder holds the project's architectural and key product decisions, one per
 | [0020](0020-user-changes-local-first.md) | Changes made by the user: local first, through a queue | Accepted |
 | [0021](0021-message-reading-mime-html.md) | Reading a message: MIME parsing and HTML sanitising | Accepted |
 | [0022](0022-local-store-encryption.md) | Encryption of the local store | Accepted |
+| [0023](0023-xcode-27.md) | Xcode 27 and the JSON project format | Accepted |

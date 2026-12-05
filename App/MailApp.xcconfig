@@ -1,11 +1,11 @@
 // Build settings of the app target, kept here rather than in the project file so that they
 // read well in review. Paths are relative to App/.
 
-// The bundle identifier, defined here only. A placeholder the owner will replace: the app's
+// The bundle identifier, defined here only, as the owner chose it (2026-12-05). The app's
 // sandbox container (~/Library/Containers/<identifier>/, which holds its local store) and the
 // Keychain service of its stored passwords (<identifier>.accounts) are named after it, so a
 // new identifier starts with an empty store and no stored passwords.
-PRODUCT_BUNDLE_IDENTIFIER = io.github.maldrakar.mail-app
+PRODUCT_BUNDLE_IDENTIFIER = io.maldrakar.mail-app
 
 PRODUCT_NAME = MailApp
 MARKETING_VERSION = 0.1.0

@@ -191,5 +191,5 @@ Each step starts when the pieces it depends on have merged.
 
 1. Accept 0020 (or say what to change). D1 to D3, F2 and J wait for it. Answered (2026-12-05): accepted.
 2. Does `mail-app show` mark a message read? Recommended: no; scripts that read should not change state, and `mark --read` does it explicitly. Answered (2026-12-05): as recommended, `show` does not mark a message read.
-3. The app's bundle identifier: without a team any reverse-DNS name works, but the container (and so the local store) is named after it, so changing it later means a full re-sync. A placeholder is proposed in G's pull request unless the owner names one.
+3. The app's bundle identifier: without a team any reverse-DNS name works, but the container (and so the local store) is named after it, so changing it later means a full re-sync. A placeholder is proposed in G's pull request unless the owner names one. Answered (2026-12-05): `io.maldrakar.mail-app`.
 4. Confirming that delete on Gmail (a move to `[Gmail]/Trash`) takes the message out of every label needs a real Gmail account, as the stage 1 acceptance run did. Will the owner run it, after D3? Answered: the owner allowed the coordinator to run it after D3.

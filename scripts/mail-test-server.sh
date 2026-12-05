@@ -3,7 +3,8 @@
 #
 # Requires Dovecot 2.4 from Homebrew (`brew install dovecot`), python3, nc and an `openssl` binary
 # (Homebrew's openssl@3, a Dovecot dependency, is preferred). No root, no system paths, no Docker.
-# Tested with Dovecot 2.4.3 (macOS 27, Apple Silicon) and 2.4.5 (GitHub's macos-26 runners).
+# Tested with Dovecot 2.4.3 (macOS 27, Apple Silicon) and 2.4.5 (GitHub's macOS 26 image, which
+# CI used before the Xcode 27 image).
 #
 # TLS is terminated by scripts/mail-test-tls-proxy.py in front of Dovecot's plaintext port, not by
 # Dovecot: Dovecot 2.4.3 from Homebrew on macOS drops every TLS session (implicit TLS and STARTTLS)
