@@ -34,8 +34,8 @@ struct ReadCommandTests {
     let lines = human.output.split(separator: "\n").map(String.init)
     #expect(lines[0].hasPrefix("ACCOUNT"))
     #expect(lines[1].contains("alice@example.test") && lines[1].contains("synced"))
-    #expect(lines[0].hasSuffix("UNREAD       BODIES       QUEUED"))
-    #expect(lines[1].hasSuffix("6         4       4  0 (0 bytes)  0 (0 bytes)"))
+    #expect(lines[0].hasSuffix("UNREAD       BODIES       QUEUED  PENDING"))
+    #expect(lines[1].hasSuffix("6         4       4  0 (0 bytes)  0 (0 bytes)        0"))
 
     let document = try json(await harness.run(["status", "--json"]).output)
     let accounts = try #require(document["accounts"] as? [[String: Any]])
@@ -44,8 +44,11 @@ struct ReadCommandTests {
     #expect(
       Set(alice.keys) == [
         "account", "state", "mailboxes", "syncedMailboxes", "incompleteMailboxes", "messages",
-        "unread", "bodies",
+        "unread", "bodies", "operations",
       ])
+    let operations = try #require(alice["operations"] as? [String: Any])
+    #expect(Set(operations.keys) == ["pending", "undone"])
+    #expect(operations["pending"] as? Int == 0)
     #expect(alice["messages"] as? Int == 4)
     #expect(alice["unread"] as? Int == 4)
     #expect(alice["syncedMailboxes"] as? Int == 6)
