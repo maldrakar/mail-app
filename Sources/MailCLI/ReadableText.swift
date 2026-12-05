@@ -40,6 +40,11 @@ enum ReadableText {
 /// or of style sheets. It reads only what ``MailContent/HTMLSanitizer`` writes (well nested, every
 /// `<` in text escaped), in one pass, in time linear in its length. Links and images show only
 /// their text.
+///
+/// Text the HTML hides by its inline style is left out: under `display: none` or `opacity: 0`,
+/// and under `visibility: hidden` (or `collapse`) or a zero font size unless a descendant sets
+/// them back. What a style sheet hides, or other tricks (white text, a zero height with hidden
+/// overflow, positioning off screen), still shows (see docs/known-limitations.md).
 enum HTMLText {
   private static let skipped: Set<String> = ["head", "style", "script", "title", "template"]
   private static let paragraphs: Set<String> = [
@@ -55,9 +60,48 @@ enum HTMLText {
     "embed", "param",
   ]
 
+  /// Whether an element's content shows, from its inline style and its parent's.
+  private struct Shown {
+    /// `display: none` or `opacity: 0`: nothing inside shows, whatever it sets, line breaks
+    /// included. Hidden by the two below, an element still breaks lines, as its box still takes
+    /// its place.
+    var removed = false
+    /// `visibility: hidden` or `collapse`, until a descendant sets `visible`.
+    var invisible = false
+    /// A zero font size, until a descendant sets another.
+    var zeroSize = false
+
+    var hidden: Bool { removed || invisible || zeroSize }
+
+    /// The state of a child whose inline style declares `style`.
+    func child(_ style: [String: String]) -> Shown {
+      var shown = self
+      if style["display"] == "none" { shown.removed = true }
+      if let opacity = style["opacity"] {
+        let percent = opacity.hasSuffix("%")
+        if let value = Double(percent ? String(opacity.dropLast()) : opacity), value <= 0 {
+          shown.removed = true
+        }
+      }
+      if let visibility = style["visibility"] {
+        shown.invisible = visibility == "hidden" || visibility == "collapse"
+      }
+      if let size = style["font-size"] { shown.zeroSize = Self.isZero(size) }
+      return shown
+    }
+
+    /// Whether a length is zero (`0`, `0px`, `0.0em`, `0%`).
+    private static func isZero(_ length: String) -> Bool {
+      let number = length.prefix { $0.isNumber || $0 == "." || $0 == "+" || $0 == "-" }
+      guard let value = Double(number) else { return false }
+      return value == 0
+    }
+  }
+
   private struct Open {
     var name: String
     var preformatted: Bool
+    var shown: Shown
   }
 
   private struct Writer {
@@ -110,25 +154,27 @@ enum HTMLText {
         guard let name = tag.name else { continue }
         if tag.closing {
           guard let position = stack.lastIndex(where: { $0.name == name }) else { continue }
+          let closed = stack[position]
           for open in stack[position...].reversed() {
             if skipped.contains(open.name) { skipDepth -= 1 }
             if open.preformatted { preformattedDepth -= 1 }
           }
           stack.removeSubrange(position...)
-          if skipDepth == 0 { close(name, &writer) }
+          if skipDepth == 0, !closed.shown.removed { close(name, &writer) }
           continue
         }
-        if skipDepth == 0 { open(name, &writer) }
+        let shown = (stack.last?.shown ?? Shown()).child(tag.style)
+        if skipDepth == 0, !shown.removed { open(name, &writer) }
         guard !tag.selfClosing, !voidElements.contains(name) else { continue }
         let preformatted =
-          name == "pre" || name == "textarea" || tag.attributes.contains("white-space:pre")
-        stack.append(Open(name: name, preformatted: preformatted))
+          name == "pre" || name == "textarea" || tag.style["white-space"]?.hasPrefix("pre") == true
+        stack.append(Open(name: name, preformatted: preformatted, shown: shown))
         if skipped.contains(name) { skipDepth += 1 }
         if preformatted { preformattedDepth += 1 }
         continue
       }
       index += 1
-      guard skipDepth == 0 else { continue }
+      guard skipDepth == 0, stack.last?.shown.hidden != true else { continue }
       let preformatted = preformattedDepth > 0
       if byte == UInt8(ascii: "&"), let (scalar, end) = entity(bytes, at: index - 1) {
         index = end
@@ -188,13 +234,13 @@ enum HTMLText {
     return lines.joined(separator: "\n")
   }
 
-  /// A tag at `start` (a `<`): its lower-case name (`nil` for a comment or a declaration), its
-  /// attributes' text in lower case without spaces, and where it ends.
+  /// A tag at `start` (a `<`): its lower-case name (`nil` for a comment or a declaration), the
+  /// declarations of its `style` attribute, whether it ends with `/>`, and where it ends.
   private struct Tag {
     var name: String?
     var closing: Bool
     var selfClosing: Bool
-    var attributes: String
+    var style: [String: String]
     var end: Int
 
     static func read(_ bytes: [UInt8], at start: Int) -> Tag? {
@@ -205,7 +251,7 @@ enum HTMLText {
           index + 2 < bytes.count && bytes[index + 1] == UInt8(ascii: "-")
           && bytes[index + 2] == UInt8(ascii: "-")
         let end = isComment ? endOfComment(bytes, from: index + 3) : endOfTag(bytes, from: index)
-        return Tag(name: nil, closing: false, selfClosing: true, attributes: "", end: end)
+        return Tag(name: nil, closing: false, selfClosing: true, style: [:], end: end)
       }
       let closing = bytes[index] == UInt8(ascii: "/")
       if closing { index += 1 }
@@ -213,25 +259,81 @@ enum HTMLText {
       while index < bytes.count, isNameByte(bytes[index]) { index += 1 }
       guard index > nameStart else { return nil }
       let name = String(decoding: bytes[nameStart..<index], as: UTF8.self).lowercased()
-      var attributes: [UInt8] = []
-      var quote: UInt8?
+      var tag = Tag(name: name, closing: closing, selfClosing: false, style: [:], end: index)
+      // Attributes: a name, then `=` and a value, quoted or not, or no value.
       while index < bytes.count {
         let byte = bytes[index]
-        index += 1
-        if let open = quote {
-          if byte == open { quote = nil }
-        } else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") {
-          quote = byte
-        } else if byte == UInt8(ascii: ">") {
+        if byte == UInt8(ascii: ">") {
+          index += 1
           break
         }
-        if byte != 0x20 { attributes.append(byte) }
+        if isSpace(byte) {
+          index += 1
+          continue
+        }
+        if byte == UInt8(ascii: "/") {
+          tag.selfClosing = index + 1 < bytes.count && bytes[index + 1] == UInt8(ascii: ">")
+          index += 1
+          continue
+        }
+        tag.selfClosing = false
+        let attributeStart = index
+        while index < bytes.count, !isSpace(bytes[index]), bytes[index] != UInt8(ascii: "="),
+          bytes[index] != UInt8(ascii: ">"), bytes[index] != UInt8(ascii: "/")
+        {
+          index += 1
+        }
+        if index == attributeStart { index += 1 }  // A stray `=`.
+        let attribute = String(decoding: bytes[attributeStart..<index], as: UTF8.self).lowercased()
+        while index < bytes.count, isSpace(bytes[index]) { index += 1 }
+        guard index < bytes.count, bytes[index] == UInt8(ascii: "=") else { continue }
+        index += 1
+        while index < bytes.count, isSpace(bytes[index]) { index += 1 }
+        let value: ArraySlice<UInt8>
+        if index < bytes.count,
+          bytes[index] == UInt8(ascii: "\"") || bytes[index] == UInt8(ascii: "'")
+        {
+          let quote = bytes[index]
+          let valueStart = index + 1
+          var end = valueStart
+          while end < bytes.count, bytes[end] != quote { end += 1 }
+          value = bytes[valueStart..<end]
+          index = min(end + 1, bytes.count)
+        } else {
+          let valueStart = index
+          while index < bytes.count, !isSpace(bytes[index]), bytes[index] != UInt8(ascii: ">") {
+            index += 1
+          }
+          value = bytes[valueStart..<index]
+        }
+        if attribute == "style" {
+          tag.style = declarations(String(decoding: value, as: UTF8.self))
+        }
       }
-      let selfClosing =
-        attributes.count >= 2 && attributes[attributes.count - 2] == UInt8(ascii: "/")
-      return Tag(
-        name: name, closing: closing, selfClosing: selfClosing,
-        attributes: String(decoding: attributes, as: UTF8.self).lowercased(), end: index)
+      tag.end = index
+      return tag
+    }
+
+    /// The declarations of an inline style, by property, in lower case without white space or
+    /// `!important`; the last of a property wins.
+    private static func declarations(_ style: String) -> [String: String] {
+      var declarations: [String: String] = [:]
+      for declaration in style.split(separator: ";") {
+        guard let colon = declaration.firstIndex(of: ":") else { continue }
+        let property = String(declaration[..<colon].filter { !$0.isWhitespace }).lowercased()
+        var value = String(
+          declaration[declaration.index(after: colon)...].filter {
+            !$0.isWhitespace
+          }
+        ).lowercased()
+        if value.hasSuffix("!important") { value.removeLast("!important".count) }
+        declarations[property] = value
+      }
+      return declarations
+    }
+
+    private static func isSpace(_ byte: UInt8) -> Bool {
+      byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
     }
 
     private static func isNameByte(_ byte: UInt8) -> Bool {

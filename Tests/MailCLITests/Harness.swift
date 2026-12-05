@@ -19,6 +19,12 @@ final class CapturedOutput: TextOutput, ByteOutput {
   }
 
   private let state = Mutex(State())
+  private let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
+
+  /// Runs `hook` on each write, before it is captured, in the writing code.
+  func onWrite(_ hook: (@Sendable () -> Void)?) {
+    writeHook.withLock { $0 = hook }
+  }
 
   var text: String { String(decoding: bytes, as: UTF8.self) }
 
@@ -34,6 +40,7 @@ final class CapturedOutput: TextOutput, ByteOutput {
   }
 
   private func append(_ data: Data) {
+    writeHook.withLock { $0 }?()
     let ready = state.withLock { state in
       state.data += data
       guard !state.waiters.isEmpty else { return [CheckedContinuation<Void, Never>]() }
@@ -179,8 +186,8 @@ final class Harness: Sendable {
   private let credentialStoreHook = Mutex<(@Sendable () -> Void)?>(nil)
   private struct Interrupts {
     var listeners: [UUID: AsyncStream<Int32>.Continuation] = [:]
-    /// Interrupts sent while nothing listened, for the next listener.
-    var pending = 0
+    /// Interrupts sent while nothing listened: the process ignored them.
+    var dropped = 0
   }
   private let interrupts = Mutex(Interrupts())
   /// Whether the harness keeps its database open (see the type's documentation).
@@ -234,14 +241,21 @@ final class Harness: Sendable {
   var databaseFile: URL { dataDirectory.appendingPathComponent(AppIdentity.databaseFileName) }
 
   /// Sends an interrupting signal to the running command: to every stream of interrupts it
-  /// listens to, or, when none is listened to yet, to the next one it asks for.
-  func interrupt() {
+  /// listens to. When it listens to none, the signal is lost, as the process ignores the
+  /// signals once it listened to them (see ``Signals/interrupts()``); returns whether a stream
+  /// received it.
+  @discardableResult
+  func interrupt() -> Bool {
     let listeners = interrupts.withLock { state in
-      if state.listeners.isEmpty { state.pending += 1 }
+      if state.listeners.isEmpty { state.dropped += 1 }
       return Array(state.listeners.values)
     }
     for listener in listeners { listener.yield(2) }
+    return !listeners.isEmpty
   }
+
+  /// How many interrupts were sent while no command listened.
+  var droppedInterrupts: Int { interrupts.withLock { $0.dropped } }
 
   /// A new stream of interrupts, as the process's signal handling gives each caller: one that
   /// an earlier command stopped listening to does not end the next command's.
@@ -251,12 +265,7 @@ final class Harness: Sendable {
     continuation.onTermination = { [weak self] _ in
       self?.interrupts.withLock { _ = $0.listeners.removeValue(forKey: id) }
     }
-    let pending = interrupts.withLock { state in
-      state.listeners[id] = continuation
-      defer { state.pending = 0 }
-      return state.pending
-    }
-    for _ in 0..<pending { continuation.yield(2) }
+    interrupts.withLock { $0.listeners[id] = continuation }
     return stream
   }
 

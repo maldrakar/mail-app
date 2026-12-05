@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import Synchronization
 import Testing
 
 @testable import MailCLI
@@ -74,6 +75,18 @@ func errorCode(_ result: Harness.Result) throws -> String? {
 }
 
 /// Text with every kind of terminal control a sender could put in a body.
+/// Something that happens once: ``first()`` is true only the first time.
+final class Once: Sendable {
+  private let happened = Mutex(false)
+
+  func first() -> Bool {
+    happened.withLock { happened in
+      defer { happened = true }
+      return !happened
+    }
+  }
+}
+
 let hostileBodyText =
   "Line one\r\n"
   + "\u{1B}[2J\u{1B}]0;pwned-title\u{07}Line two \u{9B}31mred\u{9B}0m \u{202E}rev\u{202C}\u{2066}i\u{2069}\n"
@@ -429,6 +442,11 @@ struct ReadingCommandTests {
       ("CON", "_CON"), ("con.txt", "_con.txt"), ("Lpt9.log", "_Lpt9.log"), ("nul", "_nul"),
       ("COM10.txt", "COM10.txt"), ("console.txt", "console.txt"),
       ("Résumé.pdf", "Résumé.pdf"),
+      // Invisible characters and direction marks.
+      ("a\u{3164}b\u{115F}c\u{1160}d\u{FFA0}e.txt", "abcde.txt"),
+      ("tag\u{E0041}\u{E007F}s\u{180E}\u{061C}.txt", "tags.txt"),
+      ("\u{200E}l\u{200F}r\u{061C}m\u{00AD}.txt", "lrm.txt"),
+      ("\u{3164}", "attachment-3.pdf"),
     ]
     for (name, expected) in cases {
       #expect(
@@ -589,14 +607,201 @@ struct ReadingCommandTests {
     let (harness, server) = try await synced([body], storeBodies: false)
     let id = try await messageReference(harness, uid: 1)
     server.hangNext(.fetchBody)
-    // The fetch never ends; the interrupt (sent before the command listens) stops it.
-    harness.interrupt()
-    let result = await harness.run([
-      "attachment", "save", id, "1", "--directory", harness.directory.path,
-    ])
+    // The fetch never ends; the interrupt stops it.
+    let run = Task {
+      await harness.run(["attachment", "save", id, "1", "--directory", harness.directory.path])
+    }
+    await server.waitForHangingCalls(1)
+    #expect(harness.interrupt(), "the command listens while it fetches")
+    let result = await run.value
     #expect(result.status == ExitStatus.interrupted, "\(result.errors)")
     #expect(
       !FileManager.default.fileExists(
         atPath: harness.directory.appendingPathComponent("a.pdf").path))
+  }
+
+  @Test func namesThatAFileSystemFoldsTogetherAreNumbered() {
+    // Full case folding and compatibility forms, as APFS and HFS+ compare names.
+    for (one, other) in [
+      ("Straße.txt", "STRASSE.txt"), ("ﬁle.txt", "FILE.txt"), ("ﬁle.txt", "file.txt"),
+      ("σοφός.txt", "ΣΟΦΌΣ.txt"), ("σοφός", "ΣΟΦΌΣ"), ("µ.txt", "μ.txt"), ("ſ.txt", "S.txt"),
+      ("Cafe\u{301}.txt", "CAFÉ.txt"), ("ＡＢ.txt", "ab.txt"),
+    ] {
+      #expect(AttachmentName.key(one) == AttachmentName.key(other), "\(one) and \(other)")
+    }
+    #expect(AttachmentName.key("a.txt") != AttachmentName.key("b.txt"))
+    #expect(
+      AttachmentName.names([("Straße.txt", "text/plain"), ("STRASSE.txt", "text/plain")]) == [
+        "Straße.txt", "STRASSE (2).txt",
+      ])
+  }
+
+  @Test func numberedNamesStayWithinTheLimit() {
+    for stem in [String(repeating: "a", count: 196), String(repeating: "é", count: 98)] {
+      let name = AttachmentName.safe(stem + ".pdf", index: 1, mediaType: "application/pdf")
+      #expect(name.utf8.count == AttachmentName.maximumBytes)
+      let names = AttachmentName.names(
+        Array(repeating: (fileName: stem + ".pdf", mediaType: "application/pdf"), count: 12))
+      #expect(Set(names).count == 12)
+      for numbered in names {
+        #expect(numbered.utf8.count <= AttachmentName.maximumBytes, "\(numbered)")
+        #expect(numbered.hasSuffix(".pdf"))
+      }
+      #expect(names[11].hasSuffix(" (12).pdf"))
+    }
+  }
+
+  @Test func aSaveNeverReplacesAFileItSaved() async throws {
+    // Two attachments whose names lead to one file, by a rule the names' comparison does not
+    // know: here the very same name.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "mail-cli-save-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    func job(_ index: Int, _ content: String) -> AttachmentSaveCommand.SaveJob {
+      AttachmentSaveCommand.SaveJob(
+        info: AttachmentInfo(
+          index: index, name: "a.txt", saveAs: "a.txt", type: "text/plain", size: 1)
+      ) { try Data(content.utf8).write(to: $0, options: .withoutOverwriting) }
+    }
+    for replacing in [false, true] {
+      for file in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+        try FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+      }
+      var saved: [AttachmentSaveCommand.Saved] = []
+      try await AttachmentSaveCommand.saveAll(
+        [job(1, "first"), job(2, "second"), job(3, "third")], in: folder, replacing: replacing
+      ) { saved.append($0) }
+      #expect(saved.map(\.saveAs) == ["a.txt", "a (2).txt", "a (3).txt"], "\(replacing)")
+      for (name, content) in [("a.txt", "first"), ("a (2).txt", "second"), ("a (3).txt", "third")] {
+        #expect(
+          try Data(contentsOf: folder.appendingPathComponent(name)) == Data(content.utf8),
+          "\(name), replacing: \(replacing)")
+      }
+    }
+  }
+
+  @Test func namesTheVolumeFoldsTogetherAreBothSaved() async throws {
+    let body = multipartMessage(
+      text: "Two names, one file on a volume that ignores case.",
+      attachments: [
+        TestAttachment(
+          name: "filename*=UTF-8''Stra%C3%9Fe.txt", type: "text/plain", content: Data("first".utf8)),
+        TestAttachment(
+          name: "filename=\"STRASSE.txt\"", type: "text/plain", content: Data("second".utf8)),
+      ])
+    let (harness, _) = try await synced([body])
+    let id = try await messageReference(harness, uid: 1)
+    for force in [false, true] {
+      let directory = harness.directory.appendingPathComponent("saved-\(force)", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      let result = await harness.run(
+        ["attachment", "save", id, "--all", "--directory", directory.path, "--json"]
+          + (force ? ["--force"] : []))
+      #expect(result.status == 0, "\(result.errors)")
+      let saved = try #require(try json(result.output)["saved"] as? [[String: Any]])
+      #expect(saved.count == 2)
+      var contents: [String] = []
+      for file in saved.compactMap({ $0["file"] as? String }) {
+        contents.append(
+          String(decoding: try Data(contentsOf: URL(fileURLWithPath: file)), as: UTF8.self))
+      }
+      #expect(contents == ["first", "second"], "--force: \(force)")
+      #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).count == 2)
+    }
+  }
+
+  @Test func aFailedSaveReportsWhatItSaved() async throws {
+    let body = multipartMessage(
+      text: "Two files.",
+      attachments: [
+        TestAttachment(name: "filename=\"a.pdf\"", type: "application/pdf", content: binaryContent),
+        TestAttachment(name: "filename=\"b.txt\"", type: "text/plain", content: Data("b".utf8)),
+      ])
+    let (harness, _) = try await synced([body])
+    let id = try await messageReference(harness, uid: 1)
+    let directory = harness.directory.appendingPathComponent("saved", isDirectory: true)
+    // A directory where the second goes: the first is saved, the second fails.
+    try FileManager.default.createDirectory(
+      at: directory.appendingPathComponent("b.txt"), withIntermediateDirectories: true)
+    let result = await harness.run([
+      "attachment", "save", id, "--all", "--force", "--directory", directory.path, "--json",
+    ])
+    #expect(result.status == ExitStatus.failure)
+    #expect(result.output.isEmpty)
+    let document = try json(result.errors)
+    #expect((document["error"] as? [String: Any])?["code"] as? String == "failed")
+    let saved = try #require(document["saved"] as? [[String: Any]])
+    #expect(saved.count == 1)
+    #expect(saved.first?["saveAs"] as? String == "a.pdf")
+    #expect(saved.first?["size"] as? Int == binaryContent.count)
+    #expect(
+      try Data(contentsOf: directory.appendingPathComponent("a.pdf")) == binaryContent)
+    // An error before anything is saved reports an empty list.
+    let early = await harness.run([
+      "attachment", "save", id, "9", "--directory", directory.path, "--json",
+    ])
+    #expect(try errorCode(early) == "notFound")
+    #expect((try json(early.errors)["saved"] as? [Any])?.isEmpty == true)
+  }
+
+  @Test func anInterruptWhileWritingIsNeverLost() async throws {
+    let body = multipartMessage(
+      html: "<p>Hello</p>",
+      attachments: [
+        TestAttachment(name: "filename=\"a.pdf\"", type: "application/pdf", content: binaryContent)
+      ])
+    let (harness, _) = try await synced([body])
+    let id = try await messageReference(harness, uid: 1)
+    let file = harness.directory.appendingPathComponent("out.html")
+    let commands = [
+      ["show", id], ["show", id, "--html"], ["show", id, "--json"],
+      ["show", id, "--html", "--output", file.path, "--force"],
+      ["attachment", "list", id], ["attachment", "list", id, "--json"],
+      ["attachment", "save", id, "--all", "--force", "--directory", harness.directory.path],
+      [
+        "attachment", "save", id, "--all", "--force", "--directory", harness.directory.path,
+        "--json",
+      ],
+    ]
+    for arguments in commands {
+      // A signal while the command writes its output (to a pipe, which may be full): the
+      // command still listens, so it stops or finishes, and the signal is never ignored.
+      let output = CapturedOutput()
+      let sent = Once()
+      output.onWrite { [harness] in
+        if sent.first() { harness.interrupt() }
+      }
+      let before = harness.droppedInterrupts
+      let result = await harness.run(arguments, output: output)
+      #expect(!sent.first(), "\(arguments) wrote its output")
+      #expect(harness.droppedInterrupts == before, "\(arguments)")
+      #expect(
+        [0, ExitStatus.interrupted].contains(result.status), "\(arguments): \(result.errors)")
+    }
+  }
+
+  @Test func textTheHTMLHidesIsNotShown() async throws {
+    let html = """
+      <p><span style="display:none">HIDDEN</span>visible</p>\
+      <div style="visibility: hidden">invisibleone<span style="visibility:visible">shownone</span>\
+      </div><p style="font-size:0">zerosize<span style="font-size: 12px">showntwo</span></p>\
+      <div style="opacity:0">transparent<b style="opacity:1">stillgone</b></div>\
+      <p style="DISPLAY: NONE !important">capitals</p><p style="font-size:0.0em">zeroem</p>\
+      <div style="display:none"><p>nested</p><br>gone</div><p>end</p>
+      """
+    let (harness, _) = try await synced([multipartMessage(html: html)])
+    let id = try await messageReference(harness, uid: 1)
+    let shownHTML = await harness.run(["show", id, "--html"])
+    #expect(shownHTML.output.contains("display:none") || shownHTML.output.contains("display: none"))
+    let text = try #require(
+      try json(await harness.run(["show", id, "--json"]).output)["text"] as? String)
+    for hidden in [
+      "HIDDEN", "invisibleone", "zerosize", "transparent", "stillgone", "capitals", "zeroem",
+      "nested", "gone",
+    ] {
+      #expect(!text.contains(hidden), "\(hidden) in \(text.debugDescription)")
+    }
+    #expect(text == "visible\n\nshownone\n\nshowntwo\n\nend", "\(text.debugDescription)")
   }
 }

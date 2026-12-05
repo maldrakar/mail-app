@@ -285,55 +285,59 @@ extension ShowCommand {
   fileprivate func show(
     _ found: NamedMessage, as format: Format, to destination: URL?, _ context: CommandContext
   ) async throws -> Int32 {
-    let read = try await found.read(context, remoteImages: remoteImages ? .allowed : .blocked)
-    let (opened, progress) = (read.message, read.progress)
-    let text = format == .text ? ReadableText.text(of: opened) : nil
-    let html = format == .html ? ReadableText.html(of: opened) : nil
-    let blocked: Int =
-      if case .html(let sanitized) = opened.display { sanitized.blockedRemoteImages } else { 0 }
-    let view = format == .text ? Self.view(of: opened, text: text, context) : ""
-    let bytes = Array(html?.utf8 ?? (view.shown + "\n").utf8)
-    if let destination {
-      try OutputFile.write(to: destination, replacing: force, bytes: bytes)
-    } else if !context.json {
-      if format == .text {
-        context.printLine(view)
-      } else {
-        do {
-          try bytes.withUnsafeBytes { try context.environment.rawOutput.write(bytes: $0) }
-        } catch {
-          throw CLIError(.failed, "Could not write the message: \(error).")
+    let (remoteImages, force) = (remoteImages, force)
+    // Reading and writing are both interruptible (see ``Interruptible``).
+    return try await Interruptible.run(context) {
+      let read = try await found.read(context, remoteImages: remoteImages ? .allowed : .blocked)
+      let (opened, progress) = (read.message, read.progress)
+      let text = format == .text ? ReadableText.text(of: opened) : nil
+      let html = format == .html ? ReadableText.html(of: opened) : nil
+      let blocked: Int =
+        if case .html(let sanitized) = opened.display { sanitized.blockedRemoteImages } else { 0 }
+      let view = format == .text ? Self.view(of: opened, text: text, context) : ""
+      let bytes = Array(html?.utf8 ?? (view.shown + "\n").utf8)
+      if let destination {
+        try OutputFile.write(to: destination, replacing: force, bytes: bytes)
+      } else if !context.json {
+        if format == .text {
+          context.printLine(view)
+        } else {
+          do {
+            try bytes.withUnsafeBytes { try context.environment.rawOutput.write(bytes: $0) }
+          } catch {
+            throw CLIError(.failed, "Could not write the message: \(error).")
+          }
         }
       }
-    }
 
-    let content = opened.content
-    if context.json {
-      context.printDocument(
-        ReadingDocument(
-          message: found.id.description, account: found.account.id.description,
-          mailbox: found.mailbox, uid: found.stored.header.uid, size: opened.body.size,
-          file: opened.body.fileURL.path, fetched: progress.fetched, output: destination?.path,
-          format: format.rawValue, subject: content.subject,
-          from: content.from.map(JSONOutput.Address.init),
-          to: content.to.map(JSONOutput.Address.init),
-          cc: content.cc.map(JSONOutput.Address.init), date: content.date, text: text,
-          html: html, remoteImages: remoteImages ? "allowed" : "blocked",
-          blockedRemoteImages: blocked, attachments: AttachmentInfo.list(opened)))
+      let content = opened.content
+      if context.json {
+        context.printDocument(
+          ReadingDocument(
+            message: found.id.description, account: found.account.id.description,
+            mailbox: found.mailbox, uid: found.stored.header.uid, size: opened.body.size,
+            file: opened.body.fileURL.path, fetched: progress.fetched,
+            output: destination?.path, format: format.rawValue, subject: content.subject,
+            from: content.from.map(JSONOutput.Address.init),
+            to: content.to.map(JSONOutput.Address.init),
+            cc: content.cc.map(JSONOutput.Address.init), date: content.date, text: text,
+            html: html, remoteImages: remoteImages ? "allowed" : "blocked",
+            blockedRemoteImages: blocked, attachments: AttachmentInfo.list(opened)))
+        return ExitStatus.success
+      }
+      if let destination {
+        let what = format == .text ? "text" : "HTML"
+        context.printLine(
+          "Wrote the \(what) of message \(found.id) (\(BodyText.size(Int64(bytes.count)))) to "
+            + "\(destination.path).")
+      }
+      if format == .html, blocked > 0 {
+        context.note(
+          "\(blocked) remote \(blocked == 1 ? "image was" : "images were") removed; pass "
+            + "--remote-images to keep \(blocked == 1 ? "it" : "them").")
+      }
       return ExitStatus.success
     }
-    if let destination {
-      let what = format == .text ? "text" : "HTML"
-      context.printLine(
-        "Wrote the \(what) of message \(found.id) (\(BodyText.size(Int64(bytes.count)))) to "
-          + "\(destination.path).")
-    }
-    if format == .html, blocked > 0 {
-      context.note(
-        "\(blocked) remote \(blocked == 1 ? "image was" : "images were") removed; pass "
-          + "--remote-images to keep \(blocked == 1 ? "it" : "them").")
-    }
-    return ExitStatus.success
   }
 
   /// The message for people: its headers, a blank line, its text, and its attachments.
@@ -403,8 +407,8 @@ struct NamedMessage: Sendable {
   }
 
   /// Reads the message through the engine (``MailEngine/readMessage(_:remoteImages:options:progress:)``),
-  /// fetching its body when it is not stored; a fetch is reported on standard error. Stops at
-  /// SIGINT or SIGTERM (code `interrupted`).
+  /// fetching its body when it is not stored; a fetch is reported on standard error. Call it
+  /// inside ``Interruptible/run(_:_:)``, with everything the command writes after it.
   func read(_ context: CommandContext, remoteImages: RemoteImageChoice) async throws
     -> ReadMessage
   {
@@ -414,23 +418,22 @@ struct NamedMessage: Sendable {
       context: context, server: "\(account.incoming.host):\(account.incoming.port)",
       declared: stored.header.size)
     let (id, account) = (id, account)
-    let opened = try await Interruptible.run(context) {
-      do {
-        return try await engine.readMessage(id, remoteImages: remoteImages) {
-          progress.report($0)
-        }
-      } catch let error as BodyFetchError where error.storeBusy {
-        if progress.fetched {
-          throw CLIError.storeBusy(
-            "The message was fetched from \(account.incoming.host):\(account.incoming.port) "
-              + "but could not be stored")
-        }
-        throw CLIError.storeBusy("The message could not be read")
-      } catch let error as BodyFetchError {
-        throw CLIError.body(error, account: account, store: store)
-      } catch let error as BodyReadError {
-        throw CLIError(.store, "The stored message could not be read: \(error).")
+    let opened: OpenedMessage
+    do {
+      opened = try await engine.readMessage(id, remoteImages: remoteImages) {
+        progress.report($0)
       }
+    } catch let error as BodyFetchError where error.storeBusy {
+      if progress.fetched {
+        throw CLIError.storeBusy(
+          "The message was fetched from \(account.incoming.host):\(account.incoming.port) "
+            + "but could not be stored")
+      }
+      throw CLIError.storeBusy("The message could not be read")
+    } catch let error as BodyFetchError {
+      throw CLIError.body(error, account: account, store: store)
+    } catch let error as BodyReadError {
+      throw CLIError(.store, "The stored message could not be read: \(error).")
     }
     progress.finish(size: opened.body.size)
     return ReadMessage(message: opened, progress: progress, engine: engine)
@@ -447,6 +450,10 @@ struct ReadMessage: Sendable {
 }
 
 /// Work that SIGINT or SIGTERM stops: it is cancelled, and `interrupted` is thrown.
+///
+/// Listening for the signals makes the process ignore them until it ends (see
+/// ``Signals/interrupts()``), so a command puts everything that may take time or block (reading,
+/// fetching, writing its output to a pipe that may be full or to a file) inside one call.
 enum Interruptible {
   private enum Outcome<Value: Sendable>: Sendable {
     case done(Value)
