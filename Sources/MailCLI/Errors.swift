@@ -42,6 +42,10 @@ struct CLIError: Error, Hashable, Sendable {
     case busy
     case interrupted
     case failed
+    /// `delete` in an account without a Trash (0020).
+    case noTrash
+    /// `delete` of a message already in the Trash, without `--for-good`.
+    case confirmationNeeded
   }
 
   var code: Code
@@ -68,7 +72,7 @@ struct CLIError: Error, Hashable, Sendable {
       ExitStatus.needsAttention
     case .interrupted: ExitStatus.interrupted
     case .notFound, .ambiguous, .alreadyExists, .network, .server, .platformUnsupported, .store,
-      .outOfSpace, .busy, .failed:
+      .outOfSpace, .busy, .failed, .noTrash, .confirmationNeeded:
       ExitStatus.failure
     }
   }

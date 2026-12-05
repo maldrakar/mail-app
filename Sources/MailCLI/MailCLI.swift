@@ -96,16 +96,19 @@ protocol RunnableCommand: ParsableCommand {
 struct RootCommand: ParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: AppIdentity.name,
-    abstract: "A mail client for the terminal: sync IMAP accounts, list and read their mail.",
+    abstract:
+      "A mail client for the terminal: sync IMAP accounts, list and read their mail, and act on it.",
     discussion: """
       Every command takes --json (machine-readable output) and --data-dir. Exit status: \
-      0 success, 1 failure, 2 needs attention (for example a rejected password), 3 verify \
+      0 success (an action recorded and queued included), 1 failure (an action the server \
+      could not apply included), 2 needs attention (for example a rejected password), 3 verify \
       found a mismatch, 64 usage error, 130 interrupted.
       """,
     version: AppIdentity.versionLine,
     subcommands: [
       AccountCommand.self, SyncCommand.self, StatusCommand.self, MailboxesCommand.self,
-      MessagesCommand.self, ShowCommand.self, AttachmentCommand.self, VerifyCommand.self,
+      MessagesCommand.self, ShowCommand.self, AttachmentCommand.self, MarkCommand.self,
+      MoveCommand.self, DeleteCommand.self, VerifyCommand.self,
     ])
 }
 

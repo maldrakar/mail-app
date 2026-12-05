@@ -218,7 +218,8 @@ final class Harness: Sendable {
     return server
   }
 
-  func failConnections(to host: String, with error: MailProviderError) {
+  /// Makes every session to `host` fail with `error`; `nil` lets them succeed again.
+  func failConnections(to host: String, with error: MailProviderError?) {
     hostFailures.withLock { $0[host] = error }
   }
 
