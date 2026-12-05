@@ -2,6 +2,7 @@
 #if canImport(WebKit) && canImport(AppKit) && canImport(Network)
   import AppKit
   import Foundation
+  import MailAppModel
   import Network
   import Testing
   import WebKit
@@ -14,9 +15,11 @@
   /// preconnection).
   ///
   /// Opt-in (`MAIL_WEBVIEW_TESTS=1`), never part of `scripts/check.sh`: it starts WebKit's
-  /// processes and waits for real loads. The document is given to the web view as it is,
-  /// without the sanitiser or the document's own content security policy, so that the web
-  /// view's configuration and content rules are tested alone.
+  /// processes and waits for real loads. The hostile document is given to the web view as it
+  /// is, without the sanitiser or the document's own content security policy, so that the web
+  /// view's configuration and content rules are tested alone. Content rules do not apply to
+  /// `data:` addresses, so one more test loads a document as the app makes it, with its policy,
+  /// and checks that `data:` style sheets are not applied there.
   @MainActor
   @Suite(
     .serialized, .timeLimit(.minutes(2)),
@@ -30,7 +33,25 @@
       "/svg-image.svg",
     ]
 
-    static func document(_ base: String, preconnect: String) -> String {
+    /// Two elements, each coloured rgb(1, 2, 3) only by a `data:` style sheet: one linked, one
+    /// imported; and an image from a `data:` address.
+    nonisolated static let dataStyleSheets = """
+      <link rel="stylesheet" href="data:text/css,%23linked%7Bcolor:rgb(1,2,3)%7D">
+      <style>@import url("data:text/css,%23imported%7Bcolor:rgb(1,2,3)%7D");</style>
+      <p id="linked">linked</p><p id="imported">imported</p>
+      <img id="inline" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+      """
+
+    /// A document as the app shows it (``MailAppModel/ReadingDocument/html(_:remoteImages:)``,
+    /// with its content security policy) with ``dataStyleSheets``.
+    nonisolated static func appDocument(_ base: String, preconnect: String) -> String {
+      ReadingDocument.html(
+        "<html><head></head><body><p>Hostile document</p>\(dataStyleSheets)"
+          + "<img src=\"\(base)/img.gif\" width=\"1\" height=\"1\"></body></html>",
+        remoteImages: true)
+    }
+
+    nonisolated static func document(_ base: String, preconnect: String) -> String {
       """
       <!doctype html>
       <html><head>
@@ -53,11 +74,11 @@
       <script>fetch("\(base)/fetch");</script>
       </head><body>
       <p>Hostile document</p>
+      \(dataStyleSheets)
       <img src="\(base)/img.gif" width="1" height="1">
       <img srcset="\(base)/srcset.gif 1x" width="1" height="1">
       <img src="\(base)/lazy.gif" loading="lazy" width="1" height="1">
       <picture><source srcset="\(base)/picture.gif"><img width="1" height="1"></picture>
-      <img id="inline" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
       <iframe src="\(base)/frame.html"></iframe>
       <object data="\(base)/object.html"></object>
       <embed src="\(base)/embed.swf">
@@ -70,8 +91,11 @@
       """
     }
 
-    private func load(remoteImages: Bool) async throws -> (
-      requests: [String], preconnections: Int, opened: [URL]
+    private func load(
+      remoteImages: Bool,
+      document: (_ base: String, _ preconnect: String) -> String = Self.document
+    ) async throws -> (
+      requests: [String], preconnections: Int, opened: [URL], dataStyleColors: [String]
     ) {
       let server = LoopbackServer()
       let other = LoopbackServer()
@@ -108,9 +132,8 @@
         window.close()
       }
 
-      let document = Self.document(
-        "http://127.0.0.1:\(port)", preconnect: "http://127.0.0.1:\(otherPort)")
-      webView.loadHTMLString(document, baseURL: nil)
+      let html = document("http://127.0.0.1:\(port)", "http://127.0.0.1:\(otherPort)")
+      webView.loadHTMLString(html, baseURL: nil)
       try await finishLoading(webView)
       // Late loads (lazy images, prefetches) have a moment more.
       try await Task.sleep(for: .seconds(2))
@@ -122,7 +145,13 @@
         "document.getElementById('inline').naturalWidth")
       #expect((width as? NSNumber)?.intValue == 1, "the data: image did not load")
       #expect(webView.url?.absoluteString == "about:blank", "the refresh navigated")
-      return (server.requests, other.connections, opened)
+      var colors: [String] = []
+      for id in ["linked", "imported"] {
+        let color = try await webView.evaluateJavaScript(
+          "getComputedStyle(document.getElementById('\(id)')).color")
+        colors.append(color as? String ?? "none")
+      }
+      return (server.requests, other.connections, opened, colors)
     }
 
     /// Returns once the web view has finished loading, or records an issue after 20 seconds.
@@ -143,16 +172,29 @@
       #expect(result.requests == [])
       #expect(result.preconnections == 0)
       #expect(result.opened == [])
+      // Content rules do not apply to `data:` addresses: what a `data:` style sheet does in a
+      // document without the app's content security policy is reported, not required.
+      print("Colours from data: style sheets without the app's policy: \(result.dataStyleColors)")
     }
 
     @Test func withRemoteImagesOnOnlyImagesAreRequested() async throws {
       let result = try await load(remoteImages: true)
       print("Requested with remote images on: \(result.requests.sorted())")
       #expect(result.requests.contains("/img.gif"), "requests: \(result.requests)")
+      // A style sheet's image is an image too: it loads with remote images on.
+      #expect(result.requests.contains("/css-image.gif"), "requests: \(result.requests)")
       let others = result.requests.filter { !Self.imagePaths.contains($0) }
       #expect(others == [], "requests other than images: \(others)")
       #expect(result.preconnections == 0)
       #expect(result.opened == [])
+    }
+
+    @Test func inTheAppsDocumentADataStyleSheetIsNotApplied() async throws {
+      let result = try await load(remoteImages: true, document: Self.appDocument)
+      #expect(result.requests == ["/img.gif"])
+      #expect(result.preconnections == 0)
+      #expect(!result.dataStyleColors.contains("rgb(1, 2, 3)"), "\(result.dataStyleColors)")
+      #expect(result.dataStyleColors.count == 2)
     }
   }
 

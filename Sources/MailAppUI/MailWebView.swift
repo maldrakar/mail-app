@@ -7,12 +7,18 @@
   import WebKit
 
   /// The web view that shows a message's document (0009): JavaScript off, a non-persistent
-  /// website data store, a content rule list that blocks every load but inline (`cid:`) and
-  /// `data:` images (and, for a message whose remote images are allowed, `http` and `https`
+  /// website data store, a content rule list that blocks every load with an address but inline
+  /// (`cid:`) images (and, for a message whose remote images are allowed, `http` and `https`
   /// images), every navigation cancelled and links handed to the user's browser.
   ///
+  /// WebKit does not apply content rules to `data:` addresses: a `data:` load of any type (an
+  /// image, a style sheet, a font, a frame) passes them. What keeps those out is the document:
+  /// the sanitiser keeps `data:` only in image sources, and the document's content security
+  /// policy (``MailAppModel/ReadingDocument/contentSecurityPolicy``) allows `data:` for images
+  /// only. A `data:` load never reaches a host either way.
+  ///
   /// Nothing in it may reach a host by itself: Safe Browsing lookups and link previews (which
-  /// load the linked page) are off, the context menu keeps only items that copy or look up, and
+  /// load the linked page) are off, the context menu keeps only items that stay on this Mac, and
   /// the documents it shows set no base address, which also keeps WebKit's DNS prefetching off
   /// (it runs for `http` and `https` documents only; the document also turns it off itself).
   enum MailWebView {
@@ -59,8 +65,10 @@
     static let blockingIdentifier = "mail-app.remote-loads-blocked.v1"
     static let allowingImagesIdentifier = "mail-app.remote-images-allowed.v1"
 
-    /// The content rule list for a message: every load blocked, then inline (`cid:`) and `data:`
-    /// images allowed again, and with `remoteImages`, `http` and `https` images too.
+    /// The content rule list for a message: every load blocked, then inline (`cid:`) images
+    /// allowed again, and with `remoteImages`, `http` and `https` images too. The `data:` rule
+    /// states the intent only: WebKit does not apply content rules to `data:` addresses at all
+    /// (the document's own policy limits those to images; see ``MailWebView``).
     ///
     /// WebKit's rules tell loads apart by address, resource type and the page's address only:
     /// nothing says what asked for an image (an `img` element, or a style sheet's rule for
@@ -147,13 +155,14 @@
 
     // MARK: Context menu
 
-    /// The context menu items kept: they copy, look up or share what is selected; the others
-    /// (open or download a link or an image, reload, open in a new window) would load
-    /// something.
+    /// The context menu items kept: they copy what is selected, or speak it with the system's
+    /// voices on this Mac. The others are removed: opening or downloading a link or an image,
+    /// reloading or opening in a new window load something; Look Up and Translate may send the
+    /// selection to online services; Share hands it to share extensions, which may send it
+    /// anywhere.
     static let keptMenuItems: Set<String> = [
       "WKMenuItemIdentifierCopy", "WKMenuItemIdentifierCopyLink", "WKMenuItemIdentifierCopyImage",
-      "WKMenuItemIdentifierLookUp", "WKMenuItemIdentifierShareMenu",
-      "WKMenuItemIdentifierSpeechMenu", "WKMenuItemIdentifierTranslate",
+      "WKMenuItemIdentifierSpeechMenu",
     ]
   }
 

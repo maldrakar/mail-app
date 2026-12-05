@@ -73,12 +73,13 @@
           HeaderView(message: message)
           RemoteImagesNotice(reader: reader, message: message)
           if let failure = reader.settingFailure {
-            Text(failure).font(.callout).foregroundStyle(.red)
+            Text(failure).font(.callout).foregroundStyle(.red).lineLimit(3)
           }
           ForEach(message.problems, id: \.self) { problem in
             Label(problem, systemImage: "info.circle")
               .font(.callout)
               .foregroundStyle(.secondary)
+              .lineLimit(3)
           }
           if !message.attachments.isEmpty {
             AttachmentsView(reader: reader, attachments: message.attachments) {
@@ -90,7 +91,9 @@
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.bar)
         Divider()
-        document
+        // The chrome above is bounded (each text has a line limit, the attachments list
+        // scrolls), so the message always keeps room of its own.
+        document.frame(minHeight: 160)
       }
       .alert(
         "Attachment", isPresented: failureShown, presenting: attachmentFailure
@@ -142,6 +145,8 @@
       VStack(alignment: .leading, spacing: 4) {
         Text(message.subject)
           .font(.title3.weight(.semibold))
+          .lineLimit(3)
+          .truncationMode(.tail)
           .textSelection(.enabled)
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 2) {
           row("From", message.from)
@@ -187,9 +192,14 @@
           HStack {
             Button("Load Images Once") { reader.loadRemoteImagesOnce() }
             if let sender = message.sender {
-              Button("Always Load Images from \(sender.address)") {
+              Button {
                 Task { await reader.alwaysLoadRemoteImages() }
+              } label: {
+                Text("Always Load Images from \(sender.address)")
+                  .lineLimit(1)
+                  .truncationMode(.middle)
               }
+              .help("Always load remote images from \(sender.address)")
             }
           }
           .controlSize(.small)
@@ -205,8 +215,11 @@
           )
           .font(.callout)
           .foregroundStyle(.secondary)
+          .lineLimit(2)
+          .truncationMode(.middle)
           Button("Stop Loading Them") { Task { await reader.stopLoadingRemoteImages() } }
             .controlSize(.small)
+            .fixedSize()
         }
       }
     }
@@ -228,6 +241,17 @@
       VStack(alignment: .leading, spacing: 4) {
         Text(attachments.count == 1 ? "1 Attachment" : "\(attachments.count) Attachments")
           .font(.callout.weight(.semibold))
+        if attachments.count > 3 {
+          // A message may carry any number of attachments: the list scrolls in a bounded height.
+          ScrollView { list }.frame(maxHeight: 110)
+        } else {
+          list
+        }
+      }
+    }
+
+    private var list: some View {
+      VStack(alignment: .leading, spacing: 4) {
         ForEach(attachments) { item in
           HStack(spacing: 8) {
             Image(systemName: "paperclip").foregroundStyle(.secondary)

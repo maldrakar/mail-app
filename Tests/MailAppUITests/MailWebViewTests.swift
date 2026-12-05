@@ -2,6 +2,7 @@
 #if canImport(WebKit) && canImport(AppKit)
   import AppKit
   import Foundation
+  import MailAppModel
   import Testing
   import WebKit
 
@@ -134,11 +135,60 @@
         InlinePartHandler.contentID(of: try #require(URL(string: "https://example.com/"))) == nil)
     }
 
-    @Test func theContextMenuKeepsOnlyItemsThatLoadNothing() {
-      #expect(MailWebView.keptMenuItems.contains("WKMenuItemIdentifierCopy"))
-      #expect(!MailWebView.keptMenuItems.contains("WKMenuItemIdentifierOpenLink"))
-      #expect(!MailWebView.keptMenuItems.contains("WKMenuItemIdentifierDownloadImage"))
-      #expect(!MailWebView.keptMenuItems.contains("WKMenuItemIdentifierReload"))
+    @Test func theContextMenuKeepsOnlyItemsThatStayOnTheMac() {
+      #expect(
+        MailWebView.keptMenuItems == [
+          "WKMenuItemIdentifierCopy", "WKMenuItemIdentifierCopyLink",
+          "WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierSpeechMenu",
+        ])
+      for removed in [
+        "OpenLink", "DownloadImage", "Reload", "LookUp", "Translate", "ShareMenu",
+      ] {
+        #expect(!MailWebView.keptMenuItems.contains("WKMenuItemIdentifier" + removed))
+      }
+    }
+
+    @Test func webDocumentsAndMacroDocumentsAreOnlySaved() {
+      for name in [
+        "page.html", "page.HTM", "a.svg", "w.webarchive", "x.xml", "s.xsl", "doc.docm",
+        "book.xlsm", "addin.xlam", "deck.pptm", "start.jnlp", "site.webbookmark",
+        "profile.mobileprovision", "mail.mhtml",
+      ] {
+        #expect(!AttachmentOpening.opens(name), "\(name)")
+      }
+      for name in ["report.pdf", "photo.jpeg", "notes.txt", "sheet.xlsx", "letter.docx"] {
+        #expect(AttachmentOpening.opens(name), "\(name)")
+      }
+    }
+
+    @Test func webTypesAreRefusedByTheirSystemTypeToo() {
+      // By the system's type alone, without the model's list of extensions.
+      for name in ["page.html", "a.svg", "w.webarchive", "x.xml", "feed.rss", "p.xhtml"] {
+        #expect(AttachmentOpening.runsCode(name), "\(name)")
+      }
+      #expect(!AttachmentOpening.runsCode("report.pdf"))
+    }
+
+    @Test func onlyAFileSeenWhenSaveWasClickedAndWhenValidatedIsReplaced() {
+      let file = URL(fileURLWithPath: "/folder/a.txt")
+      let other = URL(fileURLWithPath: "/folder/b.txt")
+      let identity = FileIdentity(of: URL(fileURLWithPath: "/etc/hosts"))
+      typealias Note = ConfirmationNotes.Note
+      func confirmed(_ entered: Note?, _ validated: Note?) -> ConfirmedItem {
+        ConfirmationNotes.confirmed(file, entered: entered, validated: validated)
+      }
+      if let identity {
+        let seen = Note(file: file, item: .file(identity))
+        #expect(confirmed(seen, seen) == .file(identity))
+        // Appeared between the click and the validation: the panel did not ask about it.
+        #expect(confirmed(Note(file: file, item: .nothing), seen) == .nothing)
+        // Seen for another name, or not at all.
+        #expect(confirmed(Note(file: other, item: .file(identity)), seen) == .nothing)
+        #expect(confirmed(nil, seen) == .nothing)
+      }
+      #expect(confirmed(Note(file: file, item: .notAFile), nil) == .notAFile)
+      #expect(confirmed(nil, Note(file: file, item: .notAFile)) == .notAFile)
+      #expect(confirmed(nil, nil) == .nothing)
     }
   }
 

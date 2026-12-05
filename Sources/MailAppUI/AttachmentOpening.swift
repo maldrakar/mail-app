@@ -15,12 +15,14 @@
   /// the system knows of the type (``runsCode(_:)``): they can only be saved.
   @MainActor
   enum AttachmentOpening {
-    /// The types whose files run code, install something or open a location when opened.
+    /// The types whose files run code, install something or open a location when opened; and
+    /// web documents (HTML, SVG, web archives, XML, which a browser may show with its style
+    /// sheets), which a browser opens from `file:` with their scripts.
     static let runningTypes: [UTType] = [
       .executable, .application, .applicationBundle, .applicationExtension, .unixExecutable,
       .exe, .script, .shellScript, .bundle, .pluginBundle, .framework, .systemPreferencesPane,
       .diskImage, .internetLocation, .internetShortcut, .xpcService, .spotlightImporter,
-      .quickLookGenerator,
+      .quickLookGenerator, .html, .svg, .webArchive, .xml,
     ]
 
     /// Whether the app opens a file named `name` in its default app: not for a type that runs
@@ -70,14 +72,15 @@
         Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Mail"
       values.quarantineProperties = [
         kLSQuarantineAgentNameKey as String: agent,
-        kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherAttachment as String,
+        kLSQuarantineTypeKey as String: kLSQuarantineTypeEmailAttachment as String,
       ]
       try file.setResourceValues(values)
     }
 
-    /// Asks where to save `item` (a save panel) and saves it there. A file the panel returns
-    /// that exists already is one the user chose to replace (the panel asked): that file, and
-    /// no other, is replaced. Returns `false` when the user cancelled.
+    /// Asks where to save `item` (a save panel) and saves it there. Only a file that was at the
+    /// chosen place when the user clicked Save, and still the same when the panel ended (so the
+    /// panel asked whether to replace it, and the user said yes), is replaced
+    /// (``ConfirmationNotes``). Returns `false` when the user cancelled.
     static func save(_ item: AttachmentItem, reader: MessageReader) async throws(AttachmentFailure)
       -> Bool
     {
@@ -85,14 +88,63 @@
       panel.nameFieldStringValue = item.name
       panel.canCreateDirectories = true
       panel.isExtensionHidden = false
+      let notes = ConfirmationNotes()
+      panel.delegate = notes
       let response = await withCheckedContinuation { continuation in
         panel.begin { continuation.resume(returning: $0) }
       }
+      panel.delegate = nil
       guard response == .OK, let file = panel.url else { return false }
-      // Taken at once: the file the user saw when they confirmed the panel.
-      let replacing = FileIdentity(of: file)
-      try await reader.save(item, to: file, replacing: replacing)
+      try await reader.save(item, to: file, replacing: notes.confirmed(file))
       return true
+    }
+  }
+
+  /// What a save panel's delegate sees of the place the user chose: what was there when the
+  /// user clicked Save (`panel(_:userEnteredFilename:confirmed:)`, before the panel checks for
+  /// an existing item and asks whether to replace it), and what was there when the panel
+  /// validated the choice, just before it ended.
+  @MainActor
+  final class ConfirmationNotes: NSObject, NSOpenSavePanelDelegate {
+    struct Note: Equatable {
+      let file: URL
+      let item: ConfirmedItem
+    }
+
+    private(set) var entered: Note?
+    private(set) var validated: Note?
+
+    func panel(_ sender: Any, userEnteredFilename filename: String, confirmed okFlag: Bool)
+      -> String?
+    {
+      if okFlag, let folder = (sender as? NSSavePanel)?.directoryURL {
+        let file = folder.appendingPathComponent(filename, isDirectory: false)
+        entered = Note(file: file, item: ConfirmedItem(at: file))
+      }
+      return filename
+    }
+
+    func panel(_ sender: Any, validate url: URL) throws {
+      validated = Note(file: url, item: ConfirmedItem(at: url))
+    }
+
+    /// What the user confirmed at `file`.
+    func confirmed(_ file: URL) -> ConfirmedItem {
+      Self.confirmed(file, entered: entered, validated: validated)
+    }
+
+    /// What the user confirmed at `file`: an item both notes saw there, the same; a folder or
+    /// link either saw (refused with its own message); nothing otherwise, so that an item that
+    /// appeared after the user clicked Save, or one the app could not see, is never replaced.
+    static func confirmed(_ file: URL, entered: Note?, validated: Note?) -> ConfirmedItem {
+      let path = file.standardizedFileURL.path
+      let seen = [entered, validated].map { note -> ConfirmedItem? in
+        guard let note, note.file.standardizedFileURL.path == path else { return nil }
+        return note.item
+      }
+      if seen.contains(.notAFile) { return .notAFile }
+      if let first = seen[0], first == seen[1] { return first }
+      return .nothing
     }
   }
 #endif

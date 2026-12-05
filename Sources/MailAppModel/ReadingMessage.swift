@@ -62,11 +62,11 @@ public struct ReadingMessage: Sendable, Identifiable {
     let header = opened.message.header
     id = opened.id
     accountID = opened.accountID
-    let subject = Self.displayText(content.subject ?? header.subject ?? "")
+    let subject = Self.bounded(Self.displayText(content.subject ?? header.subject ?? ""))
     self.subject = subject.isEmpty ? "(no subject)" : subject
-    from = (content.from.isEmpty ? header.from : content.from).map(Self.describe)
-    to = content.to.map(Self.describe)
-    cc = content.cc.map(Self.describe)
+    from = Self.addresses(content.from.isEmpty ? header.from : content.from)
+    to = Self.addresses(content.to)
+    cc = Self.addresses(content.cc)
     date = content.date ?? header.receivedDate
     sender = opened.sender
     senderAllowsRemoteImages = opened.senderAllowsRemoteImages
@@ -82,7 +82,13 @@ public struct ReadingMessage: Sendable, Identifiable {
         problems.append("The message was simplified to show it safely.")
       }
     case .plain(let text):
-      document = ReadingDocument.plain(text)
+      if let shortened = ReadingDocument.truncated(text, toBytes: ReadingDocument.plainTextLimit) {
+        document = ReadingDocument.plain(shortened)
+        problems.append(
+          "The message's text is longer than 10 MB; only its first 10 MB are shown.")
+      } else {
+        document = ReadingDocument.plain(text)
+      }
       isHTML = false
       blockedRemoteImages = 0
     case .empty:
@@ -112,10 +118,29 @@ public struct ReadingMessage: Sendable, Identifiable {
 
   /// An address as one line of text: "Name <address>", or the address alone.
   static func describe(_ address: EmailAddress) -> String {
-    let name = displayText(address.name ?? "")
-    let mail = displayText(address.address)
+    let name = bounded(displayText(address.name ?? ""), to: 200)
+    let mail = bounded(displayText(address.address), to: 400)
     if name.isEmpty || name == mail { return mail }
     return "\(name) <\(mail)>"
+  }
+
+  /// The most addresses listed in one field; the rest are counted ("and 12 more").
+  static let maximumAddresses = 50
+
+  /// `addresses` as text, at most ``maximumAddresses`` of them and a count of the rest.
+  static func addresses(_ addresses: [EmailAddress]) -> [String] {
+    var listed = addresses.prefix(maximumAddresses).map(describe)
+    if addresses.count > maximumAddresses {
+      listed.append("and \(addresses.count - maximumAddresses) more")
+    }
+    return listed
+  }
+
+  /// `text` cut to `limit` characters, with "…" when it was longer: what the sender wrote in a
+  /// header can be far longer than anything a reader reads in one line.
+  static func bounded(_ text: String, to limit: Int = 1_000) -> String {
+    guard text.count > limit else { return text }
+    return String(text.prefix(limit)) + "…"
   }
 
   /// `text` as one line safe to show next to other text: control characters, Unicode format
@@ -261,6 +286,23 @@ public enum ReadingDocument {
       return "<html><head>\(head)</head><body>\(sanitized)</body></html>"
     }
     return sanitized.replacingCharacters(in: range, with: "<head>\(head)")
+  }
+
+  /// The most plain text shown, in bytes of UTF-8: the same bound the sanitiser puts on HTML.
+  /// Without it a body of any size would be escaped (up to six times its size) on the way to
+  /// the web view, which keeps all it lays out in memory.
+  public static let plainTextLimit = 10_000_000
+
+  /// `text` cut to at most `limit` bytes of UTF-8, between two Unicode scalars (no scalar is
+  /// split); `nil` when it is no longer than that.
+  public static func truncated(_ text: String, toBytes limit: Int) -> String? {
+    guard text.utf8.count > limit else { return nil }
+    var end = text.utf8.index(text.utf8.startIndex, offsetBy: limit)
+    // Back to the start of the scalar the cut falls in: at most three bytes.
+    while end > text.startIndex, end.samePosition(in: text.unicodeScalars) == nil {
+      end = text.utf8.index(before: end)
+    }
+    return String(text[..<end])
   }
 
   /// A document showing `text` as it is, its line breaks kept, in the system's colours.

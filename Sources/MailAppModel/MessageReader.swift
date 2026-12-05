@@ -13,9 +13,12 @@ import Observation
 /// Reading changes nothing on the message: no flag, here or on the server.
 ///
 /// Every read runs away from the main actor (the engine parses and sanitises off its actor, on
-/// the store's open connection), and only the read of the message shown last may change
-/// ``state``: selecting another message while one loads cancels that read, and a result that
-/// arrives anyway is dropped. Writing an attachment runs on threads of its own
+/// the store's open connection, and the document is built off the main actor too), and only
+/// the read of the message shown last may change ``state``: selecting another message while one
+/// loads cancels that read, and a result, a failure or progress that arrives anyway is dropped;
+/// so is the outcome of a change to a sender's setting that ends after another message was
+/// selected. A temporary copy or a save of an attachment is not part of the state: its result
+/// goes to the action that asked for it. Writing an attachment runs on threads of its own
 /// (``FileWorkExecutor``), never on the concurrency pool.
 @MainActor
 @Observable
@@ -38,9 +41,13 @@ public final class MessageReader {
   public private(set) var settingFailure: String?
   /// How many reads have not ended yet, stale ones included. For tests.
   private(set) var readsUnderWay = 0
+  /// How many progress reports have arrived, stale ones included. For tests.
+  private(set) var progressReports = 0
+  /// How many changes of a sender's setting have ended, stale ones included. For tests.
+  private(set) var settingChangesEnded = 0
 
   /// The engine on the open store; set by ``AppModel`` once it is open.
-  @ObservationIgnored var engine: MailEngine?
+  @ObservationIgnored var engine: ReadingEngine?
   @ObservationIgnored let copies: AttachmentCopies
   @ObservationIgnored private var task: Task<Void, Never>?
   /// Tells the current read from the ones it replaced.
@@ -99,16 +106,24 @@ public final class MessageReader {
   private func setSenderAllowsRemoteImages(_ allowed: Bool) async {
     guard let message, let sender = message.sender, let engine else { return }
     settingFailure = nil
+    let failure: String?
     do {
-      try await engine.setRemoteImagesAllowed(allowed, for: sender)
+      try await engine.setRemoteImagesAllowed(allowed, sender)
+      failure = nil
     } catch {
-      settingFailure =
+      failure =
         "The setting for \(sender.address) could not be stored. "
         + AddAccountFailure(storing: error).message
+    }
+    settingChangesEnded += 1
+    // Only while the same message is shown: another one was selected meanwhile otherwise, and
+    // neither the failure nor a new read of this one belongs to it.
+    guard current?.id == message.id else { return }
+    if let failure {
+      settingFailure = failure
       return
     }
-    // Read again if the same message is still shown, now as the sender's setting says.
-    guard current?.id == message.id else { return }
+    // Read again, now as the sender's setting says.
     read(message.id, images: .senderSetting, keepShowing: true)
   }
 
@@ -119,7 +134,7 @@ public final class MessageReader {
   public func temporaryCopy(of item: AttachmentItem) async throws(AttachmentFailure) -> URL {
     guard let engine else { throw AttachmentFailure("The mail store is not open.") }
     do {
-      return try await copies.copy(item, with: engine)
+      return try await copies.copy(item, with: engine.saveAttachment)
     } catch let failure as AttachmentFailure {
       throw failure
     } catch {
@@ -128,14 +143,15 @@ public final class MessageReader {
   }
 
   /// Saves an attachment of the shown message at `file`, chosen by the user in a save panel.
-  /// `replacing` is the identity of the file that was at `file` when the panel returned it
-  /// (the panel asked the user whether to replace it): that file, and only that file, is
-  /// replaced. Without it, nothing at `file` is ever replaced.
-  public func save(_ item: AttachmentItem, to file: URL, replacing: FileIdentity?)
+  /// `replacing` is what was at `file` when the user confirmed the panel (which then asked
+  /// whether to replace it): a regular file noted then is replaced, if `file` still names it;
+  /// nothing else at `file` is ever replaced.
+  public func save(_ item: AttachmentItem, to file: URL, replacing: ConfirmedItem)
     async throws(AttachmentFailure)
   {
     guard let engine else { throw AttachmentFailure("The mail store is not open.") }
-    try await AttachmentSaving.save(item, to: file, replacing: replacing, with: engine)
+    try await AttachmentSaving.save(
+      item, to: file, replacing: replacing, with: engine.saveAttachment)
   }
 
   /// Removes every temporary copy of an opened attachment (when the app quits).
@@ -186,33 +202,70 @@ public final class MessageReader {
       Task { @MainActor in self?.received(progress, generation: generation) }
     }
     task = Task { [weak self] in
-      let result: Result<OpenedMessage, any Error>
-      do {
-        result = .success(
-          try await engine.readMessage(id, remoteImages: images, progress: progress))
-      } catch {
-        result = .failure(error)
-      }
+      let result = await Self.load(id, images: images, engine: engine, progress: progress)
       self?.finished(result, id: id, generation: generation)
     }
   }
 
+  /// Reads the message and builds what the view shows (headers as text, the document), away
+  /// from the main actor: a large message's document takes a while.
+  @concurrent private static func load(
+    _ id: MessageID, images: RemoteImageChoice, engine: ReadingEngine,
+    progress: @escaping @Sendable (BodyProgress) -> Void
+  ) async -> Result<ReadingMessage, ReadingFailure> {
+    do {
+      return .success(ReadingMessage(try await engine.readMessage(id, images, progress)))
+    } catch {
+      return .failure(ReadingFailure(error))
+    }
+  }
+
   private func received(_ progress: BodyProgress, generation: Int) {
+    progressReports += 1
+    // Progress of a read that another one replaced is dropped.
     guard generation == self.generation, case .loading(let id, _) = state else { return }
     state = .loading(id, progress: progress)
   }
 
-  private func finished(_ result: Result<OpenedMessage, any Error>, id: MessageID, generation: Int)
-  {
+  private func finished(
+    _ result: Result<ReadingMessage, ReadingFailure>, id: MessageID, generation: Int
+  ) {
     readsUnderWay -= 1
     // A read that another one replaced: its result is dropped.
     guard generation == self.generation else { return }
     task = nil
     switch result {
-    case .success(let opened):
-      state = .loaded(ReadingMessage(opened))
-    case .failure(let error):
-      state = .failed(id, ReadingFailure(error))
+    case .success(let message):
+      state = .loaded(message)
+    case .failure(let failure):
+      state = .failed(id, failure)
     }
+  }
+}
+
+/// What the reader needs of the engine. The app's reader uses the engine's methods
+/// (``init(_:)``); a test can put its own in between.
+struct ReadingEngine: Sendable {
+  /// ``MailEngine/MailEngine/readMessage(_:remoteImages:options:progress:)``.
+  var readMessage:
+    @Sendable (
+      MessageID, RemoteImageChoice, @escaping @Sendable (BodyProgress) -> Void
+    ) async throws -> OpenedMessage
+  /// ``MailEngine/MailEngine/setRemoteImagesAllowed(_:for:)``.
+  var setRemoteImagesAllowed: @Sendable (Bool, SenderAddress) async throws -> Void
+  /// ``MailEngine/MailEngine/saveAttachment(_:to:)``: blocks its thread while it writes.
+  var saveAttachment: @Sendable (MessagePart, URL) async throws -> Void
+}
+
+extension ReadingEngine {
+  /// The engine's own methods.
+  init(_ engine: MailEngine) {
+    readMessage = { id, images, progress in
+      try await engine.readMessage(id, remoteImages: images, progress: progress)
+    }
+    setRemoteImagesAllowed = { allowed, sender in
+      try await engine.setRemoteImagesAllowed(allowed, for: sender)
+    }
+    saveAttachment = { part, file in try await engine.saveAttachment(part, to: file) }
   }
 }

@@ -229,7 +229,7 @@ public final class AppModel {
       let opened = try await task.value
       if engine == nil {
         engine = opened
-        reader.engine = opened
+        reader.engine = ReadingEngine(opened)
       }
       opening = nil
       return engine ?? opened

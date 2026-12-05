@@ -74,8 +74,17 @@ public enum AttachmentNames {
   /// The extensions of files that run programs or install or change something when opened,
   /// by the default app or by the system, rather than showing a document: applications and
   /// their parts, scripts and shell commands, installers, disk images, configuration profiles,
-  /// and the location files that point at programs.
+  /// the location files that point at programs; documents that carry code their app runs
+  /// (Office documents with macros, whether or not Office is installed); and web documents,
+  /// which a browser opens from `file:` with their scripts and with access to other local files
+  /// (HTML, SVG, web archives, MHTML, and XML with its style sheets, which a browser may show).
   public static let runningExtensions: Set<String> = [
+    // Office documents, templates and add-ins with macros; Java Web Start.
+    "docm", "dotm", "xlsm", "xltm", "xlsb", "xlam", "xla", "xlm", "pptm", "potm", "ppsm",
+    "ppam", "sldm", "jnlp",
+    // Web documents, opened in a browser.
+    "html", "htm", "xhtml", "xht", "shtml", "svg", "svgz", "webarchive", "mht", "mhtml", "xml",
+    "xsl", "xslt",
     // Applications, their parts and system extensions.
     "app", "appex", "action", "bundle", "component", "definition", "framework", "kext",
     "mdimporter", "osax", "plugin", "prefpane", "qlgenerator", "saver", "service",
@@ -87,11 +96,11 @@ public enum AttachmentNames {
     "applescript", "workflow", "shortcut", "automator",
     // Installers, disk images, archives that the system opens into place, and settings.
     "pkg", "mpkg", "dmg", "sparseimage", "sparsebundle", "iso", "img", "mobileconfig",
-    "configprofile", "provisionprofile", "keychain", "cer", "crt", "p12", "pfx",
-    "safariextz", "xip",
+    "configprofile", "provisionprofile", "mobileprovision", "keychain", "cer", "crt", "p12",
+    "pfx", "safariextz", "xip",
     // Location files: they open whatever they name, a program included.
-    "fileloc", "inetloc", "webloc", "url", "afploc", "ftploc", "mailloc", "newsloc",
-    "desktop",
+    "fileloc", "inetloc", "webloc", "webbookmark", "url", "afploc", "ftploc", "mailloc",
+    "newsloc", "desktop",
   ]
 
   /// Whether a file named `name` runs a program or installs something when opened (its
@@ -111,14 +120,42 @@ public struct FileIdentity: Hashable, Sendable {
   /// The identity of the regular file at `url` (a symbolic link is not followed), or `nil`
   /// when there is none or it is something else (a folder, a link).
   public init?(of url: URL) {
+    guard case .file(let identity) = ConfirmedItem(at: url) else { return nil }
+    self = identity
+  }
+
+  fileprivate init(_ status: stat) {
+    device = UInt64(truncatingIfNeeded: status.st_dev)
+    inode = UInt64(truncatingIfNeeded: status.st_ino)
+  }
+}
+
+/// What was at the place chosen in a save panel when the user confirmed it there: the panel
+/// asks whether to replace an existing item, so only an item noted at that moment is one the
+/// user chose to replace.
+public enum ConfirmedItem: Hashable, Sendable {
+  /// Nothing, or nothing the app could see (a sandboxed app may not look into a folder before
+  /// the panel returns): nothing is replaced.
+  case nothing
+  /// A regular file: it is replaced, while the place still names it.
+  case file(FileIdentity)
+  /// A folder, a symbolic link or another kind of item: it is never replaced.
+  case notAFile
+
+  /// What is at `url` now (a symbolic link is not followed).
+  public init(at url: URL) {
     var status = stat()
     let found = url.withUnsafeFileSystemRepresentation { path in
       guard let path else { return false }
       return lstat(path, &status) == 0
     }
-    guard found, status.st_mode & S_IFMT == S_IFREG else { return nil }
-    device = UInt64(truncatingIfNeeded: status.st_dev)
-    inode = UInt64(truncatingIfNeeded: status.st_ino)
+    if !found {
+      self = .nothing
+    } else if status.st_mode & S_IFMT == S_IFREG {
+      self = .file(FileIdentity(status))
+    } else {
+      self = .notAFile
+    }
   }
 }
 
@@ -136,8 +173,9 @@ public struct AttachmentFailure: Error, Hashable, Sendable {
     switch error {
     case let error as AttachmentSaveError where error.kind == .alreadyExists:
       self.init(
-        "\(name) was not saved: something with that name appeared in the folder after it was "
-          + "chosen, and it was left as it is. Save again to choose another name.")
+        "\(name) was not saved: something with that name is in the folder that was not seen "
+          + "there when the save was confirmed, and it was left as it is. Save again to choose "
+          + "another name or to replace it.")
     case let error as AttachmentSaveError:
       self.init("\(name) could not be saved: \(error.description).")
     case is CancellationError:
@@ -181,7 +219,9 @@ final class AttachmentCopies: Sendable {
   }
 
   /// Writes a new copy of `item` and returns its file.
-  func copy(_ item: AttachmentItem, with engine: MailEngine) async throws -> URL {
+  func copy(
+    _ item: AttachmentItem, with save: @escaping @Sendable (MessagePart, URL) async throws -> Void
+  ) async throws -> URL {
     guard let root else {
       throw AttachmentFailure("Attachments cannot be opened here: the app has no folder for them.")
     }
@@ -190,7 +230,7 @@ final class AttachmentCopies: Sendable {
       try Self.makeOwnerOnlyFolder(root)
       try Self.makeOwnerOnlyFolder(folder)
       let file = folder.appendingPathComponent(item.name, isDirectory: false)
-      try await engine.saveAttachment(item.part, to: file)
+      try await save(item.part, file)
       return file
     }
   }
@@ -219,31 +259,41 @@ final class AttachmentCopies: Sendable {
 
 /// Saving an attachment where the user chose, in a save panel.
 enum AttachmentSaving {
-  /// Saves `item` at `file`. With `replacing`, the file the user chose to replace (the identity
-  /// of the file that was at `file` when the save panel returned it): it is removed first, but
-  /// only while `file` still names that very file. Anything else at `file` is never replaced
-  /// (the engine's save fails then).
+  /// Saves `item` at `file`. `replacing` is what was at `file` when the user confirmed the save
+  /// panel: a regular file noted then is removed first, but only while `file` still names that
+  /// very file. Anything else at `file` is never replaced: a folder or link confirmed in the
+  /// panel is refused, and something that appeared later makes the engine's exclusive create
+  /// fail.
   ///
   /// The engine writes the file under a temporary name and links it into place where the folder
   /// allows it; in the sandboxed app, where the save panel gives access to the chosen file only,
   /// it creates the file exclusively at its name. A replaced file is removed before the new one
   /// is written, so a failed write leaves neither.
   static func save(
-    _ item: AttachmentItem, to file: URL, replacing: FileIdentity?, with engine: MailEngine
+    _ item: AttachmentItem, to file: URL, replacing: ConfirmedItem,
+    with save: @escaping @Sendable (MessagePart, URL) async throws -> Void
   ) async throws(AttachmentFailure) {
+    if replacing == .notAFile {
+      throw AttachmentFailure(
+        "\(item.name) was not saved: the item chosen to be replaced is a folder or a link, "
+          + "which cannot be replaced by a file. Save again to choose another name.")
+    }
     do {
       try await FileWorkExecutor.run {
-        if let replacing {
-          let current = FileIdentity(of: file)
-          if current == replacing {
+        if case .file = replacing {
+          switch ConfirmedItem(at: file) {
+          case replacing:
             try removeFile(file)
-          } else if current != nil {
+          case .nothing:
+            // Gone meanwhile: the new file is created where it was.
+            break
+          case .file, .notAFile:
             throw AttachmentFailure(
               "\(item.name) was not saved: the file chosen to be replaced was changed or "
                 + "replaced in the meantime, and it was left as it is.")
           }
         }
-        try await engine.saveAttachment(item.part, to: file)
+        try await save(item.part, file)
       }
     } catch let failure as AttachmentFailure {
       throw failure
