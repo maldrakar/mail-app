@@ -91,6 +91,28 @@ struct MalformedMessageTests {
     #expect(parse(latin).plainText == "Naïve")
   }
 
+  /// Text declared US-ASCII with eight-bit bytes in it reads as text without a charset does:
+  /// UTF-8 when valid, otherwise Windows-1252, with no unknown charset reported. (An
+  /// encoded-word in it stays as written, as one invalid in any charset does.)
+  @Test func eightBitBytesInUSASCIIFallBackToReadableText() {
+    var utf8 = Data("Content-Type: text/plain; charset=us-ascii\r\n\r\n".utf8)
+    utf8.append(contentsOf: Array("Привет".utf8))
+    #expect(parse(utf8).plainText == "Привет")
+    #expect(parse(utf8).problems.isEmpty)
+    var latin = Data("Content-Type: text/plain; charset=US-ASCII\r\n\r\nNa".utf8)
+    latin.append(contentsOf: [0xEF, 0x76, 0x65, 0x20, 0x80])
+    #expect(parse(latin).plainText == "Naïve €")
+    #expect(parse(latin).problems.isEmpty)
+    let named = Data(
+      """
+      Content-Type: application/octet-stream\r
+      Content-Disposition: attachment; filename*=us-ascii''Caf%E9.txt\r
+      \r
+      x
+      """.utf8)
+    #expect(parse(named).attachments.first?.fileName == "Café.txt")
+  }
+
   @Test func unknownTransferEncodingMakesAnAttachment() throws {
     let parsed = parse(
       message(
