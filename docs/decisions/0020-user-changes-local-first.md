@@ -1,6 +1,6 @@
 # 0020. Changes made by the user: local first, through a queue
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-04
 
 ## Context
