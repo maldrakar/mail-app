@@ -46,13 +46,16 @@ English for code, comments, docs, commit messages and pull requests.
 
 ## Build and test
 
-- One command validates everything: `scripts/check.sh`. It runs, in order, a strict format lint (`swift format lint`), `swift build` and `swift test`, and stops at the first failure.
+- One command validates everything: `scripts/check.sh`. It runs, in order, a strict format lint (`swift format lint`), a check that the app project's `Package.resolved` is identical to the package's, `swift build` and `swift test`, and stops at the first failure.
 - CI runs the same script, and so does the orchestrator's test gate (`.claude/test-command`). Every pull request must pass it.
 - A Linux CI job (`linux`) builds and tests the package on every pull request; the format lint runs only on macOS.
+- A CI job (`app`) builds the macOS app with `xcodebuild` on every pull request; it is not run locally by default.
 - Run a single test with `swift test --filter <name>`.
 - Unit tests never wait for wall-clock time: code that waits takes a clock (the sync engine takes a `SyncClock`; its tests use `ManualSyncClock` and advance it).
 - `scripts/integration.sh` runs the checks that need a real IMAP server; it is not part of `scripts/check.sh` and CI runs it as a separate job. It needs Homebrew Dovecot (`brew install dovecot`).
 - The Keychain credential store's tests are opt-in and never part of `scripts/check.sh` (they write to the login keychain of the machine running them): `MAIL_KEYCHAIN_TESTS=1 swift test --filter MailCredentialsKeychainTests`.
+- The web view's load tests are opt-in and never part of `scripts/check.sh` (they start WebKit's processes and load pages from local test servers): `MAIL_WEBVIEW_TESTS=1 swift test --filter MailWebViewLoadTests`.
+- The system charset decoder's large hostile-input tests are opt-in and never part of `scripts/check.sh`: `MAIL_CHARSET_STRESS=1 swift test --filter SystemCharsetDecoderStressTests`.
 - `scripts/measure-first-sync.sh [count]` measures a first and a repeated sync of the command-line client (release build) on a generated mailbox of `count` messages (default 50,000) in a local Dovecot. Heavy: run only on request, never from `scripts/check.sh` or `scripts/integration.sh`.
 - `scripts/mail-test-server.sh start|stop` runs a throwaway Dovecot as the current user on free localhost ports and prints its connection details as shell-quoted, exported variables for `eval` or `source` (usage at the top of the script). `stop` removes only directories that `start` created.
 - New validations are added to `scripts/check.sh`, not run as ad-hoc commands.
