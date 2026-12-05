@@ -19,6 +19,12 @@ final class CapturedOutput: TextOutput, ByteOutput {
   }
 
   private let state = Mutex(State())
+  private let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
+
+  /// Runs `hook` on each write, before it is captured, in the writing code.
+  func onWrite(_ hook: (@Sendable () -> Void)?) {
+    writeHook.withLock { $0 = hook }
+  }
 
   var text: String { String(decoding: bytes, as: UTF8.self) }
 
@@ -34,6 +40,7 @@ final class CapturedOutput: TextOutput, ByteOutput {
   }
 
   private func append(_ data: Data) {
+    writeHook.withLock { $0 }?()
     let ready = state.withLock { state in
       state.data += data
       guard !state.waiters.isEmpty else { return [CheckedContinuation<Void, Never>]() }
@@ -177,8 +184,12 @@ final class Harness: Sendable {
   private let busyTimeout = Mutex<TimeInterval>(MailDatabase.busyTimeout)
   /// Run when a command asks for the credential store (after it listed the accounts).
   private let credentialStoreHook = Mutex<(@Sendable () -> Void)?>(nil)
-  private let interruptStream: AsyncStream<Int32>
-  private let interruptContinuation: AsyncStream<Int32>.Continuation
+  private struct Interrupts {
+    var listeners: [UUID: AsyncStream<Int32>.Continuation] = [:]
+    /// Interrupts sent while nothing listened: the process ignored them.
+    var dropped = 0
+  }
+  private let interrupts = Mutex(Interrupts())
   /// Whether the harness keeps its database open (see the type's documentation).
   private let keepsDatabaseOpen: Bool
   private let keptDatabase = Mutex<MailDatabase?>(nil)
@@ -188,7 +199,6 @@ final class Harness: Sendable {
   init(keepsDatabaseOpen: Bool = true) throws {
     directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       "mail-cli-tests-\(UUID().uuidString)", isDirectory: true)
-    (interruptStream, interruptContinuation) = AsyncStream<Int32>.makeStream()
     self.keepsDatabaseOpen = keepsDatabaseOpen
   }
 
@@ -230,9 +240,33 @@ final class Harness: Sendable {
   /// The database file.
   var databaseFile: URL { dataDirectory.appendingPathComponent(AppIdentity.databaseFileName) }
 
-  /// Sends an interrupting signal to the running command.
-  func interrupt() {
-    interruptContinuation.yield(2)
+  /// Sends an interrupting signal to the running command: to every stream of interrupts it
+  /// listens to. When it listens to none, the signal is lost, as the process ignores the
+  /// signals once it listened to them (see ``Signals/interrupts()``); returns whether a stream
+  /// received it.
+  @discardableResult
+  func interrupt() -> Bool {
+    let listeners = interrupts.withLock { state in
+      if state.listeners.isEmpty { state.dropped += 1 }
+      return Array(state.listeners.values)
+    }
+    for listener in listeners { listener.yield(2) }
+    return !listeners.isEmpty
+  }
+
+  /// How many interrupts were sent while no command listened.
+  var droppedInterrupts: Int { interrupts.withLock { $0.dropped } }
+
+  /// A new stream of interrupts, as the process's signal handling gives each caller: one that
+  /// an earlier command stopped listening to does not end the next command's.
+  private func interruptStream() -> AsyncStream<Int32> {
+    let (stream, continuation) = AsyncStream<Int32>.makeStream()
+    let id = UUID()
+    continuation.onTermination = { [weak self] _ in
+      self?.interrupts.withLock { _ = $0.listeners.removeValue(forKey: id) }
+    }
+    interrupts.withLock { $0.listeners[id] = continuation }
+    return stream
   }
 
   func environment(
@@ -240,7 +274,6 @@ final class Harness: Sendable {
     output: CapturedOutput, errors: CapturedOutput,
     timeZone: TimeZone = TimeZone(identifier: "UTC")!
   ) -> CLIEnvironment {
-    let stream = interruptStream
     var environment = CLIEnvironment(
       output: output, rawOutput: output, errorOutput: errors, input: input, terminal: terminal,
       variables: [:], homeDirectory: directory, timeZone: timeZone,
@@ -257,7 +290,7 @@ final class Harness: Sendable {
           failure: hostFailures.withLock { $0[account.incoming.host] })
       },
       clock: clock, reportBug: { Issue.record("engine bug: \($0)") },
-      interrupts: { stream })
+      interrupts: { [self] in interruptStream() })
     environment.databaseBusyTimeout = busyTimeout.withLock { $0 }
     return environment
   }
