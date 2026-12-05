@@ -1,6 +1,7 @@
 import ArgumentParser
 import Foundation
 import MailContent
+import MailEngine
 import MailModel
 import MailStore
 
@@ -9,16 +10,31 @@ import MailStore
 struct StatusCommand: RunnableCommand {
   static let configuration = CommandConfiguration(
     commandName: "status",
-    abstract: "Show where the local copy of each account stands.",
+    abstract: "Show where the local copy of each account stands, and the actions not yet sent.",
     discussion: """
-      Read from the local store only; nothing is asked of the servers. A mailbox is \
-      incomplete when its first sync was interrupted or failed; `sync` completes it.
+      Read from the local store only; nothing is asked of the servers, unless --send is given. \
+      A mailbox is incomplete when its first sync was interrupted or failed; `sync` completes \
+      it. PENDING counts the actions taken here (mark, move, delete) that the server has not \
+      confirmed yet. Actions the server could not apply were undone; they are listed until \
+      dismissed with --dismiss.
+
+      Why actions wait in the queue is known only to the process that sends them: --send sends \
+      them now and says why when that fails (while another process syncs the data directory, \
+      they are left to it).
       """)
 
   @OptionGroup var global: GlobalOptions
 
   @Option(help: "Show only this account: its ID (or a prefix of it), address or name.")
   var account: String?
+
+  @Flag(
+    help: ArgumentHelp(
+      "Send the queue of actions to the servers first, and say why when that fails."))
+  var send = false
+
+  @Flag(help: "Remove the undone actions shown from the report, once you have seen them.")
+  var dismiss = false
 
   struct AccountState: Encodable {
     var account: JSONOutput.AccountInfo
@@ -30,17 +46,67 @@ struct StatusCommand: RunnableCommand {
     var unread: Int
     /// The account's message bodies in the store.
     var bodies: JSONOutput.Bodies
+    /// The user's actions (0020).
+    var operations: Operations
+  }
+
+  /// The user's actions in an account: those still queued, what a send now came to, and the
+  /// report of those undone.
+  struct Operations: Encodable {
+    /// Operations recorded and not yet confirmed by the server.
+    var pending: Int
+    /// With --send: what became of the queue.
+    var send: Send?
+    var undone: [JSONOutput.Undone]
+  }
+
+  struct Send: Encodable {
+    /// `sent`, `queued`, `leftForSyncingProcess`, or `nothingToSend` (the queue was empty).
+    var result: String
+    /// Why the queue waits (with `queued`).
+    var error: JSONOutput.ErrorInfo?
   }
 
   struct Document: Encodable {
     var accounts: [AccountState]
+    /// With --send: whether SIGINT or SIGTERM cut the sending short.
+    var interrupted: Bool?
+    /// With --dismiss: the number of undone actions removed from the report.
+    var dismissed: Int?
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     let database = try await context.openDatabase()
     let accounts = try AccountSelection.select(account, from: try await database.accounts())
+    // Sending takes the data directory's lock itself (as an action does): no lock here.
+    var sent: [AccountID: Delivery] = [:]
+    /// With --send: the accounts whose queue was empty before the send.
+    var nothingToSend: Set<AccountID> = []
+    var interrupted = false
+    if send, !accounts.isEmpty {
+      for account in accounts where try await database.pendingOperations(of: account.id).isEmpty {
+        nothingToSend.insert(account.id)
+      }
+      let store = try context.credentialStore()
+      let engine = context.engine(database: database, store: store)
+      let one = account == nil ? nil : accounts.first?.id
+      let deliveries: [AccountID: ActionDelivery]
+      do {
+        (deliveries, interrupted) = try await Cancellable.run(context) {
+          try await engine.sendPendingActions(of: one)
+        }
+      } catch let error as DataDirectoryLockError {
+        throw CLIError(error)
+      }
+      for account in accounts where !nothingToSend.contains(account.id) {
+        guard let delivery = deliveries[account.id] else { continue }
+        sent[account.id] = Delivery(
+          account: account, delivery: delivery, store: store, kind: .send)
+      }
+    }
     let engine = context.localEngine(database: database)
     var states: [AccountState] = []
+    var undone: [AccountID: [UndoneAction]] = [:]
     for account in accounts {
       let mailboxes = try await database.mailboxes(of: account.id)
       var incomplete = 0
@@ -50,27 +116,43 @@ struct StatusCommand: RunnableCommand {
       }
       let state =
         mailboxes.isEmpty ? "neverSynced" : (incomplete > 0 ? "incomplete" : "synced")
+      let report = try await database.undoneActions(of: account.id)
+      undone[account.id] = report
       states.append(
         AccountState(
           account: JSONOutput.AccountInfo(account), state: state, mailboxes: mailboxes.count,
           syncedMailboxes: mailboxes.count - incomplete, incompleteMailboxes: incomplete,
           messages: mailboxes.reduce(0) { $0 + $1.totalCount },
           unread: mailboxes.reduce(0) { $0 + $1.unreadCount },
-          bodies: JSONOutput.Bodies(try await engine.bodyDownloadStatus(of: account.id))))
+          bodies: JSONOutput.Bodies(try await engine.bodyDownloadStatus(of: account.id)),
+          operations: Operations(
+            pending: try await database.pendingOperations(of: account.id).count,
+            send: nothingToSend.contains(account.id)
+              ? Send(result: "nothingToSend")
+              : sent[account.id].map { Send(result: $0.result, error: $0.json.error) },
+            undone: report.map(JSONOutput.Undone.init))))
     }
+    let shown = accounts.flatMap { undone[$0.id] ?? [] }
+    if dismiss, !shown.isEmpty {
+      try await engine.dismissUndoneActions(shown.map(\.id))
+    }
+    let status = interrupted ? ExitStatus.interrupted : ExitStatus.success
     if context.json {
-      context.printDocument(Document(accounts: states))
-      return ExitStatus.success
+      context.printDocument(
+        Document(
+          accounts: states, interrupted: send ? interrupted : nil,
+          dismissed: dismiss ? shown.count : nil))
+      return status
     }
     guard !states.isEmpty else {
       context.note("No accounts. Add one with `\(AppIdentity.name) account add`.")
-      return ExitStatus.success
+      return status
     }
     var table = Table(columns: [
       .init(header: "ACCOUNT", flexible: true, minimum: 10), .init(header: "STATE"),
       .init(header: "MAILBOXES", alignRight: true), .init(header: "MESSAGES", alignRight: true),
       .init(header: "UNREAD", alignRight: true), .init(header: "BODIES", alignRight: true),
-      .init(header: "QUEUED", alignRight: true),
+      .init(header: "QUEUED", alignRight: true), .init(header: "PENDING", alignRight: true),
     ])
     for state in states {
       let label: Cell =
@@ -84,10 +166,34 @@ struct StatusCommand: RunnableCommand {
         Cell("\(state.unread)"),
         Cell(BodyText.count(state.bodies.downloaded, bytes: state.bodies.downloadedBytes)),
         Cell(BodyText.count(state.bodies.queued, bytes: state.bodies.queuedBytes)),
+        Cell("\(state.operations.pending)", state.operations.pending > 0 ? .yellow : nil),
       ])
     }
     context.printTable(table)
-    return ExitStatus.success
+    for account in accounts {
+      if let delivery = sent[account.id] {
+        context.printLine()
+        delivery.print(context)
+      }
+      guard let report = undone[account.id], !report.isEmpty else { continue }
+      context.printLine()
+      let what = report.count == 1 ? "1 action" : "\(report.count) actions"
+      context.printLine(
+        "\(account.emailAddress): \(what) undone, not applied by the server:", style: .red)
+      UndoneReport.print(report, context)
+    }
+    if dismiss, !shown.isEmpty {
+      context.note(
+        shown.count == 1
+          ? "Dismissed 1 undone action." : "Dismissed \(shown.count) undone actions.")
+    } else if !shown.isEmpty {
+      context.note(
+        "Remove the undone actions from this report with `\(AppIdentity.name) status --dismiss`.")
+    }
+    if interrupted {
+      context.note("Interrupted: what was not sent stays queued; the next sync sends it.")
+    }
+    return status
   }
 }
 
