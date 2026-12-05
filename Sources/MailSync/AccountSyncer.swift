@@ -151,6 +151,9 @@ actor AccountSyncer {
   /// For tests: called at each step of sending a move; a ``MailStore/SimulatedCrash`` it throws
   /// ends the run there as if the process had died.
   var operationHook: (@Sendable (OperationStep) throws -> Void)?
+  /// For tests: called when a run of the queue has ended, before the run notes the queue it
+  /// left (``lastQueueSignature``); another process may record actions at that moment.
+  var queueRunHook: (@Sendable () async -> Void)?
 
   init(account: Account, context: SyncContext) {
     self.id = account.id
