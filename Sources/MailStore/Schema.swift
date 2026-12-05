@@ -9,7 +9,23 @@ enum Schema {
     var migrator = DatabaseMigrator()
     migrator.registerMigration("v1", migrate: v1)
     migrator.registerMigration("v2", migrate: v2)
+    migrator.registerMigration("v3", migrate: v3)
     return migrator
+  }
+
+  /// The senders whose remote images the user allows (0009), across accounts: one row per
+  /// sender address, as ``SenderAddress`` normalises it (domain in lower case, local part as
+  /// written). `allowedAt` is integer milliseconds since 1970: when the user allowed it. A
+  /// setting, not mail data: no foreign key, so it outlives the accounts and messages it came
+  /// from.
+  private static func v3(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        CREATE TABLE remoteImageSender (
+          address TEXT PRIMARY KEY NOT NULL,
+          allowedAt INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        """)
   }
 
   /// Message bodies stored as files (0006, 0015): what the database records about each body,

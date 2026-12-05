@@ -79,25 +79,70 @@ enum TransferDecoding {
   static func base64(_ encoded: UnsafeRawBufferPointer, into out: UnsafeMutableRawBufferPointer)
     -> Int
   {
-    var count = 0
-    var accumulator: UInt32 = 0
-    var bits = 0
-    for byte in encoded {
-      let value = base64Values[Int(byte)]
-      if value == padding {
-        accumulator = 0
-        bits = 0
-        continue
+    var state = Base64State()
+    return state.decode(encoded, into: out)
+  }
+
+  /// Base64 decoding that can be given its input in pieces: the bits of a group left over at the
+  /// end of one piece are carried into the next. Each piece needs room for
+  /// ``maximumDecodedCount(of:_:)`` bytes.
+  struct Base64State {
+    private var accumulator: UInt32 = 0
+    private var bits = 0
+
+    mutating func decode(_ encoded: UnsafeRawBufferPointer, into out: UnsafeMutableRawBufferPointer)
+      -> Int
+    {
+      var count = 0
+      for byte in encoded {
+        let value = base64Values[Int(byte)]
+        if value == padding {
+          accumulator = 0
+          bits = 0
+          continue
+        }
+        guard value != invalid else { continue }
+        accumulator = accumulator << 6 | UInt32(value)
+        bits += 6
+        if bits >= 8 {
+          bits -= 8
+          out[count] = UInt8(truncatingIfNeeded: accumulator >> UInt32(bits))
+          count += 1
+          accumulator &= (1 << UInt32(bits)) - 1
+        }
       }
-      guard value != invalid else { continue }
-      accumulator = accumulator << 6 | UInt32(value)
-      bits += 6
-      if bits >= 8 {
-        bits -= 8
-        out[count] = UInt8(truncatingIfNeeded: accumulator >> UInt32(bits))
-        count += 1
-        accumulator &= (1 << UInt32(bits)) - 1
+      return count
+    }
+  }
+
+  /// Where quoted-printable content in `encoded` may be split so that its pieces, decoded one
+  /// after another, give what the whole gives: after the last line break before `limit`, else
+  /// at the last place before it that is neither inside an `=XX` nor after white space, an `=`
+  /// or a CR; when there is none, the first such place after `limit`, else the end.
+  static func quotedPrintableSplit(_ encoded: UnsafeRawBufferPointer, before limit: Int) -> Int {
+    let count = encoded.count
+    guard limit < count else { return count }
+    func isSafe(_ cut: Int) -> Bool {
+      let last = encoded[cut - 1]
+      if last == ASCII.space || last == ASCII.tab || last == ASCII.equals || last == ASCII.cr {
+        return false
       }
+      return cut < 2 || encoded[cut - 2] != ASCII.equals
+    }
+    var cut = limit
+    while cut > 0 {
+      if encoded[cut - 1] == ASCII.lf { return cut }
+      cut -= 1
+    }
+    cut = limit
+    while cut > 0 {
+      if isSafe(cut) { return cut }
+      cut -= 1
+    }
+    cut = limit + 1
+    while cut < count {
+      if isSafe(cut) { return cut }
+      cut += 1
     }
     return count
   }

@@ -1,0 +1,310 @@
+import Foundation
+import MailContent
+import MailModel
+import MailStore
+import MailSync
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#endif
+
+/// Reading a message (0021): its body from the store, fetched on demand when it is not stored,
+/// parsed (``MailContent/MessageParser``), its HTML sanitised (``MailContent/HTMLSanitizer``)
+/// with the remote images that 0009 allows; its attachments opened or saved; and the per-sender
+/// remote-image opt-in.
+///
+/// Reading changes nothing on the message: no flag, here or on the server (a body is fetched
+/// without marking it read). It needs no started engine: an engine that does not sync (another
+/// process syncs the store, or nothing does) reads stored messages and fetches the others, as
+/// ``body(of:progress:)`` does.
+extension MailEngine {
+  /// Reads a message for display: its stored body, or the body fetched from the server now
+  /// (see ``body(of:progress:)``), parsed, with its HTML sanitised for `remoteImages`.
+  ///
+  /// The message names its account (0011). Parsing and sanitising run off the engine's actor,
+  /// in time linear in the message; malformed or oversized content is still read, as 0021 says
+  /// (``MailContent/ReadableMessage/problems``, ``MailContent/SanitizedHTML/problems``).
+  ///
+  /// - Parameters:
+  ///   - message: The message.
+  ///   - remoteImages: Whether remote images are kept; by default as the user set for the
+  ///     message's sender (``setRemoteImagesAllowed(_:for:)``).
+  ///   - options: Limits and additional charsets.
+  ///   - progress: Called as the body arrives, when it is fetched.
+  /// - Throws: ``MailSync/BodyFetchError`` (``MailSync/BodyFetchError/Kind/messageNotFound``
+  ///   for a message that is not stored); ``MailStore/BodyReadError`` when the stored file
+  ///   cannot be read; a failure of the store; or `CancellationError`.
+  public nonisolated func readMessage(
+    _ message: MessageID, remoteImages: RemoteImageChoice = .senderSetting,
+    options: MessageReadingOptions = MessageReadingOptions(),
+    progress: (@Sendable (BodyProgress) -> Void)? = nil
+  ) async throws -> OpenedMessage {
+    let (body, data) = try await mappedBody(of: message, progress: progress)
+    guard let stored = try await database.message(message) else {
+      throw BodyFetchError(.messageNotFound)
+    }
+    try Task.checkCancellation()
+    let content = MessageParser(
+      limits: options.parserLimits, additionalCharsets: options.additionalCharsets
+    ).parse(data)
+    let sender = SenderAddress(from: content.from)
+    var senderAllows = false
+    if let sender { senderAllows = try await database.remoteImagesAllowed(from: sender) }
+    let policy: RemoteImagePolicy =
+      switch remoteImages {
+      case .senderSetting: senderAllows ? .allowed : .blocked
+      case .blocked: .blocked
+      case .allowed: .allowed
+      }
+    try Task.checkCancellation()
+    let display: MessageDisplay
+    if let html = content.html {
+      display = .html(
+        HTMLSanitizer(limits: options.sanitizerLimits).sanitize(
+          html, remoteImages: policy, fallbackText: content.plainText))
+    } else if let text = content.plainText {
+      display = .plain(text)
+    } else {
+      display = .empty
+    }
+    return OpenedMessage(
+      message: stored, body: body, content: content, display: display, remoteImages: policy,
+      sender: sender, senderAllowsRemoteImages: senderAllows)
+  }
+
+  /// The body, mapped. A body the store deleted between returning it and its mapping (the
+  /// syncing process evicted it) is asked for once more.
+  private nonisolated func mappedBody(
+    of message: MessageID, progress: (@Sendable (BodyProgress) -> Void)?
+  ) async throws -> (MessageBody, Data) {
+    var askedAgain = false
+    while true {
+      let body = try await body(of: message, progress: progress)
+      do {
+        return (body, try body.mappedData())
+      } catch let error as BodyReadError where error.kind == .gone && !askedAgain {
+        askedAgain = true
+      }
+    }
+  }
+
+  // MARK: Attachments
+
+  /// An attachment's decoded content, read in pieces of at most about `maximumChunkSize` bytes
+  /// as they are decoded (see ``MailContent/MessagePart/decodedChunks(maximumChunkSize:)``).
+  /// The attachment is one of ``OpenedMessage/attachments`` (or its inline parts); it reads the
+  /// message's mapped file, which stays readable however long it is kept, even when the store
+  /// deletes the file meanwhile.
+  public nonisolated func openAttachment(
+    _ attachment: MessagePart, maximumChunkSize: Int = 64 * 1_024
+  ) -> MessagePart.DecodedChunks {
+    attachment.decodedChunks(maximumChunkSize: maximumChunkSize)
+  }
+
+  /// Saves an attachment's decoded content as a new file at `file`, owner-only (mode 0600),
+  /// written and flushed to the disk before it returns.
+  ///
+  /// The file is created exclusively, in one step: when anything exists at `file` (a file, a
+  /// directory, a symbolic link, even one that points nowhere), or appears there at the same
+  /// moment, it fails with ``AttachmentSaveError/Kind/alreadyExists`` and leaves it alone. On
+  /// any later failure, or cancellation, the file it created is deleted again. It does not
+  /// check the name: a caller that takes the name from the sender
+  /// (``MailContent/MessagePart/fileName``) must make it safe first.
+  ///
+  /// - Throws: ``AttachmentSaveError``, or `CancellationError`.
+  public nonisolated func saveAttachment(_ attachment: MessagePart, to file: URL) async throws {
+    try AttachmentFile.create(at: file, from: attachment.decodedChunks())
+  }
+
+  // MARK: Remote images
+
+  /// Allows, or stops allowing, remote images in the messages from `sender`, in every account.
+  /// Kept in the store (later synced between the user's devices, 0010); messages read from then
+  /// on follow it.
+  public nonisolated func setRemoteImagesAllowed(_ allowed: Bool, for sender: SenderAddress)
+    async throws
+  {
+    try await database.setRemoteImagesAllowed(allowed, from: sender)
+  }
+
+  /// Whether the user allows remote images from `sender`.
+  public nonisolated func remoteImagesAllowed(from sender: SenderAddress) async throws -> Bool {
+    try await database.remoteImagesAllowed(from: sender)
+  }
+
+  /// The senders whose remote images the user allows, in the order of their addresses.
+  public nonisolated func remoteImageSenders() async throws -> [SenderAddress] {
+    try await database.remoteImageSenders()
+  }
+}
+
+/// How a message's remote images are chosen when it is read (0009).
+public enum RemoteImageChoice: Sendable, Hashable {
+  /// As the user set for the message's sender: allowed only for a sender opted in with
+  /// ``MailEngine/setRemoteImagesAllowed(_:for:)``. A message with no From address, or several,
+  /// has no sender to opt in, so its images are blocked.
+  case senderSetting
+  /// Blocked, whatever the sender's setting.
+  case blocked
+  /// Allowed for this reading only, whatever the sender's setting (which stays as it is).
+  case allowed
+}
+
+/// Limits and charsets for reading a message.
+public struct MessageReadingOptions: Sendable {
+  /// The parser's bounds (nesting, parts, header size).
+  public var parserLimits: MessageParser.Limits
+  /// The sanitiser's bounds (input size, nesting, number of elements).
+  public var sanitizerLimits: HTMLSanitizer.Limits
+  /// Decodes the charsets that the built-in tables lack; `nil` for the built-in tables only.
+  public var additionalCharsets: (any CharsetDecoder)?
+
+  /// Creates options; by default the parser's and the sanitiser's default limits.
+  public init(
+    parserLimits: MessageParser.Limits = MessageParser.Limits(),
+    sanitizerLimits: HTMLSanitizer.Limits = HTMLSanitizer.Limits(),
+    additionalCharsets: (any CharsetDecoder)? = nil
+  ) {
+    self.parserLimits = parserLimits
+    self.sanitizerLimits = sanitizerLimits
+    self.additionalCharsets = additionalCharsets
+  }
+}
+
+/// What a message shows as its body.
+public enum MessageDisplay: Sendable, Hashable {
+  /// Sanitised HTML: a whole document, safe to give the web view of 0009. When the HTML was
+  /// over the sanitiser's limits it holds the message's text instead
+  /// (``MailContent/SanitizedHTML/problems`` says so).
+  case html(SanitizedHTML)
+  /// Plain text: the message has no HTML body. It is the sender's text: a terminal needs it
+  /// stripped of control characters first.
+  case plain(String)
+  /// The message has no body to show (only attachments, say).
+  case empty
+}
+
+/// A message read for display, with everything a reading view needs.
+public struct OpenedMessage: Sendable {
+  /// The stored message (its account, mailbox, header and flags), as it was when read.
+  public let message: Message
+  /// The stored body the content was read from.
+  public let body: MessageBody
+  /// The parsed message: decoded headers, body text, inline parts, attachments, problems.
+  public let content: ReadableMessage
+  /// The body to show.
+  public let display: MessageDisplay
+  /// Whether remote images were kept in ``display``.
+  public let remoteImages: RemoteImagePolicy
+  /// The sender the remote-image opt-in applies to: the message's only From address,
+  /// normalised; `nil` when it has none or several, which cannot be opted in.
+  public let sender: SenderAddress?
+  /// Whether the user allows remote images from ``sender``.
+  public let senderAllowsRemoteImages: Bool
+
+  /// The message's identifier.
+  public var id: MessageID { message.id }
+  /// The account the message belongs to.
+  public var accountID: AccountID { message.accountID }
+  /// The attachments, in the order of the message (see ``MailContent/ReadableMessage/attachments``).
+  public var attachments: [MessagePart] { content.attachments }
+}
+
+/// An attachment could not be saved.
+public struct AttachmentSaveError: Error, Hashable, Sendable, CustomStringConvertible {
+  /// What kind of failure it is.
+  public enum Kind: String, Hashable, Sendable {
+    /// Something exists at the path already; it was left as it is.
+    case alreadyExists
+    /// Creating, writing or flushing the file failed (see ``code``); nothing is left behind.
+    case failed
+  }
+
+  /// What kind of failure it is.
+  public var kind: Kind
+  /// The system's error number.
+  public var code: Int32
+
+  /// Creates an error.
+  public init(_ kind: Kind, code: Int32) {
+    self.kind = kind
+    self.code = code
+  }
+
+  public var description: String {
+    switch kind {
+    case .alreadyExists: "the file already exists"
+    case .failed: "the file could not be written: \(String(cString: strerror(code)))"
+    }
+  }
+}
+
+/// Writes a new file exclusively, owner-only.
+enum AttachmentFile {
+  static func create(at url: URL, from chunks: some Sequence<Data>) throws {
+    var code: Int32 = 0
+    let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+      guard let path else {
+        code = EINVAL
+        return -1
+      }
+      let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      if descriptor < 0 { code = errno }
+      return descriptor
+    }
+    guard descriptor >= 0 else {
+      throw AttachmentSaveError(code == EEXIST ? .alreadyExists : .failed, code: code)
+    }
+    var created = stat()
+    var isOpen = true
+    do {
+      guard fstat(descriptor, &created) == 0 else {
+        throw AttachmentSaveError(.failed, code: errno)
+      }
+      // The mode asked for is reduced by the umask; make it exact.
+      guard fchmod(descriptor, 0o600) == 0 else { throw AttachmentSaveError(.failed, code: errno) }
+      for chunk in chunks {
+        try Task.checkCancellation()
+        try chunk.withUnsafeBytes { try writeAll(descriptor, $0) }
+      }
+      guard fsync(descriptor) == 0 else { throw AttachmentSaveError(.failed, code: errno) }
+      isOpen = false
+      guard close(descriptor) == 0 else { throw AttachmentSaveError(.failed, code: errno) }
+    } catch {
+      if isOpen { _ = close(descriptor) }
+      removeIfCreated(url, created)
+      throw error
+    }
+  }
+
+  private static func writeAll(_ descriptor: Int32, _ bytes: UnsafeRawBufferPointer) throws {
+    guard let base = bytes.baseAddress else { return }
+    var offset = 0
+    while offset < bytes.count {
+      let count = write(descriptor, base + offset, bytes.count - offset)
+      if count < 0 {
+        let code = errno
+        if code == EINTR { continue }
+        throw AttachmentSaveError(.failed, code: code)
+      }
+      offset += count
+    }
+  }
+
+  /// Deletes the file at `url` if it is still the one created (`created`, when known): never a
+  /// file that replaced it meanwhile.
+  private static func removeIfCreated(_ url: URL, _ created: stat) {
+    url.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return }
+      var current = stat()
+      guard lstat(path, &current) == 0, created.st_ino != 0, current.st_dev == created.st_dev,
+        current.st_ino == created.st_ino
+      else { return }
+      _ = unlink(path)
+    }
+  }
+}

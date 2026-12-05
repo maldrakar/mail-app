@@ -178,6 +178,76 @@ public struct MessagePart: Sendable {
     if transferEncoding.isIdentity { return slice }
     return slice.withUnsafeBytes { TransferDecoding.data($0, transferEncoding) }
   }
+
+  /// The decoded content in pieces of at most about `maximumChunkSize` bytes, decoded as they
+  /// are read: an attachment of any size costs the memory of one piece (and the pages of the
+  /// parsed data that the system maps in). The pieces joined are ``decodedData()``.
+  ///
+  /// Quoted-printable content is split only where its decoding allows (at a line break, or
+  /// outside an `=XX` and after no white space); a line with no such place is one piece.
+  public func decodedChunks(maximumChunkSize: Int = 64 * 1_024) -> DecodedChunks {
+    let start = source.startIndex + contentRange.lowerBound
+    return DecodedChunks(
+      source: source, range: start..<start + contentRange.count, encoding: transferEncoding,
+      maximumChunkSize: max(1, maximumChunkSize))
+  }
+
+  /// A part's decoded content, read in pieces; see ``MessagePart/decodedChunks(maximumChunkSize:)``.
+  public struct DecodedChunks: Sequence, Sendable {
+    let source: Data
+    let range: Range<Int>
+    let encoding: TransferEncoding
+    let maximumChunkSize: Int
+
+    public func makeIterator() -> Iterator {
+      Iterator(chunks: self, position: range.lowerBound)
+    }
+
+    /// Reads the pieces in order.
+    public struct Iterator: IteratorProtocol {
+      let chunks: DecodedChunks
+      var position: Int
+      var base64 = TransferDecoding.Base64State()
+
+      /// The next piece, never empty, or `nil` at the end.
+      public mutating func next() -> Data? {
+        while position < chunks.range.upperBound {
+          let piece = nextPiece()
+          if !piece.isEmpty { return piece }
+        }
+        return nil
+      }
+
+      private mutating func nextPiece() -> Data {
+        let remaining = chunks.source[position..<chunks.range.upperBound]
+        let size = chunks.maximumChunkSize
+        switch chunks.encoding {
+        case .base64:
+          // Every 4 encoded bytes give at most 3; carried bits never make a whole byte more.
+          let count = Swift.min(remaining.count, Swift.max(4, size / 3 * 4))
+          position += count
+          return remaining.prefix(count).withUnsafeBytes { encoded in
+            var output = Data(
+              count: TransferDecoding.maximumDecodedCount(of: count, chunks.encoding))
+            let written = output.withUnsafeMutableBytes { base64.decode(encoded, into: $0) }
+            output.count = written
+            return output
+          }
+        case .quotedPrintable:
+          return remaining.withUnsafeBytes { encoded in
+            let count = TransferDecoding.quotedPrintableSplit(encoded, before: size)
+            position += count
+            return TransferDecoding.data(
+              UnsafeRawBufferPointer(rebasing: encoded[0..<count]), chunks.encoding)
+          }
+        default:
+          let count = Swift.min(remaining.count, size)
+          position += count
+          return Data(remaining.prefix(count))
+        }
+      }
+    }
+  }
 }
 
 /// Chooses the body to show and sorts the other parts into inline parts and attachments.

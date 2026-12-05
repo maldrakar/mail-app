@@ -32,19 +32,35 @@ public struct HTMLSanitizer: Sendable {
   /// How deep kept elements may nest in the output. Elements deeper than this are unwrapped:
   /// their text is kept in the deepest element allowed.
   public static let defaultMaximumDepth = 256
+  /// How many nodes the HTML may have once the first pass has dropped what is not kept:
+  /// elements, runs of text, and the empty comments that keep runs of text apart. HTML with
+  /// more is shown as text, and SwiftSoup never reads it.
+  ///
+  /// Sanitising costs memory in proportion to the nodes (measured on macOS 27, release build,
+  /// peak resident size): about 1.2 KB per bare element or run of text (200,000 flat `<a>`
+  /// elements peak at 256 MB, 1,000,000 at 1.2 GB; the 3.4 million that fit in 10 MB would
+  /// take about 4 GB), and about 2.6 KB per node of a newsletter laid out with tables, styles
+  /// and links (5 MB, 85,840 nodes: 257 MB; 9 MB, 154,403 nodes: 447 MB). So the limit bounds
+  /// the peak to about 250 MB for bare elements and about 500 MB for rich HTML. Ordinary
+  /// newsletters stay far below it: one of 1 MB has about 17,000 nodes, and one as dense would
+  /// reach it only past the 10 MB input limit.
+  public static let defaultMaximumElements = 200_000
 
   /// Bounds on the work one message's HTML may cost.
   public struct Limits: Sendable, Hashable {
     public var maximumInputBytes: Int
     public var maximumDepth: Int
+    public var maximumElements: Int
 
     /// Creates limits.
     public init(
       maximumInputBytes: Int = HTMLSanitizer.defaultMaximumInputBytes,
-      maximumDepth: Int = HTMLSanitizer.defaultMaximumDepth
+      maximumDepth: Int = HTMLSanitizer.defaultMaximumDepth,
+      maximumElements: Int = HTMLSanitizer.defaultMaximumElements
     ) {
       self.maximumInputBytes = maximumInputBytes
       self.maximumDepth = maximumDepth
+      self.maximumElements = maximumElements
     }
   }
 
@@ -65,8 +81,13 @@ public struct HTMLSanitizer: Sendable {
     guard html.utf8.count <= limits.maximumInputBytes else {
       return textOnly(fallbackText ?? RoughText.extract(html), problem: .inputTooLarge)
     }
+    let normalized = HTMLNormalizer(
+      maximumDepth: limits.maximumDepth, maximumElements: limits.maximumElements
+    ).normalize(html)
+    guard !normalized.elementLimitReached else {
+      return textOnly(fallbackText ?? RoughText.extract(html), problem: .tooManyElements)
+    }
     do {
-      let normalized = HTMLNormalizer(maximumDepth: limits.maximumDepth).normalize(html)
       let source = try SwiftSoup.parseHTML(normalized.html, "")
       var builder = CleanTreeBuilder(
         maximumDepth: limits.maximumDepth, remoteImagesAllowed: remoteImages == .allowed)
@@ -133,6 +154,9 @@ public enum SanitizerProblem: Sendable, Hashable {
   /// The HTML was larger than ``HTMLSanitizer/Limits/maximumInputBytes``: the result is the
   /// fallback text, or the text extracted from the HTML.
   case inputTooLarge
+  /// The HTML had more nodes than ``HTMLSanitizer/Limits/maximumElements``: the result is the
+  /// fallback text, or the text extracted from the HTML.
+  case tooManyElements
   /// Elements nested deeper than ``HTMLSanitizer/Limits/maximumDepth`` were unwrapped: their
   /// text is kept, their formatting and images are not.
   case depthLimitReached
