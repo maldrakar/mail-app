@@ -226,20 +226,22 @@
     var message: ReadingMessage?
     private var running: [ObjectIdentifier: any WKURLSchemeTask] = [:]
 
-    /// The Content-ID a `cid:` address names: what follows the scheme, percent-decoded.
-    nonisolated static func contentID(of url: URL) -> String? {
+    /// The `cid:` address `url` is, as written, or `nil` for another scheme or no Content-ID.
+    /// The lookup (``ReadableMessage/part(contentID:)``) takes the scheme off and
+    /// percent-decodes, once, as it does for the sanitised HTML's addresses when it tells the
+    /// inline images from the attachments: so `cid:cid:x` names the Content-ID `cid:x` in both.
+    nonisolated static func address(of url: URL) -> String? {
       let text = url.absoluteString
       guard let colon = text.firstIndex(of: ":"),
-        text[..<colon].lowercased() == MailWebView.inlinePartScheme
+        text[..<colon].lowercased() == MailWebView.inlinePartScheme,
+        text.index(after: colon) < text.endIndex
       else { return nil }
-      let rest = String(text[text.index(after: colon)...])
-      let decoded = rest.removingPercentEncoding ?? rest
-      return decoded.isEmpty ? nil : decoded
+      return text
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
-      guard let url = urlSchemeTask.request.url, let id = Self.contentID(of: url),
-        let part = message?.inlinePart(contentID: id), part.mediaType.hasPrefix("image/")
+      guard let url = urlSchemeTask.request.url, let address = Self.address(of: url),
+        let part = message?.inlinePart(contentID: address), part.mediaType.hasPrefix("image/")
       else {
         urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
         return
