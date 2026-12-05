@@ -1,4 +1,5 @@
 import Foundation
+import MailContent
 import MailCredentials
 import MailEngine
 import MailModel
@@ -119,6 +120,9 @@ public struct CLIEnvironment: Sendable {
   /// How long, in seconds, a write to the database waits while another process writes
   /// (SQLite's busy timeout): ``MailStore/MailDatabase/busyTimeout``. Tests shorten it.
   public var databaseBusyTimeout: TimeInterval = MailDatabase.busyTimeout
+  /// Decodes the charsets the built-in tables lack, in bodies and in stored headers: the
+  /// system's on Apple platforms, none elsewhere yet.
+  public var additionalCharsets: (any CharsetDecoder)? = AdditionalCharsets.live
 
   /// Creates an environment.
   public init(

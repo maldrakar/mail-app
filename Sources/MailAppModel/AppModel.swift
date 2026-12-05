@@ -1,4 +1,5 @@
 import Foundation
+import MailContent
 import MailCredentials
 import MailEngine
 import MailModel
@@ -66,6 +67,10 @@ public final class AppModel {
   public let reader: MessageReader
   /// Where sync stands for each account, as the engine last reported it.
   private(set) var syncStatus = SyncStatus()
+
+  /// Decodes the charsets the built-in tables lack, for showing stored headers
+  /// (``MessageList/subject(of:additionalCharsets:)``); the environment's.
+  public var additionalCharsets: (any CharsetDecoder)? { environment.additionalCharsets }
 
   /// How many messages a page of a message list holds. Tests make it small.
   @ObservationIgnored var messagePageSize = MessageList.defaultPageSize
@@ -229,7 +234,7 @@ public final class AppModel {
       let opened = try await task.value
       if engine == nil {
         engine = opened
-        reader.engine = ReadingEngine(opened)
+        reader.engine = ReadingEngine(opened, additionalCharsets: environment.additionalCharsets)
       }
       opening = nil
       return engine ?? opened

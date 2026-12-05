@@ -1,4 +1,5 @@
 import Foundation
+import MailContent
 import MailModel
 import MailStore
 import Observation
@@ -219,18 +220,30 @@ public final class MessageList {
 
   // MARK: Showing a message in the list
 
-  /// Who sent a message: the first sender's name, or its address.
-  public static func sender(of message: Message) -> String {
+  /// Who sent a message: the first sender's name, or its address. Encoded-words in charsets
+  /// the built-in tables lack are decoded with `additionalCharsets`
+  /// (``MailContent/StoredHeaderText``).
+  public static func sender(
+    of message: Message, additionalCharsets: (any CharsetDecoder)? = nil
+  ) -> String {
     guard let first = message.header.from.first else { return "(no sender)" }
-    if let name = first.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+    if let name = first.name.map({
+      StoredHeaderText.decode($0, additionalCharsets: additionalCharsets)
+    })?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
       return name
     }
     return first.address
   }
 
-  /// A message's subject, or "(no subject)".
-  public static func subject(of message: Message) -> String {
-    let subject = message.header.subject?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  /// A message's subject, or "(no subject)". Encoded-words in charsets the built-in tables
+  /// lack are decoded with `additionalCharsets` (``MailContent/StoredHeaderText``).
+  public static func subject(
+    of message: Message, additionalCharsets: (any CharsetDecoder)? = nil
+  ) -> String {
+    let subject =
+      message.header.subject.map {
+        StoredHeaderText.decode($0, additionalCharsets: additionalCharsets)
+      }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return subject.isEmpty ? "(no subject)" : subject
   }
 

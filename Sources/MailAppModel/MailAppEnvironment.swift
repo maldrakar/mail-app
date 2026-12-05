@@ -1,4 +1,5 @@
 import Foundation
+import MailContent
 import MailCredentials
 import MailEngine
 import MailModel
@@ -44,6 +45,10 @@ public struct MailAppEnvironment: Sendable {
   /// the app removes as a whole when it quits and when it opens the store; `nil` when the app
   /// opens no attachments. The app's is in its container.
   public var openedAttachmentsDirectory: URL?
+  /// Decodes the charsets that the built-in tables lack (Japanese, Chinese, Korean...), in
+  /// message bodies and headers: the system's on Apple platforms, `nil` for the built-in tables
+  /// only. The app's is the system's.
+  public var additionalCharsets: (any CharsetDecoder)?
 
   /// How long opening the store waits for another process's write (SQLite's busy timeout).
   /// Tests lengthen it.
