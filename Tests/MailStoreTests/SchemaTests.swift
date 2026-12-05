@@ -110,24 +110,25 @@ import Testing
     #expect(page.messages.map(\.header.subject) == ["Message 3", "Message 2", "Message 1"])
     // No body was stored by v1, whatever its state said.
     #expect(page.messages.allSatisfy { $0.bodyState == .notDownloaded })
-    let bodies = try store.writer.read { db -> [Row] in
-      try Row.fetchAll(
+    // Rows are not Sendable: check them inside the read.
+    try await store.writer.read { db in
+      let bodies = try Row.fetchAll(
         db,
         sql: """
           SELECT bodySize, bodyDownloadedAt, bodyOpenedAt, bodyFailure, bodyAttempts,
             bodyNoByteFailures, bodyRefused, bodyRetryAfter
           FROM message
           """)
-    }
-    for row in bodies {
-      #expect(row["bodySize"] as Int64? == nil)
-      #expect(row["bodyDownloadedAt"] as Int64? == nil)
-      #expect(row["bodyOpenedAt"] as Int64? == nil)
-      #expect(row["bodyFailure"] as String? == nil)
-      #expect(row["bodyAttempts"] as Int64 == 0)
-      #expect(row["bodyNoByteFailures"] as Int64 == 0)
-      #expect(row["bodyRefused"] as Int64 == 0)
-      #expect(row["bodyRetryAfter"] as Int64? == nil)
+      for row in bodies {
+        #expect(row["bodySize"] as Int64? == nil)
+        #expect(row["bodyDownloadedAt"] as Int64? == nil)
+        #expect(row["bodyOpenedAt"] as Int64? == nil)
+        #expect(row["bodyFailure"] as String? == nil)
+        #expect(row["bodyAttempts"] as Int64 == 0)
+        #expect(row["bodyNoByteFailures"] as Int64 == 0)
+        #expect(row["bodyRefused"] as Int64 == 0)
+        #expect(row["bodyRetryAfter"] as Int64? == nil)
+      }
     }
     #expect(try await Self.garbage(store) == [])
     let record = try #require(await store.bodyRecord(of: page.messages[0].id))
