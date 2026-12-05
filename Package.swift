@@ -68,7 +68,9 @@ let package = Package(
     // built and tested on Linux like the core (0019).
     .target(
       name: "MailAppModel",
-      dependencies: ["MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailStore"],
+      dependencies: [
+        "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailStore", "MailSync",
+      ],
       swiftSettings: strictSettings
     ),
     // The app's SwiftUI views over MailAppModel, and its live environment (the Keychain, the
@@ -167,7 +169,7 @@ let package = Package(
       name: "MailAppModelTests",
       dependencies: [
         "MailAppModel", "MailCredentials", "MailEngine", "MailModel", "MailProvider",
-        "MailProviderTestSupport", "MailStore",
+        "MailProviderTestSupport", "MailStore", "MailSync",
         // To hold a write transaction from a second connection while the store opens.
         .product(name: "GRDB", package: "GRDB.swift"),
       ],

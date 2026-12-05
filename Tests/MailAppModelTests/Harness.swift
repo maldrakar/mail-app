@@ -4,6 +4,8 @@ import MailCredentials
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import MailSync
+import Observation
 import Synchronization
 import Testing
 
@@ -21,6 +23,8 @@ final class Servers: Sendable {
   let credentials = RecordingCredentialStore()
   /// Every sign-in passes it before it reaches a server: closed, it holds them.
   let signIns = Gate()
+  /// The clock sync runs on: time moves only when a test moves it.
+  let clock = ManualSyncClock()
 
   /// Adds a server at `host` that accepts `password` (as a password or an app password).
   @discardableResult
@@ -30,14 +34,32 @@ final class Servers: Sendable {
     return server
   }
 
-  /// The environment on `store`, reaching these servers.
-  func environment(_ store: MailAppEnvironment.StoreLocation = .inMemory) -> MailAppEnvironment {
-    MailAppEnvironment(store: store, credentialStore: credentials) { [self] account, credentials in
-      let entry = entries.withLock { $0[account.incoming.host] }
-      return CheckingProvider(
-        server: entry?.server, password: entry?.password, accountID: account.id,
+  /// Makes the server at `host` accept `password` only, as after a password change elsewhere.
+  func setPassword(_ password: String, at host: String) {
+    entries.withLock { $0[host]?.password = password }
+  }
+
+  /// The environment on `store`, reaching these servers, with sync on the manual clock. With
+  /// `syncing`, opening the model starts sync.
+  func environment(
+    _ store: MailAppEnvironment.StoreLocation = .inMemory, syncing: Bool = false
+  ) -> MailAppEnvironment {
+    var environment = MailAppEnvironment(store: store, credentialStore: credentials) {
+      [self] account, credentials in
+      CheckingProvider(
+        host: account.incoming.host, servers: self, accountID: account.id,
         credentials: credentials, gate: signIns)
     }
+    environment.clock = clock
+    environment.syncPolicy = SyncPolicy(batchSize: 10)
+    environment.reportBug = { Issue.record("sync bug: \($0)") }
+    environment.startsSync = syncing
+    return environment
+  }
+
+  /// The server at `host` and the password it accepts, looked up at each sign-in.
+  fileprivate func entry(_ host: String) -> (server: FakeMailServer, password: String)? {
+    entries.withLock { $0[host].map { ($0.server, $0.password) } }
   }
 }
 
@@ -45,15 +67,15 @@ final class Servers: Sendable {
 /// provider does, and is refused unless it is the server's password. Without a server, nothing
 /// answers at that host.
 struct CheckingProvider: MailProvider {
-  let server: FakeMailServer?
-  let password: String?
+  let host: String
+  let servers: Servers
   let accountID: AccountID
   let credentials: any CredentialStore
   let gate: Gate
 
   func openSession() async throws -> any MailProviderSession {
     await gate.pass()
-    guard let server, let password else {
+    guard let (server, password) = servers.entry(host) else {
       throw MailProviderError(.transient, "no server answers at this name", sessionEnded: true)
     }
     let secret = try await credentials.secret(for: accountID)
@@ -69,6 +91,8 @@ struct CheckingProvider: MailProvider {
 /// An in-memory credential store that tells what it holds, and whose writes can be made to fail.
 final class RecordingCredentialStore: CredentialStore {
   private let state = Mutex((secrets: [AccountID: AccountSecret](), failsWrites: false))
+  /// Every write of a secret passes it first: closed, it holds them.
+  let writes = Gate()
 
   /// Every stored secret.
   var secrets: [AccountID: AccountSecret] { state.withLock { $0.secrets } }
@@ -81,6 +105,7 @@ final class RecordingCredentialStore: CredentialStore {
   }
 
   func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    await writes.pass()
     try state.withLock { state in
       if state.failsWrites { throw CredentialStoreError.failed("writes fail in this test") }
       state.secrets[account] = secret
@@ -200,5 +225,54 @@ final class WriteHolder: Sendable {
   func release() {
     finish.signal()
     done.wait()
+  }
+}
+
+/// Returns once `condition` holds, waking only when an observed property it reads changes (no
+/// clock, no polling). The suite's time limit cancels a wait that never ends: it then records
+/// an issue and returns.
+@MainActor
+func until(_ condition: @escaping @MainActor () -> Bool) async {
+  while !condition() {
+    if Task.isCancelled {
+      Issue.record("the awaited condition never held")
+      return
+    }
+    let wakeUp = WakeUp()
+    // Called once, at the first change of anything `condition` read.
+    withObservationTracking {
+      _ = condition()
+    } onChange: {
+      wakeUp.wake()
+    }
+    await withTaskCancellationHandler {
+      await wakeUp.wait()
+    } onCancel: {
+      wakeUp.wake()
+    }
+  }
+}
+
+/// Wakes one waiter once, whether it started waiting before ``wake()`` or after.
+private final class WakeUp: Sendable {
+  private let state = Mutex<(woken: Bool, waiter: CheckedContinuation<Void, Never>?)>((false, nil))
+
+  func wait() async {
+    await withCheckedContinuation { continuation in
+      let woken = state.withLock { state in
+        if !state.woken { state.waiter = continuation }
+        return state.woken
+      }
+      if woken { continuation.resume() }
+    }
+  }
+
+  func wake() {
+    let waiter = state.withLock { state in
+      state.woken = true
+      defer { state.waiter = nil }
+      return state.waiter
+    }
+    waiter?.resume()
   }
 }

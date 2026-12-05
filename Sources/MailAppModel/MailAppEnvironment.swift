@@ -4,10 +4,11 @@ import MailEngine
 import MailModel
 import MailProvider
 import MailStore
+import MailSync
 
 /// What the app's models run on: where the store is, where secrets go, and how servers are
 /// reached. The app passes the live one (the Keychain, its container, IMAP); tests pass an
-/// in-memory store, an in-memory credential store and fake providers.
+/// in-memory store, an in-memory credential store, fake providers and a clock they move.
 public struct MailAppEnvironment: Sendable {
   /// Where the local store lives.
   public enum StoreLocation: Sendable, Equatable {
@@ -45,6 +46,15 @@ public struct MailAppEnvironment: Sendable {
   var busyTimeout: TimeInterval = MailDatabase.busyTimeout
   /// Called on the opening thread just before the database file is opened. For tests.
   var willOpen: @Sendable () -> Void = {}
+  /// The time source of sync (retries, periodic passes). Tests pass a `ManualSyncClock`.
+  var clock: any SyncClock = SystemSyncClock()
+  /// Batch size, retry delays and the periodic interval of sync.
+  var syncPolicy = SyncPolicy()
+  /// Called when the sync engine finds a bug of its own. Tests make it fail the test.
+  var reportBug: @Sendable (String) -> Void = SyncEngine.defaultBugReporter
+  /// Whether ``AppModel/open()`` starts sync. Tests of adding accounts turn it off, so that
+  /// the only sign-ins they see are the ones they check.
+  var startsSync = true
 
   /// Creates an environment.
   ///
