@@ -51,6 +51,23 @@ import Testing
     }
   }
 
+  /// The length limit holds for the normalised address too, which can be longer than the
+  /// address given: a lower-case `İ` is `i` and a combining dot (2 bytes to 3), and canonical
+  /// composition decomposes some characters (`\u{0958}`, 3 bytes to 6).
+  @Test func theLimitHoldsAfterNormalising() throws {
+    let growing = [
+      "a@" + String(repeating: "\u{0130}", count: 150),
+      String(repeating: "\u{0958}", count: 100) + "@x.com",
+    ]
+    for address in growing {
+      #expect(address.utf8.count <= SenderAddress.maximumBytes)
+      #expect(SenderAddress(address) == nil, "\(address.debugDescription)")
+    }
+    let atTheLimit = try #require(
+      SenderAddress("a@" + String(repeating: "\u{0130}", count: 106)))
+    #expect(atTheLimit.address.utf8.count == SenderAddress.maximumBytes)
+  }
+
   @Test func normalisingIsIdempotent() {
     for input in Self.nastyAddresses {
       guard let sender = SenderAddress(input) else { continue }

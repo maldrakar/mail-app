@@ -42,7 +42,12 @@ public struct HTMLSanitizer: Sendable {
   /// cells with 16 attributes 1.1 KB per node; the 3.4 million elements that fit in 10 MB
   /// would take about 4 GB). At this limit, with ``defaultMaximumStyleBytes``, the largest
   /// peak measured is 570 MB: 400,000 nodes of text kept apart, then a 255 KB `style`
-  /// attribute of commas (`docs/known-limitations.md` lists the other shapes). Newsletters
+  /// attribute of commas (`docs/known-limitations.md` lists the other shapes). That input
+  /// leaves most of the 10 MB unused; filling the rest (about 7.7 MB) with `"` in an attribute
+  /// or `&` in text, which every serialisation escapes (`&quot;`, `&amp;`: up to 6 bytes per
+  /// byte, in the first pass's output and again in the sanitised output, whose buffer may hold
+  /// twice that while it grows), adds about 200 MB: a worst case of about 800 MB, computed,
+  /// not measured. Newsletters
   /// stay under it up to the 10 MB input limit: one laid out with tables, inline styles and
   /// links has about 38,000 nodes per MB (9 MB: 342,369 nodes, 449 MB).
   public static let defaultMaximumNodes = 400_000

@@ -1,3 +1,4 @@
+import Foundation
 import MailEngine
 
 /// What `show` writes of a message read through the engine (0021): its text, or its sanitised
@@ -73,28 +74,77 @@ enum HTMLText {
 
     var hidden: Bool { removed || invisible || zeroSize }
 
-    /// The state of a child whose inline style declares `style`.
+    /// The state of a child whose inline style declares `style` (``Tag/declarations(_:)``).
+    /// A declaration counts only when its value is exactly one valid token, as a browser
+    /// ignores an invalid one: `display: none`; `opacity` a number or percentage of zero or
+    /// less; `visibility: hidden` or `collapse` (`visible` shows again); `font-size` a zero
+    /// length or percentage (`0`, `0px`, `0.0em`, `0%`).
     func child(_ style: [String: String]) -> Shown {
       var shown = self
       if style["display"] == "none" { shown.removed = true }
       if let opacity = style["opacity"] {
-        let percent = opacity.hasSuffix("%")
-        if let value = Double(percent ? String(opacity.dropLast()) : opacity), value <= 0 {
-          shown.removed = true
-        }
+        let number = Self.number(opacity.hasSuffix("%") ? String(opacity.dropLast()) : opacity)
+        if let number, number <= 0 { shown.removed = true }
       }
-      if let visibility = style["visibility"] {
-        shown.invisible = visibility == "hidden" || visibility == "collapse"
+      switch style["visibility"] {
+      case "hidden", "collapse": shown.invisible = true
+      case "visible": shown.invisible = false
+      default: break
       }
-      if let size = style["font-size"] { shown.zeroSize = Self.isZero(size) }
+      if let size = style["font-size"], let length = Self.length(size) {
+        shown.zeroSize = length == 0
+      }
       return shown
     }
 
-    /// Whether a length is zero (`0`, `0px`, `0.0em`, `0%`).
-    private static func isZero(_ length: String) -> Bool {
-      let number = length.prefix { $0.isNumber || $0 == "." || $0 == "+" || $0 == "-" }
-      guard let value = Double(number) else { return false }
-      return value == 0
+    /// The units of a CSS length.
+    private static let lengthUnits: Set<String> = [
+      "px", "cm", "mm", "q", "in", "pt", "pc", "em", "rem", "ex", "rex", "ch", "rch", "cap",
+      "rcap", "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh",
+      "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh",
+      "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
+    ]
+
+    /// The value of a non-negative length or percentage token (`0`, `12px`, `0.0em`, `50%`):
+    /// a number with a length unit or `%`, or a zero without one; `nil` for anything else.
+    private static func length(_ token: String) -> Double? {
+      let digits = token.prefix { $0.isASCII && ($0.isNumber || "+-.eE".contains($0)) }
+      var unit = String(token.dropFirst(digits.count))
+      var numberText = String(digits)
+      // A trailing `e` belongs to a unit (`0em`, `0ex`), not to an exponent.
+      while let last = numberText.last, last == "e" || last == "E" {
+        numberText.removeLast()
+        unit = String(last) + unit
+      }
+      guard let value = number(numberText), value >= 0 else { return nil }
+      if unit.isEmpty { return value == 0 ? 0 : nil }
+      return unit == "%" || lengthUnits.contains(unit) ? value : nil
+    }
+
+    /// The value of a CSS number token (`0`, `-1`, `.5`, `0.0`, `1e3`); `nil` for anything
+    /// else.
+    private static func number(_ token: String) -> Double? {
+      var rest = Substring(token)
+      if rest.first == "+" || rest.first == "-" { rest = rest.dropFirst() }
+      let whole = rest.prefix { $0.isASCII && $0.isNumber }
+      rest = rest.dropFirst(whole.count)
+      var fraction: Substring = ""
+      if rest.first == "." {
+        fraction = rest.dropFirst().prefix { $0.isASCII && $0.isNumber }
+        guard !fraction.isEmpty else { return nil }
+        rest = rest.dropFirst(1 + fraction.count)
+      }
+      guard !whole.isEmpty || !fraction.isEmpty else { return nil }
+      if rest.first == "e" || rest.first == "E" {
+        var exponent = rest.dropFirst()
+        if exponent.first == "+" || exponent.first == "-" { exponent = exponent.dropFirst() }
+        guard !exponent.isEmpty, exponent.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+          return nil
+        }
+        rest = ""
+      }
+      guard rest.isEmpty else { return nil }
+      return Double(token)
     }
   }
 
@@ -307,29 +357,69 @@ enum HTMLText {
           value = bytes[valueStart..<index]
         }
         if attribute == "style" {
-          tag.style = declarations(String(decoding: value, as: UTF8.self))
+          tag.style = declarations(HTMLText.decoded(value))
         }
       }
       tag.end = index
       return tag
     }
 
-    /// The declarations of an inline style, by property, in lower case without white space or
-    /// `!important`; the last of a property wins.
-    private static func declarations(_ style: String) -> [String: String] {
+    /// The declarations of an inline style (its character references decoded), by property,
+    /// in lower case, without `!important` or white space at their ends; the last of a
+    /// property wins. A `;` or `:` inside quotes or parentheses is part of a value, as CSS
+    /// reads it: `font-family: "a;display:none"` declares a font only.
+    static func declarations(_ style: String) -> [String: String] {
       var declarations: [String: String] = [:]
-      for declaration in style.split(separator: ";") {
-        guard let colon = declaration.firstIndex(of: ":") else { continue }
-        let property = String(declaration[..<colon].filter { !$0.isWhitespace }).lowercased()
-        var value = String(
-          declaration[declaration.index(after: colon)...].filter {
-            !$0.isWhitespace
-          }
-        ).lowercased()
-        if value.hasSuffix("!important") { value.removeLast("!important".count) }
-        declarations[property] = value
+      var property = ""
+      var value = ""
+      var inValue = false
+      var quote: Character?
+      var escaped = false
+      var depth = 0
+      func end() {
+        let name = property.trimmingCharacters(in: .whitespaces).lowercased()
+        if inValue, !name.isEmpty { declarations[name] = Self.value(value) }
+        (property, value, inValue) = ("", "", false)
       }
+      for character in style {
+        if let open = quote {
+          if escaped {
+            escaped = false
+          } else if character == "\\" {
+            escaped = true
+          } else if character == open {
+            quote = nil
+          }
+        } else if character == "\"" || character == "'" {
+          quote = character
+        } else if character == "(" {
+          depth += 1
+        } else if character == ")" {
+          depth = max(0, depth - 1)
+        } else if depth == 0, character == ";" {
+          end()
+          continue
+        } else if depth == 0, character == ":", !inValue {
+          inValue = true
+          continue
+        }
+        if inValue { value.append(character) } else { property.append(character) }
+      }
+      end()
       return declarations
+    }
+
+    /// A declaration's value as ``declarations(_:)`` keeps it: in lower case, without
+    /// `!important` or white space at its ends.
+    private static func value(_ text: String) -> String {
+      var value = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+      if value.hasSuffix("important") {
+        let rest = value.dropLast("important".count).trimmingCharacters(in: .whitespaces)
+        if rest.hasSuffix("!") {
+          value = rest.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+      return value
     }
 
     private static func isSpace(_ byte: UInt8) -> Bool {
@@ -364,6 +454,27 @@ enum HTMLText {
   private static let named: [String: Unicode.Scalar] = [
     "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": "\u{A0}",
   ]
+
+  /// An attribute's value with its character references decoded.
+  static func decoded(_ bytes: ArraySlice<UInt8>) -> String {
+    let bytes = Array(bytes)
+    var output = String.UnicodeScalarView()
+    var start = 0
+    var index = 0
+    while index < bytes.count {
+      guard bytes[index] == UInt8(ascii: "&"), let (scalar, end) = entity(bytes, at: index) else {
+        index += 1
+        continue
+      }
+      output.append(
+        contentsOf: String(decoding: bytes[start..<index], as: UTF8.self).unicodeScalars)
+      output.append(scalar)
+      index = end
+      start = end
+    }
+    output.append(contentsOf: String(decoding: bytes[start...], as: UTF8.self).unicodeScalars)
+    return String(output)
+  }
 
   /// The character an entity at `start` (a `&`) stands for, and where it ends; `nil` when it is
   /// not one, and the `&` is then text.

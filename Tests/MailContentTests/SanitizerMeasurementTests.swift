@@ -278,5 +278,11 @@ struct HostileShape: Sendable, CustomTestStringConvertible {
     HostileShape(name: "forms") { String(repeating: "<form>x", count: $0) },
     HostileShape(name: "selects") { String(repeating: "<select>x", count: $0) },
     HostileShape(name: "templates") { String(repeating: "<template>x", count: $0) },
+    // The most the first pass writes per input byte: 3.67 for a flood of links, 5.5 for
+    // formatting elements reopened in each new paragraph.
+    HostileShape(name: "links") { String(repeating: "<a>", count: $0) },
+    HostileShape(name: "formatting reopened in every paragraph") {
+      String(repeating: "<a><b><p>", count: $0)
+    },
   ]
 }
