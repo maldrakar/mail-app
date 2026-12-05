@@ -18,8 +18,15 @@ import Observation
 /// ## Sync
 /// ``open()`` starts sync once the store is open, which takes the data directory's lock (0018).
 /// When another process holds it (another copy of the app syncing the same container), sync is
-/// not started: ``syncState`` says so, the mail stored so far is still shown, and only
-/// ``startSync()`` tries again; nothing retries by itself.
+/// not started: ``syncState`` says so, and the mail stored so far is still shown. Sync is tried
+/// again every ``busyRetryInterval`` on the sync clock while it is busy (and at once by
+/// ``startSync()``), so that the user's actions, which only the syncing process sends here,
+/// are sent once the other process lets go.
+///
+/// ## The user's actions
+/// Marking, flagging, moving and deleting (0020) change the store at once, so the list shows
+/// them at once, and are sent by sync (see `AppModel+Actions.swift`). Opening a message in the
+/// reading view marks it read.
 @MainActor
 @Observable
 public final class AppModel {
@@ -66,6 +73,21 @@ public final class AppModel {
   public let reader: MessageReader
   /// Where sync stands for each account, as the engine last reported it.
   private(set) var syncStatus = SyncStatus()
+  /// The question a delete waits for, if any (``confirmRemoval(_:)``, ``chooseTrash(_:for:)``,
+  /// ``cancelPrompt()``).
+  public internal(set) var prompt: ActionPrompt?
+  /// Why the last action could not be recorded, until ``dismissActionFailure()``.
+  public internal(set) var actionFailure: String?
+  /// The user's actions that were undone (the server refused them, or their message or
+  /// mailbox is gone), every account's, oldest first, each once, until dismissed
+  /// (``dismissUndoneActions(_:)``).
+  public internal(set) var undoneActions: [UndoneActionItem] = []
+  /// How many actions have not ended yet. For tests.
+  var actionsUnderWay = 0
+
+  /// How long sync waits before it tries again to take a data directory that another process
+  /// holds.
+  public static let busyRetryInterval: TimeInterval = 30
 
   /// How many messages a page of a message list holds. Tests make it small.
   @ObservationIgnored var messagePageSize = MessageList.defaultPageSize
@@ -83,6 +105,16 @@ public final class AppModel {
   /// Whether the copies of opened attachments that an earlier run left were removed, once this
   /// model first held the store's lock.
   @ObservationIgnored private var removedLeftoverCopies = false
+  /// Tries sync again while another process holds the data directory.
+  @ObservationIgnored private var busyRetry: Task<Void, Never>?
+  /// What the actions run on, once the store is open.
+  @ObservationIgnored var actionEngine: ActionEngine?
+  /// Hand each account's report of undone actions over to ``undoneActions``.
+  @ObservationIgnored private var undoneTasks: [AccountID: Task<Void, Never>] = [:]
+  /// Each account's report of undone actions, as last read.
+  @ObservationIgnored private var undoneByAccount: [AccountID: [UndoneAction]] = [:]
+  /// Entries dismissed here whose removal the report has not shown yet.
+  @ObservationIgnored var dismissedUndone: Set<UndoneActionID> = []
 
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
@@ -92,7 +124,9 @@ public final class AppModel {
 
   isolated deinit {
     statusTask?.cancel()
+    busyRetry?.cancel()
     for task in mailboxTasks.values { task.cancel() }
+    for task in undoneTasks.values { task.cancel() }
     messageList?.close()
     reader.show(nil)
   }
@@ -120,14 +154,17 @@ public final class AppModel {
   }
 
   /// Starts syncing every account, taking the data directory's lock. When another process
-  /// holds it, ``syncState`` becomes ``SyncState/busy(_:)`` and nothing syncs; call again to
-  /// try again. Does nothing before the store is open, or while sync runs or starts.
+  /// holds it, ``syncState`` becomes ``SyncState/busy(_:)`` and nothing syncs; it is tried
+  /// again every ``busyRetryInterval``, and at once by a call. Does nothing before the store is
+  /// open, or while sync runs or starts.
   public func startSync() async {
     guard let engine else { return }
     switch syncState {
     case .starting, .running: return
     case .notStarted, .busy, .failed: break
     }
+    busyRetry?.cancel()
+    busyRetry = nil
     syncState = .starting
     do {
       try await engine.start()
@@ -141,7 +178,9 @@ public final class AppModel {
     } catch DataDirectoryLockError.busy {
       syncState = .busy(
         "Another copy of the app, or another program, is syncing this mail store, so this "
-          + "window does not sync. It shows the mail stored so far.")
+          + "window does not sync. It shows the mail stored so far, and tries again "
+          + "every \(Int(Self.busyRetryInterval)) seconds.")
+      retryWhileBusy()
     } catch let error as DataDirectoryLockError {
       syncState = .failed("Sync could not start: \(error.description).")
     } catch is CancellationError {
@@ -152,9 +191,29 @@ public final class AppModel {
     }
   }
 
+  /// Tries sync again after ``busyRetryInterval`` on the sync clock, unless it started or was
+  /// stopped meanwhile.
+  private func retryWhileBusy() {
+    let clock = environment.clock
+    let deadline = clock.now.addingTimeInterval(Self.busyRetryInterval)
+    busyRetry = Task { [weak self] in
+      do {
+        try await clock.sleep(until: deadline)
+      } catch {
+        return
+      }
+      guard let self, case .busy = syncState else { return }
+      // Not cancelled by the start it makes.
+      busyRetry = nil
+      await startSync()
+    }
+  }
+
   /// Stops syncing, returns once every account has stopped, and releases the data directory's
   /// lock. ``startSync()`` starts again.
   public func stopSync() async {
+    busyRetry?.cancel()
+    busyRetry = nil
     guard let engine, syncState == .running else { return }
     await engine.stop()
     syncState = .notStarted
@@ -186,12 +245,31 @@ public final class AppModel {
       additionalCharsets: environment.additionalCharsets)
   }
 
-  /// Selects a message of the shown list (or none) and reads it for the reading view. Reading
-  /// changes no flag.
+  /// Selects a message of the shown list (or none) and opens it in the reading view, which
+  /// marks it read (``selectMessages(_:)``).
   public func selectMessage(_ id: MessageID?) {
+    selectMessages(id.map { [$0] } ?? [])
+  }
+
+  /// Selects messages of the shown list. When exactly one is selected, the reading view shows
+  /// it, and opening it there marks it read at once (the owner's choice, 0020): only when it
+  /// was not the message shown already, so that a message the user marks unread while it is
+  /// open stays unread until it is opened again.
+  public func selectMessages(_ ids: Set<MessageID>) {
     guard let messageList else { return }
-    if messageList.selection != id { messageList.selection = id }
-    reader.show(id)
+    if messageList.selectedIDs != ids { messageList.selectedIDs = ids }
+    let open = ids.count == 1 ? ids.first : nil
+    let opening = open != nil && open != reader.messageID
+    reader.show(open)
+    guard opening, let open, let message = messageList.message(open),
+      MessageList.isUnread(message)
+    else { return }
+    // Counted from now: the action starts on the next turn of the main actor.
+    actionsUnderWay += 1
+    Task {
+      await setRead(true, on: [open])
+      actionsUnderWay -= 1
+    }
   }
 
   /// Removes the temporary copies of opened attachments; the app calls it when it quits. While
@@ -243,6 +321,7 @@ public final class AppModel {
       if engine == nil {
         engine = opened
         reader.engine = ReadingEngine(opened, additionalCharsets: environment.additionalCharsets)
+        if actionEngine == nil { actionEngine = ActionEngine(opened) }
       }
       opening = nil
       return engine ?? opened
@@ -270,6 +349,43 @@ public final class AppModel {
     accounts = stored
     storeState = .open
     observeMailboxes(of: stored, in: engine.database)
+    observeUndoneActions(of: stored, in: engine)
+  }
+
+  /// Follows the report of undone actions of each of `accounts` not followed yet.
+  private func observeUndoneActions(of accounts: [Account], in engine: MailEngine) {
+    for account in accounts where undoneTasks[account.id] == nil {
+      let id = account.id
+      let values = engine.undoneActionUpdates(of: id)
+      undoneTasks[id] = Task { [weak self] in
+        do {
+          for try await report in values {
+            self?.received(report, of: id)
+          }
+        } catch is CancellationError {
+        } catch {
+          // Followed again by the next read of the accounts (``open()``, an added account).
+          self?.undoneTasks[id] = nil
+        }
+      }
+    }
+  }
+
+  private func received(_ report: [UndoneAction], of account: AccountID) {
+    undoneByAccount[account] = report
+    let all = Set(undoneByAccount.values.flatMap { $0 }.map(\.id))
+    // An entry dismissed here stays hidden until the report no longer holds it.
+    dismissedUndone.formIntersection(all)
+    rebuildUndoneActions()
+  }
+
+  /// Rebuilds ``undoneActions`` from every account's report, without the entries dismissed.
+  func rebuildUndoneActions() {
+    let items = undoneByAccount.values.flatMap { $0 }
+      .filter { !dismissedUndone.contains($0.id) }
+      .sorted { $0.id < $1.id }
+      .map(UndoneActionItem.init)
+    if undoneActions != items { undoneActions = items }
   }
 
   /// Follows the mailboxes of each of `accounts` not followed yet.

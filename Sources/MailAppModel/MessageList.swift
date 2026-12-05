@@ -31,9 +31,9 @@ import Observation
 /// decodes nothing.
 ///
 /// ## Selection
-/// The selection is a message's identifier, which the store never reuses: it stays as it is
-/// whatever the list's updates do, and the message keeps its identity (and so its row) when
-/// mail arrives above it.
+/// The selection is a set of messages' identifiers, which the store never reuses: it stays as
+/// it is whatever the list's updates do, and each message keeps its identity (and so its row)
+/// when mail arrives above it.
 @MainActor
 @Observable
 public final class MessageList {
@@ -44,8 +44,20 @@ public final class MessageList {
   public let mailbox: Mailbox
   /// The messages loaded so far, newest first, each once.
   public private(set) var messages: [Message] = []
-  /// The selected message, by its identity.
-  public var selection: MessageID?
+  /// The selected messages, by their identities: the ones the user's actions apply to.
+  public var selectedIDs: Set<MessageID> = []
+
+  /// The selected message when exactly one is selected (the one the reading view shows);
+  /// setting it selects that message only, or none.
+  public var selection: MessageID? {
+    get { selectedIDs.count == 1 ? selectedIDs.first : nil }
+    set { selectedIDs = newValue.map { [$0] } ?? [] }
+  }
+
+  /// The selected messages that are loaded, in the list's order.
+  public var selectedMessages: [Message] {
+    selectedIDs.isEmpty ? [] : messages.filter { selectedIDs.contains($0.id) }
+  }
   /// Whether the first page is being read.
   public private(set) var isLoading = true
   /// Whether a page asked for by ``loadMore()`` is being read.
@@ -284,5 +296,10 @@ public final class MessageList {
   /// Whether a message is flagged.
   public static func isFlagged(_ message: Message) -> Bool {
     message.header.flags.contains(.flagged)
+  }
+
+  /// A loaded message by its identity.
+  func message(_ id: MessageID) -> Message? {
+    messages.first { $0.id == id }
   }
 }

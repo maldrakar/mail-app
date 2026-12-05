@@ -4,11 +4,12 @@
   import SwiftUI
 
   /// The messages of a mailbox, newest first, a page at a time: reaching the end of the list
-  /// reads the next page. Selecting a message reads it in the reading view (`select`).
+  /// reads the next page. Selecting one message reads it in the reading view (and marks it
+  /// read); the actions apply to every selected message (context menu, Delete key).
   struct MessageListView: View {
+    let model: AppModel
     let list: MessageList
     let title: String
-    let select: @MainActor @Sendable (MessageID?) -> Void
 
     var body: some View {
       content
@@ -31,7 +32,7 @@
           "No Messages", systemImage: "tray",
           description: Text("Messages appear here as they are synced."))
       } else {
-        List(selection: Binding(get: { list.selection }, set: { select($0) })) {
+        List(selection: Binding(get: { list.selectedIDs }, set: { model.selectMessages($0) })) {
           ForEach(list.messages) { message in
             MessageRow(message: message)
               .onAppear {
@@ -44,6 +45,13 @@
               .frame(maxWidth: .infinity)
               .onAppear { list.loadMore() }
           }
+        }
+        .contextMenu(forSelectionType: MessageID.self) { ids in
+          MessageActionsMenu(model: model, ids: ids)
+        }
+        .onDeleteCommand {
+          let ids = list.selectedMessages.map(\.id)
+          Task { await model.delete(ids) }
         }
       }
     }

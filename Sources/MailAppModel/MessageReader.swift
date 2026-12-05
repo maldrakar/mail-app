@@ -10,7 +10,8 @@ import Observation
 /// body fetched on demand when it is not on this Mac, its remote images as the user set for its
 /// sender (0009), and its attachments opened or saved.
 ///
-/// Reading changes nothing on the message: no flag, here or on the server.
+/// Reading changes nothing on the message: no flag, here or on the server. Opening a message
+/// marks it read, which ``AppModel/selectMessages(_:)`` does as an action of its own.
 ///
 /// Every read runs away from the main actor (the engine parses and sanitises off its actor, on
 /// the store's open connection, and the document is built off the main actor too), and only

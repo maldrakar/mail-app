@@ -19,10 +19,15 @@
         .navigationSplitViewColumnWidth(min: 200, ideal: 250)
       } content: {
         content
+          // The report of undone actions, whichever mailbox is selected (or none).
+          .safeAreaInset(edge: .bottom, spacing: 0) { UndoneActionsBanner(model: model) }
           .navigationSplitViewColumnWidth(min: 280, ideal: 360)
       } detail: {
-        ReadingView(reader: model.reader)
+        ReadingView(reader: model.reader, model: model)
+          .toolbar { MessageToolbar(model: model) }
       }
+      .modifier(ActionPrompts(model: model))
+      .focusedSceneValue(\.mailAppModel, model)
       .toolbar {
         ToolbarItem {
           Button("Add Account", systemImage: "plus", action: addAccount)
@@ -39,7 +44,7 @@
 
     @ViewBuilder private var content: some View {
       if let list = model.messageList {
-        MessageListView(list: list, title: selectedMailboxName, select: model.selectMessage)
+        MessageListView(model: model, list: list, title: selectedMailboxName)
           // A new list (another mailbox) starts at its top.
           .id(list.mailbox.id)
       } else {
@@ -157,6 +162,11 @@
             .font(.caption)
             .foregroundStyle(.secondary)
         }
+        if let pending = summary.pendingChanges {
+          Label(pending, systemImage: "arrow.up.circle")
+            .font(.caption)
+            .foregroundStyle(summary.pendingIssue == nil ? Color.secondary : Color.orange)
+        }
         if summary.needsPassword {
           Button("Enter Password…", action: enterPassword)
             .controlSize(.small)
@@ -171,6 +181,7 @@
         "\(AppModel.providerTitle(account)) · \(AppModel.serverLabel(account))",
       ]
       if let issue = summary.issue { lines.append(issue) }
+      if let issue = summary.pendingIssue { lines.append("Sending your changes: \(issue)") }
       return lines.joined(separator: "\n")
     }
   }

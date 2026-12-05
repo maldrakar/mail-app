@@ -47,6 +47,7 @@
           .frame(minWidth: 760, minHeight: 400)
       }
       .defaultSize(width: 1_000, height: 640)
+      .commands { MessageCommands() }
     }
   }
 

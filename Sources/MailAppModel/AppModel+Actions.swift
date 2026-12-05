@@ -1,0 +1,345 @@
+import Foundation
+import MailEngine
+import MailModel
+import MailStore
+import MailSync
+
+/// The user's actions on messages (0020): mark read or unread, flag or unflag, move, delete.
+///
+/// Each action changes the store at once, in the engine, so the message list (a live query of
+/// the store) shows it at once, and queues it; the app's sync sends it (another process's sync,
+/// while another one holds the data directory). What the server refuses, or what cannot be
+/// sent because its message or mailbox is gone, is undone in the store and reported in
+/// ``undoneActions`` until dismissed. An action that cannot be recorded at all (its message is
+/// gone meanwhile) changes nothing and says why in ``actionFailure``.
+///
+/// Delete never removes a message for good without the user's confirmation: messages in their
+/// account's Trash wait for ``confirmRemoval(_:)`` (``ActionPrompt/confirmRemoval(_:)``), and an
+/// account without a Trash for ``chooseTrash(_:for:)`` (``ActionPrompt/chooseTrash(_:)``).
+///
+/// Every action names its messages, which may belong to several accounts (0011); a move names
+/// its target per account.
+extension AppModel {
+  // MARK: Marking and flagging
+
+  /// Marks messages read (`true`) or unread (`false`).
+  public func setRead(_ read: Bool, on ids: [MessageID]) async {
+    await perform(read ? "Marking as read" : "Marking as unread", ids) {
+      try await $0.setRead(read, ids)
+    }
+  }
+
+  /// Flags (`true`) or unflags (`false`) messages.
+  public func setFlagged(_ flagged: Bool, on ids: [MessageID]) async {
+    await perform(flagged ? "Flagging" : "Unflagging", ids) {
+      try await $0.setFlagged(flagged, ids)
+    }
+  }
+
+  /// What the read action does to these messages: marks them read (`true`) when any of the
+  /// loaded ones is unread, else marks them unread.
+  public func readActionMarksRead(_ ids: Set<MessageID>) -> Bool {
+    let loaded = loadedMessages(ids)
+    return loaded.isEmpty || loaded.contains(where: MessageList.isUnread)
+  }
+
+  /// What the flag action does to these messages: flags them (`true`) when any of the loaded
+  /// ones is not flagged, else unflags them.
+  public func flagActionFlags(_ ids: Set<MessageID>) -> Bool {
+    let loaded = loadedMessages(ids)
+    return loaded.isEmpty || loaded.contains { !MessageList.isFlagged($0) }
+  }
+
+  // MARK: Moving
+
+  /// Where messages may be moved: for each of their accounts, that account's mailboxes only
+  /// (a move never crosses accounts), without the mailbox every one of its messages is in.
+  public func moveTargets(for ids: Set<MessageID>) -> [MoveTargets] {
+    var mailboxesOfAccount: [AccountID: Set<MailboxID>] = [:]
+    for id in ids {
+      guard let place = place(of: id) else { continue }
+      mailboxesOfAccount[place.account, default: []].insert(place.mailbox)
+    }
+    return accounts.compactMap { account in
+      guard let current = mailboxesOfAccount[account.id] else { return nil }
+      let items = (mailboxes[account.id] ?? []).filter {
+        !(current.count == 1 && current.contains($0.id))
+      }
+      return MoveTargets(account: account.id, accountName: account.displayName, mailboxes: items)
+    }
+  }
+
+  /// Moves messages, each to its own account's mailbox in `targets`. Nothing moves when an
+  /// account of the messages has no target there.
+  public func move(_ ids: [MessageID], to targets: [AccountID: MailboxID]) async {
+    let shown = Set(messageList.map { [$0.mailbox.id] } ?? [])
+    let leaving = Set(targets.values).isDisjoint(with: shown)
+    await perform("Moving", ids, leavingTheList: leaving) { try await $0.move(ids, targets) }
+  }
+
+  /// Moves messages of one account to one of its mailboxes.
+  public func move(_ ids: [MessageID], to target: MailboxItem) async {
+    await move(ids, to: [target.accountID: target.id])
+  }
+
+  // MARK: Deleting
+
+  /// Deletes messages (0020): those outside their account's Trash move there; those in it are
+  /// removed for good, only once the user confirmed it (``prompt`` asks, naming which of them
+  /// are in the Trash). An account without a Trash first asks the user to choose one.
+  public func delete(_ ids: [MessageID]) async {
+    await delete(ids, confirmed: [])
+  }
+
+  /// The user confirmed a removal that ``prompt`` asked about: removes for good its messages
+  /// in the Trash, and moves the others of the same delete to the Trash. Only this model makes
+  /// a confirmation, so only one the user was asked about can be confirmed. A message that
+  /// reached the Trash since is asked about again.
+  public func confirmRemoval(_ confirmation: RemovalConfirmation) async {
+    if prompt == .confirmRemoval(confirmation) { prompt = nil }
+    await delete(confirmation.messages, confirmed: Set(confirmation.inTrash))
+  }
+
+  /// The user chose `mailbox` as the Trash of the account a ``prompt`` asked about: keeps it
+  /// as that account's Trash, then goes on with the delete.
+  public func chooseTrash(_ mailbox: MailboxID, for choice: TrashChoice) async {
+    if prompt == .chooseTrash(choice) { prompt = nil }
+    guard let engine = actionEngine else { return }
+    actionsUnderWay += 1
+    defer { actionsUnderWay -= 1 }
+    do {
+      try await engine.setChosenTrash(mailbox, choice.account)
+    } catch {
+      actionFailure = "The Trash could not be chosen. \(Self.failureDetail(error))"
+      return
+    }
+    await delete(choice.messages, confirmed: [])
+  }
+
+  /// Leaves the question ``prompt`` asks unanswered: the delete it belongs to does nothing.
+  public func cancelPrompt() {
+    prompt = nil
+  }
+
+  /// Deletes `ids`, removing for good only messages in `confirmed` (which the user confirmed);
+  /// asks (``prompt``) when an account has no Trash, or when messages in the Trash are not all
+  /// confirmed. The messages that move to the Trash and the confirmed ones are recorded apart,
+  /// the confirmed ones last, so that a message that reached the Trash after the user was
+  /// asked is never removed with them: the engine refuses it, and it is asked about.
+  private func delete(_ ids: [MessageID], confirmed: Set<MessageID>) async {
+    guard let engine = actionEngine else {
+      actionFailure = "Deleting could not be done: the mail store is not open."
+      return
+    }
+    actionsUnderWay += 1
+    defer { actionsUnderWay -= 1 }
+    var remaining = ids
+    // The engine checks again in the transaction that records; a message that moved to or
+    // from the Trash, or a Trash that was forgotten, in between is planned again.
+    for _ in 0..<3 {
+      let plan: DeletePlan
+      do {
+        plan = try await deletePlan(remaining, engine: engine)
+      } catch {
+        actionFailure = Self.failure("Deleting", remaining.count, error)
+        return
+      }
+      let removing: [MessageID]
+      switch plan {
+      case .chooseTrash(let choice):
+        prompt = .chooseTrash(choice)
+        return
+      case .confirm(let confirmation):
+        guard Set(confirmation.inTrash).isSubset(of: confirmed) else {
+          prompt = .confirmRemoval(confirmation)
+          return
+        }
+        removing = confirmation.inTrash
+      case .moveToTrash:
+        removing = []
+      }
+      let moving = remaining.filter { !removing.contains($0) }
+      do {
+        if !moving.isEmpty {
+          _ = try await engine.delete(moving, false)
+          deselect(moving)
+          remaining = removing
+        }
+        if !removing.isEmpty {
+          _ = try await engine.delete(removing, true)
+          deselect(removing)
+        }
+        return
+      } catch is MessageDeletionError {
+        continue
+      } catch {
+        actionFailure = Self.failure("Deleting", remaining.count, error)
+        return
+      }
+    }
+    actionFailure = "Deleting could not be done: the messages kept moving meanwhile. Try again."
+  }
+
+  /// What a delete of `ids` does, from the store as it is now.
+  private enum DeletePlan {
+    /// An account has no Trash.
+    case chooseTrash(TrashChoice)
+    /// Some messages are in their account's Trash.
+    case confirm(RemovalConfirmation)
+    /// Every message moves to its account's Trash.
+    case moveToTrash
+  }
+
+  private func deletePlan(_ ids: [MessageID], engine: ActionEngine) async throws -> DeletePlan {
+    var trashes: [AccountID: MailboxID] = [:]
+    var inTrash: [MessageID] = []
+    for id in ids {
+      guard let message = try await engine.message(id) else {
+        throw MailStoreError.messageNotFound(id)
+      }
+      let account = message.accountID
+      if trashes[account] == nil {
+        // The mailbox the server marks as Trash wins over the one the user chose (0020).
+        var trash = try await engine.mailboxes(account).first { $0.mailbox.role == .trash }?
+          .mailbox.id
+        if trash == nil { trash = try await engine.chosenTrash(account) }
+        guard let trash else {
+          let name = accounts.first { $0.id == account }?.displayName ?? "this account"
+          return .chooseTrash(
+            TrashChoice(
+              account: account, accountName: name, mailboxes: mailboxes[account] ?? [],
+              messages: ids))
+        }
+        trashes[account] = trash
+      }
+      if message.mailboxID == trashes[account] { inTrash.append(id) }
+    }
+    return inTrash.isEmpty
+      ? .moveToTrash : .confirm(RemovalConfirmation(messages: ids, inTrash: inTrash))
+  }
+
+  // MARK: Reports
+
+  /// Removes entries from the report of undone actions, once the user saw them.
+  public func dismissUndoneActions(_ ids: [UndoneActionID]) async {
+    guard let engine = actionEngine, !ids.isEmpty else { return }
+    dismissedUndone.formUnion(ids)
+    rebuildUndoneActions()
+    do {
+      try await engine.dismissUndoneActions(ids)
+    } catch {
+      dismissedUndone.subtract(ids)
+      rebuildUndoneActions()
+      actionFailure = "The report could not be dismissed. \(Self.failureDetail(error))"
+    }
+  }
+
+  /// Hides ``actionFailure``.
+  public func dismissActionFailure() {
+    actionFailure = nil
+  }
+
+  // MARK: Running an action
+
+  /// Runs an action on the engine; says why in ``actionFailure`` when it cannot be recorded.
+  /// With `leavingTheList`, the messages are no longer selected once it is recorded.
+  private func perform(
+    _ name: String, _ ids: [MessageID], leavingTheList: Bool = false,
+    _ action: (ActionEngine) async throws -> ActionResult
+  ) async {
+    guard !ids.isEmpty else { return }
+    guard let engine = actionEngine else {
+      actionFailure = "\(name) could not be done: the mail store is not open."
+      return
+    }
+    actionsUnderWay += 1
+    defer { actionsUnderWay -= 1 }
+    do {
+      _ = try await action(engine)
+      if leavingTheList { deselect(ids) }
+    } catch {
+      actionFailure = Self.failure(name, ids.count, error)
+    }
+  }
+
+  /// Takes messages that left the shown list (moved or deleted) out of its selection.
+  private func deselect(_ ids: [MessageID]) {
+    guard let messageList, !messageList.selectedIDs.isDisjoint(with: ids) else { return }
+    selectMessages(messageList.selectedIDs.subtracting(ids))
+  }
+
+  /// The loaded messages among `ids`.
+  private func loadedMessages(_ ids: Set<MessageID>) -> [Message] {
+    messageList?.messages.filter { ids.contains($0.id) } ?? []
+  }
+
+  /// A message's account and mailbox, from the list or the reading view.
+  private func place(of id: MessageID) -> (account: AccountID, mailbox: MailboxID)? {
+    if let message = messageList?.message(id) { return (message.accountID, message.mailboxID) }
+    if let list = messageList, reader.message?.id == id, let message = reader.message {
+      // The message shown, no longer in the list's rows (it changed meanwhile).
+      return (message.accountID, list.mailbox.id)
+    }
+    return nil
+  }
+
+  /// "Marking as read could not be done: the message is no longer here (...)."
+  static func failure(_ name: String, _ count: Int, _ error: any Error) -> String {
+    switch error {
+    case MailStoreError.messageNotFound:
+      return
+        "\(name) could not be done: "
+        + (count == 1 ? "the message is" : "a message is")
+        + " no longer here (it was deleted or moved meanwhile). Nothing was changed."
+    case MailStoreError.mailboxNotFound:
+      return "\(name) could not be done: the mailbox is no longer there. Nothing was changed."
+    case let error as MessageDeletionError where error.kind == .noTrash:
+      return "\(name) could not be done: the account has no Trash. Nothing was changed."
+    default:
+      return "\(name) could not be done. \(failureDetail(error))"
+    }
+  }
+
+  private static func failureDetail(_ error: any Error) -> String {
+    AddAccountFailure(storing: error).message
+  }
+}
+
+/// What the actions need of the engine. The app's model uses the engine's methods
+/// (``init(_:)``); a test can put its own in between.
+struct ActionEngine: Sendable {
+  /// ``MailEngine/MailEngine/setRead(_:on:)``.
+  var setRead: @Sendable (Bool, [MessageID]) async throws -> ActionResult
+  /// ``MailEngine/MailEngine/setFlagged(_:on:)``.
+  var setFlagged: @Sendable (Bool, [MessageID]) async throws -> ActionResult
+  /// ``MailEngine/MailEngine/move(_:to:)-(_,[AccountID:MailboxID])``.
+  var move: @Sendable ([MessageID], [AccountID: MailboxID]) async throws -> ActionResult
+  /// ``MailEngine/MailEngine/delete(_:confirmingRemoval:)``.
+  var delete: @Sendable ([MessageID], Bool) async throws -> ActionResult
+  /// ``MailEngine/MailEngine/chosenTrash(of:)``.
+  var chosenTrash: @Sendable (AccountID) async throws -> MailboxID?
+  /// ``MailEngine/MailEngine/setChosenTrash(_:for:)``.
+  var setChosenTrash: @Sendable (MailboxID?, AccountID) async throws -> Void
+  /// ``MailEngine/MailEngine/dismissUndoneActions(_:)``.
+  var dismissUndoneActions: @Sendable ([UndoneActionID]) async throws -> Void
+  /// A stored message, as it is now.
+  var message: @Sendable (MessageID) async throws -> Message?
+  /// An account's stored mailboxes, as they are now.
+  var mailboxes: @Sendable (AccountID) async throws -> [MailboxSummary]
+}
+
+extension ActionEngine {
+  /// The engine's own methods.
+  init(_ engine: MailEngine) {
+    setRead = { try await engine.setRead($0, on: $1) }
+    setFlagged = { try await engine.setFlagged($0, on: $1) }
+    move = { try await engine.move($0, to: $1) }
+    delete = { try await engine.delete($0, confirmingRemoval: $1) }
+    chosenTrash = { try await engine.chosenTrash(of: $0) }
+    setChosenTrash = { try await engine.setChosenTrash($0, for: $1) }
+    dismissUndoneActions = { try await engine.dismissUndoneActions($0) }
+    let database = engine.database
+    message = { try await database.message($0) }
+    mailboxes = { try await database.mailboxes(of: $0) }
+  }
+}
