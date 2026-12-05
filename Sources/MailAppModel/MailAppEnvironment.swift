@@ -40,6 +40,10 @@ public struct MailAppEnvironment: Sendable {
   public var credentialStore: any CredentialStore
   /// How accounts' servers are reached.
   public var makeProvider: ProviderMaker
+  /// The folder for the temporary copies of attachments opened in their default app, which
+  /// the app removes as a whole when it quits and when it opens the store; `nil` when the app
+  /// opens no attachments. The app's is in its container.
+  public var openedAttachmentsDirectory: URL?
 
   /// How long opening the store waits for another process's write (SQLite's busy timeout).
   /// Tests lengthen it.

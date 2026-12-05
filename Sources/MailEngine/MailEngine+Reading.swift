@@ -114,8 +114,13 @@ extension MailEngine {
   /// ``AttachmentSaveError/Kind/alreadyExists`` and leaves it alone. The content is written
   /// first under a hidden temporary name in the same folder (`.mail-attachment-<UUID>.partial`),
   /// which is removed on any failure or cancellation, but stays behind if the process is killed
-  /// meanwhile. On a file system without hard links (some FAT and exFAT volumes) the file is
-  /// created exclusively at `file` and written there instead. It does not check the name: a
+  /// meanwhile. On a file system without hard links (some FAT and exFAT volumes), and in a
+  /// folder that refuses the temporary name with `EPERM` or `EACCES` (a sandboxed app that a
+  /// save panel gave the chosen file only), the file is created exclusively at `file` and
+  /// written there instead; a process killed meanwhile then leaves it incomplete under its name.
+  ///
+  /// The write blocks the thread it runs on until it ends: a caller that must keep the
+  /// concurrency pool free runs it on a task executor of its own. It does not check the name: a
   /// caller that takes the name from the sender (``MailContent/MessagePart/fileName``) must
   /// make it safe first.
   ///
@@ -255,12 +260,24 @@ public struct AttachmentSaveError: Error, Hashable, Sendable, CustomStringConver
 /// final name: `link` creates the name in one step and fails when anything exists there, even
 /// a symbolic link that points nowhere, without following it. The temporary name is then
 /// removed. A file system without hard links (some FAT and exFAT volumes) gets the file created
-/// exclusively under its final name and written there, as complete only when this returns.
+/// exclusively under its final name and written there, as complete only when this returns. So
+/// does a folder that refuses the temporary name with `EPERM` or `EACCES` while the final name
+/// may still be allowed: a sandboxed app that a save panel gave the chosen file only.
 enum AttachmentFile {
   /// Gives the file at the first path the second as a new name: 0, or the error number.
   typealias Linker = @Sendable (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
+  /// Opens the path with the flags and mode given: a descriptor, or -1 and the error number.
+  typealias Opener = @Sendable (UnsafePointer<CChar>, Int32, mode_t) -> (Int32, Int32)
 
   static let systemLink: Linker = { link($0, $1) == 0 ? 0 : errno }
+  static let systemOpen: Opener = { path, flags, mode in
+    let descriptor = open(path, flags, mode)
+    return (descriptor, descriptor < 0 ? errno : 0)
+  }
+
+  /// The error numbers with which creating the temporary name says that the folder refuses it,
+  /// while the final name may be allowed (a sandbox that grants one file).
+  static let temporaryRefused: [Int32] = [EPERM, EACCES]
 
   /// The error numbers with which `link` says the file system has no hard links.
   static let linkUnsupported: [Int32] = [EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS]
@@ -272,13 +289,22 @@ enum AttachmentFile {
   /// Writes the content `chunks` makes (once, or twice on a file system without hard links)
   /// as a new file at `url`.
   static func create<Chunks: Sequence<Data>>(
-    at url: URL, from chunks: () -> Chunks, link: Linker = systemLink
+    at url: URL, from chunks: () -> Chunks, link: Linker = systemLink, open: Opener = systemOpen
   ) throws {
     // Fails early without writing anything; `link` decides, should something appear meanwhile.
     if try exists(url) { throw AttachmentSaveError(.alreadyExists, code: EEXIST) }
     let temporary = url.deletingLastPathComponent().appendingPathComponent(
       temporaryPrefix + UUID().uuidString + temporarySuffix)
-    let created = try writeNew(temporary, chunks())
+    let created: stat
+    do {
+      created = try writeNew(temporary, chunks(), open: open)
+    } catch let error as AttachmentSaveError
+      where error.kind == .failed && temporaryRefused.contains(error.code)
+    {
+      // The exclusive create decides, should something appear at `url` meanwhile.
+      _ = try writeNew(url, chunks(), open: open)
+      return
+    }
     let code = try path(of: temporary) { from in try path(of: url) { to in link(from, to) } }
     removeIfCreated(temporary, created)
     switch code {
@@ -287,7 +313,7 @@ enum AttachmentFile {
     case EEXIST:
       throw AttachmentSaveError(.alreadyExists, code: EEXIST)
     case _ where linkUnsupported.contains(code):
-      _ = try writeNew(url, chunks())
+      _ = try writeNew(url, chunks(), open: open)
     default:
       throw AttachmentSaveError(.failed, code: code)
     }
@@ -295,11 +321,12 @@ enum AttachmentFile {
 
   /// Creates `url` exclusively, writes `chunks` to it and flushes it; deletes it again on any
   /// failure or cancellation. Returns what it created.
-  private static func writeNew(_ url: URL, _ chunks: some Sequence<Data>) throws -> stat {
+  private static func writeNew(_ url: URL, _ chunks: some Sequence<Data>, open: Opener) throws
+    -> stat
+  {
     // errno is read before the path's buffer is released, which may change it.
-    let (descriptor, openError) = try path(of: url) { path -> (Int32, Int32) in
-      let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-      return (descriptor, descriptor < 0 ? errno : 0)
+    let (descriptor, openError) = try path(of: url) { path in
+      open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     }
     guard descriptor >= 0 else {
       throw AttachmentSaveError(openError == EEXIST ? .alreadyExists : .failed, code: openError)

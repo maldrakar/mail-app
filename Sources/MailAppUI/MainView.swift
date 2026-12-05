@@ -4,7 +4,7 @@
   import SwiftUI
 
   /// The app's window: the accounts with their mailboxes in the sidebar, the selected
-  /// mailbox's messages, and where a message will be read.
+  /// mailbox's messages, and the selected message.
   struct MainView: View {
     let model: AppModel
     @State private var addAccountForm: AddAccountForm?
@@ -21,7 +21,7 @@
         content
           .navigationSplitViewColumnWidth(min: 280, ideal: 360)
       } detail: {
-        MessagePlaceholderView(list: model.messageList)
+        ReadingView(reader: model.reader)
       }
       .toolbar {
         ToolbarItem {
@@ -39,7 +39,7 @@
 
     @ViewBuilder private var content: some View {
       if let list = model.messageList {
-        MessageListView(list: list, title: selectedMailboxName)
+        MessageListView(list: list, title: selectedMailboxName, select: model.selectMessage)
           // A new list (another mailbox) starts at its top.
           .id(list.mailbox.id)
       } else {

@@ -1,0 +1,516 @@
+import Foundation
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailSync
+import Testing
+
+@testable import MailAppModel
+
+/// The reading view's model: a selected message read through the engine, fetched on demand
+/// when its body is not stored, its remote images as the user set for its sender (0009), its
+/// attachments opened from temporary copies or saved. On a store in a temporary data directory
+/// (bodies are files next to the database) and a fake server, with sync on a clock only the
+/// test moves.
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct ReadingTests {
+  private let servers = Servers()
+  private static let host = "imap.example.test"
+  private static let day: TimeInterval = 86_400
+
+  static let attachmentBytes = Data((0..<3_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+
+  /// The messages on the server, UIDs from 1 in this order; the last one is older than the
+  /// retention period, so its body stays on the server until it is opened.
+  static let fixtures: [(subject: String, age: Double, body: Data)] = [
+    ("Newsletter", 1, newsletter("Newsletter")),
+    ("Newsletter 2", 1, newsletter("Newsletter 2")),
+    ("Files", 1, withAttachments),
+    ("Two senders", 1, twoSenders),
+    ("Old", 400, old),
+  ]
+
+  static func newsletter(_ subject: String) -> Data {
+    wire(
+      """
+      From: News <News@Example.COM>
+      To: alice@example.test
+      Subject: \(subject)
+      MIME-Version: 1.0
+      Content-Type: text/html; charset=utf-8
+
+      <p>Hello <b>reader</b> <img src="https://img.example/pixel.png" alt="pixel"></p>
+      """)
+  }
+
+  static let withAttachments = wire(
+    """
+    From: bob@example.test
+    Subject: Files
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary=mix
+
+    --mix
+    Content-Type: text/plain; charset=utf-8
+
+    Two files.
+    --mix
+    Content-Type: application/octet-stream; name=data.bin
+    Content-Transfer-Encoding: base64
+    Content-Disposition: attachment; filename=data.bin
+
+    \(attachmentBytes.base64EncodedString(options: .lineLength76Characters))
+    --mix
+    Content-Type: application/x-sh; name=".install.command"
+    Content-Disposition: attachment; filename=".install.command"
+
+    echo hi
+    --mix--
+    """)
+
+  static let twoSenders = wire(
+    """
+    From: news@example.com, other@example.com
+    Subject: Two senders
+    Content-Type: text/html; charset=utf-8
+
+    <p>Hi <img src="https://img.example/pixel.png"></p>
+    """)
+
+  static let old = wire(
+    """
+    From: carol@example.test
+    Subject: Old
+    Content-Type: text/plain; charset=utf-8
+
+    An old <message> & its text.
+    """)
+
+  static func wire(_ text: String) -> Data {
+    Data((text.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n").utf8)
+  }
+
+  /// A synced model on its own data directory, the inbox selected.
+  @MainActor private struct Fixture {
+    let directory: TemporaryDirectory
+    let model: AppModel
+    let server: FakeMailServer
+    let list: MessageList
+
+    var reader: MessageReader { model.reader }
+    var openedAttachments: URL {
+      directory.url.appendingPathComponent("Opened Attachments", isDirectory: true)
+    }
+
+    func id(_ subject: String) throws -> MessageID {
+      try #require(list.messages.first { $0.header.subject == subject }).id
+    }
+
+    var fetchedBodies: [UInt32] {
+      server.calls.compactMap { if case .fetchBody(_, let uid) = $0 { uid } else { nil } }
+    }
+  }
+
+  private func synced() async throws -> Fixture {
+    let directory = TemporaryDirectory()
+    let server = servers.add(Self.host, password: "secret")
+    for fixture in Self.fixtures {
+      server.append(
+        MessageHeader(
+          uid: 1, subject: fixture.subject,
+          receivedDate: servers.clock.now.addingTimeInterval(-fixture.age * Self.day),
+          size: Int64(fixture.body.count)),
+        body: fixture.body, to: "INBOX")
+    }
+    var environment = servers.environment(.directory(directory.url))
+    environment.openedAttachmentsDirectory = directory.url.appendingPathComponent(
+      "Opened Attachments", isDirectory: true)
+    let model = AppModel(environment: environment)
+    await model.open()
+    let form = model.makeAddAccountForm()
+    form.emailAddress = "alice@example.test"
+    form.host = Self.host
+    form.password = "secret"
+    await form.submit()
+    guard case .added(let account) = form.state else {
+      directory.remove()
+      Issue.record("not added: \(form.state)")
+      throw CancellationError()
+    }
+    await model.startSync()
+    // The recent bodies are downloaded after the first pass; the old one stays on the server.
+    await until { (model.syncStatus.accounts[account.id]?.bodies.completedRuns ?? 0) >= 1 }
+    await until { model.mailboxes[account.id]?.first?.totalCount == Self.fixtures.count }
+    let inbox = try #require(model.mailboxes[account.id]?.first)
+    model.selectMailbox(inbox.id)
+    let list = try #require(model.messageList)
+    await until { !list.isLoading }
+    return Fixture(directory: directory, model: model, server: server, list: list)
+  }
+
+  /// Returns once no read is under way, with the loaded message.
+  private func settled(_ reader: MessageReader) async throws -> ReadingMessage {
+    await until { reader.readsUnderWay == 0 }
+    return try #require(reader.message, "not loaded: \(reader.state)")
+  }
+
+  // MARK: Reading
+
+  @Test func aStoredMessageIsShownWithoutTheNetworkAndKeepsItsFlags() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    let reader = fixture.reader
+    let id = try fixture.id("Newsletter")
+    let calls = fixture.server.calls.count
+
+    fixture.model.selectMessage(id)
+    #expect(fixture.list.selection == id)
+    guard case .loading(id, _) = reader.state else {
+      Issue.record("not loading: \(reader.state)")
+      return
+    }
+    let message = try await settled(reader)
+    #expect(message.id == id)
+    #expect(message.subject == "Newsletter")
+    #expect(message.from.count == 1)
+    #expect(message.from.first?.contains("News@Example.COM") == true)
+    #expect(message.to == ["alice@example.test"])
+    #expect(message.isHTML)
+    let document = try #require(message.document)
+    #expect(document.contains("<b>reader</b>"))
+    #expect(document.contains(ReadingDocument.head(remoteImages: false)))
+    #expect(message.attachments.isEmpty)
+    #expect(fixture.server.calls.count == calls, "read from the store")
+
+    // Opening a message changes no flag, here or on the server.
+    #expect(!fixture.server.calls.contains { if case .changeFlags = $0 { true } else { false } })
+    #expect(fixture.server.header(uid: 1, in: "INBOX")?.flags.contains(.seen) == false)
+    #expect(fixture.list.messages.first { $0.id == id }?.header.flags.contains(.seen) == false)
+
+    // Selecting the same message again keeps it; selecting none, or another mailbox, empties
+    // the view.
+    fixture.model.selectMessage(id)
+    #expect(reader.readsUnderWay == 0)
+    fixture.model.selectMessage(nil)
+    guard case .empty = reader.state else {
+      Issue.record("not empty: \(reader.state)")
+      return
+    }
+    fixture.model.selectMessage(id)
+    _ = try await settled(reader)
+    fixture.model.selectMailbox(nil)
+    guard case .empty = reader.state else {
+      Issue.record("not empty: \(reader.state)")
+      return
+    }
+  }
+
+  @Test func aMessageNotStoredIsFetchedWhenOpened() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    #expect(fixture.fetchedBodies.sorted() == [1, 2, 3, 4], "the old body stays on the server")
+    let id = try fixture.id("Old")
+
+    fixture.model.selectMessage(id)
+    let message = try await settled(fixture.reader)
+    #expect(fixture.fetchedBodies.filter { $0 == 5 }.count == 1)
+    #expect(!message.isHTML)
+    let document = try #require(message.document)
+    #expect(document.contains("An old &lt;message&gt; &amp; its text."))
+    #expect(document.contains(ReadingDocument.head(remoteImages: false)))
+  }
+
+  @Test func aMessageNotStoredFailsOfflineAndCanBeTriedAgain() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    await fixture.model.stopSync()
+    let id = try fixture.id("Old")
+    fixture.server.failNext(
+      .openSession, with: MailProviderError(.transient, "offline", sessionEnded: true))
+
+    fixture.model.selectMessage(id)
+    await until { fixture.reader.readsUnderWay == 0 }
+    guard case .failed(id, let failure) = fixture.reader.state else {
+      Issue.record("not failed: \(fixture.reader.state)")
+      return
+    }
+    #expect(failure.kind == .notAvailableOffline)
+    #expect(!fixture.fetchedBodies.contains(5))
+
+    fixture.reader.retry()
+    let message = try await settled(fixture.reader)
+    #expect(message.id == id)
+    #expect(fixture.fetchedBodies.contains(5))
+  }
+
+  @Test func selectingAnotherMessageWhileOneLoadsDropsTheFirst() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    await fixture.model.stopSync()
+    let old = try fixture.id("Old")
+    let recent = try fixture.id("Files")
+    let arrivals = servers.signIns.arrivals
+    servers.signIns.close()
+
+    fixture.model.selectMessage(old)
+    // Its fetch is held at the sign-in.
+    await servers.signIns.waitForArrivals(arrivals + 1)
+    fixture.model.selectMessage(recent)
+    await until { fixture.reader.message?.id == recent }
+
+    // The first read was cancelled (the engine stops waiting for its body); whatever it
+    // returns is dropped.
+    servers.signIns.open()
+    await until { fixture.reader.readsUnderWay == 0 }
+    #expect(fixture.reader.message?.id == recent)
+    #expect(fixture.reader.messageID == recent)
+  }
+
+  // MARK: Remote images
+
+  @Test func blockedImagesOfferTheSenderOptIn() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    fixture.model.selectMessage(try fixture.id("Newsletter"))
+    let message = try await settled(fixture.reader)
+
+    #expect(message.imagesBlocked)
+    #expect(message.blockedRemoteImages == 1)
+    #expect(!message.remoteImagesLoaded)
+    #expect(message.sender?.address == "News@example.com")
+    #expect(message.offersSenderOptIn)
+    #expect(!message.offersSenderOptOut)
+    let document = try #require(message.document)
+    #expect(!document.contains("img.example"))
+    #expect(document.contains(ReadingDocument.contentSecurityPolicy(remoteImages: false)))
+  }
+
+  @Test func theSenderOptInLoadsImagesOfThatSenderFromNowOn() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    let reader = fixture.reader
+    let first = try fixture.id("Newsletter")
+    fixture.model.selectMessage(first)
+    _ = try await settled(reader)
+
+    await reader.alwaysLoadRemoteImages()
+    var message = try await settled(reader)
+    #expect(reader.settingFailure == nil)
+    #expect(message.id == first)
+    #expect(message.remoteImagesLoaded)
+    #expect(message.senderAllowsRemoteImages)
+    #expect(!message.imagesBlocked)
+    #expect(!message.offersSenderOptIn)
+    #expect(message.offersSenderOptOut)
+    var document = try #require(message.document)
+    #expect(document.contains("https://img.example/pixel.png"))
+    #expect(document.contains(ReadingDocument.contentSecurityPolicy(remoteImages: true)))
+
+    // The next message of that sender has them at once.
+    fixture.model.selectMessage(try fixture.id("Newsletter 2"))
+    message = try await settled(reader)
+    #expect(message.subject == "Newsletter 2")
+    #expect(message.remoteImagesLoaded)
+    #expect(message.offersSenderOptOut)
+
+    // And stopping it blocks them again, for every message of the sender.
+    await reader.stopLoadingRemoteImages()
+    message = try await settled(reader)
+    #expect(message.imagesBlocked)
+    #expect(!message.senderAllowsRemoteImages)
+    fixture.model.selectMessage(first)
+    message = try await settled(reader)
+    #expect(message.imagesBlocked)
+    document = try #require(message.document)
+    #expect(!document.contains("img.example"))
+  }
+
+  @Test func loadingImagesOnceLeavesTheSenderSettingAlone() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    let reader = fixture.reader
+    let first = try fixture.id("Newsletter")
+    fixture.model.selectMessage(first)
+    _ = try await settled(reader)
+
+    reader.loadRemoteImagesOnce()
+    // The message stays shown while it is read again.
+    #expect(reader.message?.id == first)
+    var message = try await settled(reader)
+    #expect(message.remoteImagesLoaded)
+    #expect(!message.senderAllowsRemoteImages)
+    #expect(!message.offersSenderOptOut)
+    let document = try #require(message.document)
+    #expect(document.contains("https://img.example/pixel.png"))
+
+    fixture.model.selectMessage(try fixture.id("Newsletter 2"))
+    message = try await settled(reader)
+    #expect(message.imagesBlocked)
+    fixture.model.selectMessage(first)
+    message = try await settled(reader)
+    #expect(message.imagesBlocked, "once was for that time only")
+  }
+
+  @Test func aMessageWithoutASingleSenderOffersNoOptIn() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    let reader = fixture.reader
+    fixture.model.selectMessage(try fixture.id("Two senders"))
+    var message = try await settled(reader)
+    #expect(message.imagesBlocked)
+    #expect(message.sender == nil)
+    #expect(!message.offersSenderOptIn)
+    #expect(message.from.count == 2)
+
+    await reader.alwaysLoadRemoteImages()
+    #expect(reader.readsUnderWay == 0)
+    message = try await settled(reader)
+    #expect(message.imagesBlocked)
+
+    // Loading once still works.
+    reader.loadRemoteImagesOnce()
+    message = try await settled(reader)
+    #expect(message.remoteImagesLoaded)
+  }
+
+  // MARK: Attachments
+
+  @Test func attachmentsAreListedCopiedOwnerOnlyAndSaved() async throws {
+    let fixture = try await synced()
+    defer { fixture.directory.remove() }
+    let reader = fixture.reader
+    fixture.model.selectMessage(try fixture.id("Files"))
+    let message = try await settled(reader)
+
+    #expect(message.attachments.map(\.name) == ["data.bin", "install.command"])
+    #expect(
+      message.attachments.map(\.mediaType) == ["application/octet-stream", "application/x-sh"])
+    #expect(message.attachments.map(\.id) == [0, 1])
+    #expect(message.attachments[0].opensInDefaultApp)
+    #expect(!message.attachments[1].opensInDefaultApp, "a shell command is not opened")
+    let data = message.attachments[0]
+
+    // A temporary copy: owner-only, in a folder of its own inside the app's folder for them.
+    let copy = try await reader.temporaryCopy(of: data)
+    #expect(try Data(contentsOf: copy) == Self.attachmentBytes)
+    #expect(copy.lastPathComponent == "data.bin")
+    let folder = copy.deletingLastPathComponent()
+    #expect(
+      folder.deletingLastPathComponent().standardizedFileURL.path
+        == fixture.openedAttachments.standardizedFileURL.path)
+    #expect(try permissions(atPath: copy.path) == 0o600)
+    #expect(try permissions(atPath: folder.path) == 0o700)
+    #expect(try permissions(atPath: fixture.openedAttachments.path) == 0o700)
+    let second = try await reader.temporaryCopy(of: data)
+    #expect(second != copy)
+    fixture.model.removeOpenedAttachmentCopies()
+    #expect(!FileManager.default.fileExists(atPath: fixture.openedAttachments.path))
+
+    // Saved where the user chose.
+    let saved = fixture.directory.url.appendingPathComponent("saved.bin")
+    try await reader.save(data, to: saved, replacing: nil)
+    #expect(try Data(contentsOf: saved) == Self.attachmentBytes)
+    #expect(try permissions(atPath: saved.path) == 0o600)
+
+    // Never over a file the user did not choose to replace.
+    let other = fixture.directory.url.appendingPathComponent("other.bin")
+    try Data("theirs".utf8).write(to: other)
+    await #expect(throws: AttachmentFailure.self) {
+      try await reader.save(data, to: other, replacing: nil)
+    }
+    #expect(try Data(contentsOf: other) == Data("theirs".utf8))
+
+    // The file chosen to be replaced is.
+    let chosen = try #require(FileIdentity(of: other))
+    try await reader.save(data, to: other, replacing: chosen)
+    #expect(try Data(contentsOf: other) == Self.attachmentBytes)
+
+    // But not when another file took its place meanwhile.
+    let replaced = try #require(FileIdentity(of: other))
+    try FileManager.default.removeItem(at: other)
+    try Data("newer".utf8).write(to: other)
+    await #expect(throws: AttachmentFailure.self) {
+      try await reader.save(data, to: other, replacing: replaced)
+    }
+    #expect(try Data(contentsOf: other) == Data("newer".utf8))
+  }
+
+  @Test func copiesLeftByAnEarlierRunAreRemovedWhenTheStoreOpens() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let opened = directory.url.appendingPathComponent("Opened Attachments", isDirectory: true)
+    try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: true)
+    try Data("left".utf8).write(to: opened.appendingPathComponent("left.pdf"))
+    var environment = servers.environment()
+    environment.openedAttachmentsDirectory = opened
+    let model = AppModel(environment: environment)
+    await model.open()
+    #expect(model.storeState == .open)
+    #expect(!FileManager.default.fileExists(atPath: opened.path))
+  }
+
+  // MARK: Pieces
+
+  @Test func attachmentNamesAreMadeSafe() {
+    #expect(
+      AttachmentNames.safeFileName("report.pdf", mediaType: "application/pdf") == "report.pdf")
+    #expect(
+      AttachmentNames.safeFileName("../../etc/passwd", mediaType: "text/plain") == "_.._etc_passwd")
+    #expect(AttachmentNames.safeFileName("a\\b:c", mediaType: "x/y") == "a_b_c")
+    #expect(AttachmentNames.safeFileName(".hidden", mediaType: "x/y") == "hidden")
+    #expect(AttachmentNames.safeFileName("..", mediaType: "x/y") == "Attachment")
+    #expect(AttachmentNames.safeFileName(nil, mediaType: "image/png") == "Attachment.png")
+    #expect(AttachmentNames.safeFileName("invoice", mediaType: "application/pdf") == "invoice.pdf")
+    // Controls and bidirectional overrides cannot hide or reorder the extension.
+    #expect(
+      AttachmentNames.safeFileName("photo\u{202E}gpj.app", mediaType: "x/y") == "photo gpj.app")
+    #expect(
+      AttachmentNames.safeFileName("a\u{0}b\u{7}c\n d.txt", mediaType: "x/y") == "a b c d.txt")
+    let long = AttachmentNames.safeFileName(
+      String(repeating: "é", count: 300) + ".pdf", mediaType: "application/pdf")
+    #expect(long.utf8.count <= 255)
+    #expect(long.hasSuffix("é.pdf"))
+  }
+
+  @Test func typesThatRunProgramsAreNotOpened() {
+    for name in [
+      "Setup.app", "run.command", "x.SH", "install.pkg", "disk.dmg", "profile.mobileconfig",
+      "go.webloc", "tool.jar", "script.scpt", "README",
+    ] {
+      #expect(AttachmentNames.runsOrInstalls(name), "\(name)")
+    }
+    for name in ["report.pdf", "photo.jpg", "notes.txt", "invite.ics"] {
+      #expect(!AttachmentNames.runsOrInstalls(name), "\(name)")
+    }
+  }
+
+  @Test func documentsPutTheAppsHeadFirst() {
+    let head = ReadingDocument.head(remoteImages: false)
+    #expect(head.contains("default-src 'none'; img-src cid: data:; style-src 'unsafe-inline'"))
+    #expect(head.contains("x-dns-prefetch-control"))
+    #expect(
+      ReadingDocument.html(
+        "<html><head><title>t</title></head><body>b</body></html>", remoteImages: true)
+        == "<html><head>\(ReadingDocument.head(remoteImages: true))<title>t</title></head>"
+        + "<body>b</body></html>")
+    #expect(
+      ReadingDocument.html("<p>b</p>", remoteImages: false)
+        == "<html><head>\(head)</head><body><p>b</p></body></html>")
+    #expect(
+      ReadingDocument.escape("<a href=\"x\">'&'</a>\u{0}")
+        == "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;\u{FFFD}")
+    #expect(ReadingDocument.plain("<b>").contains("<body>&lt;b&gt;</body>"))
+  }
+
+  @Test func sizesAndProgressReadAsText() {
+    #expect(MessageReader.byteCount(1) == "1 byte")
+    #expect(MessageReader.byteCount(999) == "999 bytes")
+    #expect(MessageReader.byteCount(12_400) == "12 KB")
+    #expect(MessageReader.byteCount(3_450_000) == "3.5 MB")
+    #expect(MessageReader.byteCount(2_000_000_000) == "2.0 GB")
+    #expect(
+      MessageReader.progressText(BodyProgress(receivedBytes: 1_200_000, expectedBytes: 3_400_000))
+        == "Downloading the message: 1.2 MB of 3.4 MB")
+  }
+}

@@ -4,10 +4,11 @@
   import SwiftUI
 
   /// The messages of a mailbox, newest first, a page at a time: reaching the end of the list
-  /// reads the next page.
+  /// reads the next page. Selecting a message reads it in the reading view (`select`).
   struct MessageListView: View {
-    @Bindable var list: MessageList
+    let list: MessageList
     let title: String
+    let select: @MainActor @Sendable (MessageID?) -> Void
 
     var body: some View {
       content
@@ -30,7 +31,7 @@
           "No Messages", systemImage: "tray",
           description: Text("Messages appear here as they are synced."))
       } else {
-        List(selection: $list.selection) {
+        List(selection: Binding(get: { list.selection }, set: { select($0) })) {
           ForEach(list.messages) { message in
             MessageRow(message: message)
               .onAppear {
@@ -87,32 +88,6 @@
     private static func format(_ date: Date) -> Date.FormatStyle {
       Calendar.current.isDateInToday(date)
         ? .dateTime.hour().minute() : .dateTime.day().month(.abbreviated).year()
-    }
-  }
-
-  /// Where a message will be read: reading comes with a later version of the app.
-  struct MessagePlaceholderView: View {
-    let list: MessageList?
-
-    var body: some View {
-      if let message = selectedMessage {
-        ContentUnavailableView {
-          Label(MessageList.subject(of: message), systemImage: "envelope.open")
-        } description: {
-          Text(
-            "From \(MessageList.sender(of: message)). Reading messages comes in a later version "
-              + "of the app.")
-        }
-      } else {
-        ContentUnavailableView(
-          "No Message Selected", systemImage: "envelope",
-          description: Text("Reading messages comes in a later version of the app."))
-      }
-    }
-
-    private var selectedMessage: Message? {
-      guard let list, let id = list.selection else { return nil }
-      return list.messages.first { $0.id == id }
     }
   }
 #endif
