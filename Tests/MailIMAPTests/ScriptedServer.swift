@@ -36,6 +36,7 @@ final class ScriptedServer: Sendable {
     tls: NIOSSLContext? = nil,
     _ script: @escaping @Sendable (ServerSession) async throws -> Void
   ) async throws -> ScriptedServer {
+    let accepted = AcceptedConnections()
     let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
       .bind(host: "127.0.0.1", port: 0) { channel in
@@ -43,26 +44,34 @@ final class ScriptedServer: Sendable {
           if let tls {
             try channel.pipeline.syncOperations.addHandler(NIOSSLServerHandler(context: tls))
           }
-          return try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: channel)
+          return try accepted.add(channel)
         }
       }
     let server = ScriptedServer(port: listener.channel.localAddress!.port!)
     let task = Task {
-      try await listener.executeThenClose { connections in
-        for try await connection in connections {
-          try await connection.executeThenClose { inbound, outbound in
-            let session = ServerSession(inbound: inbound, outbound: outbound, server: server)
-            do {
-              try await script(session)
-            } catch let error as ScriptError {
-              // Reported here as well: the client usually fails first, with a closed connection.
-              Issue.record("scripted server: \(error)")
-              throw error
+      do {
+        try await listener.executeThenClose { connections in
+          for try await connection in connections {
+            guard let connection, accepted.take(connection) else { continue }
+            try await connection.executeThenClose { inbound, outbound in
+              let session = ServerSession(inbound: inbound, outbound: outbound, server: server)
+              do {
+                try await script(session)
+              } catch let error as ScriptError {
+                // Reported here as well: the client usually fails first, with a closed
+                // connection.
+                Issue.record("scripted server: \(error)")
+                throw error
+              }
             }
+            break
           }
-          break
         }
+      } catch {
+        await accepted.closeTheRest()
+        throw error
       }
+      await accepted.closeTheRest()
     }
     server.task.withLock { $0 = task }
     return server
@@ -97,6 +106,53 @@ final class ScriptedServer: Sendable {
       host: "127.0.0.1", port: port, security: .plaintextLoopbackOnlyForTesting,
       connectTimeout: connect, commandInactivityTimeout: inactivity,
       maximumResponseSize: maximumResponseSize)
+  }
+}
+
+/// The connections a scripted server accepted and no script has taken yet.
+///
+/// A connection's `NIOAsyncChannel` must be finished before it is released: swift-nio stops the
+/// process otherwise. When the server stops (a script ended, or the server was stopped or
+/// cancelled), connections that arrived meanwhile are dropped by the listener's sequence; held
+/// here, they are finished and closed instead, and so is any connection accepted after that.
+final class AcceptedConnections: Sendable {
+  private let state = Mutex(State())
+
+  private struct State {
+    var waiting: [ObjectIdentifier: NIOAsyncChannel<ByteBuffer, ByteBuffer>] = [:]
+    var closed = false
+  }
+
+  /// Wraps a new connection (on its event loop), or closes it and returns `nil` when the server
+  /// has stopped.
+  func add(_ channel: any Channel) throws -> NIOAsyncChannel<ByteBuffer, ByteBuffer>? {
+    try state.withLock { state in
+      guard !state.closed else {
+        channel.close(promise: nil)
+        return nil
+      }
+      let connection = try NIOAsyncChannel<ByteBuffer, ByteBuffer>(
+        wrappingChannelSynchronously: channel)
+      state.waiting[ObjectIdentifier(channel)] = connection
+      return connection
+    }
+  }
+
+  /// Hands a connection to a script; `false` when it was already closed.
+  func take(_ connection: NIOAsyncChannel<ByteBuffer, ByteBuffer>) -> Bool {
+    state.withLock { $0.waiting.removeValue(forKey: ObjectIdentifier(connection.channel)) != nil }
+  }
+
+  /// Finishes and closes every connection no script took, and those accepted from now on.
+  func closeTheRest() async {
+    let rest = state.withLock { state in
+      state.closed = true
+      defer { state.waiting.removeAll() }
+      return Array(state.waiting.values)
+    }
+    for connection in rest {
+      try? await connection.executeThenClose { _, _ in }
+    }
   }
 }
 

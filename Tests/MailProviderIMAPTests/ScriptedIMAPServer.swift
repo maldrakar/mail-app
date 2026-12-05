@@ -42,25 +42,31 @@ final class ScriptedIMAPServer: Sendable {
   static func start(
     connections scripts: [@Sendable (ScriptedConnection) async throws -> Void]
   ) async throws -> ScriptedIMAPServer {
+    let accepted = AcceptedConnections()
     let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
       .bind(host: "127.0.0.1", port: 0) { channel in
-        channel.eventLoop.makeCompletedFuture {
-          try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: channel)
-        }
+        channel.eventLoop.makeCompletedFuture { try accepted.add(channel) }
       }
     let server = ScriptedIMAPServer(port: listener.channel.localAddress!.port!)
     let task = Task {
-      try await listener.executeThenClose { connections in
-        var remaining = scripts[...]
-        for try await connection in connections {
-          guard let script = remaining.popFirst() else { break }
-          try await connection.executeThenClose { inbound, outbound in
-            try await script(ScriptedConnection(inbound: inbound, outbound: outbound))
+      do {
+        try await listener.executeThenClose { connections in
+          var remaining = scripts[...]
+          for try await connection in connections {
+            guard let connection, accepted.take(connection) else { continue }
+            let script = remaining.popFirst()
+            try await connection.executeThenClose { inbound, outbound in
+              try await script?(ScriptedConnection(inbound: inbound, outbound: outbound))
+            }
+            if remaining.isEmpty { break }
           }
-          if remaining.isEmpty { break }
         }
+      } catch {
+        await accepted.closeTheRest()
+        throw error
       }
+      await accepted.closeTheRest()
     }
     server.task.withLock { $0 = task }
     return server
@@ -91,6 +97,50 @@ final class ScriptedIMAPServer: Sendable {
       options: IMAPProvider.Options(
         connectTimeout: .seconds(60), commandInactivityTimeout: .seconds(60),
         maximumResponseSize: maximumResponseSize))
+  }
+}
+
+/// The connections the server accepted and no script has taken yet; a copy of the type in
+/// `Tests/MailIMAPTests/ScriptedServer.swift`, which explains it. Unfinished connections that the
+/// listener drops when the server stops would stop the process; these are finished and closed.
+final class AcceptedConnections: Sendable {
+  private let state = Mutex(State())
+
+  private struct State {
+    var waiting: [ObjectIdentifier: NIOAsyncChannel<ByteBuffer, ByteBuffer>] = [:]
+    var closed = false
+  }
+
+  /// Wraps a new connection (on its event loop), or closes it and returns `nil` when the server
+  /// has stopped.
+  func add(_ channel: any Channel) throws -> NIOAsyncChannel<ByteBuffer, ByteBuffer>? {
+    try state.withLock { state in
+      guard !state.closed else {
+        channel.close(promise: nil)
+        return nil
+      }
+      let connection = try NIOAsyncChannel<ByteBuffer, ByteBuffer>(
+        wrappingChannelSynchronously: channel)
+      state.waiting[ObjectIdentifier(channel)] = connection
+      return connection
+    }
+  }
+
+  /// Hands a connection to a script; `false` when it was already closed.
+  func take(_ connection: NIOAsyncChannel<ByteBuffer, ByteBuffer>) -> Bool {
+    state.withLock { $0.waiting.removeValue(forKey: ObjectIdentifier(connection.channel)) != nil }
+  }
+
+  /// Finishes and closes every connection no script took, and those accepted from now on.
+  func closeTheRest() async {
+    let rest = state.withLock { state in
+      state.closed = true
+      defer { state.waiting.removeAll() }
+      return Array(state.waiting.values)
+    }
+    for connection in rest {
+      try? await connection.executeThenClose { _, _ in }
+    }
   }
 }
 
