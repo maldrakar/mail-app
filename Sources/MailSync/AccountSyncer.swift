@@ -21,8 +21,10 @@ struct SyncContext: Sendable {
 ///
 /// The task runs passes over the account's mailboxes (see `AccountSyncer+Pass.swift`) and
 /// decides, from the kind of failure, whether to retry with backoff, to wait until told to, or
-/// to stop. A pass brings the headers up to date; between passes the task downloads message
-/// bodies in the background (see `AccountSyncer+Bodies.swift`), then holds no connection.
+/// to stop. Before each pass it sends the user's pending changes (see
+/// `AccountSyncer+Operations.swift`), and a pass brings the headers up to date; between passes
+/// the task sends changes as they are recorded and downloads message bodies in the background
+/// (see `AccountSyncer+Bodies.swift`), then holds no connection.
 actor AccountSyncer {
   /// How the loop responds to a failed pass.
   enum FailureResponse: Equatable {
@@ -122,6 +124,32 @@ actor AccountSyncer {
   /// Runs on-demand fetches one at a time, on their own session.
   let onDemandQueue = LifecycleQueue()
   var onDemandSession: (any MailProviderSession)?
+
+  // Sending the user's changes (see `AccountSyncer+Operations.swift`).
+  /// Whether the queue is to be sent between passes: an action was recorded, a pass resolved a
+  /// move, the check found actions of another process, or the last attempt failed and waits
+  /// for ``operationRetryAt``.
+  var operationsRequested = false
+  /// Attempts to send the queue that failed in a row with a failure that may pass.
+  var operationRetryAttempt = 0
+  /// No attempt to send between passes before this, after a failed one.
+  var operationRetryAt: Date?
+  /// Why the last attempt to send failed, for the status.
+  var operationIssue: SyncIssue?
+  /// The queue as the last attempt to send left it (see ``queueSignature()``), to tell actions
+  /// recorded since by another process.
+  var lastQueueSignature: [Int64]?
+  /// Whether the background download gives way to a send that is due (only while the loop
+  /// waits after a successful pass).
+  var operationsMayInterrupt = false
+  /// The moves being resolved in the mailbox being synchronised, by target mailbox.
+  var moveCandidates: [MailboxID: [MoveCandidate]] = [:]
+  /// The UIDs of the mailbox being synchronised taken as copies of moved messages whose source
+  /// is still to be removed: not stored as rows of their own (they become the moved rows).
+  var claimedCopies: [MailboxID: Set<UInt32>] = [:]
+  /// For tests: called at each step of sending a move; a ``MailStore/SimulatedCrash`` it throws
+  /// ends the run there as if the process had died.
+  var operationHook: (@Sendable (OperationStep) throws -> Void)?
 
   init(account: Account, context: SyncContext) {
     self.id = account.id
@@ -251,7 +279,10 @@ actor AccountSyncer {
     passState = PassState()
     do {
       try await maintainBodies()
+      try await sendPendingOperations()
       try await pass()
+      // Moves the pass resolved may have a step left (removing a copied source).
+      if operationsDue(at: context.clock.now) { try await sendPendingOperations() }
     } catch {
       await closeSession()
       throw Self.providerError(error)
@@ -276,9 +307,11 @@ actor AccountSyncer {
     loop: while !Task.isCancelled {
       if explicit {
         stoppedMailboxes = [:]
-        // Asked for: the body download does not wait for its backoff either.
+        // Asked for: neither the body download nor sending waits for its backoff.
         bodyRetryAttempt = 0
         bodyRetryAt = nil
+        operationRetryAttempt = 0
+        operationRetryAt = nil
       }
       // Local work only, so it is done whether the server can be reached or not.
       await tidyBodies()
@@ -294,6 +327,8 @@ actor AccountSyncer {
       let namedBeforePass = namedRequests
       do {
         passState = PassState()
+        // The user's changes first (0020): a pass then shows them as the server has them.
+        try await sendPendingOperations()
         try await pass()
       } catch {
         response = respond(to: error)
@@ -434,12 +469,18 @@ actor AccountSyncer {
 
   // MARK: Waking
 
-  /// Between two passes: downloads bodies in the background (with `downloading`), tidies the
-  /// body files from time to time (every periodic interval, also while the account waits for
-  /// the user), and returns at `deadline` (never when `nil`), on a trigger, or on
-  /// cancellation. The download gives way to all three between two bodies, and pauses while
-  /// on-demand fetches run; a pass never waits for an on-demand fetch. After a failed run it
-  /// waits for its backoff (``bodyRetryAt``), which outlasts this period.
+  /// Between two passes: sends the user's changes as they are recorded (after a successful
+  /// pass only), downloads bodies in the background (with `downloading`), tidies the body files
+  /// from time to time (every periodic interval, also while the account waits for the user),
+  /// and returns at `deadline` (never when `nil`), on a trigger, or on cancellation. The
+  /// download gives way to all three, and to a send that is due, between two bodies, and pauses
+  /// while on-demand fetches run; a pass never waits for an on-demand fetch. After a failed run
+  /// it waits for its backoff (``bodyRetryAt``), which outlasts this period.
+  ///
+  /// Sending waits for its own backoff (``operationRetryAt``) after a failure that may pass.
+  /// While the account waits to retry a failed pass, or for the user, nothing is sent: the next
+  /// pass sends first. After a successful pass the account also looks at its queue every
+  /// ``SyncPolicy/pendingOperationCheckInterval`` for actions another process recorded.
   ///
   /// - Parameter afterSuccessfulPass: Whether the pass before this period succeeded: evidence
   ///   that the connection works, for counting failures against bodies. It is used by the first
@@ -450,10 +491,23 @@ actor AccountSyncer {
   ) async -> Bool {
     var downloading = wanted && context.bodies != nil
     var passSucceeded = afterSuccessfulPass
+    let sending = afterSuccessfulPass
+    operationsMayInterrupt = sending
+    defer { operationsMayInterrupt = false }
+    var tidyAt: Date?
     while !Task.isCancelled && !triggered {
       let now = context.clock.now
       if let deadline, now >= deadline { break }
+      if sending && operationsDue(at: now) {
+        tidyAt = nil
+        if await sendBetweenPasses() {
+          await closeSession()
+          return consumeTrigger()
+        }
+        continue
+      }
       if downloading && onDemandRunning == 0 && bodyRetryAt.map({ now >= $0 }) ?? true {
+        tidyAt = nil
         let end: BodyDownloadEnd
         do {
           end = try await downloadQueuedBodies(
@@ -480,16 +534,26 @@ actor AccountSyncer {
       await closeSession()
       var wake = deadline
       if downloading, let retryAt = bodyRetryAt { wake = min(wake ?? retryAt, retryAt) }
-      var tidyAt: Date?
       if context.bodies != nil {
-        let at = now.addingTimeInterval(context.policy.periodicInterval.timeInterval)
+        let at = tidyAt ?? now.addingTimeInterval(context.policy.periodicInterval.timeInterval)
         tidyAt = at
         wake = min(wake ?? at, at)
       }
+      let checkAt = sending ? queueCheck(after: now) : nil
+      if let checkAt { wake = min(wake ?? checkAt, checkAt) }
+      if sending, operationsRequested, let retryAt = operationRetryAt {
+        wake = min(wake ?? retryAt, retryAt)
+      }
       await sleep(until: wake)
       let woken = context.clock.now
-      if let tidyAt, !triggered, woken >= tidyAt, deadline.map({ woken < $0 }) ?? true {
+      let checked = checkAt.map { woken >= $0 } ?? false
+      if checked && !triggered { await checkForNewOperations() }
+      if let at = tidyAt, !triggered, woken >= at, deadline.map({ woken < $0 }) ?? true {
         await tidyBodies()
+        tidyAt = nil
+      } else if !checked {
+        // Woken for another reason: the interval starts again, as it always did.
+        tidyAt = nil
       }
     }
     await closeSession()
@@ -544,8 +608,22 @@ actor AccountSyncer {
     return explicit
   }
 
+  /// Sends the queue of the user's changes soon: at once while the loop waits after a
+  /// successful pass (unless sending waits for its backoff), otherwise before the next pass.
+  func sendSoon() {
+    operationsRequested = true
+    nudge()
+  }
+
+  /// As ``sendSoon()``, without waiting for the backoff.
+  func sendNow() {
+    operationRetryAttempt = 0
+    operationRetryAt = nil
+    sendSoon()
+  }
+
   /// Wakes a wait between passes without asking for a pass: the background download may go on
-  /// (an on-demand fetch ended).
+  /// (an on-demand fetch ended), or the queue be sent.
   func nudge() {
     nudged = true
     if let wakeUp {

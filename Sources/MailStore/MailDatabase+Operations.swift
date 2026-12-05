@@ -318,6 +318,23 @@ extension MailDatabase {
     }
   }
 
+  /// The header of a stored message, also when the user removed it for good and it is no
+  /// longer shown (a removal waiting behind a move): what the sending side matches the server's
+  /// copy of a moved message against. `nil` when no such row exists.
+  package func storedHeader(of message: MessageID) async throws -> MessageHeader? {
+    try await writer.read { db in
+      try Row.fetchOne(
+        db,
+        sql: """
+          SELECT \(Rows.messageSelection)
+          FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE message.id = ?
+          """,
+        arguments: [message.rawValue]
+      ).map { try Rows.message($0, JSONDecoder()).header }
+    }
+  }
+
   /// The re-fetches dropped operations asked for in an account's mailboxes, by mailbox and
   /// UID (every message of a mailbox first).
   package func refetchRequests(of account: AccountID) async throws -> [RefetchRequest] {

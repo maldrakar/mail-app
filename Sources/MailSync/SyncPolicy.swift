@@ -92,6 +92,13 @@ public struct SyncPolicy: Hashable, Sendable {
   /// sign-ins but fails every body would otherwise cost hundreds of them a day. Values below
   /// ``retryMaximumDelay`` count as it. 4 hours by default.
   package var bodyRetryMaximumDelay: Duration = .seconds(4 * 60 * 60)
+  /// How often an account that waits for its next pass, after a successful one, looks at its
+  /// queue of the user's changes for actions recorded by another process (the command-line
+  /// client's `mark` while `sync --watch` runs), and sends them when it finds any. Looking is a
+  /// read of the local store only: no connection is opened unless there is something new to
+  /// send. Actions recorded through the engine itself (``SyncEngine/record(_:on:)``) are sent at
+  /// once, whatever this is. `nil` turns the check off. 5 seconds by default.
+  public var pendingOperationCheckInterval: Duration? = .seconds(5)
 
   /// Creates a policy.
   public init(

@@ -1,0 +1,714 @@
+import Foundation
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailStore
+import Testing
+
+@testable import MailSync
+
+// MARK: - Support
+
+/// A server with the standard mailboxes: three messages in the inbox (`<m1…3@example.test>`),
+/// two in the archive.
+private func operationServer(
+  move: WriteSupport.Move = .singleStep, removesChosenMessages: Bool = true,
+  mailboxes: [ProviderMailbox] = FakeMailServer.standardMailboxes
+) -> FakeMailServer {
+  let server = FakeMailServer(mailboxes: mailboxes)
+  server.setWriteSupport(WriteSupport(move: move, removesChosenMessages: removesChosenMessages))
+  server.appendMessages(3, to: "INBOX")
+  if mailboxes.contains(where: { $0.path == "Archive" }) {
+    server.append(FakeMailServer.sampleHeader(10), to: "Archive")
+    server.append(FakeMailServer.sampleHeader(11), to: "Archive")
+  }
+  return server
+}
+
+/// An account of `harness` on `server`, synchronised once.
+private func syncedAccount(
+  _ harness: Harness, _ server: FakeMailServer, name: String = "alice", id: AccountID = AccountID()
+) async throws -> Account {
+  let account = try await harness.addAccount(name, server: server, id: id)
+  try await harness.syncOnce(account)
+  return account
+}
+
+private func mailboxID(_ database: MailDatabase, _ account: Account, _ path: String)
+  async throws -> MailboxID
+{
+  try #require(try await database.mailboxes(of: account.id).first { $0.mailbox.path == path }).id
+}
+
+/// The stored message with `uid` in the mailbox at `path`.
+private func stored(_ database: MailDatabase, _ account: Account, _ path: String, uid: UInt32)
+  async throws -> Message
+{
+  let mailbox = try await mailboxID(database, account, path)
+  let page = try await database.messages(in: mailbox, limit: 1000)
+  return try #require(page.messages.first { $0.uid == uid }, "no UID \(uid) in \(path)")
+}
+
+/// The Message-IDs of the messages the server holds in `path`, by UID.
+private func messageIDs(_ server: FakeMailServer, _ path: String) -> [UInt32: String] {
+  var result: [UInt32: String] = [:]
+  for uid in server.uids(in: path).ascending {
+    result[uid] = server.header(uid: uid, in: path)?.messageIDHeader ?? "-"
+  }
+  return result
+}
+
+/// The calls that change messages, in order.
+private func writes(_ server: FakeMailServer) -> [FakeMailServer.Call] {
+  server.calls.filter { call in
+    switch call {
+    case .changeFlags, .moveMessages, .copyMessages, .removeMessages: true
+    default: false
+    }
+  }
+}
+
+private func moves(_ server: FakeMailServer) -> Int {
+  server.calls.filter { if case .moveMessages = $0 { true } else { false } }.count
+}
+
+private func removals(_ server: FakeMailServer, in path: String) -> [MessageUIDSet] {
+  server.calls.compactMap { call in
+    if case .removeMessages(let mailbox, let uids) = call, mailbox == path { return uids }
+    return nil
+  }
+}
+
+/// Nothing is queued any more and nothing was undone.
+private func expectAllSent(
+  _ database: MailDatabase, _ account: Account, sourceLocation: SourceLocation = #_sourceLocation
+) async throws {
+  #expect(
+    try await database.pendingOperations(of: account.id).isEmpty, "the queue",
+    sourceLocation: sourceLocation)
+  #expect(
+    try await database.undoneActions(of: account.id).isEmpty, "undone actions",
+    sourceLocation: sourceLocation)
+}
+
+private func refused(_ detail: String = "the server said no") -> MailProviderError {
+  MailProviderError(.permanent, detail, sessionEnded: false, reportedByServer: true)
+}
+
+/// A folder for an on-disk store, removed by the test.
+private struct StoreFolder {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "MailSyncOperations-\(UUID().uuidString)", isDirectory: true)
+
+  init() throws {
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+  }
+
+  var database: URL { url.appendingPathComponent("mail.sqlite") }
+
+  func remove() { try? FileManager.default.removeItem(at: url) }
+}
+
+// MARK: - Sending
+
+@Suite(.timeLimit(.minutes(1)))
+struct OperationSendingTests {
+  /// A pass that runs after the action and before it is sent shows the action, not the
+  /// server's older state, and the action is still sent afterwards.
+  @Test func aPassBetweenActionAndSendDoesNotUndoTheAction() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let first = try await stored(harness.database, account, "INBOX", uid: 1)
+    let second = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.setFlag(.seen, true), on: [first.id])
+    try await harness.database.record(.move(to: archive), on: [second.id])
+    // Another client changes the message meanwhile.
+    server.setFlags([.flagged], uid: 1, in: "INBOX")
+
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    try await syncer.pass()
+    #expect(writes(server).isEmpty)
+    #expect(try await harness.database.message(first.id)?.header.flags == [.seen, .flagged])
+    let moved = try #require(try await harness.database.message(second.id))
+    #expect(moved.mailboxID == archive)
+    #expect(moved.uid == nil)
+
+    try await harness.syncOnce(account)
+    #expect(server.header(uid: 1, in: "INBOX")?.flags == [.seen, .flagged])
+    #expect(messageIDs(server, "Archive").values.sorted().contains("<m2@example.test>"))
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// Flags go out as one addition or one removal of the flag acted on: another client's flag
+  /// on the same message survives.
+  @Test func flagsAreSentAsAdditionsAndRemovalsNeverAWholeSet() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    server.setFlags([.flagged], uid: 3, in: "INBOX")
+    let account = try await syncedAccount(harness, server)
+    let first = try await stored(harness.database, account, "INBOX", uid: 1)
+    let third = try await stored(harness.database, account, "INBOX", uid: 3)
+    try await harness.database.record(.setFlag(.seen, true), on: [first.id])
+    try await harness.database.record(.setFlag(.flagged, false), on: [third.id])
+    server.setFlags([.answered], uid: 1, in: "INBOX")
+    server.setFlags([.flagged, .answered], uid: 3, in: "INBOX")
+
+    try await harness.syncOnce(account)
+    #expect(
+      writes(server) == [
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: [1]), FlagEdit(addFlags: .seen)),
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: [3]), FlagEdit(removeFlags: .flagged)),
+      ])
+    #expect(server.header(uid: 1, in: "INBOX")?.flags == [.seen, .answered])
+    #expect(server.header(uid: 3, in: "INBOX")?.flags == [.answered])
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// Read, then unread again before anything is sent: the merged last action (unread) is sent,
+  /// although the server already has it.
+  @Test func theMergedLastActionIsSentEvenWhenItMatchesTheServer() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 1)
+    try await harness.database.record(.setFlag(.seen, true), on: [message.id])
+    try await harness.database.record(.setFlag(.seen, false), on: [message.id])
+    #expect(try await harness.database.pendingOperations(of: account.id).count == 1)
+
+    try await harness.syncOnce(account)
+    #expect(
+      writes(server) == [
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: [1]), FlagEdit(removeFlags: .seen))
+      ])
+    try await expectAllSent(harness.database, account)
+  }
+
+  /// The server refuses a flag change and a move: both are undone locally and reported.
+  @Test func aRefusalIsUndoneAndReported() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let first = try await stored(harness.database, account, "INBOX", uid: 1)
+    let second = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    let inbox = try await mailboxID(harness.database, account, "INBOX")
+    try await harness.database.record(.setFlag(.flagged, true), on: [first.id])
+    try await harness.database.record(.move(to: archive), on: [second.id])
+    server.failNext(.changeFlags, with: refused())
+    server.failNext(.moveMessages, with: refused("over quota"))
+
+    try await harness.syncOnce(account)
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    let undone = try await harness.database.undoneActions(of: account.id)
+    #expect(undone.map(\.reason) == [.refused, .refused])
+    #expect(undone.map(\.action) == [.setFlag(.flagged, true), .move(toPath: "Archive")])
+    #expect(try await harness.database.message(first.id)?.header.flags == [])
+    let back = try #require(try await harness.database.message(second.id))
+    #expect(back.mailboxID == inbox)
+    #expect(back.uid == 2)
+    #expect(server.header(uid: 2, in: "INBOX") != nil)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// A message deleted by another client before the action was sent: its row is deleted and
+  /// the action reported, for a flag change (which the server ignores) and for a move.
+  @Test func aMessageDeletedElsewhereLosesItsRowAndIsReported() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let first = try await stored(harness.database, account, "INBOX", uid: 1)
+    let second = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.setFlag(.seen, true), on: [first.id])
+    try await harness.database.record(.move(to: archive), on: [second.id])
+    server.remove(MessageUIDSet(uids: [1, 2]), from: "INBOX")
+
+    try await harness.syncOnce(account)
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    let undone = try await harness.database.undoneActions(of: account.id)
+    #expect(undone.map(\.reason) == [.messageGone, .messageGone])
+    #expect(Set(undone.map(\.messageID)) == [first.id, second.id])
+    #expect(try await harness.database.message(first.id) == nil)
+    #expect(try await harness.database.message(second.id) == nil)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// A source mailbox gone, a target mailbox gone, a source or target reset: each is reported
+  /// with its reason and the store repaired as 0020 says.
+  enum MailboxEvent: String, CaseIterable, Sendable {
+    case sourceGone, targetGone, sourceReset, targetReset
+  }
+
+  @Test(arguments: MailboxEvent.allCases)
+  func aMailboxGoneOrResetIsReportedAndRepaired(_ event: MailboxEvent) async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let inbox = try await mailboxID(harness.database, account, "INBOX")
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    let message: Message
+    let expected: UndoReason
+    switch event {
+    case .sourceGone:
+      message = try await stored(harness.database, account, "Archive", uid: 1)
+      try await harness.database.record(.setFlag(.seen, true), on: [message.id])
+      server.deleteMailbox("Archive")
+      expected = .mailboxGone
+    case .targetGone:
+      message = try await stored(harness.database, account, "INBOX", uid: 2)
+      try await harness.database.record(.move(to: archive), on: [message.id])
+      server.deleteMailbox("Archive")
+      expected = .targetMailboxGone
+    case .sourceReset:
+      message = try await stored(harness.database, account, "INBOX", uid: 1)
+      try await harness.database.record(.setFlag(.seen, true), on: [message.id])
+      server.resetValidity(of: "INBOX")
+      expected = .mailboxReset
+    case .targetReset:
+      // The move went through without a named UID, then the target was rebuilt before its
+      // sync could find the message.
+      message = try await stored(harness.database, account, "INBOX", uid: 2)
+      try await harness.database.record(.move(to: archive), on: [message.id])
+      server.setReportsNewUIDs(false)
+      server.performDuring(.moveMessages, afterElements: 1) { server.resetValidity(of: "Archive") }
+      expected = .mailboxReset
+    }
+
+    try await harness.syncOnce(account)
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    let undone = try await harness.database.undoneActions(of: account.id)
+    #expect(undone.map(\.reason) == [expected])
+    #expect(undone.map(\.messageID) == [message.id])
+    let row = try await harness.database.message(message.id)
+    switch event {
+    case .targetGone:
+      // Back where it was.
+      #expect(row?.mailboxID == inbox)
+      #expect(row?.uid == 2)
+    case .sourceGone, .sourceReset, .targetReset:
+      // The row is deleted; a rebuilt mailbox's full fetch brings the message back.
+      #expect(row == nil)
+    }
+    if event == .targetReset {
+      #expect(messageIDs(server, "Archive").values.contains("<m2@example.test>"))
+    }
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// Delete moves to the Trash, deletes in the Trash remove for good (marked deleted only,
+  /// when the server cannot remove chosen messages), and without a Trash the core refuses.
+  @Test(arguments: [true, false])
+  func deleteMovesToTrashAndRemovesInTrash(removesChosenMessages: Bool) async throws {
+    let harness = try Harness()
+    let server = operationServer(removesChosenMessages: removesChosenMessages)
+    server.append(FakeMailServer.sampleHeader(20), to: "Trash")
+    let account = try await syncedAccount(harness, server)
+    let inboxMessage = try await stored(harness.database, account, "INBOX", uid: 1)
+    let trashMessage = try await stored(harness.database, account, "Trash", uid: 1)
+    let trash = try await mailboxID(harness.database, account, "Trash")
+
+    let operations = try await harness.engine.delete([inboxMessage.id, trashMessage.id])
+    #expect(operations.count == 2)
+    let queue = try await harness.database.pendingOperations(of: account.id)
+    #expect(queue.map(\.kind) == [.move(to: trash), .remove])
+    #expect(try await harness.database.message(trashMessage.id) == nil)
+
+    try await harness.syncOnce(account)
+    try await expectAllSent(harness.database, account)
+    #expect(removals(server, in: "Trash") == [MessageUIDSet(uids: [1])])
+    if removesChosenMessages {
+      #expect(messageIDs(server, "Trash").values.sorted() == ["<m1@example.test>"])
+      #expect(try await harness.database.message(inboxMessage.id)?.mailboxID == trash)
+      try await expectInSync(harness.database, account.id, server)
+    } else {
+      // Marked deleted, not expunged: it stays on the server, hidden locally. The move went by
+      // copy without proof, so its source stays too until the copy is found.
+      #expect(server.header(uid: 1, in: "Trash")?.flags.contains(.deleted) == true)
+    }
+  }
+
+  @Test func deleteWithoutATrashIsRefused() async throws {
+    let harness = try Harness()
+    let server = operationServer(mailboxes: [
+      FakeMailServer.mailbox("INBOX", role: .inbox), FakeMailServer.mailbox("Archive"),
+    ])
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 1)
+    await #expect(throws: MessageDeletionError(.noTrash, account: account.id)) {
+      try await harness.engine.delete([message.id])
+    }
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    #expect(try await harness.database.message(message.id) != nil)
+  }
+}
+
+// MARK: - Moves
+
+@Suite(.timeLimit(.minutes(1)))
+struct OperationMoveTests {
+  struct CrashPoint: Sendable, CustomTestStringConvertible {
+    var move: WriteSupport.Move
+    var step: AccountSyncer.OperationStep
+    var testDescription: String { "\(move) \(step)" }
+  }
+
+  static let crashPoints: [CrashPoint] =
+    [.progressSaved, .answered].map { CrashPoint(move: .singleStep, step: $0) }
+    + [.progressSaved, .answered, .copyRecorded, .sourceRemoved].map {
+      CrashPoint(move: .copyThenRemove, step: $0)
+    }
+
+  /// The process dies after each step of a move. A new engine on the same store, against the
+  /// same server, ends with the message moved exactly once, nothing queued and nothing lost.
+  @Test(arguments: crashPoints)
+  func aCrashAfterEachStepOfAMoveResumesWithoutLoss(_ point: CrashPoint) async throws {
+    let folder = try StoreFolder()
+    defer { folder.remove() }
+    let server = operationServer(move: point.move)
+    let id = AccountID()
+    let messageID: MessageID
+    do {
+      let first = try Harness(database: MailDatabase.open(at: folder.database))
+      let account = try await syncedAccount(first, server, id: id)
+      messageID = try await stored(first.database, account, "INBOX", uid: 2).id
+      let archive = try await mailboxID(first.database, account, "Archive")
+      try await first.database.record(.move(to: archive), on: [messageID])
+      let syncer = try #require(await first.engine.syncer(id))
+      await syncer.setOperationHook { step in
+        if step == point.step { throw SimulatedCrash() }
+      }
+      await #expect(throws: SimulatedCrash.self) { try await first.syncOnce(account) }
+    }
+
+    let second = try Harness(database: MailDatabase.open(at: folder.database))
+    let account = try await second.addAccount(server: server, id: id)
+    try await second.syncOnce(account)
+    #expect(server.uids(in: "INBOX") == MessageUIDSet(uids: [1, 3]))
+    let archived = messageIDs(server, "Archive")
+    #expect(archived.values.filter { $0 == "<m2@example.test>" }.count == 1)
+    let moved = try #require(try await second.database.message(messageID))
+    #expect(moved.mailboxID == (try await mailboxID(second.database, account, "Archive")))
+    #expect(moved.uid.map { archived[$0] } == "<m2@example.test>")
+    try await expectAllSent(second.database, account)
+    try await expectInSync(second.database, account.id, server)
+  }
+
+  /// The answer to a move is lost before the server did anything: the message is still in the
+  /// source, so the move is sent again.
+  @Test func aLostAnswerWithTheMessageInTheSourceRepeatsTheMove() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.move(to: archive), on: [message.id])
+    server.failNext(.moveMessages, with: transient("no answer"))
+
+    try await harness.syncOnce(account)
+    #expect(moves(server) == 1)
+    #expect(server.header(uid: 2, in: "INBOX") != nil)
+    #expect(try await harness.database.pendingOperations(of: account.id).count == 1)
+
+    try await harness.syncOnce(account)
+    #expect(moves(server) == 2)
+    #expect(server.header(uid: 2, in: "INBOX") == nil)
+    #expect(messageIDs(server, "Archive").values.filter { $0 == "<m2@example.test>" }.count == 1)
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// The answer to a move is lost after the server moved the message: it is gone from the
+  /// source, and the target's sync finds it (above the recorded next UID) without moving it
+  /// again.
+  @Test(arguments: [true, false])
+  func aLostAnswerWithTheMessageGoneIsResolvedByTheTargetsSync(sentAgainFirst: Bool)
+    async throws
+  {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.move(to: archive), on: [message.id])
+    server.loseAnswerNext(.moveMessages)
+    if sentAgainFirst {
+      // The sender looks at the source before the target's sync: the message waits for it.
+      let syncer = try #require(await harness.engine.syncer(account.id))
+      try await syncer.sendPendingOperations()
+      await syncer.sendNow()
+      try await syncer.sendPendingOperations()
+      let queue = try await harness.database.pendingOperations(of: account.id)
+      #expect(queue.count == 1)
+    }
+
+    try await harness.syncOnce(account)
+    #expect(moves(server) == 1)
+    let moved = try #require(try await harness.database.message(message.id))
+    #expect(moved.mailboxID == archive)
+    #expect(moved.uid == 3)
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// The target already held a message with the same Message-ID, which the store had not seen
+  /// yet: only the copy at or above the next UID recorded before sending is taken for the
+  /// moved message; the older one stays a message of its own.
+  @Test(arguments: [true, false])
+  func ofTwoCopiesWithOneMessageIDOnlyTheOneAboveTheRecordedNextIsTaken(answerLost: Bool)
+    async throws
+  {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let older = server.append(FakeMailServer.sampleHeader(2), to: "Archive")
+    let message = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.move(to: archive), on: [message.id])
+    if answerLost {
+      server.loseAnswerNext(.moveMessages)
+    } else {
+      server.setReportsNewUIDs(false)
+    }
+
+    try await harness.syncOnce(account)
+    let moved = try #require(try await harness.database.message(message.id))
+    #expect(moved.uid == older + 1)
+    let olderRow = try await stored(harness.database, account, "Archive", uid: older)
+    #expect(olderRow.id != message.id)
+    #expect(messageIDs(server, "Archive").values.filter { $0 == "<m2@example.test>" }.count == 2)
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// A move by copy whose copy is not proven never removes the source: another client deletes
+  /// the copy, the target's sync does not find it, and the copy is sent again; the source is
+  /// removed only once the target's sync found the new copy.
+  @Test func nothingIsExpungedWithoutProof() async throws {
+    let harness = try Harness()
+    let server = operationServer(move: .copyThenRemove)
+    server.setReportsNewUIDs(false)
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 2)
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    try await harness.database.record(.move(to: archive), on: [message.id])
+    server.performDuring(.copyMessages, afterElements: 1) {
+      server.remove(MessageUIDSet(uids: [3]), from: "Archive")
+    }
+
+    try await harness.syncOnce(account)
+    #expect(removals(server, in: "INBOX").isEmpty)
+    #expect(server.header(uid: 2, in: "INBOX") != nil)
+    // Copied a second time.
+    #expect(messageIDs(server, "Archive")[4] == "<m2@example.test>")
+    #expect(try await harness.database.pendingOperations(of: account.id).count == 1)
+
+    try await harness.syncOnce(account)
+    #expect(removals(server, in: "INBOX") == [MessageUIDSet(uids: [2])])
+    #expect(server.header(uid: 2, in: "INBOX") == nil)
+    #expect(try await harness.database.message(message.id)?.uid == 4)
+    try await expectAllSent(harness.database, account)
+    try await expectInSync(harness.database, account.id, server)
+  }
+
+  /// Move, flag, move: the flag and the second move wait behind the first move, are sent in
+  /// order once it is done, and a refusal of the first move drops all three, newest first.
+  @Test(arguments: [true, false])
+  func aChainWaitsBehindTheMoveAndIsDroppedAsAWhole(refused: Bool) async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await syncedAccount(harness, server)
+    let message = try await stored(harness.database, account, "INBOX", uid: 2)
+    let inbox = try await mailboxID(harness.database, account, "INBOX")
+    let archive = try await mailboxID(harness.database, account, "Archive")
+    let junk = try await mailboxID(harness.database, account, "Junk")
+    let first = try await harness.database.record(.move(to: archive), on: [message.id])
+    try await harness.database.record(.setFlag(.flagged, true), on: [message.id])
+    try await harness.database.record(.move(to: junk), on: [message.id])
+    let queue = try await harness.database.pendingOperations(of: account.id)
+    #expect(queue.count == 3)
+    #expect(queue.dropFirst().allSatisfy { $0.uid == nil })
+    // The first attempt fails in a way that may pass: nothing behind it is sent.
+    server.failNext(.moveMessages, with: transient())
+    try await harness.syncOnce(account)
+    #expect(writes(server).count == 1)
+
+    if refused { server.failNext(.moveMessages, with: MailOperationTests.refusal) }
+    try await harness.syncOnce(account)
+    #expect(try await harness.database.pendingOperations(of: account.id).isEmpty)
+    if refused {
+      let undone = try await harness.database.undoneActions(of: account.id)
+      #expect(
+        undone.map(\.action) == [
+          .move(toPath: "Junk"), .setFlag(.flagged, true), .move(toPath: "Archive"),
+        ])
+      #expect(undone.allSatisfy { $0.droppedOperationID == first[0] && $0.reason == .refused })
+      let back = try #require(try await harness.database.message(message.id))
+      #expect(back.mailboxID == inbox)
+      #expect(back.uid == 2)
+      #expect(back.header.flags == [])
+    } else {
+      try await expectAllSent(harness.database, account)
+      let moved = try #require(try await harness.database.message(message.id))
+      #expect(moved.mailboxID == junk)
+      let uid = try #require(moved.uid)
+      #expect(server.header(uid: uid, in: "Junk")?.flags == [.flagged])
+      #expect(
+        writes(server).dropFirst() == [
+          .moveMessages("INBOX", uids: MessageUIDSet(uids: [2]), to: "Archive"),
+          .changeFlags("Archive", uids: MessageUIDSet(uids: [3]), FlagEdit(addFlags: .flagged)),
+          .moveMessages("Archive", uids: MessageUIDSet(uids: [3]), to: "Junk"),
+        ])
+    }
+    try await expectInSync(harness.database, account.id, server)
+  }
+}
+
+enum MailOperationTests {
+  static let refusal = MailProviderError(
+    .permanent, "the server said no", sessionEnded: false, reportedByServer: true)
+}
+
+// MARK: - The loop
+
+@Suite(.timeLimit(.minutes(1)))
+struct OperationLoopTests {
+  /// Two accounts at once: one account's send hangs; the other's queue is sent in order all
+  /// the same, as soon as the actions are recorded.
+  @Test func oneAccountsStuckOperationDoesNotHoldAnothersQueue() async throws {
+    let harness = try Harness()
+    let stuck = operationServer()
+    let other = operationServer()
+    let first = try await harness.addAccount("alice", server: stuck)
+    let second = try await harness.addAccount("bob", server: other)
+    await harness.engine.start()
+    _ = await harness.waitForPasses(first, 1)
+    _ = await harness.waitForPasses(second, 1)
+
+    stuck.hangNext(.changeFlags)
+    let stuckMessage = try await stored(harness.database, first, "INBOX", uid: 1)
+    try await harness.engine.record(.setFlag(.seen, true), on: [stuckMessage.id])
+    await stuck.waitForHangingCalls()
+
+    let archive = try await mailboxID(harness.database, second, "Archive")
+    let one = try await stored(harness.database, second, "INBOX", uid: 1)
+    let two = try await stored(harness.database, second, "INBOX", uid: 2)
+    let three = try await stored(harness.database, second, "INBOX", uid: 3)
+    try await harness.engine.record(.setFlag(.seen, true), on: [one.id])
+    try await harness.engine.record(.move(to: archive), on: [three.id])
+    try await harness.engine.record(.setFlag(.flagged, true), on: [two.id])
+    await harness.waitUntil { _ in writes(other).count == 3 }
+    let database = harness.database
+    let secondID = second.id
+    await harness.waitUntil { status in
+      status.accounts[secondID]?.operations.pendingCount == 0
+    }
+    #expect(try await database.pendingOperations(of: second.id).isEmpty)
+    #expect(
+      writes(other) == [
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: [1]), FlagEdit(addFlags: .seen)),
+        .moveMessages("INBOX", uids: MessageUIDSet(uids: [3]), to: "Archive"),
+        .changeFlags("INBOX", uids: MessageUIDSet(uids: [2]), FlagEdit(addFlags: .flagged)),
+      ])
+    #expect(stuck.hangingCalls == 1)
+    #expect(try await database.pendingOperations(of: first.id).count == 1)
+    #expect(harness.engine.status.accounts[secondID]?.finishedPasses == 1)
+    await harness.engine.stop()
+    #expect(try await database.pendingOperations(of: first.id).count == 1)
+  }
+
+  /// A failure that may pass keeps the operation and tries again after the usual backoff,
+  /// without a pass.
+  @Test func aFailureThatMayPassRetriesWithTheUsualBackoff() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await harness.addAccount(server: server)
+    await harness.engine.start()
+    _ = await harness.waitForPasses(account, 1)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    _ = await syncer.waitUntilWaiting()
+    let start = harness.clock.now
+
+    server.failNext(.changeFlags, with: transient())
+    let message = try await stored(harness.database, account, "INBOX", uid: 1)
+    try await harness.engine.record(.setFlag(.seen, true), on: [message.id])
+    let id = account.id
+    let failed = await harness.waitUntil { $0.accounts[id]?.operations.issue != nil }
+    let retryAt = start.addingTimeInterval(5)
+    #expect(failed.accounts[id]?.operations.nextAttempt == retryAt)
+    #expect(failed.accounts[id]?.operations.pendingCount == 1)
+    #expect(await syncer.waitUntilWaiting() == retryAt)
+
+    harness.clock.advance(to: retryAt)
+    let sent = await harness.waitUntil {
+      $0.accounts[id]?.operations == PendingOperationsStatus()
+    }
+    #expect(sent.accounts[id]?.finishedPasses == 1)
+    #expect(server.header(uid: 1, in: "INBOX")?.flags == [.seen])
+    await harness.engine.stop()
+  }
+
+  /// A failure that needs the user keeps the operation and waits: the account is held, and
+  /// nothing more is tried.
+  @Test func aFailureThatNeedsTheUserWaits() async throws {
+    let harness = try Harness()
+    let server = operationServer()
+    let account = try await harness.addAccount(server: server)
+    await harness.engine.start()
+    _ = await harness.waitForPasses(account, 1)
+
+    server.failNext(
+      .changeFlags,
+      with: MailProviderError(.authenticationRejected, "password changed", sessionEnded: true))
+    let message = try await stored(harness.database, account, "INBOX", uid: 1)
+    try await harness.engine.record(.setFlag(.seen, true), on: [message.id])
+    let id = account.id
+    let status = await harness.waitUntil {
+      if case .needsAttention = $0.accounts[id]?.activity { true } else { false }
+    }
+    #expect(
+      status.accounts[id]?.activity
+        == .needsAttention(SyncIssue(kind: .authenticationRejected, detail: "password changed")))
+    #expect(try await harness.database.pendingOperations(of: id).count == 1)
+    let sessions = server.sessionCount
+    await expectNoActivity(harness, server, sessions: sessions, passes: 1, account)
+    #expect(try await harness.database.pendingOperations(of: id).count == 1)
+    await harness.engine.stop()
+  }
+
+  /// Actions recorded by another process (straight into the store) are found by the check of
+  /// the queue while the account waits, and sent; a check that finds nothing new opens no
+  /// session.
+  @Test func actionsRecordedByAnotherProcessAreFoundAndSent() async throws {
+    var policy = SyncPolicy.testing
+    policy.pendingOperationCheckInterval = .seconds(5)
+    let harness = try Harness(policy: policy)
+    let server = operationServer()
+    let account = try await harness.addAccount(server: server)
+    await harness.engine.start()
+    _ = await harness.waitForPasses(account, 1)
+    let syncer = try #require(await harness.engine.syncer(account.id))
+    let start = harness.clock.now
+    #expect(await syncer.waitUntilWaiting() == start.addingTimeInterval(5))
+    #expect(server.sessionCount == 1)
+
+    // Nothing new: no session.
+    harness.clock.advance(by: .seconds(5))
+    await harness.clock.waitForSleepers()
+    #expect(await syncer.waitUntilWaiting() == start.addingTimeInterval(10))
+    #expect(server.sessionCount == 1)
+
+    let message = try await stored(harness.database, account, "INBOX", uid: 1)
+    try await harness.database.record(.setFlag(.seen, true), on: [message.id])
+    harness.clock.advance(by: .seconds(5))
+    await harness.waitUntil { _ in server.header(uid: 1, in: "INBOX")?.flags == [.seen] }
+    let id = account.id
+    #expect(harness.engine.status.accounts[id]?.finishedPasses == 1)
+    #expect(server.sessionCount == 2)
+    await harness.engine.stop()
+    #expect(try await harness.database.pendingOperations(of: id).isEmpty)
+  }
+}

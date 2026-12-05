@@ -72,9 +72,11 @@ public struct WriteSupport: Hashable, Sendable {
 /// Where a copy or a move put messages: their new UIDs in the target, when the backend says.
 public enum NewUIDs: Hashable, Sendable {
   /// The backend named the new UIDs. `uids` maps each source UID that was copied or moved to its
-  /// UID in the target, valid with `validity` (the target's). A requested UID absent from the
-  /// map did not exist: nothing was done to it. This is proof that each mapped message is in
-  /// the target.
+  /// UID in the target, valid with `validity` (the target's). This is proof that each mapped
+  /// message is in the target. A requested UID absent from the map is no proof of anything about
+  /// its message: it may not have existed, or (for a move of kind
+  /// ``WriteSupport/Move/copyThenRemove``) the backend did not name it as copied, and it may
+  /// still be in the source, untouched, with or without a copy in the target.
   case reported(validity: MailboxValidity, uids: [UInt32: UInt32])
   /// The backend accepted the work but gave no usable account of it: it cannot name new UIDs
   /// (an IMAP server without UIDPLUS), none of the requested messages existed (there was

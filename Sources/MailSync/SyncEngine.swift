@@ -4,7 +4,8 @@ import MailProvider
 import MailStore
 
 /// Keeps the local store equal to the server for every account, through the provider interface
-/// only. Read-only towards the server.
+/// only. The only changes it makes on the server are the user's own, recorded in the store and
+/// sent from its queue (0020; see ``record(_:on:)``).
 ///
 /// Each account syncs in its own task, one session at a time (0011): one account failing,
 /// hanging or being slow never holds up another. An account syncs when it starts, then
@@ -201,6 +202,84 @@ public actor SyncEngine {
     }
   }
 
+  // MARK: The user's changes
+
+  /// Applies `action` to `messages` in the local store at once, and sends it to the server
+  /// soon (0020): right away while the account waits between passes after a successful one,
+  /// otherwise before its next pass. Works when the engine is stopped too: the action is then
+  /// sent once it runs (by this process, or by the one that syncs).
+  ///
+  /// Actions that cannot be sent are undone in the store and reported there
+  /// (``MailStore/MailDatabase/undoneActions(of:)``).
+  ///
+  /// - Returns: The operations queued or merged into, in order.
+  /// - Throws: The store's errors (see ``MailStore/MailDatabase/record(_:on:)``); nothing is
+  ///   recorded then.
+  @discardableResult
+  public func record(_ action: MessageAction, on messages: [MessageID]) async throws
+    -> [PendingOperationID]
+  {
+    var accounts = Set<AccountID>()
+    for message in messages {
+      if let found = try await context.database.message(message) {
+        accounts.insert(found.accountID)
+      }
+    }
+    let recorded = try await context.database.record(action, on: messages)
+    for account in accounts { await syncers[account]?.sendSoon() }
+    return recorded
+  }
+
+  /// Deletes `messages` as the user means it (0020): a message outside the Trash is moved to
+  /// its account's Trash (the mailbox with the trash role); a message in the Trash is removed
+  /// for good, which callers confirm with the user first. Recorded and sent as
+  /// ``record(_:on:)`` does, one transaction per account and kind of action.
+  ///
+  /// - Returns: The operations queued, in order.
+  /// - Throws: ``MessageDeletionError`` for an account without a Trash, before anything is
+  ///   recorded; ``MailStore/MailStoreError/messageNotFound(_:)`` for a message not shown; the
+  ///   store's errors.
+  @discardableResult
+  public func delete(_ messages: [MessageID]) async throws -> [PendingOperationID] {
+    var trashes: [AccountID: MailboxID] = [:]
+    var groups: [(action: MessageAction, messages: [MessageID])] = []
+    func add(_ action: MessageAction, _ message: MessageID) {
+      if let index = groups.firstIndex(where: { $0.action == action }) {
+        groups[index].messages.append(message)
+      } else {
+        groups.append((action, [message]))
+      }
+    }
+    for message in messages {
+      guard let found = try await context.database.message(message) else {
+        throw MailStoreError.messageNotFound(message)
+      }
+      let trash: MailboxID
+      if let known = trashes[found.accountID] {
+        trash = known
+      } else {
+        guard
+          let mailbox = try await context.database.mailboxes(of: found.accountID)
+            .first(where: { $0.mailbox.role == .trash })
+        else { throw MessageDeletionError(.noTrash, account: found.accountID) }
+        trash = mailbox.id
+        trashes[found.accountID] = trash
+      }
+      add(found.mailboxID == trash ? .remove : .move(to: trash), message)
+    }
+    var recorded: [PendingOperationID] = []
+    for group in groups { recorded += try await record(group.action, on: group.messages) }
+    return recorded
+  }
+
+  /// Sends the queue of the user's changes of one account, or of every account when `account`
+  /// is `nil`, without waiting for a backoff: for a process that recorded actions in the store
+  /// directly. Returns at once.
+  public func sendPendingOperations(of account: AccountID? = nil) async {
+    let targets = account.map { syncers[$0].map { [$0] } ?? [] } ?? Array(syncers.values)
+    for syncer in targets { await syncer.sendNow() }
+  }
+
   // MARK: Status
 
   /// Where sync stands now.
@@ -289,4 +368,26 @@ public actor SyncEngine {
 
   /// The store of body files, for tests.
   var bodyStore: BodyStore? { context.bodies }
+}
+
+/// Why ``SyncEngine/delete(_:)`` cannot delete a message.
+public struct MessageDeletionError: Error, Hashable, Sendable {
+  /// What prevents it.
+  public enum Kind: Hashable, Sendable {
+    /// The account has no mailbox with the trash role, so a deletion would remove the message
+    /// for good without a way back (0020); the core refuses rather than guess. Removing for
+    /// good stays available as ``MailStore/MessageAction/remove``.
+    case noTrash
+  }
+
+  /// What prevents it.
+  public var kind: Kind
+  /// The account concerned.
+  public var account: AccountID
+
+  /// Creates a value.
+  public init(_ kind: Kind, account: AccountID) {
+    self.kind = kind
+    self.account = account
+  }
 }
