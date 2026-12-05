@@ -173,9 +173,11 @@ struct DeleteCommand: RunnableCommand {
     abstract: "Delete messages: move them to their account's Trash.",
     discussion: """
       A message moves to its account's Trash: the mailbox the server marks as Trash, or, when \
-      the server marks none, the one chosen with --trash (remembered for the account). Without \
-      a Trash the command refuses, and nothing changes: give --trash, or --for-good. A message \
-      already in the Trash is removed for good only with --for-good.
+      the server marks none, the one chosen with --trash (remembered for the account). Where \
+      the Trash cannot take a message (it is already in its Trash, or its account has no \
+      Trash), deleting removes it for good: the command then refuses, and nothing changes, \
+      unless --for-good confirms it. With --for-good, those messages are removed for good, and \
+      every other message of the call still moves to its Trash.
 
       \(actionDiscussion)
       """)
@@ -185,14 +187,15 @@ struct DeleteCommand: RunnableCommand {
   @Option(
     help: ArgumentHelp(
       "For an account whose server marks no mailbox as Trash: use the mailbox at this path as "
-        + "its Trash, now and later (remembered for the account).",
+        + "its Trash, now and later (remembered for the account once the call goes ahead).",
       valueName: "path"))
   var trash: String?
 
   @Flag(
     help: ArgumentHelp(
-      "Remove the messages for good, wherever they are, without moving them to the Trash. There "
-        + "is no way back."))
+      "Confirm removing for good the messages the Trash cannot take: those already in their "
+        + "Trash, and those of an account without a Trash. There is no way back. The other "
+        + "messages still move to their Trash."))
   var forGood = false
 
   @Argument(help: messageIDsHelp)
@@ -200,56 +203,250 @@ struct DeleteCommand: RunnableCommand {
 
   mutating func validate() throws {
     try MessageIDs.validate(messages)
-    if trash != nil, forGood {
-      throw ValidationError("--trash and --for-good do not go together.")
-    }
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     let action = try await ActionRun.prepare(MessageIDs.parse(messages), context)
-    if let trash { try await choose(trash, action, context) }
-    let ids = action.ids
+    let plan = try await DeletePlan(action, trashPath: trash, context)
+    if !forGood, let refusal = plan.refusal() { throw refusal }
+    let restore = try await plan.storeChoices(action, context)
+    // Messages of accounts with a Trash: moved there, or removed for good when already there
+    // (confirmed by --for-good). Messages of accounts without one: removed for good.
+    let withTrash = action.ids.filter { plan.place[$0] != .noTrash }
+    let withoutTrash = action.ids.filter { plan.place[$0] == .noTrash }
     let forGood = forGood
-    let result = try await action.run(context) { engine in
-      if forGood { try await engine.removeForGood(ids) } else { try await engine.delete(ids) }
+    let engine = action.engine
+    let split: Split
+    let interrupted: Bool
+    do {
+      (split, interrupted) = try await Cancellable.run(context) {
+        try await Self.delete(withTrash, removing: withoutTrash, forGood: forGood, engine)
+      }
+    } catch {
+      await restore()
+      throw action.explain(error)
     }
-    let count = MessageIDs.count(ids.count)
+    var operations: [PendingOperationID] = []
+    var delivery: [AccountID: ActionDelivery] = [:]
+    for result in [split.toTrash, split.removed].compactMap({ $0 }) {
+      operations += result.operations
+      delivery.merge(result.delivery) { _, new in new }
+    }
+    let notRecorded = split.removed == nil ? withoutTrash : []
+    let done = action.ids.filter { !notRecorded.contains($0) }
+    var counts: [AccountID: DeleteCounts] = [:]
+    for id in done {
+      guard let account = action.messages[id]?.accountID else { continue }
+      if plan.place[id] == .toTrash {
+        counts[account, default: DeleteCounts()].movedToTrash += 1
+      } else {
+        counts[account, default: DeleteCounts()].removedForGood += 1
+      }
+    }
+    let moved = done.filter { plan.place[$0] == .toTrash }.count
+    let removed = done.count - moved
+    let summary: HumanText =
+      if removed == 0 {
+        "Moved \(MessageIDs.count(moved)) to the Trash."
+      } else if moved == 0 {
+        "Removed \(MessageIDs.count(removed)) for good."
+      } else {
+        "Deleted \(MessageIDs.count(done.count)): \(moved) moved to the Trash, \(removed) "
+          + "removed for good."
+      }
+    var failure = split.failure.map { action.explain($0) }
+    if split.interrupted {
+      failure = CLIError(
+        .interrupted,
+        "Interrupted before \(DeletePlan.named(notRecorded)) could be removed for good; "
+          + "\(notRecorded.count == 1 ? "it was" : "they were") not changed.")
+    }
     return try await action.report(
-      result, name: forGood ? "removeForGood" : "delete",
-      summary: forGood ? "Removed \(count) for good." : "Moved \(count) to the Trash.", context)
+      ActionRun.Outcome(
+        result: ActionResult(operations: operations, delivery: delivery),
+        interrupted: interrupted || split.interrupted, failure: failure,
+        notRecorded: failure == nil ? [] : notRecorded),
+      name: "delete", summary: summary, counts: counts, context)
   }
 
-  /// Makes the mailbox at `path` the Trash of each account of the messages whose server marks
-  /// none. Every such account must have it; an account with a marked Trash keeps that one.
-  private func choose(_ path: String, _ action: ActionRun, _ context: CommandContext)
-    async throws
-  {
-    var chosen: [(Account, MailboxID)] = []
+  /// What the two parts of a delete came to: the messages of accounts with a Trash, and those
+  /// removed for good in accounts without one.
+  struct Split: Sendable {
+    var toTrash: ActionResult?
+    var removed: ActionResult?
+    /// SIGINT or SIGTERM came between the two parts: the second was not recorded.
+    var interrupted = false
+    /// Why the second part failed, after the first was recorded (nothing of it recorded).
+    var failure: (any Error & Sendable)?
+  }
+
+  /// Records and sends the delete in two engine calls, as the engine has no single call for
+  /// both: `withTrash` with ``MailEngine/delete(_:confirmingRemoval:)``, then `removing` (the
+  /// messages of accounts without a Trash) with ``MailEngine/removeForGood(_:)``. The plan was
+  /// checked against the store before either.
+  static func delete(
+    _ withTrash: [MessageID], removing: [MessageID], forGood: Bool, _ engine: MailEngine
+  ) async throws -> Split {
+    var split = Split()
+    if !withTrash.isEmpty {
+      split.toTrash = try await engine.delete(withTrash, confirmingRemoval: forGood)
+    }
+    guard !removing.isEmpty else { return split }
+    if split.toTrash == nil {
+      split.removed = try await engine.removeForGood(removing)
+    } else if Task.isCancelled {
+      split.interrupted = true
+    } else {
+      do {
+        split.removed = try await engine.removeForGood(removing)
+      } catch {
+        split.failure = error
+      }
+    }
+    return split
+  }
+}
+
+/// What a delete does to each message, read from the store before anything is recorded.
+struct DeletePlan: Sendable {
+  enum Place: Sendable, Equatable {
+    /// Moves to its account's Trash.
+    case toTrash
+    /// Already in its account's Trash: removed for good.
+    case inTrash
+    /// Its account has no Trash: removed for good.
+    case noTrash
+  }
+
+  private(set) var place: [MessageID: Place] = [:]
+  /// The Trash to choose (from --trash) for accounts whose server marks none.
+  private(set) var choices: [(account: Account, mailbox: MailboxID)] = []
+  private let ids: [MessageID]
+  private let accounts: [Account]
+  private let messages: [MessageID: Message]
+  private let trashPath: String?
+
+  init(_ action: ActionRun, trashPath: String?, _ context: CommandContext) async throws {
+    ids = action.ids
+    accounts = action.accounts
+    messages = action.messages
+    self.trashPath = trashPath
+    var trashes: [AccountID: MailboxID] = [:]
     for account in action.accounts {
       let mailboxes = try await action.database.mailboxes(of: account.id)
       if let marked = mailboxes.first(where: { $0.mailbox.role == .trash }) {
-        context.note(
-          "\(account.emailAddress): its server marks \(marked.mailbox.path) as Trash, which is "
-            + "used; --trash is not.")
-        continue
+        trashes[account.id] = marked.id
+        if trashPath != nil {
+          context.note(
+            "\(account.emailAddress): its server marks \(marked.mailbox.path) as Trash, which is "
+              + "used; --trash is not.")
+        }
+      } else if let trashPath {
+        guard let found = mailboxes.first(where: { $0.mailbox.path == trashPath }) else {
+          throw CLIError(
+            .notFound,
+            "\(account.emailAddress) has no mailbox \"\(trashPath)\"; list them with "
+              + "`\(AppIdentity.name) mailboxes`.")
+        }
+        trashes[account.id] = found.id
+        choices.append((account, found.id))
+      } else if let chosen = try await action.database.chosenTrash(of: account.id),
+        mailboxes.contains(where: { $0.id == chosen })
+      {
+        trashes[account.id] = chosen
       }
-      guard let found = mailboxes.first(where: { $0.mailbox.path == path }) else {
-        throw CLIError(
-          .notFound,
-          "\(account.emailAddress) has no mailbox \"\(path)\"; list them with "
-            + "`\(AppIdentity.name) mailboxes`.")
-      }
-      chosen.append((account, found.id))
     }
-    for (account, mailbox) in chosen {
-      do {
-        try await action.engine.setChosenTrash(mailbox, for: account.id)
-      } catch {
-        throw action.explain(error)
-      }
-      context.note("\(account.emailAddress): \(path) is now its Trash.")
+    for id in action.ids {
+      guard let message = action.messages[id] else { continue }
+      place[id] =
+        switch trashes[message.accountID] {
+        case nil: .noTrash
+        case message.mailboxID: .inTrash
+        default: .toTrash
+        }
     }
   }
+
+  /// "message 4", "messages 4, 5".
+  static func named(_ ids: [MessageID]) -> String {
+    (ids.count == 1 ? "message " : "messages ") + ids.map(\.description).joined(separator: ", ")
+  }
+
+  /// Why the delete is refused without --for-good: it would remove messages for good. Names
+  /// them, and what --for-good does with the others.
+  func refusal() -> CLIError? {
+    let removed = ids.filter { place[$0] != .toTrash }
+    guard !removed.isEmpty else { return nil }
+    var reasons: [HumanText] = []
+    for account in accounts {
+      let mine = removed.filter { messages[$0]?.accountID == account.id }
+      let none = mine.filter { place[$0] == .noTrash }
+      let there = mine.filter { place[$0] == .inTrash }
+      if !none.isEmpty {
+        reasons.append(
+          "\(Self.named(none)) of \(account.emailAddress), which has no Trash (its server "
+            + "marks none, and none was chosen)")
+      }
+      if !there.isEmpty {
+        reasons.append("\(Self.named(there)), already in the Trash of \(account.emailAddress)")
+      }
+    }
+    let others = ids.filter { place[$0] == .toTrash }
+    let noTrash = removed.contains { place[$0] == .noTrash }
+    var text: HumanText = "Deleting would remove for good "
+    for (index, reason) in reasons.enumerated() {
+      text = text + (index == 0 ? "" : "; ") + reason
+    }
+    let pronoun = removed.count == 1 ? "it" : "them"
+    text =
+      text + ". Nothing was changed. Pass --for-good to remove \(pronoun) for good (there is "
+      + "no way back)"
+    text =
+      text
+      + (others.isEmpty
+        ? "."
+        : "; with it, \(Self.named(others)) still \(others.count == 1 ? "moves" : "move") to "
+          + "the Trash.")
+    if noTrash {
+      text =
+        text
+        + " Or choose the Trash of an account without one with --trash PATH (remembered for "
+        + "the account; `\(AppIdentity.name) mailboxes` lists the paths)."
+    }
+    return CLIError(noTrash ? .noTrash : .confirmationNeeded, text)
+  }
+
+  /// Stores the Trash chosen with --trash, once the call goes ahead. Returns what puts the
+  /// earlier choices back, for a call that then records nothing.
+  func storeChoices(_ action: ActionRun, _ context: CommandContext) async throws
+    -> @Sendable () async -> Void
+  {
+    let engine = action.engine
+    var earlier: [(AccountID, MailboxID?)] = []
+    for (account, mailbox) in choices {
+      do {
+        let previous = try await engine.chosenTrash(of: account.id)
+        try await engine.setChosenTrash(mailbox, for: account.id)
+        earlier.append((account.id, previous))
+      } catch {
+        for (id, previous) in earlier { try? await engine.setChosenTrash(previous, for: id) }
+        throw action.explain(error)
+      }
+    }
+    for (account, _) in choices {
+      context.note("\(account.emailAddress): \(trashPath ?? "") is now its Trash.")
+    }
+    let restore = earlier
+    return {
+      for (id, previous) in restore { try? await engine.setChosenTrash(previous, for: id) }
+    }
+  }
+}
+
+/// How many messages of an account a delete moved to the Trash and removed for good.
+struct DeleteCounts: Sendable {
+  var movedToTrash = 0
+  var removedForGood = 0
 }
 
 // MARK: - Running an action
@@ -290,6 +487,8 @@ struct ActionRun: Sendable {
   let store: ObservedCredentialStore
   /// The messages' accounts, in the order of the messages given.
   let accounts: [Account]
+  /// The messages as the store shows them before the action.
+  let messages: [MessageID: Message]
 
   /// Finds the messages `ids` and their accounts; fails with `notFound` for an unknown one
   /// before anything is recorded.
@@ -297,17 +496,19 @@ struct ActionRun: Sendable {
     let database = try await context.openDatabase()
     let all = try await database.accounts()
     var accounts: [Account] = []
+    var messages: [MessageID: Message] = [:]
     for id in ids {
       guard let message = try await database.message(id) else { throw unknown(id) }
       guard let account = all.first(where: { $0.id == message.accountID }) else {
         throw unknown(id)
       }
+      messages[id] = message
       if !accounts.contains(where: { $0.id == account.id }) { accounts.append(account) }
     }
     let store = try context.credentialStore()
     return ActionRun(
       ids: ids, database: database, engine: context.engine(database: database, store: store),
-      store: store, accounts: accounts)
+      store: store, accounts: accounts, messages: messages)
   }
 
   /// A message id the store does not show.
@@ -322,6 +523,10 @@ struct ActionRun: Sendable {
   struct Outcome: Sendable {
     var result: ActionResult
     var interrupted: Bool
+    /// Why part of the call was not recorded, after another part was (a delete in two parts).
+    var failure: CLIError? = nil
+    /// The messages of the call that part concerns.
+    var notRecorded: [MessageID] = []
   }
 
   /// Runs `action` with this run's engine. SIGINT or SIGTERM cancels it: before it is recorded
@@ -354,22 +559,23 @@ struct ActionRun: Sendable {
           + "was changed.")
     case MailStoreError.invalidAction(let reason):
       return CLIError(.failed, "The action cannot be taken: \(reason). Nothing was changed.")
+    // The delete checks these against the store first; the engine finds them only when the
+    // store changed meanwhile (another process synced).
     case let error as MessageDeletionError:
       let email = accounts.first { $0.id == error.account }?.emailAddress ?? "\(error.account)"
       switch error.kind {
       case .noTrash:
         return CLIError(
           .noTrash,
-          "\(email) has no Trash: its server marks no mailbox as Trash, and none was chosen, so "
-            + "deleting would remove the messages for good. Nothing was changed. Choose the "
-            + "account's Trash with --trash PATH (remembered; `\(AppIdentity.name) mailboxes` "
-            + "lists the paths), or remove the messages for good with --for-good.")
+          "\(email) has no Trash any more (its server's mailboxes changed meanwhile), so "
+            + "deleting would remove its messages for good. Nothing was changed. Run the "
+            + "command again to see which messages that concerns.")
       case .removalNotConfirmed:
         return CLIError(
           .confirmationNeeded,
-          "Messages of \(email) are already in its Trash, where deleting removes them for good. "
-            + "Nothing was changed. Pass --for-good to remove them for good (there is no way "
-            + "back).")
+          "Messages of \(email) are in its Trash now (moved there meanwhile), where deleting "
+            + "removes them for good. Nothing was changed. Run the command again to see which "
+            + "messages that concerns.")
       }
     case let error as DataDirectoryLockError:
       return CLIError(error)
@@ -381,25 +587,38 @@ struct ActionRun: Sendable {
   /// Writes what became of the action, and returns the exit status: 1 when the server could
   /// not apply some of it (undone), 130 when interrupted, 0 otherwise (sent, or queued).
   func report(
-    _ outcome: Outcome, name: String, summary: HumanText, _ context: CommandContext
+    _ outcome: Outcome, name: String, summary: HumanText,
+    counts: [AccountID: DeleteCounts] = [:], _ context: CommandContext
   ) async throws -> Int32 {
     let result = outcome.result
     let deliveries = accounts.compactMap { account in
-      result.delivery[account.id].map { Delivery(account: account, delivery: $0, store: store) }
+      result.delivery[account.id].map {
+        Delivery(account: account, delivery: $0, store: store, counts: counts[account.id])
+      }
     }
     let undone = deliveries.contains { !$0.undone.isEmpty }
     let status =
       outcome.interrupted
-      ? ExitStatus.interrupted : (undone ? ExitStatus.failure : ExitStatus.success)
+      ? ExitStatus.interrupted
+      : (undone || outcome.failure != nil ? ExitStatus.failure : ExitStatus.success)
     if context.json {
       context.printDocument(
         JSONOutput.ActionDocument(
           action: name, messages: ids.map(\.description), operations: result.operations.count,
-          interrupted: outcome.interrupted, accounts: deliveries.map(\.json)))
+          interrupted: outcome.interrupted, accounts: deliveries.map(\.json),
+          error: outcome.failure.map {
+            JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message.raw)
+          },
+          notRecorded: outcome.notRecorded.isEmpty
+            ? nil : outcome.notRecorded.map(\.description)))
       return status
     }
     context.printLine(result.operations.isEmpty ? "Nothing to change." : summary)
     for delivery in deliveries { delivery.print(context) }
+    if let failure = outcome.failure {
+      context.printLine(
+        "Not recorded: \(DeletePlan.named(outcome.notRecorded)). \(failure.message)", style: .red)
+    }
     if undone {
       context.note(
         "Undone actions stay listed in `\(AppIdentity.name) status` until dismissed "
@@ -414,14 +633,27 @@ struct ActionRun: Sendable {
 
 /// What became of an action (or a send) in one account, for output.
 struct Delivery: Sendable {
+  /// An action just recorded, or a send of the queue (`status --send`).
+  enum Kind: Sendable {
+    case action, send
+  }
+
   let account: Account
   let delivery: ActionDelivery
   /// Why the queue waits, explained, for ``MailEngine/ActionDelivery/queued(_:)`` with an issue.
   let error: CLIError?
+  /// For a delete: what it did to the account's messages.
+  let counts: DeleteCounts?
+  let kind: Kind
 
-  init(account: Account, delivery: ActionDelivery, store: ObservedCredentialStore) {
+  init(
+    account: Account, delivery: ActionDelivery, store: ObservedCredentialStore,
+    counts: DeleteCounts? = nil, kind: Kind = .action
+  ) {
     self.account = account
     self.delivery = delivery
+    self.counts = counts
+    self.kind = kind
     if case .queued(let issue?) = delivery {
       error = store.explain(issue, for: account)
     } else {
@@ -448,34 +680,55 @@ struct Delivery: Sendable {
     JSONOutput.AccountDelivery(
       account: account.id.description, email: account.emailAddress, result: result,
       error: error.map { JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message.raw) },
-      undone: undone.map(JSONOutput.Undone.init))
+      undone: undone.map(JSONOutput.Undone.init), movedToTrash: counts?.movedToTrash,
+      removedForGood: counts?.removedForGood)
   }
 
   /// Writes the account's line, and the actions undone.
   func print(_ context: CommandContext) {
-    let email = account.emailAddress
-    switch delivery {
-    case .sent(let undone) where undone.isEmpty:
-      context.printLine("\(email): sent to the server.")
-    case .sent(let undone):
+    var who: HumanText = "\(account.emailAddress)"
+    if let counts {
+      var parts: [String] = []
+      if counts.movedToTrash > 0 { parts.append("\(counts.movedToTrash) moved to the Trash") }
+      if counts.removedForGood > 0 { parts.append("\(counts.removedForGood) removed for good") }
+      who = who + " (\(parts.joined(separator: ", ")))"
+    }
+    let sync = "`\(AppIdentity.name) sync`"
+    switch (delivery, kind) {
+    case (.sent(let undone), .action) where undone.isEmpty:
+      context.printLine(who + ": sent to the server.")
+    case (.sent(let undone), .send) where undone.isEmpty:
+      context.printLine(who + ": the queue was sent to the server.")
+    case (.sent(let undone), _):
       let what = undone.count == 1 ? "1 action" : "\(undone.count) actions"
       context.printLine(
-        "\(email): the server could not apply \(what), undone on this device:", style: .red)
+        who + ": the server could not apply \(what), undone on this device:", style: .red)
       UndoneReport.print(undone, context)
-    case .queued(nil):
+    case (.queued(nil), .action):
       context.printLine(
-        "\(email): recorded; part of it is still queued, and the next `\(AppIdentity.name) sync` "
-          + "completes it (a move is completed once a sync of its target mailbox finds the "
-          + "message).")
-    case .queued(.some):
+        who + ": recorded; part of it is still queued, and the next \(sync) completes it (a move "
+          + "is completed once a sync of its target mailbox finds the message).")
+    case (.queued(nil), .send):
       context.printLine(
-        "\(email): recorded, not sent yet; the next `\(AppIdentity.name) sync` (or action on this "
-          + "account) sends it. \(error?.message ?? "")", style: .yellow)
-    case .leftForSyncingProcess:
+        who + ": sent; part of the queue waits for the next \(sync) (a move is completed once a "
+          + "sync of its target mailbox finds the message).")
+    case (.queued(.some), .action):
       context.printLine(
-        "\(email): recorded and queued for the syncing process: another \(AppIdentity.name) "
+        who + ": recorded, not sent yet; the next \(sync) (or action on this account) sends it. "
+          + "\(error?.message ?? "")", style: .yellow)
+    case (.queued(.some), .send):
+      context.printLine(
+        who + ": the queue could not be sent and waits for the next \(sync) (or action on this "
+          + "account). \(error?.message ?? "")", style: .yellow)
+    case (.leftForSyncingProcess, .action):
+      context.printLine(
+        who + ": recorded and queued for the syncing process: another \(AppIdentity.name) "
           + "process is syncing this data directory (for example a sync with --watch), and sends "
           + "it.")
+    case (.leftForSyncingProcess, .send):
+      context.printLine(
+        who + ": the queue is left to the syncing process: another \(AppIdentity.name) process "
+          + "is syncing this data directory (for example a sync with --watch), and sends it.")
     }
   }
 }

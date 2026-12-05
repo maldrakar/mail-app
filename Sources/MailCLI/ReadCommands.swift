@@ -61,7 +61,7 @@ struct StatusCommand: RunnableCommand {
   }
 
   struct Send: Encodable {
-    /// `sent`, `queued` or `leftForSyncingProcess`.
+    /// `sent`, `queued`, `leftForSyncingProcess`, or `nothingToSend` (the queue was empty).
     var result: String
     /// Why the queue waits (with `queued`).
     var error: JSONOutput.ErrorInfo?
@@ -80,8 +80,13 @@ struct StatusCommand: RunnableCommand {
     let accounts = try AccountSelection.select(account, from: try await database.accounts())
     // Sending takes the data directory's lock itself (as an action does): no lock here.
     var sent: [AccountID: Delivery] = [:]
+    /// With --send: the accounts whose queue was empty before the send.
+    var nothingToSend: Set<AccountID> = []
     var interrupted = false
     if send, !accounts.isEmpty {
+      for account in accounts where try await database.pendingOperations(of: account.id).isEmpty {
+        nothingToSend.insert(account.id)
+      }
       let store = try context.credentialStore()
       let engine = context.engine(database: database, store: store)
       let one = account == nil ? nil : accounts.first?.id
@@ -93,9 +98,10 @@ struct StatusCommand: RunnableCommand {
       } catch let error as DataDirectoryLockError {
         throw CLIError(error)
       }
-      for account in accounts {
+      for account in accounts where !nothingToSend.contains(account.id) {
         guard let delivery = deliveries[account.id] else { continue }
-        sent[account.id] = Delivery(account: account, delivery: delivery, store: store)
+        sent[account.id] = Delivery(
+          account: account, delivery: delivery, store: store, kind: .send)
       }
     }
     let engine = context.localEngine(database: database)
@@ -121,9 +127,10 @@ struct StatusCommand: RunnableCommand {
           bodies: JSONOutput.Bodies(try await engine.bodyDownloadStatus(of: account.id)),
           operations: Operations(
             pending: try await database.pendingOperations(of: account.id).count,
-            send: sent[account.id].map {
-              Send(result: $0.result, error: $0.json.error)
-            }, undone: report.map(JSONOutput.Undone.init))))
+            send: nothingToSend.contains(account.id)
+              ? Send(result: "nothingToSend")
+              : sent[account.id].map { Send(result: $0.result, error: $0.json.error) },
+            undone: report.map(JSONOutput.Undone.init))))
     }
     let shown = accounts.flatMap { undone[$0.id] ?? [] }
     if dismiss, !shown.isEmpty {

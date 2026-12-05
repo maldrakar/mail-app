@@ -73,6 +73,13 @@ extension CLIServerTests {
     let removed = try client.run(["delete", "--for-good", third.id])
     #expect(removed.status == 0, "\(removed.output)\(removed.errors)")
     #expect(try server.messageCount("Trash", of: server.alice) == trashBefore)
+    // --for-good confirms only what the Trash cannot take: an inbox message still moves there.
+    let bobsTrash = try server.messageCount("Trash", of: server.bob)
+    let bobDeleted = try client.run(["delete", "--for-good", bobs.id])
+    #expect(bobDeleted.status == 0, "\(bobDeleted.output)\(bobDeleted.errors)")
+    #expect(bobDeleted.output.hasPrefix("Moved 1 message to the Trash."), "\(bobDeleted.output)")
+    #expect(try server.messageCount("Trash", of: server.bob) == bobsTrash + 1)
+    #expect(try !server.uids("INBOX", of: server.bob).contains(bobs.uid))
 
     // Nothing waits, and a sync finds the server as the client left it.
     let status = try json(try client.run(["status", "--json"]).output)

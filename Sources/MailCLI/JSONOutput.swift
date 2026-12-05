@@ -110,7 +110,7 @@ enum JSONOutput {
 
   /// What an action command did (`mark`, `move`, `delete`).
   struct ActionDocument: Encodable {
-    /// `markRead`, `markUnread`, `flag`, `unflag`, `move`, `delete` or `removeForGood`.
+    /// `markRead`, `markUnread`, `flag`, `unflag`, `move` or `delete`.
     var action: String
     /// The messages' ids, as given (each once).
     var messages: [String]
@@ -119,6 +119,10 @@ enum JSONOutput {
     /// Whether SIGINT or SIGTERM cut the sending short (what was not sent stays queued).
     var interrupted: Bool
     var accounts: [AccountDelivery]
+    /// Why part of the call was not recorded after another part was (a delete in two parts).
+    var error: ErrorInfo?
+    /// The messages that part concerns.
+    var notRecorded: [String]?
   }
 
   /// What became of an action, or of a send of the queue, in one account.
@@ -131,6 +135,9 @@ enum JSONOutput {
     var error: ErrorInfo?
     /// The actions the server could not apply, undone (with `sent`).
     var undone: [Undone]
+    /// With `delete`: the account's messages moved to the Trash, and removed for good.
+    var movedToTrash: Int?
+    var removedForGood: Int?
   }
 
   /// An entry of the report of undone actions.

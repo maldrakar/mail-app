@@ -136,7 +136,9 @@ struct ActionCommandTests {
     let deleted = await harness.run(["delete", try #require(found["Message 3"])])
     #expect(deleted.status == 0, "\(deleted.errors)")
     #expect(
-      deleted.output == "Moved 1 message to the Trash.\nalice@example.test: sent to the server.\n")
+      deleted.output
+        == "Moved 1 message to the Trash.\n"
+        + "alice@example.test (1 moved to the Trash): sent to the server.\n")
     #expect(alice.uids(in: "Trash").count == 1)
     #expect(alice.uids(in: "INBOX").isEmpty)
     // The moved messages keep their ids, in their new mailboxes.
@@ -167,7 +169,8 @@ struct ActionCommandTests {
     (["mark", "--flagged"], "Flagged 1 message."),
     (["move", "--to", "Archive"], "Moved 1 message to Archive."),
     (["delete"], "Moved 1 message to the Trash."),
-    (["delete", "--for-good"], "Removed 1 message for good."),
+    // A message outside the Trash still moves there with --for-good.
+    (["delete", "--for-good"], "Moved 1 message to the Trash."),
   ])
   func eachActionIsOnlyRecordedWhileAnotherProcessSyncs(
     command: [String], summary: String
@@ -180,10 +183,11 @@ struct ActionCommandTests {
     let result = try await runWhileLocked(harness, command + [id])
     #expect(result.status == 0, "\(result.errors)")
     #expect(result.output.hasPrefix(summary + "\n"), "\(result.output)")
+    #expect(result.output.contains("\nalice@example.test"), "\(result.output)")
     #expect(
       result.output.contains(
-        "alice@example.test: recorded and queued for the syncing process: another mail-app "
-          + "process is syncing this data directory"), "\(result.output)")
+        ": recorded and queued for the syncing process: another mail-app process is syncing "
+          + "this data directory"), "\(result.output)")
     #expect(!wrote(alice), "nothing is sent while another process holds the lock")
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
     let human = await harness.run(["status"])
@@ -275,7 +279,11 @@ struct ActionCommandTests {
     #expect((send["error"] as? [String: Any])?["code"] as? String == "network")
     let humanStatus = await harness.run(["status", "--send"])
     #expect(humanStatus.status == 0)
-    #expect(humanStatus.output.contains("recorded, not sent yet"), "\(humanStatus.output)")
+    #expect(
+      humanStatus.output.contains(
+        "alice@example.test: the queue could not be sent and waits for the next `mail-app sync` "
+          + "(or action on this account). Could not reach"), "\(humanStatus.output)")
+    #expect(!humanStatus.output.contains("recorded"), "\(humanStatus.output)")
     #expect(!wrote(alice))
     #expect(alice.header(uid: 1, in: "INBOX")?.flags.contains(.seen) == false)
     // The local state shows the action at once.
@@ -284,8 +292,17 @@ struct ActionCommandTests {
     #expect(message?["flags"] as? [String] == ["seen", "flagged"])
 
     harness.failConnections(to: "imap.example.test", with: nil)
+    let humanSent = await harness.run(["status", "--send"])
+    #expect(humanSent.status == 0)
+    #expect(
+      humanSent.output.contains("alice@example.test: the queue was sent to the server."),
+      "\(humanSent.output)")
+    #expect(alice.header(uid: 1, in: "INBOX")?.flags == [.seen, .flagged])
+    // With an empty queue there is nothing to say.
+    let empty = await harness.run(["status", "--send"])
+    #expect(!empty.output.contains("alice@example.test:"), "\(empty.output)")
     let sent = try await operations(harness, ["--send"])["alice@example.test"]
-    #expect((sent?["send"] as? [String: Any])?["result"] as? String == "sent")
+    #expect((sent?["send"] as? [String: Any])?["result"] as? String == "nothingToSend")
     #expect(sent?["pending"] as? Int == 0)
     #expect(alice.header(uid: 1, in: "INBOX")?.flags == [.seen, .flagged])
   }
@@ -369,18 +386,23 @@ struct ActionCommandTests {
 
   // MARK: Delete and the Trash
 
+  /// The server's mailboxes without a Trash.
+  private let withoutTrash = [
+    FakeMailServer.mailbox("INBOX", role: .inbox), FakeMailServer.mailbox("Deleted"),
+  ]
+
   @Test func deleteRefusesWithoutATrashUntilToldWhatToDo() async throws {
-    let mailboxes = [
-      FakeMailServer.mailbox("INBOX", role: .inbox), FakeMailServer.mailbox("Deleted"),
-    ]
-    let alice = server(messages: 3, mailboxes: mailboxes)
+    let alice = server(messages: 2, mailboxes: withoutTrash)
     let harness = try await synced(["alice@example.test": alice])
     let found = try await ids(harness, "alice@example.test")
     let first = try #require(found["Message 1"])
 
     let refused = await harness.run(["delete", first])
     #expect(refused.status == 1)
-    #expect(refused.errors.contains("alice@example.test has no Trash"), "\(refused.errors)")
+    #expect(
+      refused.errors.contains(
+        "Deleting would remove for good message \(first) of alice@example.test, which has no "
+          + "Trash"), "\(refused.errors)")
     #expect(refused.errors.contains("--trash PATH") && refused.errors.contains("--for-good"))
     #expect(try errorCode(await harness.run(["delete", first, "--json"])) == "noTrash")
     #expect(!wrote(alice))
@@ -389,8 +411,6 @@ struct ActionCommandTests {
     let unknown = await harness.run(["delete", first, "--trash", "Bin"])
     #expect(unknown.status == 1)
     #expect(unknown.errors.contains("has no mailbox \"Bin\""))
-    let both = await harness.run(["delete", first, "--trash", "Deleted", "--for-good"])
-    #expect(both.status == 64)
 
     // Told which mailbox: it is the Trash from now on.
     let chosen = await harness.run(["delete", first, "--trash", "Deleted"])
@@ -400,12 +420,108 @@ struct ActionCommandTests {
     let later = await harness.run(["delete", try #require(found["Message 2"])])
     #expect(later.status == 0, "\(later.errors)")
     #expect(alice.uids(in: "Deleted").count == 2)
-
-    // Or removed for good, without a Trash.
-    let forGood = await harness.run(["delete", "--for-good", try #require(found["Message 3"])])
-    #expect(forGood.status == 0, "\(forGood.errors)")
     #expect(alice.uids(in: "INBOX").isEmpty)
-    #expect(alice.uids(in: "Deleted").count == 2)
+  }
+
+  @Test func aRefusedDeleteDoesNotKeepTheTrashChosen() async throws {
+    let alice = server(messages: 2, mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice])
+    let found = try await ids(harness, "alice@example.test")
+    let first = try #require(found["Message 1"])
+    try #require(await harness.run(["move", "--to", "Deleted", first]).status == 0)
+
+    // The message is already in the mailbox to become the Trash: deleting would remove it.
+    let refused = await harness.run(["delete", first, "--trash", "Deleted"])
+    #expect(refused.status == 1)
+    #expect(
+      try errorCode(await harness.run(["delete", first, "--trash", "Deleted", "--json"]))
+        == "confirmationNeeded")
+    #expect(refused.errors.contains("already in the Trash of alice@example.test"))
+    #expect(!refused.errors.contains("is now its Trash"), "\(refused.errors)")
+    #expect(alice.uids(in: "Deleted").count == 1)
+    // Nothing was kept: the account still has no Trash.
+    let second = await harness.run(["delete", try #require(found["Message 2"]), "--json"])
+    #expect(try errorCode(second) == "noTrash")
+    #expect(alice.uids(in: "INBOX").count == 1)
+  }
+
+  @Test func forGoodRemovesOnlyWhatTheTrashCannotTake() async throws {
+    // The probe: one message in the inbox, one already in the Trash.
+    let alice = server(messages: 2)
+    let harness = try await synced(["alice@example.test": alice])
+    let found = try await ids(harness, "alice@example.test")
+    let keep = try #require(found["Message 1"])
+    let old = try #require(found["Message 2"])
+    try #require(await harness.run(["delete", old]).status == 0)
+    #expect(alice.uids(in: "Trash").count == 1)
+
+    let refused = await harness.run(["delete", keep, old])
+    #expect(refused.status == 1)
+    #expect(
+      refused.errors.contains(
+        "Deleting would remove for good message \(old), already in the Trash of "
+          + "alice@example.test."), "\(refused.errors)")
+    #expect(
+      refused.errors.contains("with it, message \(keep) still moves to the Trash."),
+      "\(refused.errors)")
+    #expect(alice.uids(in: "INBOX").count == 1 && alice.uids(in: "Trash").count == 1)
+
+    let deleted = await harness.run(["delete", "--for-good", keep, old])
+    #expect(deleted.status == 0, "\(deleted.errors)")
+    #expect(
+      deleted.output
+        == "Deleted 2 messages: 1 moved to the Trash, 1 removed for good.\n"
+        + "alice@example.test (1 moved to the Trash, 1 removed for good): sent to the server.\n")
+    #expect(alice.uids(in: "INBOX").isEmpty)
+    #expect(alice.uids(in: "Trash").count == 1, "the inbox message is in the Trash")
+    let trash = try await ids(harness, "alice@example.test", mailbox: "Trash")
+    #expect(trash["Message 1"] == keep)
+    #expect(trash["Message 2"] == nil)
+  }
+
+  @Test func forGoodOnAMessageOutsideTheTrashMovesIt() async throws {
+    let alice = server()
+    let harness = try await synced(["alice@example.test": alice])
+    let id = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    let result = await harness.run(["delete", "--for-good", id, "--json"])
+    #expect(result.status == 0, "\(result.errors)")
+    let document = try json(result.output)
+    #expect(document["action"] as? String == "delete")
+    let delivery = try #require(try deliveries(result.output)["alice@example.test"])
+    #expect(delivery["movedToTrash"] as? Int == 1)
+    #expect(delivery["removedForGood"] as? Int == 0)
+    #expect(alice.uids(in: "Trash").count == 1)
+    #expect(try await ids(harness, "alice@example.test", mailbox: "Trash")["Message 1"] == id)
+  }
+
+  @Test func forGoodAcrossAnAccountWithoutATrash() async throws {
+    let alice = server()
+    let bob = server(mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let a = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    let b = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+
+    let refused = await harness.run(["delete", a, b])
+    #expect(refused.status == 1)
+    #expect(
+      refused.errors.contains("message \(b) of bob@example.test, which has no Trash"),
+      "\(refused.errors)")
+    #expect(refused.errors.contains("with it, message \(a) still moves to the Trash."))
+    #expect(!wrote(alice) && !wrote(bob))
+
+    let deleted = await harness.run(["delete", "--for-good", a, b, "--json"])
+    #expect(deleted.status == 0, "\(deleted.errors)")
+    let both = try deliveries(deleted.output)
+    #expect(both["alice@example.test"]?["movedToTrash"] as? Int == 1)
+    #expect(both["alice@example.test"]?["removedForGood"] as? Int == 0)
+    #expect(both["bob@example.test"]?["movedToTrash"] as? Int == 0)
+    #expect(both["bob@example.test"]?["removedForGood"] as? Int == 1)
+    #expect(both.values.allSatisfy { $0["result"] as? String == "sent" })
+    #expect(alice.uids(in: "Trash").count == 1, "the account with a Trash keeps its message")
+    #expect(try await ids(harness, "alice@example.test", mailbox: "Trash")["Message 1"] == a)
+    #expect(bob.uids(in: "INBOX").count == 1, "bob's second message stays")
+    #expect(bob.uids(in: "Deleted").isEmpty)
+    #expect(try await ids(harness, "bob@example.test")["Message 1"] == nil)
   }
 
   @Test func aMarkedTrashWinsOverTrashOption() async throws {
@@ -428,14 +544,15 @@ struct ActionCommandTests {
 
     let refused = await harness.run(["delete", id])
     #expect(refused.status == 1)
-    #expect(refused.errors.contains("already in its Trash"), "\(refused.errors)")
+    #expect(refused.errors.contains("already in the Trash of alice@example.test"))
     #expect(try errorCode(await harness.run(["delete", id, "--json"])) == "confirmationNeeded")
     #expect(alice.uids(in: "Trash").count == 1)
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 0)
 
     let removed = await harness.run(["delete", id, "--for-good", "--json"])
     #expect(removed.status == 0, "\(removed.errors)")
-    #expect(try json(removed.output)["action"] as? String == "removeForGood")
+    #expect(try json(removed.output)["action"] as? String == "delete")
+    #expect(try deliveries(removed.output)["alice@example.test"]?["removedForGood"] as? Int == 1)
     #expect(alice.uids(in: "Trash").isEmpty)
     let gone = await harness.run(["mark", "--read", id])
     #expect(gone.status == 1, "a message removed for good is no longer shown")
