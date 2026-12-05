@@ -51,8 +51,11 @@ public struct ActionResult: Hashable, Sendable {
 ///   and returns once they are sent: ``ActionDelivery/sent(undone:)``, or
 ///   ``ActionDelivery/queued(_:)`` for what stayed. The lock is held while the action runs, and
 ///   released after unless the engine was started. Before releasing it, the process looks once
-///   more at every account's queue, and sends those that hold operations another process
-///   recorded meanwhile (see below). This is the command-line client's case.
+///   more at every account's queue, and sends those that gained operations since it took the
+///   lock: what another process recorded meanwhile (see below). A queue unchanged since, such
+///   as an old operation waiting for a password or a server, is not touched: an action on one
+///   account neither signs in to nor waits for another (0011). This is the command-line
+///   client's case.
 /// - In a process while another one holds the lock, the action is recorded, and the process
 ///   waits for the lock, at most ``MailSync/SyncPolicy/sendLockWait`` on the engine's clock:
 ///   another short send usually ends within it, and the action is then sent as above. Otherwise
@@ -68,7 +71,9 @@ public struct ActionResult: Hashable, Sendable {
 ///
 /// Every action runs as one step with ``start()``, ``stop()`` and the account operations: a
 /// send now, and the wait for another process's lock, delay them until it ends (see
-/// `docs/known-limitations.md`).
+/// `docs/known-limitations.md`). Cancelling an action once it is recorded ends its sends and
+/// returns what became of it (what was not sent stays queued); it does not throw
+/// `CancellationError`.
 ///
 /// - Throws (every action): ``MailStore/MailStoreError/messageNotFound(_:)`` for a message that
 ///   is not shown (never stored, deleted, removed for good, or its account removed); the
@@ -158,7 +163,10 @@ extension MailEngine {
   /// a process that does not sync them: one that recorded actions while it could not send them
   /// (offline, or while another process synced), or that waits for an earlier failure to pass.
   /// In a started engine, the accounts that sync are asked to send at once, without waiting for
-  /// the backoff of an earlier failure.
+  /// the backoff of an earlier failure. With one account, the last look before the lock is
+  /// released sends another account's queue only when it gained operations meanwhile (see the
+  /// extension's documentation), never its old queue. Cancelled, it returns what became of the
+  /// queues, as an action does.
   ///
   /// - Returns: For each account, as for an action: ``ActionDelivery/sent(undone:)`` when the
   ///   queue is empty after (with the actions this send undid), ``ActionDelivery/queued(_:)``
@@ -253,13 +261,20 @@ extension MailEngine {
   /// queue when `record` records nothing). With `askingSyncing`, the accounts that sync here
   /// are asked to send now, without waiting for a backoff (their sync was asked to send soon
   /// when the action was recorded).
+  ///
+  /// Once `record` has recorded, cancelling the call does not make it throw
+  /// `CancellationError`: the sends under way end, the store is still read, and the result
+  /// says what became of the operations (those not sent stay queued).
   private func recordAndSend(
     _ accounts: [AccountID], askingSyncing: Bool,
     _ record: () async throws -> [PendingOperationID]
   ) async throws -> (operations: [PendingOperationID], delivery: [AccountID: ActionDelivery]) {
     let access = try sendAccess()
     let operations: [PendingOperationID]
+    // Every queue as the lock was taken: the last look sends only what was added after.
+    var before: [AccountID: Set<[Int64]>] = [:]
     do {
+      if case .taken = access { before = try await Self.queues(database) }
       operations = try await record()
     } catch {
       if case .taken(let lock) = access { lock.release() }
@@ -282,14 +297,36 @@ extension MailEngine {
       lock = taken
     }
     defer { lock?.release() }
+    if case .busy = access { before = try await Self.queues(database) }
     let wanted = operations.isEmpty ? nil : Set(operations)
     let sent = try await Self.send(
       accounts, operations: wanted, askingSyncing: askingSyncing, sync: sync, database: database)
     if lock != nil {
       // Another process that recorded actions while this one held the lock left them to it.
-      try await sendWhatOthersLeft(after: sent)
+      try await sendWhatOthersLeft(after: sent, since: before)
     }
     return (operations, sent.mapValues(\.delivery))
+  }
+
+  /// Runs `read` (of the store) to its end even when the calling task is cancelled: once an
+  /// action is recorded, its call says what became of it rather than throwing for cancellation.
+  private static func uncancelled<T: Sendable>(
+    _ read: @escaping @Sendable () async throws -> T
+  ) async throws -> T {
+    try await Task { try await read() }.value
+  }
+
+  /// Every stored account's queue: its operations, with their revisions.
+  private static func queues(_ database: MailDatabase) async throws
+    -> [AccountID: Set<[Int64]>]
+  {
+    try await uncancelled {
+      var queues: [AccountID: Set<[Int64]>] = [:]
+      for account in try await database.accounts() {
+        queues[account.id] = Set(try await database.pendingOperations(of: account.id).map(state))
+      }
+      return queues
+    }
   }
 
   /// What sending one account's queue came to.
@@ -331,14 +368,15 @@ extension MailEngine {
     _ id: AccountID, operations: Set<PendingOperationID>?, askingSyncing: Bool,
     sync: SyncEngine, database: MailDatabase
   ) async throws -> AccountSend {
-    guard let account = try await database.account(id) else {
+    guard let account = try await uncancelled({ try await database.account(id) }) else {
       return AccountSend(delivery: .queued(nil))
     }
     if await sync.isSyncing(id) {
       if askingSyncing { await sync.sendPendingOperations(of: id) }
       return AccountSend(delivery: .queued(nil))
     }
-    let undoneBefore = Set(try await database.undoneActions(of: id).map(\.id))
+    let undoneBefore = Set(
+      try await uncancelled { try await database.undoneActions(of: id) }.map(\.id))
     let issue: SyncIssue?
     switch await sync.sendPendingOperationsNow(of: account) {
     case .requested:
@@ -346,28 +384,32 @@ extension MailEngine {
     case .attempted(let left):
       issue = left
     }
-    let pending = try await database.pendingOperations(of: id)
+    let pending = try await uncancelled { try await database.pendingOperations(of: id) }
     let left = Set(pending.map(state))
     if pending.contains(where: { operations?.contains($0.id) ?? true }) {
       return AccountSend(delivery: .queued(issue), left: left)
     }
-    let undone = try await database.undoneActions(of: id).filter {
+    let undone = try await uncancelled { try await database.undoneActions(of: id) }.filter {
       !undoneBefore.contains($0.id) && (operations?.contains($0.operationID) ?? true)
     }
     return AccountSend(delivery: .sent(undone: undone), left: left)
   }
 
-  /// The last look before the lock is released: sends, at the same time, the queues of every
-  /// account that holds an operation it did not hold right after this process sent it (or that
-  /// this process did not send at all). Once only: what is recorded after this look is left to
-  /// the next process that sends.
-  private func sendWhatOthersLeft(after sent: [AccountID: AccountSend]) async throws {
-    var due: [AccountID] = []
-    for account in try await database.accounts() {
-      let queue = try await database.pendingOperations(of: account.id).map(Self.state)
-      guard !queue.isEmpty else { continue }
-      if let left = sent[account.id]?.left, queue.allSatisfy(left.contains) { continue }
-      due.append(account.id)
+  /// The last look before the lock is released: sends, at the same time, the queues of the
+  /// accounts that gained operations (or whose operations changed, as when an action merged
+  /// into one) since this call last knew them: right after it sent them, or, for the others,
+  /// as the lock was taken (`before`). Those hold what another process recorded meanwhile and
+  /// left to this one. A queue unchanged since (an old operation waiting for a password the
+  /// server rejects, for a server that does not answer, or for a move's turn) is not touched:
+  /// one failing account neither costs nor delays an action on another (0011). Once only:
+  /// what is recorded after this look is left to the next process that sends. Skipped when
+  /// the call is cancelled.
+  private func sendWhatOthersLeft(
+    after sent: [AccountID: AccountSend], since before: [AccountID: Set<[Int64]>]
+  ) async throws {
+    guard !Task.isCancelled else { return }
+    let due = try await Self.queues(database).compactMap { id, queue -> AccountID? in
+      queue.isSubset(of: sent[id]?.left ?? before[id] ?? []) ? nil : id
     }
     guard !due.isEmpty else { return }
     _ = try await Self.send(

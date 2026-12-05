@@ -4,6 +4,7 @@ import MailProvider
 import MailProviderTestSupport
 import MailStore
 import MailSync
+import Synchronization
 import Testing
 
 @testable import MailEngine
@@ -79,17 +80,67 @@ struct MailEngineActionTests {
 
   /// An engine on its own data directory, so it takes the directory's lock as a process does.
   /// `lockWait` is how long it waits for another holder of the lock (none by default).
+  /// `hooks`, when given, run before the sessions the engine opens.
   private static func directoryEngine(
-    _ url: URL, _ facade: Facade, lockWait: Duration = .zero
+    _ url: URL, _ facade: Facade, lockWait: Duration = .zero, hooks: SessionHooks? = nil
   ) throws -> MailEngine {
     var policy = SyncPolicy(batchSize: 10)
     policy.sendLockWait = lockWait
+    let base = facade.accounts.factory(facade.credentials)
+    let factory: SyncEngine.ProviderFactory =
+      if let hooks {
+        { HookedProvider(base: base($0), accountID: $0.id, hooks: hooks) }
+      } else {
+        base
+      }
     return MailEngine(
       database: try MailDatabase.open(at: url.appendingPathComponent("mail.sqlite")),
-      credentialStore: facade.credentials,
-      providerFactory: facade.accounts.factory(facade.credentials), clock: facade.clock,
+      credentialStore: facade.credentials, providerFactory: factory, clock: facade.clock,
       random: { 0 }, policy: policy, reportBug: { Issue.record("bug: \($0)") },
       bodiesDirectory: url)
+  }
+
+  /// Actions to run once, before the next session an account opens.
+  private final class SessionHooks: Sendable {
+    private let hooks = Mutex<[AccountID: @Sendable () async -> Void]>([:])
+
+    func beforeNextSession(of account: AccountID, _ hook: @escaping @Sendable () async -> Void) {
+      hooks.withLock { $0[account] = hook }
+    }
+
+    func run(for account: AccountID) async {
+      let hook = hooks.withLock { $0.removeValue(forKey: account) }
+      await hook?()
+    }
+  }
+
+  /// A provider that runs the account's hook before it opens a session.
+  private struct HookedProvider: MailProvider {
+    let base: any MailProvider
+    let accountID: AccountID
+    let hooks: SessionHooks
+
+    func openSession() async throws -> any MailProviderSession {
+      await hooks.run(for: accountID)
+      return try await base.openSession()
+    }
+  }
+
+  /// Whether `task` ends before `other` returns.
+  private static func ends<T: Sendable>(
+    _ task: Task<T, any Error>, before other: @escaping @Sendable () async -> Void
+  ) async -> Bool {
+    let (events, event) = AsyncStream<Bool>.makeStream()
+    Task {
+      await other()
+      event.yield(false)
+    }
+    Task {
+      _ = try? await task.value
+      event.yield(true)
+    }
+    for await ended in events { return ended }
+    return false
   }
 
   /// Waits until something sleeps on `clock`, or `task` ends first. Whether something slept: a
@@ -453,13 +504,21 @@ struct MailEngineActionTests {
     let url = Self.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: url) }
     let facade = try Facade()
-    let engine = try Self.directoryEngine(url, facade)
+    let hooks = SessionHooks()
+    let engine = try Self.directoryEngine(url, facade, hooks: hooks)
     let synced = try await Self.synced(["alice", "bob"], facade, engine: engine)
     let (alice, bob) = (synced[0], synced[1])
     let db = engine.database
-    // Recorded by another process, which found the lock held and left it.
+    // Recorded by another process while this one sends Alice's action (it holds the lock): that
+    // process finds the lock held and leaves the action to it.
     let bobs = try await Self.message(db, bob.account, "INBOX", uid: 1)
-    try await db.record(.setFlag(.flagged, true), on: [bobs])
+    hooks.beforeNextSession(of: alice.account.id) {
+      do {
+        try await db.record(.setFlag(.flagged, true), on: [bobs])
+      } catch {
+        Issue.record("not recorded: \(error)")
+      }
+    }
 
     let alices = try await Self.message(db, alice.account, "INBOX", uid: 1)
     let result = try await engine.setRead(true, on: [alices])
@@ -467,6 +526,80 @@ struct MailEngineActionTests {
     #expect(Self.flags(alice.server, uid: 1, in: "INBOX")?.contains(.seen) == true)
     #expect(Self.flags(bob.server, uid: 1, in: "INBOX")?.contains(.flagged) == true)
     #expect(try await db.pendingOperations(of: bob.account.id).isEmpty)
+  }
+
+  /// The last look sends only what was added to a queue while the lock was held: an old
+  /// operation of an account whose password the server rejects stays queued, and actions on
+  /// another account do not sign in to it (providers lock accounts after repeated failed
+  /// sign-ins).
+  @Test func anOldQueueWithARejectedPasswordIsLeftAloneByOtherAccountsActions() async throws {
+    let url = Self.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let facade = try Facade()
+    let engine = try Self.directoryEngine(url, facade)
+    let synced = try await Self.synced(["alice", "bob"], facade, engine: engine)
+    let (alice, bob) = (synced[0], synced[1])
+    let db = engine.database
+    let bobs = try await Self.message(db, bob.account, "INBOX", uid: 1)
+    try await db.record(.setFlag(.flagged, true), on: [bobs])
+    try await facade.credentials.setSecret(.password("changed-elsewhere"), for: bob.account.id)
+    let signIns = facade.accounts.signIns(bob.account.id)
+
+    for uid: UInt32 in 1...3 {
+      let alices = try await Self.message(db, alice.account, "INBOX", uid: uid)
+      let result = try await engine.setRead(true, on: [alices])
+      #expect(result.delivery == [alice.account.id: .sent(undone: [])])
+    }
+    let sent = try await engine.sendPendingActions(of: alice.account.id)
+    #expect(sent == [alice.account.id: .sent(undone: [])])
+    #expect(facade.accounts.signIns(bob.account.id) == signIns)
+    #expect(try await db.pendingOperations(of: bob.account.id).count == 1)
+
+    // Asked for, Bob's queue is tried, and stays for the user.
+    let delivery = try await engine.sendPendingActions(of: bob.account.id)
+    guard case .queued(let issue)? = delivery[bob.account.id] else {
+      Issue.record("not queued: \(delivery)")
+      return
+    }
+    #expect(issue?.kind == .authenticationRejected)
+    #expect(facade.accounts.signIns(bob.account.id) == signIns + 1)
+  }
+
+  /// An old operation of an account whose server does not answer does not hold up an action on
+  /// another account. Cancelled once recorded, a call says what became of its operations
+  /// rather than throwing.
+  @Test func anOldQueueOnAServerThatHangsDoesNotHoldUpOtherAccountsActions() async throws {
+    let url = Self.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let facade = try Facade()
+    let engine = try Self.directoryEngine(url, facade)
+    let synced = try await Self.synced(["alice", "bob"], facade, engine: engine)
+    let (alice, bob) = (synced[0], synced[1])
+    let db = engine.database
+    let bobs = try await Self.message(db, bob.account, "INBOX", uid: 1)
+    try await db.record(.setFlag(.flagged, true), on: [bobs])
+    bob.server.hangNext(.changeFlags)
+
+    let alices = try await Self.message(db, alice.account, "INBOX", uid: 1)
+    let action = Task { try await engine.setRead(true, on: [alices]) }
+    let ended = await Self.ends(action) { await bob.server.waitForHangingCalls() }
+    #expect(ended, "the action waited for Bob's server")
+    if !ended { action.cancel() }
+    #expect(try await action.value.delivery == [alice.account.id: .sent(undone: [])])
+    #expect(Self.flags(alice.server, uid: 1, in: "INBOX")?.contains(.seen) == true)
+    guard ended else { return }
+
+    // Asked for, Bob's queue goes to his server, which hangs; the call is cancelled.
+    let send = Task { try await engine.sendPendingActions(of: bob.account.id) }
+    await bob.server.waitForHangingCalls()
+    send.cancel()
+    let delivery = try await send.value
+    guard case .queued(let issue)? = delivery[bob.account.id] else {
+      Issue.record("not queued: \(delivery)")
+      return
+    }
+    #expect(issue?.kind == .cancelled)
+    #expect(try await db.pendingOperations(of: bob.account.id).count == 1)
   }
 
   /// A process that finds the lock held waits for it a little, on the engine's clock: a short
