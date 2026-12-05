@@ -96,7 +96,7 @@ struct ShowCommand: RunnableCommand {
     var message: String
     var account: String
     var mailbox: String
-    var uid: UInt32
+    var uid: UInt32?
     /// The size of the raw message in bytes.
     var size: Int64
     /// Where the body is stored (the store may delete it later, see docs/cli.md).
@@ -175,7 +175,7 @@ struct ShowCommand: RunnableCommand {
         return .done(
           Document(
             message: id.description, account: account.id.description, mailbox: mailbox,
-            uid: stored.header.uid, size: body.size, file: body.fileURL.path,
+            uid: stored.uid, size: body.size, file: body.fileURL.path,
             fetched: progress.fetched, output: destination?.path))
       }
       group.addTask {
@@ -257,7 +257,7 @@ extension ShowCommand {
     var message: String
     var account: String
     var mailbox: String
-    var uid: UInt32
+    var uid: UInt32?
     var size: Int64
     var file: String
     var fetched: Bool
@@ -315,7 +315,7 @@ extension ShowCommand {
         context.printDocument(
           ReadingDocument(
             message: found.id.description, account: found.account.id.description,
-            mailbox: found.mailbox, uid: found.stored.header.uid, size: opened.body.size,
+            mailbox: found.mailbox, uid: found.stored.uid, size: opened.body.size,
             file: opened.body.fileURL.path, fetched: progress.fetched,
             output: destination?.path, format: format.rawValue, subject: content.subject,
             from: content.from.map(JSONOutput.Address.init),

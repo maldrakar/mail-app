@@ -280,7 +280,9 @@ extension AccountSyncer {
     case .transient, .cancelled:
       return BodyFetchError(.notAvailableOffline, issue: issue)
     case .messageNotFound:
-      try? await database.removeMessage(target.messageID)
+      if let uid = target.storedUID {
+        _ = try? await database.removeMessage(target.messageID, in: target.mailboxID, uid: uid)
+      }
       return BodyFetchError(.messageNotFound, issue: issue)
     case .mailboxReset, .mailboxNotFound:
       // The next pass lists the mailboxes again and synchronises the mailbox from scratch.

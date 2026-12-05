@@ -10,7 +10,202 @@ enum Schema {
     migrator.registerMigration("v1", migrate: v1)
     migrator.registerMigration("v2", migrate: v2)
     migrator.registerMigration("v3", migrate: v3)
+    migrator.registerMigration("v4", migrate: v4)
     return migrator
+  }
+
+  /// The user's actions on messages, applied locally at once and queued for the server (0020).
+  ///
+  /// `message` is rebuilt (SQLite cannot drop its `NOT NULL` from `uid` in place), in one pass
+  /// inside the migration's transaction; its indexes and the body triggers are recreated as v1
+  /// and v2 wrote them, and the trigger on `mailbox` that names it is dropped and recreated so
+  /// that the rename cannot fail on it. Changes to `message`:
+  /// - `uid` may be `NULL`: a message the user moved has no UID in its new mailbox until one
+  ///   is proven. Several such rows may share a mailbox (`UNIQUE` lets `NULL`s repeat).
+  /// - `uidValidity`: the mailbox validity the UID was reported for; set exactly when `uid`
+  ///   is. Existing rows take their mailbox's. Rows of a mailbox that has none (never
+  ///   synchronised; a sync deletes them on its first pass anyway) are deleted first, so their
+  ///   body files are listed for deletion.
+  /// - `isRemoved`: 1 while the user's removal for good waits to be sent; the row is hidden
+  ///   from lists and counts, and kept so that a refused removal can be undone.
+  /// - `id` keeps its values and its `AUTOINCREMENT` high-water mark, so an identifier is still
+  ///   never reused (body files are named by it).
+  ///
+  /// New tables:
+  /// - `pendingOperation`: the queue, per account in `id` order. Each row records what it
+  ///   changed: `mailboxId`, `uid` and `uidValidity` (where the message was when the action
+  ///   was taken; `uid` `NULL` when it had no UID there yet), and for a flag action the column
+  ///   (`flag`), the value set (`value`) and the value before (`previousValue`). `kind` is
+  ///   `flag`, `move` (to `targetMailboxId`) or `remove`. `revision` grows with each action
+  ///   merged into the row; `progress` is the sending side's own record of the steps taken.
+  ///   At most one flag row per message and column. Its message and mailboxes cannot be deleted
+  ///   while it exists (`RESTRICT`): every path that deletes them drops it first and reports.
+  /// - `undoneAction`: the user's actions that were undone, for the report, with what the
+  ///   user needs to recognise the message after its row is gone. No foreign key to `message`.
+  /// - `refetchRequest`: messages whose server state must be fetched again, ignoring the
+  ///   unchanged-mailbox shortcut and the new-mail floor: one UID (with its validity), or with
+  ///   `uid` 0 every message of the mailbox.
+  private static func v4(_ db: Database) throws {
+    let sequence = try Int64.fetchOne(
+      db, sql: "SELECT seq FROM sqlite_sequence WHERE name = 'message'")
+    try db.execute(
+      sql: """
+        DELETE FROM message
+        WHERE mailboxId IN (SELECT id FROM mailbox WHERE uidValidity IS NULL);
+
+        DROP TRIGGER mailbox_bodies_deleted;
+
+        CREATE TABLE message_v4 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          mailboxId INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE CASCADE,
+          uid INTEGER CHECK (uid BETWEEN 1 AND 4294967295),
+          uidValidity INTEGER CHECK (uidValidity BETWEEN 0 AND 4294967295),
+          messageIdHeader TEXT,
+          inReplyTo TEXT,
+          referencesHeader TEXT,
+          subject TEXT,
+          fromAddresses TEXT,
+          toAddresses TEXT,
+          ccAddresses TEXT,
+          bccAddresses TEXT,
+          replyToAddresses TEXT,
+          sentDate INTEGER,
+          receivedDate INTEGER NOT NULL,
+          size INTEGER,
+          isSeen BOOLEAN NOT NULL DEFAULT 0,
+          isAnswered BOOLEAN NOT NULL DEFAULT 0,
+          isFlagged BOOLEAN NOT NULL DEFAULT 0,
+          isDeleted BOOLEAN NOT NULL DEFAULT 0,
+          isDraft BOOLEAN NOT NULL DEFAULT 0,
+          keywords TEXT,
+          bodyStructure BLOB,
+          bodyState TEXT NOT NULL DEFAULT 'notDownloaded',
+          bodySize INTEGER,
+          bodyDownloadedAt INTEGER,
+          bodyOpenedAt INTEGER,
+          bodyFailure TEXT,
+          bodyAttempts INTEGER NOT NULL DEFAULT 0,
+          bodyRetryAfter INTEGER,
+          bodyNoByteFailures INTEGER NOT NULL DEFAULT 0,
+          bodyRefused INTEGER NOT NULL DEFAULT 0,
+          isRemoved BOOLEAN NOT NULL DEFAULT 0,
+          CHECK ((uid IS NULL) = (uidValidity IS NULL)),
+          UNIQUE (mailboxId, uid)
+        );
+
+        INSERT INTO message_v4 (id, mailboxId, uid, uidValidity, messageIdHeader, inReplyTo,
+          referencesHeader, subject, fromAddresses, toAddresses, ccAddresses, bccAddresses,
+          replyToAddresses, sentDate, receivedDate, size, isSeen, isAnswered, isFlagged,
+          isDeleted, isDraft, keywords, bodyStructure, bodyState, bodySize, bodyDownloadedAt,
+          bodyOpenedAt, bodyFailure, bodyAttempts, bodyRetryAfter, bodyNoByteFailures,
+          bodyRefused)
+        SELECT message.id, message.mailboxId, message.uid, mailbox.uidValidity,
+          message.messageIdHeader, message.inReplyTo, message.referencesHeader, message.subject,
+          message.fromAddresses, message.toAddresses, message.ccAddresses, message.bccAddresses,
+          message.replyToAddresses, message.sentDate, message.receivedDate, message.size,
+          message.isSeen, message.isAnswered, message.isFlagged, message.isDeleted,
+          message.isDraft, message.keywords, message.bodyStructure, message.bodyState,
+          message.bodySize, message.bodyDownloadedAt, message.bodyOpenedAt, message.bodyFailure,
+          message.bodyAttempts, message.bodyRetryAfter, message.bodyNoByteFailures,
+          message.bodyRefused
+        FROM message JOIN mailbox ON mailbox.id = message.mailboxId;
+
+        DROP TABLE message;
+        ALTER TABLE message_v4 RENAME TO message;
+
+        CREATE INDEX message_mailbox_date ON message(mailboxId, receivedDate);
+        CREATE INDEX message_mailbox_unread ON message(mailboxId) WHERE isSeen = 0;
+        CREATE INDEX message_body_wanted ON message(receivedDate)
+          WHERE bodyState = 'notDownloaded' AND bodyFailure IS NULL;
+        CREATE INDEX message_body_stored ON message(mailboxId, receivedDate)
+          WHERE bodyState = 'downloaded';
+        -- The few rows hidden by a pending removal, so that a mailbox's counts stay covered by
+        -- the indexes above: all rows minus these.
+        CREATE INDEX message_removed ON message(mailboxId) WHERE isRemoved = 1;
+
+        CREATE TRIGGER message_body_deleted AFTER DELETE ON message
+          WHEN old.bodyState = 'downloaded'
+          BEGIN
+            INSERT INTO bodyGarbage (accountId, messageId)
+            SELECT accountId, old.id FROM mailbox WHERE id = old.mailboxId;
+          END;
+
+        CREATE TRIGGER message_body_evicted AFTER UPDATE OF bodyState ON message
+          WHEN old.bodyState = 'downloaded' AND new.bodyState <> 'downloaded'
+          BEGIN
+            INSERT INTO bodyGarbage (accountId, messageId)
+            SELECT accountId, old.id FROM mailbox WHERE id = old.mailboxId;
+          END;
+
+        CREATE TRIGGER mailbox_bodies_deleted BEFORE DELETE ON mailbox
+          BEGIN
+            INSERT INTO bodyGarbage (accountId, messageId)
+            SELECT old.accountId, id FROM message
+            WHERE mailboxId = old.id AND bodyState = 'downloaded';
+          END;
+
+        CREATE TABLE pendingOperation (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          messageId INTEGER NOT NULL REFERENCES message(id) ON DELETE RESTRICT,
+          kind TEXT NOT NULL CHECK (kind IN ('flag', 'move', 'remove')),
+          mailboxId INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE RESTRICT,
+          uid INTEGER CHECK (uid BETWEEN 1 AND 4294967295),
+          uidValidity INTEGER CHECK (uidValidity BETWEEN 0 AND 4294967295),
+          flag TEXT CHECK (flag IN ('isSeen', 'isAnswered', 'isFlagged', 'isDraft')),
+          value BOOLEAN,
+          previousValue BOOLEAN,
+          targetMailboxId INTEGER REFERENCES mailbox(id) ON DELETE RESTRICT,
+          revision INTEGER NOT NULL DEFAULT 0,
+          progress TEXT,
+          CHECK ((uid IS NULL) = (uidValidity IS NULL)),
+          CHECK ((kind = 'flag')
+            = (flag IS NOT NULL AND value IS NOT NULL AND previousValue IS NOT NULL)),
+          CHECK ((kind = 'move') = (targetMailboxId IS NOT NULL))
+        );
+        CREATE INDEX pendingOperation_account ON pendingOperation(accountId);
+        CREATE INDEX pendingOperation_message ON pendingOperation(messageId);
+        CREATE INDEX pendingOperation_mailbox ON pendingOperation(mailboxId, uid);
+        CREATE INDEX pendingOperation_target ON pendingOperation(targetMailboxId);
+        CREATE UNIQUE INDEX pendingOperation_flag ON pendingOperation(messageId, flag)
+          WHERE kind = 'flag';
+
+        CREATE TABLE undoneAction (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          operationId INTEGER NOT NULL,
+          droppedOperationId INTEGER NOT NULL,
+          messageId INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          flag TEXT,
+          value BOOLEAN,
+          targetPath TEXT,
+          reason TEXT NOT NULL,
+          mailboxPath TEXT NOT NULL,
+          subject TEXT,
+          fromAddresses TEXT,
+          receivedDate INTEGER NOT NULL
+        );
+        CREATE INDEX undoneAction_account ON undoneAction(accountId);
+
+        CREATE TABLE refetchRequest (
+          mailboxId INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE CASCADE,
+          uid INTEGER NOT NULL CHECK (uid BETWEEN 0 AND 4294967295),
+          uidValidity INTEGER,
+          CHECK ((uid = 0) = (uidValidity IS NULL)),
+          PRIMARY KEY (mailboxId, uid)
+        ) WITHOUT ROWID;
+        """)
+    if let sequence {
+      try db.execute(
+        sql: """
+          INSERT INTO sqlite_sequence (name, seq) SELECT 'message', 0
+          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'message')
+          """)
+      try db.execute(
+        sql: "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'message'",
+        arguments: [sequence])
+    }
   }
 
   /// The senders whose remote images the user allows (0009), across accounts: one row per

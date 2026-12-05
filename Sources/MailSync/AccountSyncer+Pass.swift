@@ -42,7 +42,7 @@ extension AccountSyncer {
     }
     let mailboxes = try await refreshMailboxList()
     let storedCounts = Dictionary(
-      try await database.mailboxes(of: id).map { ($0.id, $0.totalCount) },
+      try await database.mailboxes(of: id).map { ($0.id, $0.identifiedCount) },
       uniquingKeysWith: { first, _ in first })
     var firstFailure: (error: MailProviderError, issue: SyncIssue)?
     var everyFailureProgressed = true

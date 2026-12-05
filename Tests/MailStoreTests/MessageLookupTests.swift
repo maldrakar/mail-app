@@ -20,7 +20,8 @@ import Testing
     #expect(found.mailboxID == inbox)
     #expect(found.header.subject == "Message 2")
 
-    try await store.removeMessage(second.id)
+    #expect(
+      try await store.removeMessage(second.id, in: inbox, uid: StoredUID(uid: 2, uidValidity: 1)))
     #expect(try await store.message(second.id) == nil)
     #expect(try await store.message(MessageID(rawValue: 999_999)) == nil)
   }
@@ -67,7 +68,8 @@ import Testing
       ])
 
     // Deleted messages no longer count.
-    try await store.removeMessage(sentFirst)
+    #expect(
+      try await store.removeMessage(sentFirst, in: sent, uid: StoredUID(uid: 3, uidValidity: 1)))
     #expect(try await store.storedBodyTotals(of: account.id)[sent] == nil)
   }
 }

@@ -4,8 +4,12 @@ import MailModel
 
 /// The local mail store: accounts, mailboxes with their sync state, and message headers.
 ///
-/// Only the sync engine writes mail data; apps read it and observe its changes. Every account
-/// lives in the same database, and every row belongs to exactly one account.
+/// Mail data is written by the sync engine, which stores what the server says, and by the
+/// user's actions (`MailDatabase+Operations.swift`), which change it locally at once and queue
+/// the operations that send the change (0020). The store shows the server's state with the
+/// pending operations applied on top, and every sync write keeps them applied. Apps read the
+/// data, observe its changes and record actions. Every account lives in the same database, and
+/// every row belongs to exactly one account.
 ///
 /// The type is a `Sendable` class rather than an actor: the underlying database connection
 /// already serialises writes and lets reads run concurrently with them (WAL), which an actor
@@ -142,9 +146,14 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// Deletes an account with all its mailboxes and messages. Does nothing if it is not stored.
+  /// Deletes an account with all its mailboxes, messages, pending operations and undone
+  /// actions. Does nothing if it is not stored.
   public func deleteAccount(_ id: AccountID) async throws {
     try await writer.write { db in
+      // Operations name their messages and mailboxes without cascading; they go first.
+      try db.execute(
+        sql: "DELETE FROM pendingOperation WHERE accountId = ?", arguments: [id.rawValue.uuidString]
+      )
       try db.execute(sql: "DELETE FROM account WHERE id = ?", arguments: [id.rawValue.uuidString])
     }
   }
@@ -172,6 +181,13 @@ public final class MailDatabase: Sendable {
   /// IMAP treats the name INBOX case-insensitively, so a server may list it as `Inbox` or
   /// `inbox`. Callers must normalise that special name (for example to `INBOX`) before calling,
   /// or a change of spelling between two listings drops the local inbox.
+  ///
+  /// Pending operations that a deleted mailbox makes impossible are dropped first, in the same
+  /// transaction, and recorded as undone: a move to it goes back to its source
+  /// (``UndoReason/targetMailboxGone``); any other operation in it, or on a message in it,
+  /// is dropped as ``UndoReason/mailboxGone``, which deletes the message's row. A message the
+  /// user removed for good is gone with the mailbox, as asked: its operations leave the queue
+  /// silently, as when the server reports the message gone.
   ///
   /// - Returns: The account's mailboxes after the change, ordered by path.
   /// - Throws: ``MailStoreError/accountNotFound(_:)`` if the account is not stored.
@@ -202,9 +218,12 @@ public final class MailDatabase: Sendable {
       let listed = Set(descriptors.map(\.path))
       let stored = try Row.fetchAll(
         db, sql: "SELECT id, path FROM mailbox WHERE accountId = ?", arguments: [accountKey])
+      let removed = Set(
+        stored.filter { !listed.contains($0["path"] as String) }.map { $0["id"] as Int64 })
+      try Self.dropOperations(inRemovedMailboxes: removed, db)
       let delete = try db.cachedStatement(sql: "DELETE FROM mailbox WHERE id = ?")
-      for row in stored where !listed.contains(row["path"] as String) {
-        try delete.execute(arguments: [row["id"] as Int64])
+      for id in removed {
+        try delete.execute(arguments: [id])
       }
 
       return try Row.fetchAll(
@@ -243,7 +262,7 @@ public final class MailDatabase: Sendable {
   /// Only the newest unread value is kept: a consumer that falls behind, for example during a
   /// long sync, receives the current state when it next reads instead of a replay of every
   /// intermediate one. Duplicate values are not emitted.
-  private func observe<Value: Equatable & Sendable>(
+  func observe<Value: Equatable & Sendable>(
     scheduling scheduler: some ValueObservationScheduler,
     _ fetch: @escaping @Sendable (Database) throws -> Value
   ) -> AsyncValueObservation<Value> {
@@ -256,13 +275,22 @@ public final class MailDatabase: Sendable {
   private static func mailboxSummaries(_ db: Database, _ account: AccountID) throws
     -> [MailboxSummary]
   {
+    // Shown rows are all rows minus the few a pending removal hides, so that each count is
+    // read from an index alone (on a 50,000-message mailbox, filtering on `isRemoved` directly
+    // made the counts several times slower).
     let rows = try Row.fetchAll(
       db,
       sql: """
         SELECT mailbox.*,
-          (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id) AS totalCount,
+          (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id)
+            - (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND isRemoved = 1)
+            AS totalCount,
           (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND isSeen = 0)
-            AS unreadCount
+            - (SELECT COUNT(*) FROM message
+              WHERE mailboxId = mailbox.id AND isRemoved = 1 AND isSeen = 0) AS unreadCount,
+          (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND uid IS NOT NULL)
+            + (SELECT COUNT(*) FROM pendingOperation
+              WHERE \(Self.movedAwayCondition)) AS identifiedCount
         FROM mailbox
         WHERE accountId = ?
         ORDER BY path
@@ -271,9 +299,18 @@ public final class MailDatabase: Sendable {
     return try rows.map { row in
       MailboxSummary(
         mailbox: try Rows.mailbox(row), totalCount: row["totalCount"],
-        unreadCount: row["unreadCount"])
+        unreadCount: row["unreadCount"], identifiedCount: row["identifiedCount"])
     }
   }
+
+  /// Selects, in a query over `mailbox`, the pending moves out of that mailbox whose UID there
+  /// is still the server's (recorded at the mailbox's current validity): the message is still
+  /// in the mailbox on the server until the move is sent.
+  static let movedAwayCondition = """
+    pendingOperation.kind = 'move' AND pendingOperation.mailboxId = mailbox.id
+      AND pendingOperation.uid IS NOT NULL
+      AND pendingOperation.uidValidity = mailbox.uidValidity
+    """
 
   // MARK: - Sync state
 
@@ -290,7 +327,11 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// The UIDs stored for a mailbox, as ascending, non-overlapping, non-adjacent ranges.
+  /// The UIDs stored for a mailbox, as ascending, non-overlapping, non-adjacent ranges: the
+  /// server's content of the mailbox as the store holds it. A message moved into the mailbox
+  /// whose UID there is not proven yet has none; one moved out of it by a pending move still
+  /// counts with its UID there, as on the server (``MailboxSummary/identifiedCount`` counts the
+  /// same).
   public func storedUIDRanges(in mailbox: MailboxID) async throws -> [ClosedRange<UInt32>] {
     try await writer.read { db in
       // Consecutive UIDs share the same `uid - row_number`, so each group is one range.
@@ -298,12 +339,16 @@ public final class MailDatabase: Sendable {
         db,
         sql: """
           SELECT MIN(uid) AS lower, MAX(uid) AS upper FROM (
-            SELECT uid, uid - ROW_NUMBER() OVER (ORDER BY uid) AS run
-            FROM message WHERE mailboxId = ?
+            SELECT uid, uid - ROW_NUMBER() OVER (ORDER BY uid) AS run FROM (
+              SELECT uid FROM message WHERE mailboxId = :mailbox AND uid IS NOT NULL
+              UNION
+              SELECT pendingOperation.uid FROM pendingOperation, mailbox
+              WHERE mailbox.id = :mailbox AND \(Self.movedAwayCondition)
+            )
           )
           GROUP BY run ORDER BY lower
           """,
-        arguments: [mailbox.rawValue])
+        arguments: ["mailbox": mailbox.rawValue])
       return rows.map { row in
         let lower: Int64 = row["lower"]
         let upper: Int64 = row["upper"]
@@ -321,33 +366,60 @@ public final class MailDatabase: Sendable {
   /// unknown. Pass every field the mailbox should keep.
   ///
   /// A header whose UID is already stored in the mailbox replaces the stored header; the
-  /// message keeps its identifier and body state.
+  /// message keeps its identifier and body state. The UIDs are stored with the validity of
+  /// `syncState`.
   ///
-  /// - Throws: ``MailStoreError/mailboxNotFound(_:)`` if the mailbox is not stored.
+  /// Pending operations stay applied (0020): a header for a UID that a pending move took out
+  /// of the mailbox updates the moved message where it now is (its mailbox and lack of UID
+  /// there unchanged) instead of storing a second copy, and the pending flag operations of the
+  /// messages written are applied again.
+  ///
+  /// - Throws: ``MailStoreError/mailboxNotFound(_:)`` if the mailbox is not stored;
+  ///   ``MailStoreError/validityMissing(_:)`` if `headers` is not empty and `syncState` has no
+  ///   validity.
   public func writeMessages(
     _ headers: [MessageHeader], to mailbox: MailboxID, syncState: MailboxSyncState
   ) async throws {
     try await writer.write { db in
       try Self.saveSyncState(db, syncState, for: mailbox)
+      guard !headers.isEmpty else { return }
+      guard let validity = syncState.uidValidity else {
+        throw MailStoreError.validityMissing(mailbox)
+      }
+      let movedAway = try Self.movedAway(from: mailbox, db)
       let encoder = JSONEncoder()
       let columns = Rows.headerColumns
-      let statement = try db.cachedStatement(
+      let insert = try db.cachedStatement(
         sql: """
-          INSERT INTO message (mailboxId, \(columns.joined(separator: ", ")))
-          VALUES (?, \(Array(repeating: "?", count: columns.count).joined(separator: ", ")))
-          ON CONFLICT (mailboxId, uid) DO UPDATE SET
+          INSERT INTO message (mailboxId, uidValidity, \(columns.joined(separator: ", ")))
+          VALUES (?, ?, \(Array(repeating: "?", count: columns.count).joined(separator: ", ")))
+          ON CONFLICT (mailboxId, uid) DO UPDATE SET uidValidity = excluded.uidValidity,
           \(columns.dropFirst().map { "\($0) = excluded.\($0)" }.joined(separator: ", "))
           """)
+      let updateMoved = try db.cachedStatement(
+        sql: """
+          UPDATE message SET \(columns.dropFirst().map { "\($0) = ?" }.joined(separator: ", "))
+          WHERE id = ?
+          """)
       for header in headers {
-        let values: [(any DatabaseValueConvertible)?] =
-          [mailbox.rawValue] + (try Rows.headerArguments(header, encoder))
-        try statement.execute(arguments: StatementArguments(values))
+        let values = try Rows.headerArguments(header, encoder)
+        if let moved = movedAway[header.uid] {
+          try updateMoved.execute(arguments: StatementArguments(values.dropFirst() + [moved]))
+        } else {
+          try insert.execute(
+            arguments: StatementArguments([mailbox.rawValue, Int64(validity)] + values))
+        }
       }
+      try Self.reapplyPendingFlags(in: mailbox, db)
     }
   }
 
   /// Applies flag changes to messages of a mailbox, and saves a partial update of the
   /// mailbox's sync state, in one transaction.
+  ///
+  /// Pending operations stay applied (0020): a change for a UID that a pending move took out
+  /// of the mailbox applies to the moved message, and the pending flag operations of the
+  /// messages concerned are applied again on top.
   ///
   /// - Parameter syncState: The sync state fields to change. Fields it leaves out keep their
   ///   stored values; the default changes nothing.
@@ -358,14 +430,23 @@ public final class MailDatabase: Sendable {
   ) async throws {
     try await writer.write { db in
       try Self.updateSyncState(db, syncState, for: mailbox)
+      guard !changes.isEmpty else { return }
+      let movedAway = try Self.movedAway(from: mailbox, db)
       for change in changes {
-        try Self.apply(change, in: mailbox, db)
+        try Self.apply(change, in: mailbox, movedAway: movedAway, db)
       }
+      try Self.reapplyPendingFlags(in: mailbox, db)
     }
   }
 
   /// Deletes messages of a mailbox by UID, and saves a partial update of the mailbox's sync
   /// state, in one transaction. UIDs that are not stored are ignored.
+  ///
+  /// Pending operations of the deleted messages are settled in the same transaction: a message
+  /// the user removed for good is gone as asked; every other message's operations are dropped
+  /// and recorded as undone (``UndoReason/messageGone``). A message a pending move took out of
+  /// the mailbox is not touched: its UID there vanishes once the move is done, and the move
+  /// resolves what happened.
   ///
   /// - Parameter syncState: The sync state fields to change. Fields it leaves out keep their
   ///   stored values; the default changes nothing.
@@ -377,9 +458,13 @@ public final class MailDatabase: Sendable {
     try await writer.write { db in
       try Self.updateSyncState(db, syncState, for: mailbox)
       for chunk in Self.chunks(of: uids) {
+        let uidArguments = StatementArguments(chunk.map { Int64($0) })
+        try Self.settleOperations(
+          ofMessagesGoneFrom: mailbox, where: "message.uid IN (\(Self.placeholders(chunk)))",
+          uidArguments, db)
         try db.execute(
           sql: "DELETE FROM message WHERE mailboxId = ? AND uid IN (\(Self.placeholders(chunk)))",
-          arguments: StatementArguments([mailbox.rawValue] + chunk.map { Int64($0) }))
+          arguments: [mailbox.rawValue] + uidArguments)
       }
     }
   }
@@ -389,7 +474,8 @@ public final class MailDatabase: Sendable {
   ///
   /// Each range is one range delete, so a server report such as "UIDs 1 to 100000 vanished"
   /// costs one statement however many UIDs it spans. Ranges may overlap or cover UIDs that are
-  /// not stored.
+  /// not stored. Pending operations of the deleted messages are settled as
+  /// ``removeMessages(uids:in:syncState:)`` describes.
   ///
   /// - Parameter syncState: The sync state fields to change. Fields it leaves out keep their
   ///   stored values; the default changes nothing.
@@ -403,15 +489,27 @@ public final class MailDatabase: Sendable {
       let delete = try db.cachedStatement(
         sql: "DELETE FROM message WHERE mailboxId = ? AND uid BETWEEN ? AND ?")
       for range in uidRanges {
-        try delete.execute(arguments: [
-          mailbox.rawValue, Int64(range.lowerBound), Int64(range.upperBound),
-        ])
+        let bounds: StatementArguments = [Int64(range.lowerBound), Int64(range.upperBound)]
+        try Self.settleOperations(
+          ofMessagesGoneFrom: mailbox, where: "message.uid BETWEEN ? AND ?", bounds, db)
+        try delete.execute(arguments: [mailbox.rawValue] + bounds)
       }
     }
   }
 
-  /// Deletes every message of a mailbox and replaces its sync state, for example after the
-  /// server's UIDVALIDITY changed. The mailbox itself is kept.
+  /// Deletes the messages of a mailbox that have a UID there, and replaces its sync state, for
+  /// example after the server's UIDVALIDITY changed. The mailbox itself is kept.
+  ///
+  /// A message stored with a UID at the validity of `syncState` keeps its row: that UID is
+  /// still valid (a move into the mailbox completed before the mailbox's first sync stored
+  /// one). A message moved into the mailbox whose UID there is not proven yet keeps its row and
+  /// its pending operations: the reset voids no UID of it.
+  ///
+  /// Every pending operation on a message whose UID the reset voids (one deleted here, or one
+  /// a pending move took out of the mailbox) is dropped first, in the same transaction, and
+  /// recorded as undone (``UndoReason/mailboxReset``); the message's row is deleted (0020: the
+  /// reset's full fetch brings it back if it still exists). The mailbox's re-fetch requests are
+  /// cleared: the full fetch covers them.
   ///
   /// - Throws: ``MailStoreError/mailboxNotFound(_:)`` if the mailbox is not stored.
   public func resetMailbox(_ mailbox: MailboxID, syncState: MailboxSyncState = MailboxSyncState())
@@ -419,7 +517,13 @@ public final class MailDatabase: Sendable {
   {
     try await writer.write { db in
       try Self.saveSyncState(db, syncState, for: mailbox)
-      try db.execute(sql: "DELETE FROM message WHERE mailboxId = ?", arguments: [mailbox.rawValue])
+      let validity = syncState.uidValidity.map { Int64($0) }
+      try Self.dropOperationsVoidedByReset(of: mailbox, keeping: validity, db)
+      try db.execute(
+        sql: "DELETE FROM message WHERE mailboxId = ? AND uid IS NOT NULL AND uidValidity IS NOT ?",
+        arguments: [mailbox.rawValue, validity])
+      try db.execute(
+        sql: "DELETE FROM refetchRequest WHERE mailboxId = ?", arguments: [mailbox.rawValue])
     }
   }
 
@@ -475,7 +579,9 @@ public final class MailDatabase: Sendable {
     if db.changesCount == 0 { throw MailStoreError.mailboxNotFound(mailbox) }
   }
 
-  private static func apply(_ change: FlagChange, in mailbox: MailboxID, _ db: Database) throws {
+  private static func apply(
+    _ change: FlagChange, in mailbox: MailboxID, movedAway: [UInt32: Int64], _ db: Database
+  ) throws {
     var assignments: [String] = []
     for (column, flag) in Rows.flagColumns {
       switch change.operation {
@@ -491,19 +597,28 @@ public final class MailDatabase: Sendable {
       keywordArguments.append(try Rows.encodeKeywords(change.keywords, JSONEncoder()))
     }
 
-    for chunk in chunks(of: change.uids) {
-      let uidArguments: [(any DatabaseValueConvertible)?] =
-        [mailbox.rawValue] + chunk.map { Int64($0) }
-      let uidFilter = "mailboxId = ? AND uid IN (\(placeholders(chunk)))"
+    func update(where filter: String, _ arguments: [(any DatabaseValueConvertible)?]) throws {
       if !assignments.isEmpty {
         try db.execute(
-          sql: "UPDATE message SET \(assignments.joined(separator: ", ")) WHERE \(uidFilter)",
-          arguments: StatementArguments(keywordArguments + uidArguments))
+          sql: "UPDATE message SET \(assignments.joined(separator: ", ")) WHERE \(filter)",
+          arguments: StatementArguments(keywordArguments + arguments))
       }
       if change.operation != .replace && !change.keywords.isEmpty {
         try updateKeywords(
-          db, where: uidFilter, uidArguments, adding: change.operation == .add,
-          change.keywords)
+          db, where: filter, arguments, adding: change.operation == .add, change.keywords)
+      }
+    }
+
+    for chunk in chunks(of: change.uids) {
+      try update(
+        where: "mailboxId = ? AND uid IN (\(placeholders(chunk)))",
+        [mailbox.rawValue] + chunk.map { Int64($0) })
+      // The messages a pending move took out of the mailbox, where they now are.
+      let moved = chunk.compactMap { movedAway[$0] }
+      if !moved.isEmpty {
+        try update(
+          where: "id IN (\(Array(repeating: "?", count: moved.count).joined(separator: ", ")))",
+          moved)
       }
     }
   }
@@ -612,9 +727,9 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// The stored message with this local identifier, or `nil` when it is not stored (it was
-  /// never stored, or deleted since). Local identifiers are never reused, so an identifier
-  /// kept from an earlier read names this message or none.
+  /// The stored message with this local identifier, or `nil` when it is not shown (it was
+  /// never stored, was deleted since, or the user removed it for good). Local identifiers are
+  /// never reused, so an identifier kept from an earlier read names this message or none.
   public func message(_ id: MessageID) async throws -> Message? {
     try await writer.read { db in
       try Row.fetchOne(
@@ -622,7 +737,7 @@ public final class MailDatabase: Sendable {
         sql: """
           SELECT \(Rows.messageSelection)
           FROM message JOIN mailbox ON mailbox.id = message.mailboxId
-          WHERE message.id = ?
+          WHERE message.id = ? AND message.isRemoved = 0
           """,
         arguments: [id.rawValue]
       ).map { try Rows.message($0, JSONDecoder()) }
@@ -637,7 +752,8 @@ public final class MailDatabase: Sendable {
   private static func page(
     _ db: Database, filter: PageFilter, after cursor: MessageCursor?, limit: Int
   ) throws -> MessagePage {
-    var conditions: [String] = []
+    // A message the user removed for good is hidden until the server confirms.
+    var conditions = ["message.isRemoved = 0"]
     var arguments: StatementArguments = []
     switch filter {
     case .mailbox(let mailbox):

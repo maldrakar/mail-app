@@ -1,0 +1,762 @@
+import Foundation
+import GRDB
+import MailModel
+
+/// The user's actions on messages (0020): each changes the store at once and, in the same
+/// transaction, queues a pending operation for the syncing process to send.
+///
+/// The store shows the server's state with the pending operations applied on top:
+/// - A flag action sets the flag's column; the operation records the value before.
+/// - A move puts the row in the target mailbox without a UID there (`Message/uid` is `nil`);
+///   the operation records the mailbox, UID and validity it had. The body stays.
+/// - A removal for good hides the row from lists, counts and lookups; it stays until the
+///   server confirms, so that a refusal can bring it back.
+///
+/// Sync writes keep these changes (see the sync writes in `MailDatabase`): a header or flag
+/// change for a message with pending flag operations is stored and the operations applied again
+/// in the same transaction, and what the server says about the UID a pending move left behind
+/// (in its source mailbox) is applied to the moved row instead of storing a second copy.
+///
+/// Operations leave the queue in three ways: ``completeOperation(_:revision:newUID:)`` once
+/// the server confirmed one; ``dropOperation(_:reason:)`` when it cannot be sent, which undoes
+/// it and every later operation on the same message; and the store's own drops, in the same
+/// transaction as a sync write that makes them impossible (the message removed from the server,
+/// its mailbox reset or removed). Every undone action is recorded for the report
+/// (``undoneActions(of:)``).
+extension MailDatabase {
+  // MARK: - Actions
+
+  /// Applies `action` to each of `messages` in the local store and queues the operations that
+  /// send it, all in one transaction: on any failure nothing is changed and nothing queued.
+  ///
+  /// - A flag action on a flag that already has a pending operation for the message is merged
+  ///   into it (0020): the operation takes the new value and a new revision, keeps its place in
+  ///   the queue and the value recorded before the first action, and is sent even when the new
+  ///   value matches what the server last reported. A flag action is queued even when the flag
+  ///   already has the value: the user's action is sent as given.
+  /// - A move to the mailbox the message is already in does nothing. A message whose UID in
+  ///   its mailbox is not known yet can be acted on; the operations wait behind the move.
+  ///
+  /// - Returns: The operations queued or merged into, in order.
+  /// - Throws: ``MailStoreError/messageNotFound(_:)`` for a message not shown (not stored, or
+  ///   removed for good); ``MailStoreError/mailboxNotFound(_:)`` for an unknown move target;
+  ///   ``MailStoreError/invalidAction(_:)`` for a flag no action sets, no flag at all, or a
+  ///   move to another account's mailbox.
+  @discardableResult
+  public func record(_ action: MessageAction, on messages: [MessageID]) async throws
+    -> [PendingOperationID]
+  {
+    try await writer.write { db in
+      var recorded: [PendingOperationID] = []
+      for message in messages {
+        recorded += try Self.record(action, on: message, db)
+      }
+      return recorded
+    }
+  }
+
+  private static func record(_ action: MessageAction, on message: MessageID, _ db: Database)
+    throws -> [PendingOperationID]
+  {
+    guard
+      let row = try Row.fetchOne(
+        db,
+        sql: """
+          SELECT message.*, mailbox.accountId AS accountId
+          FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+          WHERE message.id = ? AND message.isRemoved = 0
+          """,
+        arguments: [message.rawValue])
+    else { throw MailStoreError.messageNotFound(message) }
+    let account: String = row["accountId"]
+    let mailbox: Int64 = row["mailboxId"]
+    let location: [(any DatabaseValueConvertible)?] = [
+      account, message.rawValue, mailbox, row["uid"] as Int64?, row["uidValidity"] as Int64?,
+    ]
+    let insert = """
+      INSERT INTO pendingOperation (accountId, messageId, mailboxId, uid, uidValidity, kind,
+        flag, value, previousValue, targetMailboxId)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      """
+
+    switch action {
+    case .setFlag(let flags, let value):
+      var ids: [PendingOperationID] = []
+      for column in try actionColumns(flags) {
+        if let existing = try Int64.fetchOne(
+          db,
+          sql: "SELECT id FROM pendingOperation WHERE messageId = ? AND kind = 'flag' AND flag = ?",
+          arguments: [message.rawValue, column])
+        {
+          try db.execute(
+            sql: "UPDATE pendingOperation SET value = ?, revision = revision + 1 WHERE id = ?",
+            arguments: [value, existing])
+          ids.append(PendingOperationID(rawValue: existing))
+        } else {
+          let previous: Bool = row[column]
+          try db.execute(
+            sql: insert,
+            arguments: StatementArguments(location + ["flag", column, value, previous, nil]))
+          ids.append(PendingOperationID(rawValue: db.lastInsertedRowID))
+        }
+        try db.execute(
+          sql: "UPDATE message SET \(column) = ? WHERE id = ?",
+          arguments: [value, message.rawValue])
+      }
+      return ids
+
+    case .move(let target):
+      guard
+        let targetAccount = try String.fetchOne(
+          db, sql: "SELECT accountId FROM mailbox WHERE id = ?", arguments: [target.rawValue])
+      else { throw MailStoreError.mailboxNotFound(target) }
+      guard targetAccount == account else {
+        throw MailStoreError.invalidAction("a message can only move within its account")
+      }
+      if target.rawValue == mailbox { return [] }
+      try db.execute(
+        sql: insert,
+        arguments: StatementArguments(location + ["move", nil, nil, nil, target.rawValue]))
+      let id = PendingOperationID(rawValue: db.lastInsertedRowID)
+      try db.execute(
+        sql: "UPDATE message SET mailboxId = ?, uid = NULL, uidValidity = NULL WHERE id = ?",
+        arguments: [target.rawValue, message.rawValue])
+      return [id]
+
+    case .remove:
+      try db.execute(
+        sql: insert, arguments: StatementArguments(location + ["remove", nil, nil, nil, nil]))
+      let id = PendingOperationID(rawValue: db.lastInsertedRowID)
+      try db.execute(
+        sql: "UPDATE message SET isRemoved = 1 WHERE id = ?", arguments: [message.rawValue])
+      return [id]
+    }
+  }
+
+  /// The columns of the flags an action sets, one per flag.
+  private static func actionColumns(_ flags: MessageFlags) throws -> [String] {
+    var remaining = flags
+    var columns: [String] = []
+    for (_, flag) in Rows.flagColumns where flags.contains(flag) {
+      guard let column = Rows.actionFlagColumn(flag) else {
+        throw MailStoreError.invalidAction("no action sets the deleted flag")
+      }
+      columns.append(column)
+      remaining.remove(flag)
+    }
+    guard remaining.isEmpty, !columns.isEmpty else {
+      throw MailStoreError.invalidAction("a flag action names one or more known flags")
+    }
+    return columns
+  }
+
+  // MARK: - The queue
+
+  /// The pending operations of an account, in the order they are to be sent.
+  public func pendingOperations(of account: AccountID) async throws -> [PendingOperation] {
+    try await writer.read { db in
+      try Row.fetchAll(
+        db, sql: "SELECT * FROM pendingOperation WHERE accountId = ? ORDER BY id",
+        arguments: [account.rawValue.uuidString]
+      ).map { try OperationRow($0).operation() }
+    }
+  }
+
+  /// Stores what the sending side records about the steps it took for an operation (`nil`
+  /// clears it), so that it can resume after a crash or a lost answer.
+  ///
+  /// - Returns: Whether the operation is still queued (when not, nothing changed).
+  @discardableResult
+  package func setProgress(_ progress: String?, of operation: PendingOperationID) async throws
+    -> Bool
+  {
+    try await writer.write { db in
+      try db.execute(
+        sql: "UPDATE pendingOperation SET progress = ? WHERE id = ?",
+        arguments: [progress, operation.rawValue])
+      return db.changesCount > 0
+    }
+  }
+
+  /// Removes an operation the server confirmed, at the revision that was sent.
+  ///
+  /// - A flag operation leaves the queue; the local state already shows it.
+  /// - A move leaves the queue and its `newUID` (the message's UID in the target, as the
+  ///   server named it or the target's sync proved it; required) is stored where it belongs:
+  ///   on the operations that waited behind the move in the target (up to and including the
+  ///   next move, whose source it is), and on the row itself when no later move took the
+  ///   message further. A row of the target without pending operations that holds the same UID
+  ///   (the target's sync stored the message before the move was resolved) is deleted, so the
+  ///   message is shown once, with its own identifier and body.
+  ///
+  ///   Known gap, for the sending side to handle: while a move is unresolved, the target's sync
+  ///   can store the server's copy of the moved message as a second row of the target (a new
+  ///   UID there, not known to belong to the moved message), shown beside the moved row. If the
+  ///   user acts on that copy, the copy gets pending operations of its own, and completing the
+  ///   move with that UID as `newUID` throws ``MailStoreError/uidInUse(_:uid:)``, changing
+  ///   nothing: the move stays queued and the message stays shown twice until one of the two
+  ///   rows' operations is completed or dropped. The store does not resolve this.
+  /// - A removal deletes the message's row and every operation on it.
+  ///
+  /// - Returns: `false`, changing nothing, when the operation is no longer queued or a later
+  ///   action was merged into it since `revision` (it must then be sent again).
+  /// - Throws: ``MailStoreError/invalidAction(_:)`` for a move without `newUID`;
+  ///   ``MailStoreError/uidInUse(_:uid:)`` when a row of the target with pending operations of
+  ///   its own holds `newUID`.
+  @discardableResult
+  package func completeOperation(
+    _ operation: PendingOperationID, revision: Int, newUID: StoredUID? = nil
+  ) async throws -> Bool {
+    try await writer.write { db in
+      guard let op = try Self.operationRow(operation, db), op.revision == revision else {
+        return false
+      }
+      switch op.kind {
+      case .flag:
+        try db.execute(sql: "DELETE FROM pendingOperation WHERE id = ?", arguments: [op.id])
+      case .remove:
+        try db.execute(
+          sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [op.messageID])
+        try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [op.messageID])
+      case .move:
+        guard let newUID, let target = op.targetMailboxID else {
+          throw MailStoreError.invalidAction("a completed move needs the message's new UID")
+        }
+        try db.execute(sql: "DELETE FROM pendingOperation WHERE id = ?", arguments: [op.id])
+        try Self.storeMovedUID(newUID, of: op.messageID, in: target, after: op.id, db)
+      }
+      return true
+    }
+  }
+
+  private static func storeMovedUID(
+    _ uid: StoredUID, of message: Int64, in target: Int64, after operation: Int64,
+    _ db: Database
+  ) throws {
+    let arguments: [(any DatabaseValueConvertible)?] = [Int64(uid.uid), Int64(uid.uidValidity)]
+    for later in try operations(of: message, db) where later.id > operation {
+      guard later.mailboxID == target, later.uid == nil else { break }
+      try db.execute(
+        sql: "UPDATE pendingOperation SET uid = ?, uidValidity = ? WHERE id = ?",
+        arguments: StatementArguments(arguments + [later.id]))
+      if later.kind == .move { return }
+    }
+    guard
+      try Bool.fetchOne(
+        db, sql: "SELECT mailboxId = ? AND uid IS NULL FROM message WHERE id = ?",
+        arguments: [target, message]) == true
+    else { return }
+    if let occupant = try Int64.fetchOne(
+      db, sql: "SELECT id FROM message WHERE mailboxId = ? AND uid = ?",
+      arguments: [target, Int64(uid.uid)])
+    {
+      guard
+        try Bool.fetchOne(
+          db, sql: "SELECT EXISTS (SELECT 1 FROM pendingOperation WHERE messageId = ?)",
+          arguments: [occupant]) == false
+      else { throw MailStoreError.uidInUse(MailboxID(rawValue: target), uid: uid.uid) }
+      try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [occupant])
+    }
+    try db.execute(
+      sql: "UPDATE message SET uid = ?, uidValidity = ? WHERE id = ?",
+      arguments: StatementArguments(arguments + [message]))
+  }
+
+  /// Drops an operation that cannot be sent, with every later operation on the same message,
+  /// in one transaction: each is undone, newest first, from what it recorded, and recorded as
+  /// an undone action (see ``undoneActions(of:)``) with `reason`.
+  ///
+  /// Undoing restores each flag's recorded value and brings back a message removed for good.
+  /// A move is undone by putting the message back in the mailbox it was moved from, with the
+  /// UID it had there. When that is impossible (the UID is not known, unless an earlier move
+  /// still pending put the message there and will name it; or the mailbox was reset since; or
+  /// another row holds the UID), or when `reason` deletes the message
+  /// (``UndoReason/deletesMessage``), the message's row is deleted with every operation on it,
+  /// each recorded as undone.
+  ///
+  /// The message's server state is then to be fetched again (``refetchRequests(of:)``): its
+  /// UID when the row stays with one; when the row is deleted, each UID the dropped operations
+  /// recorded that is still valid (the message may not be gone after all), except for
+  /// ``UndoReason/messageGone`` (the server just said it is), and every message of the mailbox
+  /// a move was to put it back in when its UID there was not known.
+  ///
+  /// - Returns: The undone actions, newest first; empty when the operation is no longer queued.
+  @discardableResult
+  package func dropOperation(_ operation: PendingOperationID, reason: UndoReason) async throws
+    -> [UndoneAction]
+  {
+    try await writer.write { db in
+      guard let op = try Self.operationRow(operation, db) else { return [] }
+      return try Self.drop(from: op, reason: reason, db)
+    }
+  }
+
+  // MARK: - Undone actions and re-fetches
+
+  /// The user's actions undone in an account and not yet removed from the report, oldest
+  /// first.
+  public func undoneActions(of account: AccountID) async throws -> [UndoneAction] {
+    try await writer.read { db in try Self.undoneActions(of: account, db) }
+  }
+
+  /// Observes the undone actions of an account, as ``undoneActions(of:)`` lists them: first the
+  /// current list, then a new one after each committed change to it. Only the newest unread
+  /// list is kept.
+  public func observeUndoneActions(of account: AccountID)
+    -> some AsyncSequence<[UndoneAction], any Error> & Sendable
+  {
+    observe(scheduling: .task) { db in try Self.undoneActions(of: account, db) }
+  }
+
+  /// Removes entries from the report of undone actions (the user saw them). Unknown
+  /// identifiers are ignored.
+  public func removeUndoneActions(_ ids: [UndoneActionID]) async throws {
+    try await writer.write { db in
+      for id in ids {
+        try db.execute(sql: "DELETE FROM undoneAction WHERE id = ?", arguments: [id.rawValue])
+      }
+    }
+  }
+
+  /// The re-fetches dropped operations asked for in an account's mailboxes, by mailbox and
+  /// UID (every message of a mailbox first).
+  package func refetchRequests(of account: AccountID) async throws -> [RefetchRequest] {
+    try await writer.read { db in
+      try Row.fetchAll(
+        db,
+        sql: """
+          SELECT refetchRequest.* FROM refetchRequest
+          JOIN mailbox ON mailbox.id = refetchRequest.mailboxId
+          WHERE mailbox.accountId = ?
+          ORDER BY refetchRequest.mailboxId, refetchRequest.uid
+          """,
+        arguments: [account.rawValue.uuidString]
+      ).map { row in
+        let uid: Int64 = row["uid"]
+        let validity: Int64? = row["uidValidity"]
+        return RefetchRequest(
+          mailboxID: MailboxID(rawValue: row["mailboxId"]),
+          uid: validity.map {
+            StoredUID(
+              uid: UInt32(truncatingIfNeeded: uid), uidValidity: UInt32(truncatingIfNeeded: $0))
+          })
+      }
+    }
+  }
+
+  /// Removes re-fetch requests that were served. Unknown ones are ignored.
+  package func removeRefetchRequests(_ requests: [RefetchRequest]) async throws {
+    try await writer.write { db in
+      for request in requests {
+        try db.execute(
+          sql: "DELETE FROM refetchRequest WHERE mailboxId = ? AND uid = ?",
+          arguments: [request.mailboxID.rawValue, Int64(request.uid?.uid ?? 0)])
+      }
+    }
+  }
+
+  private static func undoneActions(of account: AccountID, _ db: Database) throws
+    -> [UndoneAction]
+  {
+    try undoneActions(where: "accountId = ?", [account.rawValue.uuidString], db)
+  }
+
+  private static func undoneActions(
+    where filter: String, _ arguments: StatementArguments, _ db: Database
+  ) throws -> [UndoneAction] {
+    let decoder = JSONDecoder()
+    return try Row.fetchAll(
+      db, sql: "SELECT * FROM undoneAction WHERE \(filter) ORDER BY id", arguments: arguments
+    ).map { row in
+      let kind: String = row["kind"]
+      let action: UndoneAction.Action
+      switch kind {
+      case "flag": action = .setFlag(try Rows.actionFlag(column: row["flag"]), row["value"])
+      case "move": action = .move(toPath: row["targetPath"])
+      case "remove": action = .remove
+      default: throw MailStoreError.corruptValue(column: "kind", value: kind)
+      }
+      let reasonText: String = row["reason"]
+      guard let reason = UndoReason(rawValue: reasonText) else {
+        throw MailStoreError.corruptValue(column: "reason", value: reasonText)
+      }
+      return UndoneAction(
+        id: UndoneActionID(rawValue: row["id"]),
+        accountID: try Rows.accountID(row["accountId"]),
+        operationID: PendingOperationID(rawValue: row["operationId"]),
+        droppedOperationID: PendingOperationID(rawValue: row["droppedOperationId"]),
+        messageID: MessageID(rawValue: row["messageId"]), action: action, reason: reason,
+        mailboxPath: row["mailboxPath"], subject: row["subject"],
+        from: try Rows.decodeJSON(row["fromAddresses"], decoder),
+        receivedDate: Rows.date(millis: row["receivedDate"]))
+    }
+  }
+
+  // MARK: - Undoing
+
+  /// One row of `pendingOperation`.
+  struct OperationRow {
+    enum Kind: String {
+      case flag, move, remove
+    }
+
+    var id: Int64
+    var accountID: String
+    var messageID: Int64
+    var kind: Kind
+    var mailboxID: Int64
+    var uid: Int64?
+    var uidValidity: Int64?
+    var flag: String?
+    var value: Bool?
+    var previousValue: Bool?
+    var targetMailboxID: Int64?
+    var revision: Int
+    var progress: String?
+
+    init(_ row: Row) throws {
+      let kindText: String = row["kind"]
+      guard let kind = Kind(rawValue: kindText) else {
+        throw MailStoreError.corruptValue(column: "kind", value: kindText)
+      }
+      id = row["id"]
+      accountID = row["accountId"]
+      messageID = row["messageId"]
+      self.kind = kind
+      mailboxID = row["mailboxId"]
+      uid = row["uid"]
+      uidValidity = row["uidValidity"]
+      flag = row["flag"]
+      value = row["value"]
+      previousValue = row["previousValue"]
+      targetMailboxID = row["targetMailboxId"]
+      revision = row["revision"]
+      progress = row["progress"]
+    }
+
+    func operation() throws -> PendingOperation {
+      let operationKind: PendingOperation.Kind
+      switch kind {
+      case .flag:
+        guard let flag, let value, let previousValue else {
+          throw MailStoreError.corruptValue(column: "flag", value: flag ?? "NULL")
+        }
+        operationKind = .setFlag(
+          try Rows.actionFlag(column: flag), value: value, previousValue: previousValue)
+      case .move:
+        guard let targetMailboxID else {
+          throw MailStoreError.corruptValue(column: "targetMailboxId", value: "NULL")
+        }
+        operationKind = .move(to: MailboxID(rawValue: targetMailboxID))
+      case .remove:
+        operationKind = .remove
+      }
+      return PendingOperation(
+        id: PendingOperationID(rawValue: id), accountID: try Rows.accountID(accountID),
+        messageID: MessageID(rawValue: messageID), kind: operationKind,
+        mailboxID: MailboxID(rawValue: mailboxID),
+        uid: storedUID, revision: revision, progress: progress)
+    }
+
+    var storedUID: StoredUID? {
+      guard let uid, let uidValidity else { return nil }
+      return StoredUID(
+        uid: UInt32(truncatingIfNeeded: uid), uidValidity: UInt32(truncatingIfNeeded: uidValidity))
+    }
+  }
+
+  static func operationRow(_ id: PendingOperationID, _ db: Database) throws -> OperationRow? {
+    try Row.fetchOne(
+      db, sql: "SELECT * FROM pendingOperation WHERE id = ?", arguments: [id.rawValue]
+    )
+    .map(OperationRow.init)
+  }
+
+  /// The operations on a message, in queue order.
+  static func operations(of message: Int64, _ db: Database) throws -> [OperationRow] {
+    try Row.fetchAll(
+      db, sql: "SELECT * FROM pendingOperation WHERE messageId = ? ORDER BY id",
+      arguments: [message]
+    ).map(OperationRow.init)
+  }
+
+  /// Drops `first` and every later operation on its message, as
+  /// ``dropOperation(_:reason:)`` describes.
+  @discardableResult
+  static func drop(from first: OperationRow, reason: UndoReason, _ db: Database) throws
+    -> [UndoneAction]
+  {
+    let all = try operations(of: first.messageID, db)
+    guard var start = all.firstIndex(where: { $0.id == first.id }),
+      let message = try Row.fetchOne(
+        db, sql: "SELECT * FROM message WHERE id = ?", arguments: [first.messageID])
+    else { return [] }
+
+    var deletes = reason.deletesMessage
+    var restoredPlace: (mailbox: Int64, uid: Int64?, validity: Int64?)?
+    var wholeMailboxRefetch: Int64?
+    if !deletes, let move = all[start...].first(where: { $0.kind == .move }) {
+      // Back where the earliest dropped move found the message.
+      if let uid = move.uid, let validity = move.uidValidity {
+        let current = try Int64.fetchOne(
+          db, sql: "SELECT uidValidity FROM mailbox WHERE id = ?", arguments: [move.mailboxID])
+        let occupied =
+          try Bool.fetchOne(
+            db,
+            sql:
+              "SELECT EXISTS (SELECT 1 FROM message WHERE mailboxId = ? AND uid = ? AND id <> ?)",
+            arguments: [move.mailboxID, uid, first.messageID]) ?? false
+        if current == validity && !occupied {
+          restoredPlace = (move.mailboxID, uid, validity)
+        } else {
+          deletes = true
+        }
+      } else if all[..<start].last(where: { $0.kind == .move })?.targetMailboxID == move.mailboxID {
+        // An earlier move, still pending, put the message there and names it when it completes.
+        restoredPlace = (move.mailboxID, nil, nil)
+      } else {
+        deletes = true
+        wholeMailboxRefetch = move.mailboxID
+      }
+    }
+    // A deleted row takes every operation on it along.
+    if deletes { start = all.startIndex }
+    let dropped = all[start...]
+
+    var undone: [UndoneAction] = []
+    for op in dropped.reversed() {
+      undone.append(try recordUndone(op, droppedBy: first.id, reason: reason, message, db))
+    }
+    try db.execute(
+      sql: "DELETE FROM pendingOperation WHERE messageId = ? AND id >= ?",
+      arguments: [first.messageID, dropped.first?.id ?? first.id])
+
+    if deletes {
+      try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [first.messageID])
+      // What the server has under the UIDs the operations recorded, where still valid: the
+      // message itself if it was not gone after all. Not when the server just said it is.
+      for op in dropped where reason != .messageGone {
+        guard let uid = op.uid, let validity = op.uidValidity,
+          try Int64.fetchOne(
+            db, sql: "SELECT uidValidity FROM mailbox WHERE id = ?", arguments: [op.mailboxID])
+            == validity
+        else { continue }
+        try requestRefetch(mailbox: op.mailboxID, uid: uid, validity: validity, db)
+      }
+    } else {
+      var assignments: [String] = []
+      var arguments: StatementArguments = []
+      for op in dropped where op.kind == .flag {
+        if let flag = op.flag, let previous = op.previousValue {
+          assignments.append("\(flag) = ?")
+          arguments += [previous]
+        }
+      }
+      if dropped.contains(where: { $0.kind == .remove }) { assignments.append("isRemoved = 0") }
+      if let restoredPlace {
+        assignments.append("mailboxId = ?, uid = ?, uidValidity = ?")
+        arguments += [restoredPlace.mailbox, restoredPlace.uid, restoredPlace.validity]
+      }
+      if !assignments.isEmpty {
+        arguments += [first.messageID]
+        try db.execute(
+          sql: "UPDATE message SET \(assignments.joined(separator: ", ")) WHERE id = ?",
+          arguments: arguments)
+      }
+      let place = try Row.fetchOne(
+        db, sql: "SELECT mailboxId, uid, uidValidity FROM message WHERE id = ?",
+        arguments: [first.messageID])
+      if let place, let uid = place["uid"] as Int64? {
+        try requestRefetch(
+          mailbox: place["mailboxId"], uid: uid, validity: place["uidValidity"], db)
+      }
+    }
+    if let wholeMailboxRefetch {
+      try requestRefetch(mailbox: wholeMailboxRefetch, uid: 0, validity: nil, db)
+    }
+    return undone
+  }
+
+  private static func requestRefetch(
+    mailbox: Int64, uid: Int64, validity: Int64?, _ db: Database
+  ) throws {
+    try db.execute(
+      sql: "INSERT OR REPLACE INTO refetchRequest (mailboxId, uid, uidValidity) VALUES (?, ?, ?)",
+      arguments: [mailbox, uid, validity])
+  }
+
+  private static func recordUndone(
+    _ op: OperationRow, droppedBy dropped: Int64, reason: UndoReason, _ message: Row,
+    _ db: Database
+  ) throws -> UndoneAction {
+    func path(_ mailbox: Int64) throws -> String {
+      try String.fetchOne(db, sql: "SELECT path FROM mailbox WHERE id = ?", arguments: [mailbox])
+        ?? ""
+    }
+    let targetPath = try op.targetMailboxID.map(path)
+    try db.execute(
+      sql: """
+        INSERT INTO undoneAction (accountId, operationId, droppedOperationId, messageId, kind,
+          flag, value, targetPath, reason, mailboxPath, subject, fromAddresses, receivedDate)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+      arguments: [
+        op.accountID, op.id, dropped, op.messageID, op.kind.rawValue, op.flag, op.value,
+        targetPath, reason.rawValue, try path(op.mailboxID), message["subject"] as String?,
+        message["fromAddresses"] as String?, message["receivedDate"] as Int64,
+      ])
+    let id = db.lastInsertedRowID
+    guard let action = try undoneActions(where: "id = ?", [id], db).first else {
+      throw MailStoreError.corruptValue(column: "undoneAction.id", value: "\(id)")
+    }
+    return action
+  }
+
+  // MARK: - Sync writes
+
+  /// Settles the operations of the messages of `mailbox` (with a UID) that `filter` selects,
+  /// before a sync write deletes them because the server no longer has them: a message the user
+  /// removed for good is gone as asked, and its operations leave the queue silently; every
+  /// other message's operations are dropped as ``UndoReason/messageGone`` (its row deleted).
+  ///
+  /// Only rows in the mailbox with that UID are concerned: the UID a pending move left behind
+  /// in its source is expected to vanish once the move is done, and the move resolves it.
+  static func settleOperations(
+    ofMessagesGoneFrom mailbox: MailboxID, where filter: String, _ arguments: StatementArguments,
+    _ db: Database
+  ) throws {
+    let messages = try Int64.fetchAll(
+      db,
+      sql: """
+        SELECT DISTINCT pendingOperation.messageId FROM pendingOperation
+        JOIN message ON message.id = pendingOperation.messageId
+        WHERE message.mailboxId = ? AND message.uid IS NOT NULL AND (\(filter))
+        """,
+      arguments: [mailbox.rawValue] + arguments)
+    for message in messages {
+      try settleOperations(ofGoneMessage: message, db)
+    }
+  }
+
+  /// Settles the operations of one message the server no longer has, as
+  /// ``settleOperations(ofMessagesGoneFrom:where:_:_:)`` does.
+  static func settleOperations(ofGoneMessage message: Int64, _ db: Database) throws {
+    let operations = try operations(of: message, db)
+    guard let first = operations.first else { return }
+    if operations.contains(where: { $0.kind == .remove }) {
+      try db.execute(sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [message])
+    } else {
+      try drop(from: first, reason: .messageGone, db)
+    }
+  }
+
+  /// Drops, as ``UndoReason/mailboxReset``, the operations of every message whose UID in
+  /// `mailbox` a reset to the validity `kept` (`nil`: none is kept) voids: a row of the
+  /// mailbox with a UID at another validity, or an operation that recorded such a UID there (a
+  /// move from it). Their rows are deleted. A row moved into the mailbox and still without a
+  /// UID there keeps its operations: the reset voids no UID of it.
+  static func dropOperationsVoidedByReset(
+    of mailbox: MailboxID, keeping kept: Int64?, _ db: Database
+  ) throws {
+    let messages = try Int64.fetchAll(
+      db,
+      sql: """
+        SELECT messageId FROM pendingOperation
+        WHERE mailboxId = :mailbox AND uid IS NOT NULL AND uidValidity IS NOT :kept
+        UNION
+        SELECT pendingOperation.messageId FROM pendingOperation
+        JOIN message ON message.id = pendingOperation.messageId
+        WHERE message.mailboxId = :mailbox AND message.uid IS NOT NULL
+          AND message.uidValidity IS NOT :kept
+        """,
+      arguments: ["mailbox": mailbox.rawValue, "kept": kept])
+    for message in messages {
+      if let first = try operations(of: message, db).first {
+        try drop(from: first, reason: .mailboxReset, db)
+      }
+    }
+  }
+
+  /// Drops the operations that mailboxes about to be deleted make impossible, from the
+  /// earliest operation of each message that names one: a move to one of them goes back to
+  /// its source (``UndoReason/targetMailboxGone``); any other operation is dropped as
+  /// ``UndoReason/mailboxGone`` (the row deleted). Afterwards no operation names them.
+  ///
+  /// A message the user removed for good whose operations would be dropped as
+  /// ``UndoReason/mailboxGone`` is treated as one the server reports gone
+  /// (``settleOperations(ofGoneMessage:_:)``): a mailbox gone from the server takes its
+  /// messages with it, so the removal is done as asked; its operations leave the queue
+  /// silently, nothing is reported, and the row is deleted.
+  static func dropOperations(inRemovedMailboxes removed: Set<Int64>, _ db: Database) throws {
+    guard !removed.isEmpty else { return }
+    let list = Array(repeating: "?", count: removed.count).joined(separator: ", ")
+    let ids = Array(removed)
+    let messages = try Int64.fetchAll(
+      db,
+      sql: """
+        SELECT DISTINCT pendingOperation.messageId FROM pendingOperation
+        JOIN message ON message.id = pendingOperation.messageId
+        WHERE pendingOperation.mailboxId IN (\(list))
+          OR pendingOperation.targetMailboxId IN (\(list)) OR message.mailboxId IN (\(list))
+        """,
+      arguments: StatementArguments(ids + ids + ids))
+    for message in messages {
+      let operations = try operations(of: message, db)
+      guard
+        let first = operations.first(where: {
+          removed.contains($0.mailboxID) || $0.targetMailboxID.map(removed.contains) == true
+        })
+      else { continue }
+      if first.kind == .move, !removed.contains(first.mailboxID) {
+        try drop(from: first, reason: .targetMailboxGone, db)
+      } else if operations.contains(where: { $0.kind == .remove }) {
+        try db.execute(
+          sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [message])
+        try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message])
+      } else {
+        try drop(from: first, reason: .mailboxGone, db)
+      }
+    }
+  }
+
+  /// The messages a pending move took out of `mailbox` while its UID there (at the mailbox's
+  /// current validity) is still the server's: by that UID. What the server says about such a
+  /// UID is applied to the moved row.
+  static func movedAway(from mailbox: MailboxID, _ db: Database) throws -> [UInt32: Int64] {
+    let rows = try Row.fetchAll(
+      db,
+      sql: """
+        SELECT pendingOperation.uid, pendingOperation.messageId FROM pendingOperation, mailbox
+        WHERE mailbox.id = ? AND \(movedAwayCondition)
+        """,
+      arguments: [mailbox.rawValue])
+    var moved: [UInt32: Int64] = [:]
+    for row in rows {
+      moved[UInt32(truncatingIfNeeded: row["uid"] as Int64)] = row["messageId"]
+    }
+    return moved
+  }
+
+  /// Applies again the pending flag operations of the messages in `mailbox` and of those a
+  /// pending move took out of it, after a sync write stored the server's flags for them.
+  static func reapplyPendingFlags(in mailbox: MailboxID, _ db: Database) throws {
+    let rows = try Row.fetchAll(
+      db,
+      sql: """
+        SELECT pendingOperation.messageId, pendingOperation.flag, pendingOperation.value
+        FROM pendingOperation JOIN message ON message.id = pendingOperation.messageId
+        WHERE pendingOperation.kind = 'flag'
+          AND (message.mailboxId = ? OR message.id IN (
+            SELECT messageId FROM pendingOperation
+            WHERE kind = 'move' AND mailboxId = ? AND uid IS NOT NULL))
+        """,
+      arguments: [mailbox.rawValue, mailbox.rawValue])
+    for row in rows {
+      let flag: String = row["flag"]
+      _ = try Rows.actionFlag(column: flag)
+      try db.execute(
+        sql: "UPDATE message SET \(flag) = ? WHERE id = ?",
+        arguments: [row["value"] as Bool, row["messageId"] as Int64])
+    }
+  }
+}

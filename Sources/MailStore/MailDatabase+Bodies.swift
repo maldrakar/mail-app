@@ -10,12 +10,20 @@ package struct BodyTarget: Hashable, Sendable {
   package var mailboxID: MailboxID
   /// The mailbox's path on the server.
   package var mailboxPath: String
-  /// The validity the message's UID belongs to; `nil` when the mailbox was never synchronised.
+  /// The validity the message's UID belongs to; `nil` when it has no UID.
   package var uidValidity: UInt32?
-  package var uid: UInt32
+  /// The message's UID in its mailbox; `nil` while it has none (a pending move put it there
+  /// and its UID there is not proven yet): its body cannot be fetched meanwhile.
+  package var uid: UInt32?
   /// The size the header declares (the server's own count), if known.
   package var declaredSize: Int64?
   package var receivedDate: Date
+
+  /// ``uid`` with its validity, or `nil` while the message has no UID.
+  package var storedUID: StoredUID? {
+    guard let uid, let uidValidity else { return nil }
+    return StoredUID(uid: uid, uidValidity: uidValidity)
+  }
 }
 
 /// What the store records about one message's body.
@@ -96,12 +104,12 @@ extension MailDatabase {
   private static let targetSelection = """
     SELECT message.id, message.mailboxId, message.uid, message.size, message.receivedDate,
       message.bodyState, message.bodySize, message.bodyDownloadedAt, message.bodyOpenedAt,
-      message.bodyFailure, mailbox.path, mailbox.uidValidity, mailbox.accountId
+      message.bodyFailure, mailbox.path, message.uidValidity, mailbox.accountId
     FROM message JOIN mailbox ON mailbox.id = message.mailboxId
     """
 
   private static func target(_ row: Row) throws -> BodyTarget {
-    let uid: Int64 = row["uid"]
+    let uid: Int64? = row["uid"]
     let validity: Int64? = row["uidValidity"]
     return BodyTarget(
       messageID: MessageID(rawValue: row["id"]),
@@ -109,7 +117,7 @@ extension MailDatabase {
       mailboxID: MailboxID(rawValue: row["mailboxId"]),
       mailboxPath: row["path"],
       uidValidity: validity.map { UInt32(truncatingIfNeeded: $0) },
-      uid: UInt32(truncatingIfNeeded: uid),
+      uid: uid.map { UInt32(truncatingIfNeeded: $0) },
       declaredSize: row["size"],
       receivedDate: Rows.date(millis: row["receivedDate"]))
   }
@@ -146,8 +154,9 @@ extension MailDatabase {
   }
 
   /// The next bodies the background download wants for an account, in its order: not
-  /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, in a
-  /// mailbox that was synchronised and is not in `excludedMailboxes`.
+  /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, with
+  /// a UID and not removed for good by the user, in a mailbox that was synchronised and is not
+  /// in `excludedMailboxes`.
   package func bodyQueue(
     of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
     excludingMessages excludedMessages: Set<MessageID> = [], limit: Int
@@ -176,6 +185,7 @@ extension MailDatabase {
             AND message.bodyFailure IS NULL AND message.receivedDate >= ?
             AND (message.size IS NULL OR message.size <= ?)
             AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= ?)
+            AND message.uid IS NOT NULL AND message.isRemoved = 0
             AND mailbox.uidValidity IS NOT NULL \(exclusion)
           ORDER BY \(Self.queueOrder)
           LIMIT ?
@@ -205,6 +215,7 @@ extension MailDatabase {
             SELECT message.*, (message.bodyState = 'notDownloaded'
               AND message.bodyFailure IS NULL AND message.receivedDate >= :from
               AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= :now)
+              AND message.uid IS NOT NULL AND message.isRemoved = 0
               AND mailbox.uidValidity IS NOT NULL) AS wanted
             FROM message JOIN mailbox ON mailbox.id = message.mailboxId
             WHERE mailbox.accountId = :account
@@ -469,11 +480,37 @@ extension MailDatabase {
     }
   }
 
-  /// Deletes one message (the server says it no longer exists). By identifier rather than UID,
-  /// so a message stored since with the same UID (after a mailbox reset) is never touched.
-  package func removeMessage(_ message: MessageID) async throws {
+  /// Deletes one message the server says no longer exists under `uid` in `mailbox`: where the
+  /// caller found it before asking (a ``BodyTarget``).
+  ///
+  /// Nothing changes unless the message's row is still in `mailbox` with that UID and
+  /// validity. A message the user moved since (its move pending, or completed and the row given
+  /// its UID in the target) is not touched: its UID in `mailbox` is expected to vanish, and the
+  /// move resolves what happened, as ``removeMessages(uids:in:syncState:)`` leaves it. By
+  /// identifier as well, so a message stored since under the same UID (after a mailbox reset)
+  /// is never touched either. The pending operations of the deleted message are settled as
+  /// ``removeMessages(uids:in:syncState:)`` describes, in the same transaction.
+  ///
+  /// - Returns: Whether the message was deleted.
+  @discardableResult
+  package func removeMessage(_ message: MessageID, in mailbox: MailboxID, uid: StoredUID)
+    async throws -> Bool
+  {
     try await writer.write { db in
+      guard
+        try Bool.fetchOne(
+          db,
+          sql: """
+            SELECT EXISTS (SELECT 1 FROM message
+              WHERE id = ? AND mailboxId = ? AND uid = ? AND uidValidity = ?)
+            """,
+          arguments: [
+            message.rawValue, mailbox.rawValue, Int64(uid.uid), Int64(uid.uidValidity),
+          ]) == true
+      else { return false }
+      try Self.settleOperations(ofGoneMessage: message.rawValue, db)
       try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message.rawValue])
+      return true
     }
   }
 

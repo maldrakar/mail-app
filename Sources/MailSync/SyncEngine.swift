@@ -248,6 +248,9 @@ public actor SyncEngine {
     guard let syncer = syncers[record.target.accountID] else {
       throw BodyFetchError(.accountUnknown)
     }
+    // A message moved by a pending action has no UID in its new mailbox until the move is
+    // resolved (0020): its body can be fetched only then.
+    guard record.target.uid != nil else { throw BodyFetchError(.notAvailableOffline) }
     return try await syncer.body(of: record.target, progress: progress)
   }
 

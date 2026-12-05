@@ -233,7 +233,7 @@ struct MessagesCommand: RunnableCommand {
     var id: String
     var account: String
     var mailbox: String
-    var uid: UInt32
+    var uid: UInt32?
     var date: Date
     var sentDate: Date?
     var from: [JSONOutput.Address]
@@ -321,7 +321,7 @@ struct MessagesCommand: RunnableCommand {
         let header = StoredHeaderText.decode(message.header, additionalCharsets: charsets)
         return MessageInfo(
           id: message.id.description, account: message.accountID.description,
-          mailbox: paths[message.mailboxID] ?? "", uid: message.header.uid,
+          mailbox: paths[message.mailboxID] ?? "", uid: message.uid,
           date: message.header.receivedDate, sentDate: message.header.sentDate,
           from: header.from.map(JSONOutput.Address.init),
           to: header.to.map(JSONOutput.Address.init),

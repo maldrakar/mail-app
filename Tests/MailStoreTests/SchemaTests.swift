@@ -16,7 +16,7 @@ import Testing
         try ["account", "mailbox", "message"].filter { try db.tableExists($0) }
       )
     }
-    #expect(applied == ["v1", "v2", "v3"])
+    #expect(applied == ["v1", "v2", "v3", "v4"])
     #expect(completed)
     #expect(tables == ["account", "mailbox", "message"])
   }
@@ -50,7 +50,7 @@ import Testing
     // Opening a pool may create and drop a scratch table to set up WAL files, which bumps
     // `schema_version`; the schema itself and the applied migrations must not change.
     #expect(after.objects == before.objects)
-    #expect(after.migrations == ["v1", "v2", "v3"])
+    #expect(after.migrations == ["v1", "v2", "v3", "v4"])
     #expect(try await reopened.accounts() == [account])
   }
 
@@ -99,7 +99,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3"])
+    #expect(migrations == ["v1", "v2", "v3", "v4"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -183,7 +183,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3"])
+    #expect(migrations == ["v1", "v2", "v3", "v4"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -204,6 +204,113 @@ import Testing
     let sender = try #require(SenderAddress("news@example.com"))
     try await store.setRemoteImagesAllowed(true, from: sender)
     #expect(try await store.remoteImagesAllowed(from: sender))
+  }
+
+  /// A database left by the previous version (v3), holding messages and stored bodies, is
+  /// upgraded in place: message identifiers, UIDs (now with their mailbox's validity), bodies
+  /// and the identifier high-water mark are kept; the indexes and body triggers of the rebuilt
+  /// table are recreated as they were; the body triggers still list deleted and evicted bodies.
+  /// Messages of a never-synchronised mailbox are deleted, their bodies listed.
+  @Test func v4UpgradesAV3DatabaseHoldingMessagesAndBodies() async throws {
+    let directory = Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let url = directory.appending(path: "mail.sqlite")
+    let account = Fixtures.account()
+    let before: [String]
+    do {
+      let queue = try DatabaseQueue(path: url.path)
+      try Schema.migrator.migrate(queue, upTo: "v3")
+      before = try await queue.write { db in
+        try db.execute(
+          sql: """
+            INSERT INTO account (id, displayName, emailAddress, providerKind, incomingHost,
+              incomingPort, incomingSecurity, incomingUsername, outgoingHost, outgoingPort,
+              outgoingSecurity, outgoingUsername, bodyRetentionDays)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+          arguments: Rows.accountArguments(account))
+        try db.execute(
+          sql: """
+            INSERT INTO mailbox (id, accountId, path, delimiter, role, uidValidity, uidNext)
+            VALUES (7, :account, 'INBOX', '/', 'inbox', 42, 4),
+              (8, :account, 'Never', '/', 'none', NULL, NULL)
+            """,
+          arguments: ["account": account.id.rawValue.uuidString])
+        for (id, mailbox, uid) in [(11, 7, 1), (12, 7, 2), (13, 7, 3), (20, 8, 1), (30, 7, 9)] {
+          try db.execute(
+            sql: """
+              INSERT INTO message (id, mailboxId, uid, subject, receivedDate, size, isSeen,
+                bodyState, bodySize, bodyDownloadedAt)
+              VALUES (?, ?, ?, ?, ?, 1000, ?, 'downloaded', 1000, 1780000000000)
+              """,
+            arguments: [id, mailbox, uid, "Message \(uid)", 1_780_000_000_000 + uid, uid == 2])
+        }
+        // The highest identifier ever given stays used.
+        try db.execute(sql: "DELETE FROM message WHERE id = 30")
+        try db.execute(sql: "DELETE FROM bodyGarbage")
+        return try Self.objects(db)
+      }
+    }
+
+    let store = try MailDatabase.open(at: url)
+    let (migrations, after, foreignKeyFailures, integrity, columns) = try await store.writer.read {
+      db in
+      (
+        try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"),
+        try Self.objects(db),
+        try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").count,
+        try String.fetchAll(db, sql: "PRAGMA integrity_check"),
+        try Row.fetchAll(db, sql: "PRAGMA table_info(message)").map {
+          "\($0["name"] as String) \($0["notnull"] as Int)"
+        }
+      )
+    }
+    #expect(migrations == ["v1", "v2", "v3", "v4"])
+    #expect(foreignKeyFailures == 0)
+    #expect(integrity == ["ok"])
+    // Everything but the rebuilt table itself is as before, its indexes and triggers included.
+    let isMessageTable = { (object: String) in object.hasPrefix("table message ") }
+    #expect(before.filter { !isMessageTable($0) }.allSatisfy(after.contains))
+    let added = after.filter { !before.contains($0) }.map {
+      $0.split(separator: " ").prefix(2).joined(separator: " ")
+    }
+    #expect(
+      Set(added) == [
+        "table message", "index message_removed", "table pendingOperation",
+        "index pendingOperation_account",
+        "index pendingOperation_message", "index pendingOperation_mailbox",
+        "index pendingOperation_target", "index pendingOperation_flag", "table undoneAction",
+        "index undoneAction_account", "table refetchRequest",
+      ])
+    #expect(columns.contains("uid 0") && columns.contains("uidValidity 0"))
+    #expect(columns.contains("isRemoved 1") && columns.contains("id 0"))
+
+    let mailbox = MailboxID(rawValue: 7)
+    let page = try await store.messages(in: mailbox, limit: 10)
+    #expect(page.messages.map(\.id.rawValue) == [13, 12, 11])
+    #expect(page.messages.map(\.uid) == [3, 2, 1])
+    #expect(page.messages.map(\.bodyState) == [.downloaded, .downloaded, .downloaded])
+    let validities = try await store.writer.read { db in
+      try Int64?.fetchAll(db, sql: "SELECT uidValidity FROM message ORDER BY id")
+    }
+    #expect(validities == [42, 42, 42])
+    let record = try #require(await store.bodyRecord(of: MessageID(rawValue: 13)))
+    #expect(record.state == .downloaded && record.size == 1000)
+    #expect(record.target.uid == 3 && record.target.uidValidity == 42)
+    // The never-synchronised mailbox's message is gone, its body listed.
+    #expect(try await Self.garbage(store) == [MessageID(rawValue: 20)])
+
+    // New messages never reuse an identifier.
+    try await store.writeMessages(
+      [Fixtures.header(uid: 4)], to: mailbox, syncState: MailboxSyncState(uidValidity: 42))
+    #expect(try await store.messages(in: mailbox, limit: 1).messages.first?.id.rawValue == 31)
+
+    // The body triggers list a deleted, an evicted and a mailbox's bodies.
+    try await store.removeMessages(uids: [3], in: mailbox)
+    try await store.forgetStoredBodies([MessageID(rawValue: 12)])
+    try await store.upsertMailboxes([], for: account.id)
+    #expect(try await Self.garbage(store) == [20, 13, 12, 11].map(MessageID.init(rawValue:)))
   }
 
   /// Every way a stored body stops being valid lists its file for deletion, in the same
@@ -274,6 +381,14 @@ import Testing
       try Int64.fetchAll(db, sql: "SELECT messageId FROM bodyGarbage ORDER BY id")
         .map(MessageID.init(rawValue:))
     }
+  }
+
+  /// Every schema object as `type name sql`, with runs of white space made one space.
+  private static func objects(_ db: Database) throws -> [String] {
+    try String.fetchAll(
+      db,
+      sql: "SELECT type || ' ' || name || ' ' || ifnull(sql, '') FROM sqlite_master ORDER BY name"
+    ).map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
   }
 
   private struct SchemaSnapshot: Equatable {

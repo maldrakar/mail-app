@@ -8,7 +8,7 @@ import Testing
   @Test func aTokenReadBackContinuesThePage() async throws {
     let (store, _, mailboxes) = try await Fixtures.store()
     try await store.writeMessages(
-      Fixtures.headers(1...7), to: mailboxes[0].id, syncState: MailboxSyncState())
+      Fixtures.headers(1...7), to: mailboxes[0].id, syncState: MailboxSyncState(uidValidity: 1))
     let first = try await store.messages(in: mailboxes[0].id, limit: 3)
     let token = try #require(first.nextCursor?.token)
     let cursor = try #require(MessageCursor(token: token))
@@ -20,7 +20,7 @@ import Testing
   @Test func theCursorAfterAMessageContinuesAfterIt() async throws {
     let (store, _, mailboxes) = try await Fixtures.store()
     try await store.writeMessages(
-      Fixtures.headers(1...7), to: mailboxes[0].id, syncState: MailboxSyncState())
+      Fixtures.headers(1...7), to: mailboxes[0].id, syncState: MailboxSyncState(uidValidity: 1))
     let first = try await store.messages(in: mailboxes[0].id, limit: 3)
     let last = try #require(first.messages.last)
     #expect(MessageCursor(after: last) == first.nextCursor)
@@ -31,7 +31,8 @@ import Testing
     // A date with a fraction of a millisecond, as read back from the store.
     let odd = Fixtures.header(
       uid: 8, received: Fixtures.baseDate.addingTimeInterval(8 * 60 + 0.123_456_7))
-    try await store.writeMessages([odd], to: mailboxes[0].id, syncState: MailboxSyncState())
+    try await store.writeMessages(
+      [odd], to: mailboxes[0].id, syncState: MailboxSyncState(uidValidity: 1))
     let newest = try #require(
       try await store.messages(in: mailboxes[0].id, limit: 1).messages.first)
     #expect(newest.header.uid == 8)

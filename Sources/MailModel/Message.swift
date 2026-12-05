@@ -123,14 +123,24 @@ public struct Message: Identifiable, Hashable, Sendable {
   public var id: MessageID
   /// The account the message belongs to.
   public var accountID: AccountID
-  /// The mailbox the message belongs to.
+  /// The mailbox the message belongs to, in the local state: after the user moved it, the
+  /// mailbox it was moved to, even before the server has it there.
   public var mailboxID: MailboxID
-  /// The header data.
+  /// The message's UID in ``mailboxID``, or `nil` while it is not known: the user moved the
+  /// message there and the server has not yet named (or the target's sync not yet proven) its
+  /// new UID. Every use of the server's identifier of a stored message reads this, never
+  /// `header.uid`.
+  public var uid: UInt32?
+  /// The header data, with the flags of the local state (the user's pending actions applied).
+  ///
+  /// Its `uid` is the message's UID when ``uid`` has one, and 0 when ``uid`` is `nil`: never a
+  /// valid UID, so a request that uses it by mistake fails instead of naming another message.
   public var header: MessageHeader
   /// Whether the body has been downloaded.
   public var bodyState: BodyState
 
-  /// Creates a message value.
+  /// Creates a message value whose UID is the one in its header: none when the header's is 0,
+  /// which is never a valid UID.
   public init(
     id: MessageID,
     accountID: AccountID,
@@ -138,9 +148,28 @@ public struct Message: Identifiable, Hashable, Sendable {
     header: MessageHeader,
     bodyState: BodyState
   ) {
+    self.init(
+      id: id, accountID: accountID, mailboxID: mailboxID, uid: header.uid, header: header,
+      bodyState: bodyState)
+  }
+
+  /// Creates a message value whose UID may be unknown (`nil`, or 0, which is never a valid UID
+  /// and is taken as unknown); the header's `uid` is set to match (0 when unknown).
+  public init(
+    id: MessageID,
+    accountID: AccountID,
+    mailboxID: MailboxID,
+    uid: UInt32?,
+    header: MessageHeader,
+    bodyState: BodyState
+  ) {
+    let uid = uid == 0 ? nil : uid
     self.id = id
     self.accountID = accountID
     self.mailboxID = mailboxID
+    self.uid = uid
+    var header = header
+    header.uid = uid ?? 0
     self.header = header
     self.bodyState = bodyState
   }

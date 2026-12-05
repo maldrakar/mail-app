@@ -103,7 +103,7 @@ import Testing
     let missing = MailboxID(rawValue: 999)
     await #expect(throws: MailStoreError.mailboxNotFound(missing)) {
       try await store.writeMessages(
-        Fixtures.headers(1...2), to: missing, syncState: MailboxSyncState())
+        Fixtures.headers(1...2), to: missing, syncState: MailboxSyncState(uidValidity: 1))
     }
     await #expect(throws: MailStoreError.mailboxNotFound(missing)) {
       try await store.removeMessages(uids: [1], in: missing)
@@ -114,11 +114,12 @@ import Testing
     let (store, _, boxes) = try await Fixtures.store()
     let inbox = boxes[0].id
     try await store.writeMessages(
-      [Fixtures.header(uid: 3, subject: "Old")], to: inbox, syncState: MailboxSyncState())
+      [Fixtures.header(uid: 3, subject: "Old")], to: inbox,
+      syncState: MailboxSyncState(uidValidity: 1))
     let before = try await store.messages(in: inbox, limit: 10).messages
     try await store.writeMessages(
       [Fixtures.header(uid: 3, flags: .seen, subject: "New")], to: inbox,
-      syncState: MailboxSyncState())
+      syncState: MailboxSyncState(uidValidity: 1))
     let after = try await store.messages(in: inbox, limit: 10).messages
 
     #expect(after.count == 1)
@@ -147,7 +148,8 @@ import Testing
       keywords: ["$Forwarded", "Work"],
       bodyStructure: Data([1, 2, 3])
     )
-    try await store.writeMessages([header], to: boxes[0].id, syncState: MailboxSyncState())
+    try await store.writeMessages(
+      [header], to: boxes[0].id, syncState: MailboxSyncState(uidValidity: 1))
     let message = try #require(try await store.messages(in: boxes[0].id, limit: 1).messages.first)
     #expect(message.header == header)
     #expect(message.accountID == account.id)
@@ -306,7 +308,7 @@ import Testing
     let (store, _, boxes) = try await Fixtures.store()
     let inbox = boxes[0].id
     try await store.writeMessages(
-      Fixtures.headers(1...1_200), to: inbox, syncState: MailboxSyncState())
+      Fixtures.headers(1...1_200), to: inbox, syncState: MailboxSyncState(uidValidity: 1))
     try await store.removeMessages(uids: Array(1...1_100), in: inbox)
     #expect(try await store.storedUIDRanges(in: inbox) == [1_101...1_200])
   }
@@ -343,7 +345,7 @@ import Testing
     try await store.writeMessages(
       Fixtures.headers(1...3), to: inbox.id, syncState: MailboxSyncState(uidValidity: 9))
     try await store.writeMessages(
-      Fixtures.headers(1...3), to: old.id, syncState: MailboxSyncState())
+      Fixtures.headers(1...3), to: old.id, syncState: MailboxSyncState(uidValidity: 1))
 
     let updated = try await store.upsertMailboxes(
       [
@@ -372,9 +374,10 @@ import Testing
     let (store, account, boxes) = try await Fixtures.store()
     let inbox = boxes[0].id
     try await store.writeMessages(
-      Fixtures.headers(1...10), to: inbox, syncState: MailboxSyncState())
+      Fixtures.headers(1...10), to: inbox, syncState: MailboxSyncState(uidValidity: 1))
     try await store.writeMessages(
-      Fixtures.headers(11...15, flags: .seen), to: inbox, syncState: MailboxSyncState())
+      Fixtures.headers(11...15, flags: .seen), to: inbox,
+      syncState: MailboxSyncState(uidValidity: 1))
 
     func counts() async throws -> (Int, Int) {
       let summary = try #require(try await store.mailboxes(of: account.id).first)
@@ -404,7 +407,8 @@ import Testing
       Fixtures.header(
         uid: UInt32(uid), received: Fixtures.baseDate.addingTimeInterval(Double(uid / 7) * 60))
     }
-    try await store.writeMessages(headers.shuffled(), to: inbox, syncState: MailboxSyncState())
+    try await store.writeMessages(
+      headers.shuffled(), to: inbox, syncState: MailboxSyncState(uidValidity: 1))
 
     var seen: [Message] = []
     var cursor: MessageCursor?
@@ -427,10 +431,10 @@ import Testing
     let (store, _, boxes) = try await Fixtures.store()
     let inbox = boxes[0].id
     try await store.writeMessages(
-      Fixtures.headers(1...20), to: inbox, syncState: MailboxSyncState())
+      Fixtures.headers(1...20), to: inbox, syncState: MailboxSyncState(uidValidity: 1))
     let first = try await store.messages(in: inbox, limit: 10)
     try await store.writeMessages(
-      Fixtures.headers(21...25), to: inbox, syncState: MailboxSyncState())
+      Fixtures.headers(21...25), to: inbox, syncState: MailboxSyncState(uidValidity: 1))
     let second = try await store.messages(in: inbox, after: first.nextCursor, limit: 10)
     #expect(second.messages.map(\.header.uid) == Array((1...10).reversed()))
     #expect(second.nextCursor == nil)
@@ -453,13 +457,13 @@ import Testing
     // not show up.
     try await store.writeMessages(
       (1...5).map { Fixtures.header(uid: UInt32($0), received: date + Double(2 * $0 - 1) * 60) },
-      to: workBoxes[0].id, syncState: MailboxSyncState())
+      to: workBoxes[0].id, syncState: MailboxSyncState(uidValidity: 1))
     try await store.writeMessages(
       (1...5).map { Fixtures.header(uid: UInt32($0), received: date + Double(2 * $0) * 60) },
-      to: homeBoxes[0].id, syncState: MailboxSyncState())
+      to: homeBoxes[0].id, syncState: MailboxSyncState(uidValidity: 1))
     try await store.writeMessages(
       [Fixtures.header(uid: 1, received: date + 3_600)], to: workBoxes[1].id,
-      syncState: MailboxSyncState())
+      syncState: MailboxSyncState(uidValidity: 1))
 
     let first = try await store.unifiedMessages(role: .inbox, limit: 4)
     let second = try await store.unifiedMessages(role: .inbox, after: first.nextCursor, limit: 10)
@@ -480,7 +484,8 @@ import Testing
     ])
     let inbox = try #require(boxes.first { $0.role == .inbox }).id
     let other = try #require(boxes.first { $0.path == "Other" }).id
-    try await store.writeMessages([Fixtures.header(uid: 1)], to: inbox, syncState: .init())
+    try await store.writeMessages(
+      [Fixtures.header(uid: 1)], to: inbox, syncState: .init(uidValidity: 1))
 
     var iterator = store.observeMessages(in: inbox, limit: 10).makeAsyncIterator()
     let initial = try await iterator.next()
@@ -488,8 +493,10 @@ import Testing
 
     // A change to another mailbox must not produce a value: the next value has to be the one
     // after the inbox write.
-    try await store.writeMessages([Fixtures.header(uid: 7)], to: other, syncState: .init())
-    try await store.writeMessages([Fixtures.header(uid: 2)], to: inbox, syncState: .init())
+    try await store.writeMessages(
+      [Fixtures.header(uid: 7)], to: other, syncState: .init(uidValidity: 1))
+    try await store.writeMessages(
+      [Fixtures.header(uid: 2)], to: inbox, syncState: .init(uidValidity: 1))
     let next = try await iterator.next()
     #expect(next?.messages.map(\.header.uid) == [2, 1])
   }
@@ -506,8 +513,10 @@ import Testing
     let initial = try await iterator.next()
     #expect(initial?.map(\.unreadCount) == [0])
 
-    try await store.writeMessages(Fixtures.headers(1...3), to: otherInbox.id, syncState: .init())
-    try await store.writeMessages(Fixtures.headers(1...3), to: inbox, syncState: .init())
+    try await store.writeMessages(
+      Fixtures.headers(1...3), to: otherInbox.id, syncState: .init(uidValidity: 1))
+    try await store.writeMessages(
+      Fixtures.headers(1...3), to: inbox, syncState: .init(uidValidity: 1))
     let afterWrite = try await iterator.next()
     #expect(afterWrite?.map(\.unreadCount) == [3])
 
@@ -533,13 +542,15 @@ import Testing
     // The consumer does not read during five writes. Waiting for each delivery makes sure every
     // intermediate page has reached the sequence's buffer before the consumer reads again.
     for uid: UInt32 in 1...5 {
-      try await store.writeMessages([Fixtures.header(uid: uid)], to: inbox, syncState: .init())
+      try await store.writeMessages(
+        [Fixtures.header(uid: uid)], to: inbox, syncState: .init(uidValidity: 1))
       _ = await deliveries.next()
     }
     #expect(try await pages.next()?.messages.map(\.header.uid) == [5, 4, 3, 2, 1])
 
     // No older page is left queued: the next value is the one after the next write.
-    try await store.writeMessages([Fixtures.header(uid: 6)], to: inbox, syncState: .init())
+    try await store.writeMessages(
+      [Fixtures.header(uid: 6)], to: inbox, syncState: .init(uidValidity: 1))
     #expect(try await pages.next()?.messages.map(\.header.uid) == [6, 5, 4, 3, 2, 1])
   }
 
@@ -553,12 +564,14 @@ import Testing
     _ = await deliveries.next()
 
     for uid: UInt32 in 1...5 {
-      try await store.writeMessages([Fixtures.header(uid: uid)], to: inbox, syncState: .init())
+      try await store.writeMessages(
+        [Fixtures.header(uid: uid)], to: inbox, syncState: .init(uidValidity: 1))
       _ = await deliveries.next()
     }
     #expect(try await lists.next()?.map(\.totalCount) == [5])
 
-    try await store.writeMessages([Fixtures.header(uid: 6)], to: inbox, syncState: .init())
+    try await store.writeMessages(
+      [Fixtures.header(uid: 6)], to: inbox, syncState: .init(uidValidity: 1))
     #expect(try await lists.next()?.map(\.totalCount) == [6])
   }
 }

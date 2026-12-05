@@ -185,10 +185,10 @@ enum Rows {
       flags.insert(flag)
     }
     let sentDate: Int64? = row["sentDate"]
-    let uid: Int64 = row["uid"]
+    let uid = (row["uid"] as Int64?).map { UInt32(truncatingIfNeeded: $0) }
     let keywords: [String] = try decodeJSON(row["keywords"], decoder)
     let header = MessageHeader(
-      uid: UInt32(truncatingIfNeeded: uid),
+      uid: uid ?? 0,
       messageIDHeader: row["messageIdHeader"],
       inReplyTo: row["inReplyTo"],
       references: try decodeJSON(row["referencesHeader"], decoder),
@@ -213,8 +213,28 @@ enum Rows {
       id: MessageID(rawValue: row["id"]),
       accountID: try accountID(row["accountId"]),
       mailboxID: MailboxID(rawValue: row["mailboxId"]),
+      uid: uid,
       header: header,
       bodyState: bodyState
     )
+  }
+
+  /// The column of a flag a user action can set, or `nil` for a flag no action sets.
+  static func actionFlagColumn(_ flag: MessageFlags) -> String? {
+    switch flag {
+    case .seen: "isSeen"
+    case .answered: "isAnswered"
+    case .flagged: "isFlagged"
+    case .draft: "isDraft"
+    default: nil
+    }
+  }
+
+  /// The flag stored in an action flag column.
+  static func actionFlag(column: String) throws -> MessageFlags {
+    guard let flag = flagColumns.first(where: { $0.column == column })?.flag,
+      actionFlagColumn(flag) != nil
+    else { throw MailStoreError.corruptValue(column: "flag", value: column) }
+    return flag
   }
 }

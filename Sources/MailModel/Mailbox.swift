@@ -67,19 +67,27 @@ public struct Mailbox: Identifiable, Hashable, Sendable {
 public struct MailboxSummary: Identifiable, Hashable, Sendable {
   /// The mailbox.
   public var mailbox: Mailbox
-  /// The number of stored messages.
+  /// The number of messages shown in the mailbox: the local state, with the user's pending
+  /// actions applied (a message moved here counts before the server has it; one removed for
+  /// good does not, before the server has removed it).
   public var totalCount: Int
-  /// The number of stored messages without the seen flag.
+  /// The number of messages shown in the mailbox without the seen flag, in the local state
+  /// like ``totalCount``.
   public var unreadCount: Int
+  /// The number of messages the store holds as the server's content of the mailbox: those
+  /// with a UID in it, including one the user removed, or moved away, while that action is not
+  /// yet sent. A sync compares this, not ``totalCount``, with the server's count.
+  public var identifiedCount: Int
 
   /// The mailbox's identifier.
   public var id: MailboxID { mailbox.id }
 
-  /// Creates a summary.
-  public init(mailbox: Mailbox, totalCount: Int, unreadCount: Int) {
+  /// Creates a summary. `identifiedCount` defaults to `totalCount` (no pending action).
+  public init(mailbox: Mailbox, totalCount: Int, unreadCount: Int, identifiedCount: Int? = nil) {
     self.mailbox = mailbox
     self.totalCount = totalCount
     self.unreadCount = unreadCount
+    self.identifiedCount = identifiedCount ?? totalCount
   }
 }
 
