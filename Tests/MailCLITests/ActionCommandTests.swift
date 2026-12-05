@@ -1,5 +1,4 @@
 import Foundation
-import GRDB
 import MailModel
 import MailProvider
 import MailProviderTestSupport
@@ -537,29 +536,9 @@ struct ActionCommandTests {
     defer { harness.setBusyTimeout(MailDatabase.busyTimeout) }
     let running = Task { await harness.run(arguments) }
     await harness.clock.waitForSleepers(1)
-    let finish = DispatchSemaphore(value: 0)
-    defer { finish.signal() }
-    let file = harness.databaseFile
-    let holding = await withCheckedContinuation { (began: CheckedContinuation<Bool, Never>) in
-      Thread {
-        guard let writer = try? DatabaseQueue(path: file.path) else {
-          began.resume(returning: false)
-          return
-        }
-        try? writer.inDatabase { db in
-          do {
-            try db.execute(sql: "BEGIN IMMEDIATE")
-          } catch {
-            began.resume(returning: false)
-            return
-          }
-          began.resume(returning: true)
-          finish.wait()
-          try db.execute(sql: "ROLLBACK")
-        }
-      }.start()
-    }
-    #expect(holding, "another process holds a write transaction")
+    let release = await holdWriteTransaction(on: harness.databaseFile)
+    defer { release?() }
+    #expect(release != nil, "another process holds a write transaction")
     harness.clock.advance(by: .seconds(3))
     return await running.value
   }
