@@ -32,6 +32,10 @@ enum Schema {
   /// match held back until the source decides): `pendingOperation.heldUid` with the target's
   /// validity it belongs to (`heldUidValidity`), both set or both `NULL`. When the move is
   /// dropped, the store asks for that message to be fetched again, so that it is shown.
+  ///
+  /// Moves a v4 build left under way are filled in from the sending side's progress, which
+  /// already named that message: the new UID of a `copied` move, or else the `heldUID`, at
+  /// `targetValidity`. A progress that cannot be read, or names none, holds nothing.
   private static func v5(_ db: Database) throws {
     try db.execute(
       sql: """
@@ -40,6 +44,25 @@ enum Schema {
         ALTER TABLE pendingOperation ADD COLUMN heldUidValidity INTEGER
           CHECK ((heldUid IS NULL) = (heldUidValidity IS NULL)
             AND (heldUidValidity IS NULL OR heldUidValidity BETWEEN 0 AND 4294967295));
+
+        CREATE TEMPORARY TABLE heldByProgress AS
+          SELECT id,
+            CASE json_extract(progress, '$.step')
+              WHEN 'copied' THEN json_extract(progress, '$.newUID')
+              ELSE json_extract(progress, '$.heldUID')
+            END AS uid,
+            json_extract(progress, '$.targetValidity') AS validity
+          FROM pendingOperation
+          WHERE kind = 'move' AND CASE WHEN json_valid(progress) THEN 1 ELSE 0 END;
+        UPDATE pendingOperation
+          SET heldUid = (SELECT uid FROM heldByProgress WHERE heldByProgress.id = pendingOperation.id),
+            heldUidValidity = (
+              SELECT validity FROM heldByProgress WHERE heldByProgress.id = pendingOperation.id)
+          WHERE id IN (
+            SELECT id FROM heldByProgress
+            WHERE typeof(uid) = 'integer' AND uid BETWEEN 1 AND 4294967295
+              AND typeof(validity) = 'integer' AND validity BETWEEN 0 AND 4294967295);
+        DROP TABLE heldByProgress;
         """)
   }
 

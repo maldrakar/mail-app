@@ -9,8 +9,9 @@ import MailStore
 /// A batch starts at the earliest operation that is ready to go and takes the ready operations
 /// right behind it, in the queue's order, while each acts in the same mailbox at the same
 /// validity with a known UID, does the same thing (the same flag set to the same value; a
-/// removal for good; a move to the same mailbox that has not started yet), is on a message not
-/// already in the batch, and was not sent in this state in this run; at most
+/// removal for good; a move to the same mailbox that has not started yet, of a message whose
+/// match key no other move of the batch shares: see ``AccountSyncer/takesMatchKey(_:into:)``),
+/// is on a message not already in the batch, and was not sent in this state in this run; at most
 /// ``AccountSyncer/maxBatchSize`` operations. Each is then its message's earliest operation, so
 /// the order of each message's operations is kept; operations on different messages are not
 /// tied together on the server, so sending them together changes nothing else.
@@ -54,6 +55,25 @@ extension AccountSyncer {
     default:
       return false
     }
+  }
+
+  /// Whether `operation` may go in a batch with the moves whose match keys are in `keys`, which
+  /// it then joins: any operation but a move may; a move only with a match key no other move of
+  /// the batch has (``MatchKey`` of its stored header).
+  ///
+  /// The moves of one batch share one bound, so when the server does not name the new UIDs, only
+  /// their keys tell their copies apart: two moves with one key (two copies of a message, with
+  /// one Message-ID) would each take the first copy above the bound, whichever message it is.
+  /// Sent one after the other instead, each reads its bound after the one before was sent, so
+  /// the earlier one's copy is below the later one's bound and cannot be taken for it.
+  func takesMatchKey(_ operation: PendingOperation, into keys: inout Set<MatchKey>)
+    async throws -> Bool
+  {
+    guard case .move = operation.kind else { return true }
+    guard let header = try await database.storedHeader(of: operation.messageID),
+      let key = MatchKey(header)
+    else { return false }
+    return keys.insert(key).inserted
   }
 
   /// Sends a batch of two or more operations that ``batchable(_:_:)`` put together.

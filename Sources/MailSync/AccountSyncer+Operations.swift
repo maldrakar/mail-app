@@ -82,7 +82,8 @@ import MailStore
 /// makes a copy `copied`; the copy is then held back from the store (not a row of its own: it
 /// becomes the moved row once the source is removed), in this sync and every later one until
 /// then. A match of a move in one step still `sent` proves nothing (the move may not have
-/// happened, and the match be another message): it is held back too, and the source decides;
+/// happened, and the match be another message): it is held back too (only the first match; a
+/// later one, in a later sync, is a message of its own), and the source decides;
 /// when the source still holds the message, the held-back message is fetched again as a message
 /// of its own. A message held back either way is saved with the move (``MoveProgress/held``),
 /// and fetched again when the move is dropped, by the sender or by the store within a pass (a
@@ -201,6 +202,15 @@ extension AccountSyncer {
     var operation: PendingOperation
     var progress: MoveProgress
     var key: MatchKey
+
+    /// Whether the move, still `sent`, already holds back another message than `uid`: it keeps
+    /// that one, the first match (the lowest UID, which its resolution would take too), and a
+    /// later match is a message of its own. Holding the later one instead would leave the first
+    /// on the server without a row and without a re-fetch when the move is dropped.
+    func holdsAnother(_ uid: UInt32) -> Bool {
+      guard progress.step == .sent, let held = progress.heldUID else { return false }
+      return held != uid
+    }
   }
 
   /// What a message in the target must share with a moved message to be taken for it, above the
@@ -416,13 +426,15 @@ extension AccountSyncer {
       // its message's earliest, since the batch starts at the earliest ready operation and
       // takes no message twice.
       var batch = [operation]
-      if !oneByOne.contains(operation.id) {
+      var keys = Set<MatchKey>()
+      if !oneByOne.contains(operation.id), try await takesMatchKey(operation, into: &keys) {
         var messages: Set = [operation.messageID]
         for next in ready.dropFirst() {
           guard batch.count < Self.maxBatchSize, Self.batchable(operation, next),
             !oneByOne.contains(next.id), !sent.contains(state(next)),
-            messages.insert(next.messageID).inserted
+            !messages.contains(next.messageID), try await takesMatchKey(next, into: &keys)
           else { break }
+          messages.insert(next.messageID)
           batch.append(next)
         }
       }
@@ -944,7 +956,7 @@ extension AccountSyncer {
     for header in batch.sorted(by: { $0.uid < $1.uid }) where !held.contains(header.uid) {
       guard let key = MatchKey(header),
         let index = candidates.firstIndex(where: {
-          $0.key == key && header.uid >= $0.progress.targetNext
+          $0.key == key && header.uid >= $0.progress.targetNext && !$0.holdsAnother(header.uid)
         })
       else {
         kept.append(header)
@@ -957,7 +969,7 @@ extension AccountSyncer {
         // The move's outcome is not known, so this may be another message: the source decides
         // (0020). Until then the message is held back; it is fetched again either way (from
         // the bound when the source no longer holds the moved message, by UID otherwise).
-        if candidate.progress.heldUID != header.uid {
+        if candidate.progress.heldUID == nil {
           var progress = candidate.progress
           progress.heldUID = header.uid
           try await save(progress, of: operation)
@@ -989,8 +1001,8 @@ extension AccountSyncer {
   /// Fetches again what dropped operations asked for in `mailbox` (0020), ignoring the
   /// unchanged-mailbox shortcut and the new-mail floor: the UIDs at the current validity, and
   /// for a request of the whole mailbox every message not stored. A UID that no longer exists is
-  /// simply not delivered. Requests for another validity are discarded (the reset's full fetch
-  /// covers them).
+  /// not delivered, and a row still stored under it is removed. Requests for another validity
+  /// are discarded (the reset's full fetch covers them).
   ///
   /// - Returns: Whether there was any request.
   func serveRefetchRequests(
@@ -1005,11 +1017,20 @@ extension AccountSyncer {
       let all = try await usableSession().messageUIDs(in: mailbox.path, validity: validity)
       wanted = all.subtracting(MessageUIDSet(try await database.storedUIDRanges(in: mailbox.id)))
     }
+    var named = MessageUIDSet()
     for request in requests {
-      if let uid = request.uid, uid.uidValidity == validity.uidValidity { wanted.insert(uid.uid) }
+      if let uid = request.uid, uid.uidValidity == validity.uidValidity { named.insert(uid.uid) }
     }
-    try await fetchAndStore(
+    wanted = wanted.union(named)
+    let fetched = try await fetchAndStore(
       wanted, order: .ascending, in: mailbox, validity: validity, state: state)
+    // A UID asked for that the whole fetch did not deliver no longer exists. A row still stored
+    // under it (a move undone back to the UID it had in its source, which the server moved
+    // away) is removed as a message gone: its operations are settled and reported.
+    let gone = named.subtracting(fetched)
+    if !gone.isEmpty {
+      try await database.removeMessages(uids: Array(gone.ascending), in: mailbox.id)
+    }
     try await database.removeRefetchRequests(requests)
     return true
   }
