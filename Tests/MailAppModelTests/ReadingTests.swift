@@ -750,6 +750,32 @@ struct ReadingTests {
     #expect(ReadingMessage.addresses(Array(many.prefix(3))).count == 3)
   }
 
+  /// A list row's line, read only as far as it shows, is the line cleaning the whole header and
+  /// cutting it gives, whatever stands at the cut: combining marks, emoji sequences, flags,
+  /// long runs of hidden characters.
+  @Test func aRowsLineIsTheWholeHeaderCleanedAndCut() {
+    let samples = [
+      "", "short", String(repeating: "word ", count: 1_000), String(repeating: "x", count: 5_000),
+      String(repeating: "e\u{301}", count: 1_500),
+      String(repeating: "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", count: 600),
+      String(repeating: "\u{1F1EB}\u{1F1F7}", count: 700),
+      String(repeating: "\u{1F44B}\u{1F3FD}", count: 700),
+      String(repeating: "x", count: 999) + "e\u{301}\u{302}\u{303}tail",
+      String(repeating: "x", count: 1_000) + "\u{301}\u{302}tail",
+      String(repeating: "\u{202E}\u{200B} \n", count: 3_000) + "visible",
+      String(repeating: "a\u{0}\u{2028}", count: 3_000),
+      String(repeating: "\u{915}\u{94D}", count: 1_200) + "\u{915}",
+    ]
+    for text in samples {
+      for limit in [0, 1, 200, 400, 1_000, 1_001, 1_999, 2_000] {
+        let expected = ReadingMessage.bounded(ReadingMessage.displayText(text), to: limit)
+        #expect(
+          ReadingMessage.displayLine(text, limit: limit) == expected,
+          "\(text.prefix(20).debugDescription), limit \(limit)")
+      }
+    }
+  }
+
   /// The list's rows clean and bound the sender and the subject as the reading view does: a
   /// bidirectional override cannot reorder a row, and a huge subject never reaches its cell.
   @Test func listRowsAreCleanedAndBoundedAsTheReadingView() {

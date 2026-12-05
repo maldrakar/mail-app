@@ -273,18 +273,19 @@ public final class MessageList {
   /// Who sent a message: the first sender's name, or its address; cleaned and bounded as the
   /// reading view shows them (``ReadingMessage/displayText(_:)``: one line that cannot
   /// reorder or hide the text around it; a name cut to 200 characters, an address to 400).
+  /// A long header is read only as far as the row shows (``ReadingMessage/displayLine(_:limit:)``).
   public static func sender(of message: Message) -> String {
     guard let first = message.header.from.first else { return "(no sender)" }
-    let name = ReadingMessage.bounded(ReadingMessage.displayText(first.name ?? ""), to: 200)
+    let name = ReadingMessage.displayLine(first.name ?? "", limit: 200)
     if !name.isEmpty { return name }
-    let address = ReadingMessage.bounded(ReadingMessage.displayText(first.address), to: 400)
+    let address = ReadingMessage.displayLine(first.address, limit: 400)
     return address.isEmpty ? "(no sender)" : address
   }
 
   /// A message's subject, or "(no subject)"; cleaned and bounded as the reading view shows it
-  /// (one line, cut to 1,000 characters).
+  /// (one line, cut to 1,000 characters), read only as far as the row shows.
   public static func subject(of message: Message) -> String {
-    let subject = ReadingMessage.bounded(ReadingMessage.displayText(message.header.subject ?? ""))
+    let subject = ReadingMessage.displayLine(message.header.subject ?? "")
     return subject.isEmpty ? "(no subject)" : subject
   }
 

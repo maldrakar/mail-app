@@ -147,8 +147,26 @@ public struct ReadingMessage: Sendable, Identifiable {
   /// characters (bidirectional controls, zero-width characters) and line or paragraph
   /// separators become spaces, runs of white space one space, without white space at its ends.
   public static func displayText(_ text: String) -> String {
+    cleaned(text, beyond: nil)
+  }
+
+  /// ``bounded(_:to:)`` of ``displayText(_:)``: the same line, read only as far as it shows.
+  /// A list row asks for it each time it is drawn, and a header can be a megabyte long; this
+  /// costs what the row shows, not the whole header (only a header made mostly of what
+  /// ``displayText(_:)`` hides is read further).
+  static func displayLine(_ text: String, limit: Int = 1_000) -> String {
+    bounded(cleaned(text, beyond: limit), to: limit)
+  }
+
+  /// ``displayText(_:)``; with `limit`, only its start once that holds more than `limit`
+  /// characters. Those characters are the whole text's first ones: the cleaned start of `text`
+  /// is the start of the cleaned whole, and where a character ends depends only on what comes
+  /// before the next one, which the start holds.
+  private static func cleaned(_ text: String, beyond limit: Int?) -> String {
     var output = String.UnicodeScalarView()
     var pendingSpace = false
+    var appended = 0
+    var nextCheck = limit.map { $0 + 1 }
     for scalar in text.unicodeScalars {
       let hidden: Bool
       switch scalar.properties.generalCategory {
@@ -162,9 +180,19 @@ public struct ReadingMessage: Sendable, Identifiable {
         pendingSpace = !output.isEmpty
         continue
       }
-      if pendingSpace { output.append(" ") }
+      if pendingSpace {
+        output.append(" ")
+        appended += 1
+      }
       pendingSpace = false
       output.append(scalar)
+      appended += 1
+      // Characters are counted at doubling sizes only, so counting costs as much as cleaning.
+      if let limit, let check = nextCheck, appended >= check {
+        let shown = String(output)
+        if shown.count > limit { return shown }
+        nextCheck = appended * 2
+      }
     }
     return String(output)
   }
