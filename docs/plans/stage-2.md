@@ -4,7 +4,7 @@ Working plan for stage 2 (ROADMAP.md). Written when the stage started; deleted w
 
 Scope (the owner's): one macOS app window with accounts (app password only), mailbox list, a flat message list, a reading view, attachments opened and saved; mark read/unread, flag, move, delete, sent to the server (0020); opening a message in the app marks it read at once. The command-line client gains reading (0021) and the same actions (0014, 0020). Not in scope: compose, search, a unified inbox, notifications, OAuth, a shared store between app and command-line client (0019: no team yet).
 
-Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is Proposed**: pieces D1 to D3, F2 and J build on it and wait for the owner.
+Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0020, 0021, 0022. 0020 was accepted by the owner on 2026-12-05; pieces D1 to D3, F2 and J build on it.
 
 ## Rules for every piece
 
@@ -52,31 +52,31 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Constraints: interface names not in IMAP's terms (0005); every operation is safe to repeat (0020's lost-answer rule).
 - Exclusive: the integration run (heavy).
 
-### D1. Pending operations in the store (blocked on 0020)
+### D1. Pending operations in the store
 
 - Outcome: a schema migration and store API by which one transaction changes a message locally and queues the operation; every sync write re-applies pending operations on top; dropping an operation undoes it and its dependants and records the undone actions for reporting.
 - Touches: `Sources/MailStore/Schema.swift` (migration v4), `MailDatabase.swift`, `Rows.swift`, `StoreTypes.swift`, a new `MailDatabase+Operations.swift`; `Sources/MailModel/Message.swift` (UID becomes optional on a stored message); every user of a stored message's UID in `MailSync`, `MailEngine` and `MailCLI` (compile fixes only); `Tests/MailStoreTests`.
-- Depends on: the owner accepting 0020. Not with E2 (both add a migration).
+- Depends on: 0020 (accepted). Not blocked. Not with E2 (both add a migration).
 - Done check: `scripts/check.sh`; `swift test --filter MailStoreTests` covers: v4 migrates a v3 database with messages and stored bodies, keeping ids, bodies and the body-garbage triggers working; a message row with no UID in its mailbox is allowed, and two such rows in one mailbox too; an identifier is stored only with its validity; recording an action changes the row and queues the operation atomically (a failing write leaves neither); flag actions on one flag of one message merge into the last action; each sync write (`writeMessages`, `applyFlagChanges`, `removeMessages`, `resetMailbox`) on a message with a pending operation keeps the local change; dropping an operation restores the recorded flags, puts a moved message back in its source, deletes the row of a message gone from the server, drops every later operation on the same message newest first in the same transaction, records each undone action with its message, and marks the messages for a targeted re-fetch; the unchanged-mailbox count and stored-UID ranges ignore rows without a UID; unread counts follow the local state.
 - Constraints: a migration is never edited once merged; SQLite cannot drop `NOT NULL` from `message.uid`, so v4 rebuilds the table and must recreate its indexes and the body triggers (larger than it looks). Changes the store's statement that only sync writes mail data.
 - Exclusive: none.
 
-### D2. Sync sends the queue (blocked on 0020)
+### D2. Sync sends the queue
 
 - Outcome: the syncing process sends pending operations in order, per account, before each pass and as soon as an action is recorded, following every rule of 0020; the target mailbox's sync resolves moved messages; targeted re-fetches ignore the unchanged shortcut and the new-mail floor.
 - Touches: `Sources/MailSync` (a new `AccountSyncer+Operations.swift`, plus `AccountSyncer.swift`, `AccountSyncer+Mailbox.swift`, `SyncEngine.swift`, `SyncStatus.swift`); `Tests/MailSyncTests`.
-- Depends on: C, D1. Blocked on 0020.
+- Depends on: C, D1. Not blocked (0020 accepted).
 - Done check: `scripts/check.sh`; `swift test --filter MailSyncTests` covers at least 0020's list, each as its own test: a pass between action and send does not undo the action; a crash after each step of a move (the engine rebuilt on the same on-disk store, the fake server unchanged) resumes without loss; a lost answer to a move with the message still in the source repeats it, and with it gone the target's sync finds it; two copies with one Message-ID in the target, where only the one at or above the recorded next identifier is taken; a refusal restores and reports; a chain (move then flag then move) waits behind the move and is dropped as a whole, newest first; a message deleted elsewhere loses its row and is reported; source or target mailbox gone, or validity reset, reported and repaired as 0020 says. Also: flags sent as additions and removals; the merged last action is sent even when it matches the server; nothing is expunged without proof; a failure that may pass retries with the usual backoff and one that needs the user waits; delete in an account with a Trash role moves there, in Trash removes for good, with no Trash role is refused by the core.
 - Constraints: open point to settle here: the syncing process is woken at once by an action in its own process, but a `mark` from another process (a `sync --watch` running) would wait for the next periodic pass (5 minutes): choose a portable way (for example a cheap check of the queue on the sync clock) and test it with `ManualSyncClock`.
 - Exclusive: none (unit tests only); D3 adds the server run.
 
-### D3. Engine actions (blocked on 0020)
+### D3. Engine actions
 
 - Outcome: `MailEngine` offers the actions (mark read/unread, flag/unflag, move, delete, delete for good with confirmation) by message id, the undone-action report as an observable list, pending and failed operations in its status, and "send now" for a process that holds the lock but has not started sync.
 - Touches: `Sources/MailEngine` (new `MailEngine+Actions.swift`, `MailEngine.swift`); `Tests/MailEngineTests`, `Tests/MailEngineIntegrationTests`; the account Trash setting (0020) if no store column exists yet (then also `MailStore`; not with E2).
-- Depends on: D2, E1. Blocked on 0020.
+- Depends on: D2, E1. Not blocked (0020 accepted).
 - Done check: `scripts/check.sh`; `swift test --filter MailEngineTests` covers each action on two accounts at once, the Trash rules, the report of undone actions, actions refused for an unknown or removed account. `scripts/integration.sh` passes with new `MailEngineIntegrationTests` against Dovecot: mark read, flag, move and delete each reach the server (checked with a separate IMAP session), a move whose target sync resolves the new UID, delete to Trash, delete for good only after confirmation.
-- Constraints: Gmail's delete must be a move to the Trash-role mailbox (0020); confirming it on a real Gmail account needs the owner (questions below).
+- Constraints: Gmail's delete must be a move to the Trash-role mailbox (0020); confirming it on a real Gmail account is a check the owner allowed the coordinator to run after D3 (questions below).
 - Exclusive: the integration run.
 
 ### E1. Engine set-up for interactive clients (done)
@@ -103,16 +103,16 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 - Touches: `Sources/MailCLI` (`ShowCommand.swift`, a new `AttachmentCommands.swift`, `MailCLI.swift`, `HumanText.swift` or `TextWidth.swift`), `Tests/MailCLITests`, `Tests/MailCLIIntegrationTests`, `docs/cli.md`.
 - Depends on: E2. Not with E1 (both touch `MailCLI`).
 - Done check: `scripts/check.sh`; `swift test --filter MailCLITests` covers: text output to a terminal keeps line breaks but strips every control character and escape sequence (today's sanitiser removes line breaks, so a multi-line variant is needed); HTML is never written to a terminal without `--force`, as raw `show` is; `--remote-images` off by default; attachment names from the sender cannot write outside the chosen directory (`../`, absolute paths, NUL, a leading dot) and never replace a file without `--force`; JSON lists attachments with index, name, type and size; exit statuses as for `show`. `scripts/integration.sh` passes with a CLI integration test reading a multipart message stored on Dovecot.
-- Constraints: 0020's open point, whether `show` marks a message read, is decided in F2, not here: F1 changes no flag.
+- Constraints: 0020's open point, whether `show` marks a message read, is settled in F2 (it does not): F1 changes no flag.
 - Exclusive: the integration run.
 
-### F2. Command-line client: actions and status (blocked on 0020)
+### F2. Command-line client: actions and status
 
 - Outcome: `mark` (read, unread, flagged, unflagged), `move`, `delete` (refusing without a Trash role unless told), each recording the operation and sending it at once when no other process syncs; `status` shows pending and failed operations and the undone-action report.
 - Touches: `Sources/MailCLI` (new `ActionCommands.swift`, `ReadCommands.swift`, `MailCLI.swift`, `JSONOutput.swift`), `Tests/MailCLITests`, `Tests/MailCLIIntegrationTests`, `docs/cli.md`.
-- Depends on: D3, F1. Blocked on 0020.
+- Depends on: D3, F1. Not blocked (0020 accepted).
 - Done check: `scripts/check.sh`; `swift test --filter MailCLITests` covers each command with and without another process holding the lock (recorded only, exit 0, says it is queued), with a message id unknown, the Trash refusal, `status` JSON fields for pending, failed and undone operations; `scripts/integration.sh` passes with CLI tests whose effects are checked on Dovecot.
-- Constraints: settles 0020's open point on `show` marking read (the owner's answer, below).
+- Constraints: settles 0020's open point on `show` marking read with the owner's answer (2026-12-05): `show` does not mark a message read. The command-line client changes no flag by reading; only the explicit `mark` command does.
 - Exclusive: the integration run.
 
 ### G. App skeleton (done)
@@ -147,7 +147,7 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 
 - Outcome: mark read/unread, flag, move (pick a mailbox), delete (and for good, confirmed in Trash; ask for a Trash mailbox where none has the role) from the list and the reading view; opening a message marks it read at once; undone actions are reported to the user with their message.
 - Touches: `Sources/MailAppModel`, `Sources/MailAppUI`, `Tests/MailAppModelTests`.
-- Depends on: D3, I. Blocked on 0020.
+- Depends on: D3, I. Not blocked (0020 accepted).
 - Done check: `scripts/check.sh`; `swift test --filter MailAppModelTests` covers each action's command to the engine and the list's immediate change, mark-read on open, the delete confirmations and the no-Trash prompt, the undone-action report shown once per action. The `xcodebuild` line of G succeeds.
 - Exclusive: Xcode builds and running the app.
 
@@ -164,13 +164,13 @@ Binding records: 0009, 0011, 0014, 0015, 0017, 0018, 0019, 0021, 0022. **0020 is
 Each step starts when the pieces it depends on have merged.
 
 1. A (done), C, E1. C and A both touch `MailIMAP` in different files; merge A first.
-2. B (after A), G (after E1), D1 (after A, as both touch `MailModel`; only once 0020 is accepted, otherwise H takes this slot).
+2. B (after A), G (after E1), D1 (after A, as both touch `MailModel`; 0020 is accepted).
 3. E2 (after B and D1: both add a migration), H (after G), D2 (after C and D1).
 4. F1 (after E2), I (after E2 and H), D3 (after D2). F1 and D3 stagger their integration runs.
 5. F2 (after D3 and F1), J (after D3 and I).
 6. K.
 
-Without 0020, every piece but D1 to D3, F2 and J still runs, and reading works in both clients. Files shared by pieces that never run together: `MailCLI` (E1, F1, F2, G), store migrations (D1, E2, D3), the app targets (G, H, I, J). `Package.swift` is touched by A, B, E2 and G: merge one at a time and rebase.
+0020 was accepted on 2026-12-05, after every piece but D1 to D3, F2 and J had run; those now follow in this order. Files shared by pieces that never run together: `MailCLI` (E1, F1, F2, G), store migrations (D1, E2, D3), the app targets (G, H, I, J). `Package.swift` is touched by A, B, E2 and G: merge one at a time and rebase.
 
 ## Open points of the records and where they are settled
 
@@ -180,7 +180,7 @@ Without 0020, every piece but D1 to D3, F2 and J still runs, and reading works i
 | 0019 | Keychain and container prompts after ad hoc rebuilds | G (settled) |
 | 0019 | Observation on Linux | G (settled) |
 | 0019, 0022 | app group container, team, shared store | not this stage (needs a team) |
-| 0020 | whether `show` marks read | F2 (owner) |
+| 0020 | whether `show` marks read | F2 (owner: it does not) |
 | 0021 | multi-byte charsets on Linux | A (settled) |
 | 0021 | SwiftSoup speed; its Linux CI on Swift 6.2 | B (settled) |
 | 0022 | body files not indexed by Spotlight | G (settled) |
@@ -189,7 +189,7 @@ Without 0020, every piece but D1 to D3, F2 and J still runs, and reading works i
 
 ## Questions for the owner
 
-1. Accept 0020 (or say what to change). D1 to D3, F2 and J wait for it.
-2. Does `mail-app show` mark a message read? Recommended: no; scripts that read should not change state, and `mark --read` does it explicitly.
+1. Accept 0020 (or say what to change). D1 to D3, F2 and J wait for it. Answered (2026-12-05): accepted.
+2. Does `mail-app show` mark a message read? Recommended: no; scripts that read should not change state, and `mark --read` does it explicitly. Answered (2026-12-05): as recommended, `show` does not mark a message read.
 3. The app's bundle identifier: without a team any reverse-DNS name works, but the container (and so the local store) is named after it, so changing it later means a full re-sync. A placeholder is proposed in G's pull request unless the owner names one.
-4. Confirming that delete on Gmail (a move to `[Gmail]/Trash`) takes the message out of every label needs a real Gmail account, as the stage 1 acceptance run did. Will the owner run it, after D3?
+4. Confirming that delete on Gmail (a move to `[Gmail]/Trash`) takes the message out of every label needs a real Gmail account, as the stage 1 acceptance run did. Will the owner run it, after D3? Answered: the owner allowed the coordinator to run it after D3.
