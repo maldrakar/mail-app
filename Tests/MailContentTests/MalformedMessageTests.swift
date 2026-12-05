@@ -111,6 +111,9 @@ struct MalformedMessageTests {
       x
       """.utf8)
     #expect(parse(named).attachments.first?.fileName == "Café.txt")
+    let word = Data(
+      "Subject: =?us-ascii?q?Caf=E9?= ok\r\nContent-Type: text/plain\r\n\r\nx".utf8)
+    #expect(parse(word).subject == "=?us-ascii?q?Caf=E9?= ok")
   }
 
   @Test func unknownTransferEncodingMakesAnAttachment() throws {
