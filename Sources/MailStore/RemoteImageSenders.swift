@@ -5,32 +5,59 @@ import MailModel
 /// A sender's address as the remote-image opt-in (0009) keys it: the same for every account
 /// (0011) and, later, every device (0010).
 ///
-/// Normalised so that the ways one address is commonly written match: white space around it
-/// and angle brackets removed, the domain (after the last `@`) in lower case, without a
-/// trailing dot. The local part keeps its case: RFC 5321 lets a server tell `Alice` from
-/// `alice`, so they are different senders here, which errs towards blocking. A domain written
-/// in Unicode and the same one in its ASCII form (`xn--`) are different senders too.
+/// Only a plain address is a sender: `local@domain`, one `@`, at most 320 bytes. White space
+/// around it and one pair of angle brackets around that are removed; anything else that is not
+/// part of a plain address makes it no sender, rather than being repaired: white space,
+/// control characters, Unicode format characters (bidirectional controls, zero-width
+/// characters, which could make a settings list show one address as another), `< > " ( ) [ ]
+/// \ , ; :` (so no quoted local part, comment or domain literal), an empty local part or
+/// domain, or a domain with an empty label. The domain is put in lower case and loses its
+/// trailing dots; the whole address is in Unicode's composed form (NFC). The local part keeps
+/// its case: RFC 5321 lets a server tell `Alice` from `alice`, so they are different senders
+/// here, which errs towards blocking. A domain written in Unicode and the same one in its
+/// ASCII form (`xn--`) are different senders too.
+///
+/// Normalising is idempotent: the address of a sender gives the same sender again.
 public struct SenderAddress: Hashable, Sendable, Comparable, CustomStringConvertible {
   /// The normalised address, `local@domain`.
   public let address: String
 
-  /// The normalised form of `address`, or `nil` when it is no address: no `@`, nothing before
-  /// or after the last one, or a control character anywhere.
+  /// The longest address accepted, in UTF-8 bytes: a local part of 64, `@`, a domain of 255.
+  public static let maximumBytes = 320
+
+  /// The normalised form of `address`, or `nil` when it is not a plain address (see above).
   public init?(_ address: String) {
     var text = Substring(address.trimmingCharacters(in: .whitespacesAndNewlines))
     if text.count >= 2, text.hasPrefix("<"), text.hasSuffix(">") {
-      text = text.dropFirst().dropLast()
+      text = Substring(text.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines))
     }
-    let isControl: (Unicode.Scalar) -> Bool = {
-      $0.value < 0x20 || (0x7F...0x9F).contains($0.value)
-    }
-    guard !text.unicodeScalars.contains(where: isControl), let at = text.lastIndex(of: "@")
+    guard text.utf8.count <= Self.maximumBytes,
+      !text.unicodeScalars.contains(where: Self.isRejected)
     else { return nil }
-    let local = text[..<at]
-    var domain = text[text.index(after: at)...].lowercased()
-    if domain.hasSuffix(".") { domain.removeLast() }
-    guard !local.isEmpty, !domain.isEmpty else { return nil }
-    self.address = local + "@" + domain
+    let parts = text.split(separator: "@", omittingEmptySubsequences: false)
+    guard parts.count == 2 else { return nil }
+    let local = parts[0]
+    var domain = parts[1].lowercased()
+    while domain.hasSuffix(".") { domain.removeLast() }
+    let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
+    guard !local.isEmpty, !domain.isEmpty, !labels.contains(where: \.isEmpty) else { return nil }
+    self.address = (local + "@" + domain).precomposedStringWithCanonicalMapping
+  }
+
+  /// A stored address, as it was stored (it was normalised when stored).
+  init(stored address: String) {
+    self.address = address
+  }
+
+  private static func isRejected(_ scalar: Unicode.Scalar) -> Bool {
+    if "<>\"()[]\\,;:".unicodeScalars.contains(scalar) { return true }
+    switch scalar.properties.generalCategory {
+    case .control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator, .surrogate,
+      .unassigned, .privateUse:
+      return true
+    default:
+      return scalar.properties.isWhitespace
+    }
   }
 
   /// The sender of a message with these From addresses: its only one. `nil` for none or
@@ -84,7 +111,7 @@ extension MailDatabase {
   public func remoteImageSenders() async throws -> [SenderAddress] {
     try await writer.read { db in
       try String.fetchAll(db, sql: "SELECT address FROM remoteImageSender ORDER BY address")
-        .compactMap(SenderAddress.init)
+        .map(SenderAddress.init(stored:))
     }
   }
 }

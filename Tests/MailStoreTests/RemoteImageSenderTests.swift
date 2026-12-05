@@ -6,14 +6,75 @@ import Testing
 
 /// The remote-image opt-in list (0009) and how its addresses are normalised.
 @Suite struct RemoteImageSenderTests {
+  /// Addresses as senders and parsers write them, plain and hostile.
+  static let nastyAddresses = [
+    "news@example.com", "News@Example.COM", "  <news@example.com.>\n", "news@example.com..",
+    "news@example.com...", "<news@example.com..>", "< news@example.com >", "<<news@example.com>>",
+    "\"<<news\"@example.com", "<\"<<news\"@example.com>>", "news@example.com\u{A0}.",
+    "news@example.com\u{A0}", "\u{A0}news@example.com", "news@exa mple.com", "news@ÉXAMPLE.com",
+    "news@E\u{301}XAMPLE.com", "nе\u{301}ws@example.com", "news\u{202E}moc.elpmaxe@example.com",
+    "news@exa\u{200B}mple.com", "ne\u{FEFF}ws@example.com", "news@\u{2066}example.com",
+    "a@b@example.com", "@example.com", "news@", "news@.", "news@.example.com", "news@exa..mple.com",
+    "", "<>", "news", "ne\u{7}ws@example.com", "news(comment)@example.com", "news@[192.0.2.1]",
+    "news,other@example.com", "news;@example.com", "new:s@example.com", "new\\s@example.com",
+    "İSTANBUL@İSTANBUL.COM", "news@\u{130}stanbul.com", "news@STRASSE.de", "news@straße.DE",
+    String(repeating: "a", count: 320) + "@example.com",
+  ]
+
   @Test func addressesAreNormalisedInTheirDomainOnly() {
     #expect(SenderAddress("News@Example.COM")?.address == "News@example.com")
     #expect(SenderAddress("  <news@example.com.>\n")?.address == "news@example.com")
-    #expect(SenderAddress("a@b@Example.com")?.address == "a@b@example.com")
+    #expect(SenderAddress("< news@example.com >")?.address == "news@example.com")
+    #expect(SenderAddress("news@example.com..")?.address == "news@example.com")
     #expect(SenderAddress("news@ÉXAMPLE.com")?.address == "news@éxample.com")
+    // The composed form, whatever form it came in.
+    let decomposed = SenderAddress("news@E\u{301}XAMPLE.com")?.address
+    #expect(decomposed.map { Array($0.utf8) } == Array("news@\u{E9}xample.com".utf8))
     #expect(SenderAddress("News@example.com") != SenderAddress("news@example.com"))
-    for invalid in ["", "news", "@example.com", "news@", "news@.", "<>", "ne\u{7}ws@example.com"] {
-      #expect(SenderAddress(invalid) == nil, "\(invalid)")
+  }
+
+  /// What is not a plain address is no sender, rather than one repaired into another address.
+  @Test func whatIsNotAPlainAddressIsNoSender() {
+    let invalid = [
+      "", "news", "@example.com", "news@", "news@.", "<>", "ne\u{7}ws@example.com",
+      "a@b@example.com", "<<news@example.com>>", "\"<<news\"@example.com",
+      "<\"<<news\"@example.com>>", "news@example.com\u{A0}.", "news@exa mple.com",
+      "news@.example.com", "news@exa..mple.com", "news(comment)@example.com", "news@[192.0.2.1]",
+      "news,other@example.com", "new\\s@example.com",
+      // Bidirectional controls and zero-width characters, which could disguise an address.
+      "news\u{202E}moc.elpmaxe@example.com", "news@exa\u{200B}mple.com",
+      "ne\u{FEFF}ws@example.com", "news@\u{2066}example.com", "news\u{200F}@example.com",
+      String(repeating: "a", count: 320) + "@example.com",
+    ]
+    for address in invalid {
+      #expect(SenderAddress(address) == nil, "\(address.debugDescription)")
+    }
+  }
+
+  @Test func normalisingIsIdempotent() {
+    for input in Self.nastyAddresses {
+      guard let sender = SenderAddress(input) else { continue }
+      let again = SenderAddress(sender.address)
+      #expect(again == sender, "\(input.debugDescription)")
+      #expect(again.map { Array($0.address.utf8) } == Array(sender.address.utf8))
+    }
+  }
+
+  /// Whatever the list shows can be removed: it is the stored address, unchanged.
+  @Test func everyListedSenderCanBeRemoved() async throws {
+    let store = try MailDatabase.inMemory()
+    let senders = Self.nastyAddresses.compactMap(SenderAddress.init)
+    #expect(senders.count > 10)
+    for sender in senders { try await store.setRemoteImagesAllowed(true, from: sender) }
+    let listed = try await store.remoteImageSenders()
+    #expect(Set(listed) == Set(senders))
+    for sender in listed {
+      #expect(try await store.remoteImagesAllowed(from: sender), "\(sender)")
+      try await store.setRemoteImagesAllowed(false, from: sender)
+    }
+    #expect(try await store.remoteImageSenders().isEmpty)
+    for sender in senders {
+      #expect(try await !store.remoteImagesAllowed(from: sender), "\(sender)")
     }
   }
 

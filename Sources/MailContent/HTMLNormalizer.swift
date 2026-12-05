@@ -34,10 +34,11 @@
 /// popped, entries of the formatting list looked at, attributes read), so that tests can check
 /// that its work stays proportional to the input without timing it.
 ///
-/// It also counts the nodes it writes (elements, runs of text and empty comments), each of which
-/// costs SwiftSoup more than a kilobyte of memory. Once more than
-/// `maximumElements` would be written it stops and reports ``Result/elementLimitReached``,
-/// so that the caller shows the message as text and SwiftSoup never reads it.
+/// It also counts the nodes it writes: elements, their attributes (a reopened formatting
+/// element's again), runs of text and empty comments, each of which costs SwiftSoup and the
+/// second pass about a kilobyte of memory. Once more than `maximumNodes` would be written it
+/// stops and reports ``Result/nodeLimitReached``, so that the caller shows the message as text
+/// and SwiftSoup never reads it.
 struct HTMLNormalizer {
   /// The prefix of every element name written, except `style` and `body`. Short, as it is
   /// written twice per element; no HTML element's name starts with it, and a sender's own
@@ -49,28 +50,29 @@ struct HTMLNormalizer {
 
   /// How deep written elements may nest.
   let maximumDepth: Int
-  /// How many nodes may be written; see above.
-  var maximumElements = Int.max
+  /// How many nodes (elements, attributes, runs of text, empty comments) may be written; see
+  /// above.
+  var maximumNodes = Int.max
 
   /// The rewritten HTML, whether elements were dropped because they nested too deep, the work
   /// done, the nodes written and whether there were too many of them (see above). When
-  /// ``elementLimitReached`` is true, ``html`` is empty: the input must not be parsed.
+  /// ``nodeLimitReached`` is true, ``html`` is empty: the input must not be parsed.
   struct Result {
     let html: String
     let depthLimitReached: Bool
     let steps: Int
-    let elements: Int
-    let elementLimitReached: Bool
+    let nodes: Int
+    let nodeLimitReached: Bool
   }
 
   func normalize(_ html: String) -> Result {
     var pass = Pass(
-      input: Array(html.utf8), maximumDepth: maximumDepth, maximumElements: maximumElements)
+      input: Array(html.utf8), maximumDepth: maximumDepth, maximumNodes: maximumNodes)
     pass.run()
     return Result(
-      html: pass.elementLimitReached ? "" : String(decoding: pass.output, as: UTF8.self),
-      depthLimitReached: pass.depthLimitReached, steps: pass.steps, elements: pass.elements,
-      elementLimitReached: pass.elementLimitReached)
+      html: pass.nodeLimitReached ? "" : String(decoding: pass.output, as: UTF8.self),
+      depthLimitReached: pass.depthLimitReached, steps: pass.steps, nodes: pass.nodes,
+      nodeLimitReached: pass.nodeLimitReached)
   }
 }
 
@@ -96,11 +98,17 @@ private struct Frame {
   let listItemStop: Int
 }
 
+/// Attributes as written, and how many there are.
+private struct RenderedAttributes {
+  var bytes: [UInt8] = []
+  var count = 0
+}
+
 /// An entry of the list of formatting elements to reopen, or a marker.
 private struct FormattingEntry {
   let id: Int
   let name: String
-  let attributes: [UInt8]
+  let attributes: RenderedAttributes
   /// The stack index of its open element, or `nil` when it was closed by another element.
   var frame: Int?
   let isMarker: Bool
@@ -109,13 +117,13 @@ private struct FormattingEntry {
 private struct Pass {
   let input: [UInt8]
   let maximumDepth: Int
-  let maximumElements: Int
+  let maximumNodes: Int
   var output: [UInt8] = []
   var depthLimitReached = false
   var steps = 0
-  /// The nodes written: elements, runs of text, empty comments.
-  var elements = 0
-  var elementLimitReached = false
+  /// The nodes written: elements, attributes, runs of text, empty comments.
+  var nodes = 0
+  var nodeLimitReached = false
 
   private var position = 0
   private var stack: [Frame] = []
@@ -134,33 +142,33 @@ private struct Pass {
   /// The attributes of the tag just read: name and value ranges in `input`.
   private var attributes: [(name: Range<Int>, value: Range<Int>)] = []
 
-  init(input: [UInt8], maximumDepth: Int, maximumElements: Int) {
+  init(input: [UInt8], maximumDepth: Int, maximumNodes: Int) {
     self.input = input
     self.maximumDepth = maximumDepth
-    self.maximumElements = maximumElements
+    self.maximumNodes = maximumNodes
     reopeningBudget = input.count
     output.reserveCapacity(input.count + input.count / 8)
   }
 
   mutating func run() {
-    while position < input.count, !elementLimitReached {
+    while position < input.count, !nodeLimitReached {
       steps += 1
       let start = position
       while position < input.count, input[position] != Byte.lessThan { position += 1 }
       if position > start { text(start..<position) }
       if position < input.count { markup() }
     }
-    if elementLimitReached {
+    if nodeLimitReached {
       output = []
       return
     }
     pop(to: 0)
   }
 
-  /// Counts a node written; past the limit, the pass stops after the current token.
-  private mutating func countElement() {
-    elements += 1
-    if elements > maximumElements { elementLimitReached = true }
+  /// Counts nodes written; past the limit, the pass stops after the current token.
+  private mutating func countNodes(_ count: Int = 1) {
+    nodes += count
+    if nodes > maximumNodes { nodeLimitReached = true }
   }
 
   // MARK: Tokenising
@@ -380,9 +388,10 @@ private struct Pass {
     case "body":
       if !bodyWritten, suppression == 0 {
         bodyWritten = true
-        countElement()
+        let rendered = renderedAttributes(of: "body")
+        countNodes(1 + rendered.count)
         write("<body")
-        output += renderedAttributes(of: "body")
+        output += rendered.bytes
         write(">")
       }
     case "svg", "math":
@@ -392,7 +401,7 @@ private struct Pass {
       let end = rawTextEnd(name, from: position)
       if suppression == 0 {
         if writtenDepth < maximumDepth {
-          countElement()
+          countNodes()
           write("<style>")
           output += input[position..<end]
           write("</style>")
@@ -566,7 +575,8 @@ private struct Pass {
   /// element implied by another tag has none.
   @discardableResult
   private mutating func push(
-    _ name: String, withAttributes: Bool = true, rendered: [UInt8]? = nil, foreign: Bool = false,
+    _ name: String, withAttributes: Bool = true, rendered: RenderedAttributes? = nil,
+    foreign: Bool = false,
     integrationPoint: Bool = false
   ) -> Int {
     steps += 1
@@ -577,13 +587,11 @@ private struct Pass {
       if writtenDepth < maximumDepth {
         written = true
         writtenDepth += 1
-        countElement()
+        let attributes =
+          rendered ?? (withAttributes ? renderedAttributes(of: name) : RenderedAttributes())
+        countNodes(1 + attributes.count)
         write("<" + HTMLNormalizer.prefix + name)
-        if let rendered {
-          output += rendered
-        } else if withAttributes {
-          output += renderedAttributes(of: name)
-        }
+        output += attributes.bytes
         write(">")
       } else {
         depthLimitReached = true
@@ -609,7 +617,8 @@ private struct Pass {
     if marker {
       markers.append(formatting.count)
       formatting.append(
-        FormattingEntry(id: -1, name: "", attributes: [], frame: nil, isMarker: true))
+        FormattingEntry(
+          id: -1, name: "", attributes: RenderedAttributes(), frame: nil, isMarker: true))
     }
     return index
   }
@@ -647,9 +656,10 @@ private struct Pass {
       depthLimitReached = true
       return
     }
-    countElement()
+    let rendered = renderedAttributes(of: name)
+    countNodes(1 + rendered.count)
     write("<" + HTMLNormalizer.prefix + name)
-    output += renderedAttributes(of: name)
+    output += rendered.bytes
     write("></" + HTMLNormalizer.prefix + name + ">")
   }
 
@@ -706,7 +716,8 @@ private struct Pass {
     for index in first..<formatting.count {
       steps += 1
       let entry = formatting[index]
-      let cost = entry.attributes.count + 2 * (entry.name.utf8.count + HTMLNormalizer.prefix.count)
+      let cost =
+        entry.attributes.bytes.count + 2 * (entry.name.utf8.count + HTMLNormalizer.prefix.count)
       guard cost <= reopeningBudget else {
         formatting.removeSubrange(index...)
         return
@@ -733,11 +744,10 @@ private struct Pass {
     reconstructFormatting()
     if lastWasText, lastTextHasAmpersand {
       // A comment, and a text node after it.
-      countElement()
-      countElement()
+      countNodes(2)
       output.append(contentsOf: "<!---->".utf8)
     } else if !lastWasText {
-      countElement()
+      countNodes()
     }
     var ampersand = false
     if !escaped, !input[range].contains(Byte.lessThan) {
@@ -765,13 +775,15 @@ private struct Pass {
 
   /// The allowed attributes of the tag just read, for an element named `element`: the first of
   /// each name, values double-quoted.
-  private func renderedAttributes(of element: String) -> [UInt8] {
+  private func renderedAttributes(of element: String) -> RenderedAttributes {
     var rendered: [UInt8] = []
+    var count = 0
     var seen: [String] = []
     for attribute in attributes {
       let name = lowercased(attribute.name)
       guard HTMLAllowList.allows(name, on: element), !seen.contains(name) else { continue }
       seen.append(name)
+      count += 1
       rendered.append(Byte.space)
       rendered.append(contentsOf: name.utf8)
       rendered.append(contentsOf: "=\"".utf8)
@@ -784,7 +796,7 @@ private struct Pass {
       }
       rendered.append(Byte.quote)
     }
-    return rendered
+    return RenderedAttributes(bytes: rendered, count: count)
   }
 }
 

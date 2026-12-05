@@ -410,8 +410,8 @@ struct MailEngineReadingTests {
     let newsletter = try await directory.messageID(uid: 1, in: engine.database)
     let tooMany = try await engine.readMessage(
       newsletter,
-      options: MessageReadingOptions(sanitizerLimits: HTMLSanitizer.Limits(maximumElements: 3)))
-    #expect(try Self.html(tooMany).problems == [.tooManyElements])
+      options: MessageReadingOptions(sanitizerLimits: HTMLSanitizer.Limits(maximumNodes: 3)))
+    #expect(try Self.html(tooMany).problems == [.tooManyNodes])
     #expect(try Self.html(tooMany).html.contains("Plain version."))
     #expect(try !Self.html(tooMany).html.contains("img"))
 

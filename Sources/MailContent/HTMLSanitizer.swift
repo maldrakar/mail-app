@@ -33,34 +33,43 @@ public struct HTMLSanitizer: Sendable {
   /// their text is kept in the deepest element allowed.
   public static let defaultMaximumDepth = 256
   /// How many nodes the HTML may have once the first pass has dropped what is not kept:
-  /// elements, runs of text, and the empty comments that keep runs of text apart. HTML with
-  /// more is shown as text, and SwiftSoup never reads it.
+  /// elements, their attributes, runs of text, and the empty comments that keep runs of text
+  /// apart. HTML with more is shown as text, and SwiftSoup never reads it.
   ///
-  /// Sanitising costs memory in proportion to the nodes (measured on macOS 27, release build,
-  /// peak resident size): about 1.2 KB per bare element or run of text (200,000 flat `<a>`
-  /// elements peak at 256 MB, 1,000,000 at 1.2 GB; the 3.4 million that fit in 10 MB would
-  /// take about 4 GB), and about 2.6 KB per node of a newsletter laid out with tables, styles
-  /// and links (5 MB, 85,840 nodes: 257 MB; 9 MB, 154,403 nodes: 447 MB). So the limit bounds
-  /// the peak to about 250 MB for bare elements and about 500 MB for rich HTML. Ordinary
-  /// newsletters stay far below it: one of 1 MB has about 17,000 nodes, and one as dense would
-  /// reach it only past the 10 MB input limit.
-  public static let defaultMaximumElements = 200_000
+  /// SwiftSoup's tree and the sanitised copy cost memory in proportion to the nodes, at most
+  /// about 1.3 KB each whatever their kind (measured on macOS 27, release build, peak resident
+  /// size of the process: flat `<a>` elements 1.2 KB, runs of text kept apart 1.3 KB, table
+  /// cells with 16 attributes 1.1 KB per node; the 3.4 million elements that fit in 10 MB
+  /// would take about 4 GB). At this limit, with ``defaultMaximumStyleBytes``, the largest
+  /// peak measured is 570 MB: 400,000 nodes of text kept apart, then a 255 KB `style`
+  /// attribute of commas (`docs/known-limitations.md` lists the other shapes). Newsletters
+  /// stay under it up to the 10 MB input limit: one laid out with tables, inline styles and
+  /// links has about 38,000 nodes per MB (9 MB: 342,369 nodes, 449 MB).
+  public static let defaultMaximumNodes = 400_000
+  /// The longest style sheet (one `<style>` element) or `style` attribute, in UTF-8 bytes,
+  /// whose CSS is read; a longer one is dropped. Reading CSS costs up to about 230 bytes of
+  /// memory per byte of CSS (a sheet of commas: one token each), only while that one is read:
+  /// 256 KB of CSS costs at most about 60 MB more.
+  public static let defaultMaximumStyleBytes = 256 * 1_024
 
   /// Bounds on the work one message's HTML may cost.
   public struct Limits: Sendable, Hashable {
     public var maximumInputBytes: Int
     public var maximumDepth: Int
-    public var maximumElements: Int
+    public var maximumNodes: Int
+    public var maximumStyleBytes: Int
 
     /// Creates limits.
     public init(
       maximumInputBytes: Int = HTMLSanitizer.defaultMaximumInputBytes,
       maximumDepth: Int = HTMLSanitizer.defaultMaximumDepth,
-      maximumElements: Int = HTMLSanitizer.defaultMaximumElements
+      maximumNodes: Int = HTMLSanitizer.defaultMaximumNodes,
+      maximumStyleBytes: Int = HTMLSanitizer.defaultMaximumStyleBytes
     ) {
       self.maximumInputBytes = maximumInputBytes
       self.maximumDepth = maximumDepth
-      self.maximumElements = maximumElements
+      self.maximumNodes = maximumNodes
+      self.maximumStyleBytes = maximumStyleBytes
     }
   }
 
@@ -82,21 +91,23 @@ public struct HTMLSanitizer: Sendable {
       return textOnly(fallbackText ?? RoughText.extract(html), problem: .inputTooLarge)
     }
     let normalized = HTMLNormalizer(
-      maximumDepth: limits.maximumDepth, maximumElements: limits.maximumElements
+      maximumDepth: limits.maximumDepth, maximumNodes: limits.maximumNodes
     ).normalize(html)
-    guard !normalized.elementLimitReached else {
-      return textOnly(fallbackText ?? RoughText.extract(html), problem: .tooManyElements)
+    guard !normalized.nodeLimitReached else {
+      return textOnly(fallbackText ?? RoughText.extract(html), problem: .tooManyNodes)
     }
     do {
       let source = try SwiftSoup.parseHTML(normalized.html, "")
       var builder = CleanTreeBuilder(
-        maximumDepth: limits.maximumDepth, remoteImagesAllowed: remoteImages == .allowed)
+        maximumDepth: limits.maximumDepth, maximumStyleBytes: limits.maximumStyleBytes,
+        remoteImagesAllowed: remoteImages == .allowed)
       let output = try builder.build(from: source)
       let depthLimitReached = normalized.depthLimitReached || builder.depthLimitReached
       return SanitizedHTML(
         html: try Self.serialise(output),
         blockedRemoteImages: builder.blockedRemoteImages,
-        problems: depthLimitReached ? [.depthLimitReached] : [])
+        problems: (depthLimitReached ? [.depthLimitReached] : [])
+          + (builder.styleTooLarge ? [.styleTooLarge] : []))
     } catch {
       return textOnly(fallbackText ?? RoughText.extract(html), problem: .unreadable)
     }
@@ -154,12 +165,15 @@ public enum SanitizerProblem: Sendable, Hashable {
   /// The HTML was larger than ``HTMLSanitizer/Limits/maximumInputBytes``: the result is the
   /// fallback text, or the text extracted from the HTML.
   case inputTooLarge
-  /// The HTML had more nodes than ``HTMLSanitizer/Limits/maximumElements``: the result is the
+  /// The HTML had more nodes than ``HTMLSanitizer/Limits/maximumNodes``: the result is the
   /// fallback text, or the text extracted from the HTML.
-  case tooManyElements
+  case tooManyNodes
   /// Elements nested deeper than ``HTMLSanitizer/Limits/maximumDepth`` were unwrapped: their
   /// text is kept, their formatting and images are not.
   case depthLimitReached
+  /// A style sheet or `style` attribute longer than ``HTMLSanitizer/Limits/maximumStyleBytes``
+  /// was dropped: the message looks plainer than it should.
+  case styleTooLarge
   /// The HTML parser failed: the result is the fallback text, or the text extracted from the
   /// HTML.
   case unreadable
@@ -168,13 +182,25 @@ public enum SanitizerProblem: Sendable, Hashable {
 /// Builds the sanitised document from a parsed one, without recursion.
 private struct CleanTreeBuilder {
   let maximumDepth: Int
+  let maximumStyleBytes: Int
   var css: CSSSanitizer
   private(set) var blockedImages = 0
   private(set) var depthLimitReached = false
+  private(set) var styleTooLarge = false
 
-  init(maximumDepth: Int, remoteImagesAllowed: Bool) {
+  init(maximumDepth: Int, maximumStyleBytes: Int, remoteImagesAllowed: Bool) {
     self.maximumDepth = maximumDepth
+    self.maximumStyleBytes = maximumStyleBytes
     css = CSSSanitizer(remoteImagesAllowed: remoteImagesAllowed)
+  }
+
+  /// Whether CSS `text` is short enough to read; notes it when it is not.
+  private mutating func readable(_ text: String) -> Bool {
+    guard text.utf8.count <= maximumStyleBytes else {
+      styleTooLarge = true
+      return false
+    }
+    return true
   }
 
   var blockedRemoteImages: Int { blockedImages + css.blockedRemoteImages }
@@ -265,6 +291,7 @@ private struct CleanTreeBuilder {
       if let text = node as? TextNode { return text.getWholeText() }
       return ""
     }.joined()
+    guard readable(text) else { return }
     let stylesheet = css.stylesheet(text)
     guard !stylesheet.isEmpty else { return }
     let copy = try Element(Tag.valueOf("style"), "")
@@ -298,6 +325,7 @@ private struct CleanTreeBuilder {
           break
         }
       case "style":
+        guard readable(value) else { continue }
         let declarations = css.declarations(value)
         if !declarations.isEmpty { try copy.attr(key, declarations) }
       default:

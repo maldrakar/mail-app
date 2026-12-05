@@ -110,39 +110,77 @@ struct SanitizerMeasurementTests {
         "\(shape.name) x\(repetitions) (\(html.utf8.count) bytes): \(time); "
           + "output \(result?.html.utf8.count ?? 0) bytes, problems \(result?.problems ?? [])")
       #expect(
-        result?.problems.allSatisfy { $0 == .depthLimitReached || $0 == .tooManyElements } == true)
+        result?.problems.allSatisfy { $0 == .depthLimitReached || $0 == .tooManyNodes } == true)
     }
   }
 
-  /// The peak memory of sanitising one input, for choosing
-  /// ``HTMLSanitizer/defaultMaximumElements``: `MAIL_SANITIZER_MEASURE_MEMORY` names the input,
-  /// `flat-links:N` (N `<a>` elements), `text-runs:N` (N runs of text between dropped tags,
-  /// which join), `split-text-runs:N` (the same, kept apart by empty comments) or
-  /// `newsletter:MB`, and `MAIL_SANITIZER_MEASURE_LIMIT` the element limit (none by default).
-  /// The process's peak resident size is a high-water mark, so run one input per process.
+  /// The peak memory of sanitising one input, for choosing ``HTMLSanitizer/defaultMaximumNodes``.
+  /// `MAIL_SANITIZER_MEASURE_MEMORY` names the input as `shape:size`, `size` a count for the
+  /// shapes of ``memoryShapes`` that repeat elements, kilobytes for those that fill a style sheet
+  /// or an attribute, megabytes for `newsletter`; `MAIL_SANITIZER_MEASURE_LIMIT` is the node
+  /// limit (none by default). The process's peak resident size is a high-water mark, so run one
+  /// input per process.
   @Test func peakMemory() throws {
     let environment = ProcessInfo.processInfo.environment
     guard let input = environment["MAIL_SANITIZER_MEASURE_MEMORY"] else { return }
     let parts = input.split(separator: ":")
-    let count = Int(parts.last ?? "") ?? 0
-    let html: String
-    switch parts.first {
-    case "flat-links": html = String(repeating: "<a>", count: count)
-    case "text-runs": html = String(repeating: "x<zz>", count: count)
-    case "split-text-runs": html = String(repeating: "x&amp;<zz>", count: count)
-    default: html = Self.newsletter(bytes: count * 1_024 * 1_024)
-    }
+    let size = Int(parts.last ?? "") ?? 0
+    let shape = String(parts.first ?? "")
+    let html = try #require(Self.memoryShape(shape, size: size), "unknown shape \(shape)")
     let limit = environment["MAIL_SANITIZER_MEASURE_LIMIT"].flatMap { Int($0) } ?? Int.max
-    let elements = HTMLNormalizer(maximumDepth: HTMLSanitizer.defaultMaximumDepth)
-      .normalize(html).elements
+    let nodes = HTMLNormalizer(maximumDepth: HTMLSanitizer.defaultMaximumDepth)
+      .normalize(html).nodes
     let before = Self.peakResidentBytes()
-    let result = HTMLSanitizer(limits: HTMLSanitizer.Limits(maximumElements: limit))
+    let result = HTMLSanitizer(limits: HTMLSanitizer.Limits(maximumNodes: limit))
       .sanitize(html)
     let after = Self.peakResidentBytes()
     print(
-      "\(input) (\(html.utf8.count) bytes, \(elements) nodes), limit \(limit): peak "
+      "\(input) (\(html.utf8.count) bytes, \(nodes) nodes), limit \(limit): peak "
         + "\(after / 1_048_576) MB (\(before / 1_048_576) MB before), "
-        + "\((after - before) / max(elements, 1)) bytes per node; problems \(result.problems)")
+        + "\((after - before) / max(nodes, 1)) bytes per node; problems \(result.problems)")
+  }
+
+  /// `piece` repeated to fill `kilobytes` between `prefix` and `suffix`.
+  static func filled(_ prefix: String, _ piece: String, _ suffix: String, kilobytes: Int)
+    -> String
+  {
+    prefix + String(repeating: piece, count: kilobytes * 1_024 / piece.utf8.count) + suffix
+  }
+
+  /// An input `peakMemory` measures.
+  static func memoryShape(_ shape: String, size: Int) -> String? {
+    switch shape {
+    case "newsletter": return newsletter(bytes: size * 1_024 * 1_024)
+    // Repeated elements: the size is a count.
+    case "flat-links": return String(repeating: "<a>", count: size)
+    case "text-runs": return String(repeating: "x<zz>", count: size)
+    case "split-text-runs": return String(repeating: "x&amp;<zz>", count: size)
+    case "attribute-cells":
+      let cell =
+        "<td abbr=1 bgcolor=1 colspan=1 headers=1 height=1 nowrap=1 rowspan=1 scope=1 valign=1 "
+        + "width=1 align=1 class=1 dir=1 id=1 lang=1 title=1>"
+      return "<table><tr>" + String(repeating: cell, count: size)
+    case "styled-runs":
+      return String(repeating: "<b style=\"color:red;margin:0 1px\">x</b>", count: size)
+    case "reopened-fonts":
+      return String(repeating: "<font face=a color=b size=1 class=c id=d title=e>", count: 16)
+        + String(repeating: "<p>x", count: size)
+    case "runs-then-style":
+      // Nodes, then the longest style attribute read, at the end of the document.
+      return String(repeating: "x&amp;<zz>", count: size)
+        + filled("<p style=\"", ",", "\">x", kilobytes: 255)
+    // Filled to a size in kilobytes.
+    case "style-commas": return filled("<style>", ",", "</style>x", kilobytes: size)
+    case "style-blocks": return filled("<style>", "{a}", "</style>x", kilobytes: size)
+    case "style-rules": return filled("<style>", "a{color:red}", "</style>x", kilobytes: size)
+    case "style-functions": return filled("<style>", "a(b)", "</style>x", kilobytes: size)
+    case "style-attribute-commas": return filled("<p style=\"", ",", "\">x", kilobytes: size)
+    case "style-attribute-declarations":
+      return filled("<p style=\"", "color:red;", "\">x", kilobytes: size)
+    case "long-attribute": return filled("<p title=\"", "x", "\">x", kilobytes: size)
+    case "long-text": return filled("<p>", "x", "", kilobytes: size)
+    default: return nil
+    }
   }
 
   static func peakResidentBytes() -> Int {

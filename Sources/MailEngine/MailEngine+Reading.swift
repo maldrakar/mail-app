@@ -108,16 +108,20 @@ extension MailEngine {
   /// Saves an attachment's decoded content as a new file at `file`, owner-only (mode 0600),
   /// written and flushed to the disk before it returns.
   ///
-  /// The file is created exclusively, in one step: when anything exists at `file` (a file, a
-  /// directory, a symbolic link, even one that points nowhere), or appears there at the same
-  /// moment, it fails with ``AttachmentSaveError/Kind/alreadyExists`` and leaves it alone. On
-  /// any later failure, or cancellation, the file it created is deleted again. It does not
-  /// check the name: a caller that takes the name from the sender
-  /// (``MailContent/MessagePart/fileName``) must make it safe first.
+  /// The file appears at `file` only once it is complete, and never in place of anything: when
+  /// anything exists at `file` (a file, a folder, a symbolic link, even one that points
+  /// nowhere), or appears there meanwhile, it fails with
+  /// ``AttachmentSaveError/Kind/alreadyExists`` and leaves it alone. The content is written
+  /// first under a hidden temporary name in the same folder (`.mail-attachment-<UUID>.partial`),
+  /// which is removed on any failure or cancellation, but stays behind if the process is killed
+  /// meanwhile. On a file system without hard links (some FAT and exFAT volumes) the file is
+  /// created exclusively at `file` and written there instead. It does not check the name: a
+  /// caller that takes the name from the sender (``MailContent/MessagePart/fileName``) must
+  /// make it safe first.
   ///
   /// - Throws: ``AttachmentSaveError``, or `CancellationError`.
   public nonisolated func saveAttachment(_ attachment: MessagePart, to file: URL) async throws {
-    try AttachmentFile.create(at: file, from: attachment.decodedChunks())
+    try AttachmentFile.create(at: file, from: { attachment.decodedChunks() })
   }
 
   // MARK: Remote images
@@ -243,20 +247,60 @@ public struct AttachmentSaveError: Error, Hashable, Sendable, CustomStringConver
   }
 }
 
-/// Writes a new file exclusively, owner-only.
+/// Writes a new file, owner-only, that appears under its name only once it is complete, and never
+/// in place of anything.
+///
+/// The content goes to a new file with a random hidden name in the same folder
+/// (`.mail-attachment-<UUID>.partial`), created exclusively, flushed, then hard-linked to the
+/// final name: `link` creates the name in one step and fails when anything exists there, even
+/// a symbolic link that points nowhere, without following it. The temporary name is then
+/// removed. A file system without hard links (some FAT and exFAT volumes) gets the file created
+/// exclusively under its final name and written there, as complete only when this returns.
 enum AttachmentFile {
-  static func create(at url: URL, from chunks: some Sequence<Data>) throws {
-    var code: Int32 = 0
-    let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-      guard let path else {
-        code = EINVAL
-        return -1
-      }
-      let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-      if descriptor < 0 { code = errno }
-      return descriptor
+  /// Gives the file at the first path the second as a new name: 0, or the error number.
+  typealias Linker = @Sendable (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
+
+  static let systemLink: Linker = { link($0, $1) == 0 ? 0 : errno }
+
+  /// The error numbers with which `link` says the file system has no hard links.
+  static let linkUnsupported: [Int32] = [EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS]
+
+  /// The prefix and suffix of the temporary names.
+  static let temporaryPrefix = ".mail-attachment-"
+  static let temporarySuffix = ".partial"
+
+  /// Writes the content `chunks` makes (once, or twice on a file system without hard links)
+  /// as a new file at `url`.
+  static func create<Chunks: Sequence<Data>>(
+    at url: URL, from chunks: () -> Chunks, link: Linker = systemLink
+  ) throws {
+    // Fails early without writing anything; `link` decides, should something appear meanwhile.
+    if try exists(url) { throw AttachmentSaveError(.alreadyExists, code: EEXIST) }
+    let temporary = url.deletingLastPathComponent().appendingPathComponent(
+      temporaryPrefix + UUID().uuidString + temporarySuffix)
+    let created = try writeNew(temporary, chunks())
+    let code = try path(of: temporary) { from in try path(of: url) { to in link(from, to) } }
+    removeIfCreated(temporary, created)
+    switch code {
+    case 0:
+      syncFolder(of: url)
+    case EEXIST:
+      throw AttachmentSaveError(.alreadyExists, code: EEXIST)
+    case _ where linkUnsupported.contains(code):
+      _ = try writeNew(url, chunks())
+    default:
+      throw AttachmentSaveError(.failed, code: code)
+    }
+  }
+
+  /// Creates `url` exclusively, writes `chunks` to it and flushes it; deletes it again on any
+  /// failure or cancellation. Returns what it created.
+  private static func writeNew(_ url: URL, _ chunks: some Sequence<Data>) throws -> stat {
+    let descriptor = try path(of: url) { path -> Int32 in
+      open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     }
     guard descriptor >= 0 else {
+      let code = errno
       throw AttachmentSaveError(code == EEXIST ? .alreadyExists : .failed, code: code)
     }
     var created = stat()
@@ -279,6 +323,7 @@ enum AttachmentFile {
       removeIfCreated(url, created)
       throw error
     }
+    return created
   }
 
   private static func writeAll(_ descriptor: Int32, _ bytes: UnsafeRawBufferPointer) throws {
@@ -295,11 +340,38 @@ enum AttachmentFile {
     }
   }
 
+  /// Calls `body` with the file system path of `url`; errno is the caller's to read.
+  private static func path<T>(of url: URL, _ body: (UnsafePointer<CChar>) throws -> T) throws
+    -> T
+  {
+    try url.withUnsafeFileSystemRepresentation { path in
+      guard let path else { throw AttachmentSaveError(.failed, code: EINVAL) }
+      return try body(path)
+    }
+  }
+
+  /// Whether anything, even a symbolic link that points nowhere, is at `url`.
+  private static func exists(_ url: URL) throws -> Bool {
+    try path(of: url) { path in
+      var status = stat()
+      return lstat(path, &status) == 0
+    }
+  }
+
+  /// Flushes the folder holding `url`, so that its new name is on the disk too; best effort.
+  private static func syncFolder(of url: URL) {
+    try? path(of: url.deletingLastPathComponent()) { path in
+      let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+      guard descriptor >= 0 else { return }
+      _ = fsync(descriptor)
+      _ = close(descriptor)
+    }
+  }
+
   /// Deletes the file at `url` if it is still the one created (`created`, when known): never a
   /// file that replaced it meanwhile.
   private static func removeIfCreated(_ url: URL, _ created: stat) {
-    url.withUnsafeFileSystemRepresentation { path in
-      guard let path else { return }
+    try? path(of: url) { path in
       var current = stat()
       guard lstat(path, &current) == 0, created.st_ino != 0, current.st_dev == created.st_dev,
         current.st_ino == created.st_ino
