@@ -334,6 +334,41 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// The selection keeps a message that left the list (deleted elsewhere): an action on the
+  /// selection applies to the messages still in the list, instead of being refused for all.
+  @Test func anActionOnASelectionThatPartlyLeftTheListAppliesToTheRest() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let selected = list.messages.map(\.id)
+    model.selectMessages(Set(selected))
+    let gone = try #require(list.messages.first { $0.header.subject == "Message 1" }).id
+    let rest = selected.filter { $0 != gone }
+    server.remove(MessageUIDSet(uids: [1]), from: "INBOX")
+    nextPeriodicSync()
+    await until { list.messages.count == 2 }
+    #expect(list.selectedIDs == Set(selected))
+    fixture.recorder.clear()
+
+    await model.setFlagged(true, on: selected)
+    try #require(model.actionFailure == nil)
+    #expect(fixture.recorder.commands == [.setFlagged(true, rest)])
+    await until { rest.allSatisfy { flags(list, $0)?.contains(.flagged) == true } }
+
+    await model.delete(selected)
+    #expect(model.actionFailure == nil)
+    #expect(model.prompt == nil)
+    #expect(
+      fixture.recorder.commands == [
+        .setFlagged(true, rest), .delete(rest, confirmingRemoval: false),
+      ])
+    await until { list.messages.isEmpty }
+    await eventually { server.uids(in: "Trash").count == 2 && server.uids(in: "INBOX").isEmpty }
+    await model.stopSync()
+  }
+
   @Test func deletingInTheTrashRemovesForGoodOnlyOnceConfirmed() async throws {
     let fixture = try await synced { $0.appendMessages(2, to: "Trash") }
     let model = fixture.model

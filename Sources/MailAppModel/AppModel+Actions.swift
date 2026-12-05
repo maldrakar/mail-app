@@ -18,21 +18,22 @@ import MailSync
 /// account without a Trash for ``chooseTrash(_:for:)`` (``ActionPrompt/chooseTrash(_:)``).
 ///
 /// Every action names its messages, which may belong to several accounts (0011); a move names
-/// its target per account.
+/// its target per account. An action on the selection leaves out the selected messages that
+/// left the shown list meanwhile, and applies to the others.
 extension AppModel {
   // MARK: Marking and flagging
 
   /// Marks messages read (`true`) or unread (`false`).
   public func setRead(_ read: Bool, on ids: [MessageID]) async {
     await perform(read ? "Marking as read" : "Marking as unread", ids) {
-      try await $0.setRead(read, ids)
+      try await $0.setRead(read, $1)
     }
   }
 
   /// Flags (`true`) or unflags (`false`) messages.
   public func setFlagged(_ flagged: Bool, on ids: [MessageID]) async {
     await perform(flagged ? "Flagging" : "Unflagging", ids) {
-      try await $0.setFlagged(flagged, ids)
+      try await $0.setFlagged(flagged, $1)
     }
   }
 
@@ -74,7 +75,7 @@ extension AppModel {
   public func move(_ ids: [MessageID], to targets: [AccountID: MailboxID]) async {
     let shown = Set(messageList.map { [$0.mailbox.id] } ?? [])
     let leaving = Set(targets.values).isDisjoint(with: shown)
-    await perform("Moving", ids, leavingTheList: leaving) { try await $0.move(ids, targets) }
+    await perform("Moving", ids, leavingTheList: leaving) { try await $0.move($1, targets) }
   }
 
   /// Moves messages of one account to one of its mailboxes.
@@ -88,7 +89,7 @@ extension AppModel {
   /// removed for good, only once the user confirmed it (``prompt`` asks, naming which of them
   /// are in the Trash). An account without a Trash first asks the user to choose one.
   public func delete(_ ids: [MessageID]) async {
-    await delete(ids, confirmed: [])
+    await delete(stillListed(ids), confirmed: [])
   }
 
   /// The user confirmed a removal that ``prompt`` asked about: removes for good its messages
@@ -251,12 +252,14 @@ extension AppModel {
 
   // MARK: Running an action
 
-  /// Runs an action on the engine; says why in ``actionFailure`` when it cannot be recorded.
-  /// With `leavingTheList`, the messages are no longer selected once it is recorded.
+  /// Runs an action on the engine, on `ids` without the selected messages no longer listed
+  /// (``stillListed(_:)``); says why in ``actionFailure`` when it cannot be recorded. With `leavingTheList`, the
+  /// messages are no longer selected once it is recorded.
   private func perform(
     _ name: String, _ ids: [MessageID], leavingTheList: Bool = false,
-    _ action: (ActionEngine) async throws -> ActionResult
+    _ action: (ActionEngine, [MessageID]) async throws -> ActionResult
   ) async {
+    let ids = stillListed(ids)
     guard !ids.isEmpty else { return }
     guard let engine = actionEngine else {
       actionFailure = "\(name) could not be done: the mail store is not open."
@@ -265,11 +268,25 @@ extension AppModel {
     actionsUnderWay += 1
     defer { actionsUnderWay -= 1 }
     do {
-      _ = try await action(engine)
+      _ = try await action(engine, ids)
       if leavingTheList { deselect(ids) }
     } catch {
       actionFailure = Self.failure(name, ids.count, error)
     }
+  }
+
+  /// `ids` without the selected messages that the shown list no longer holds, in the order of
+  /// `ids`. The selection keeps a message that left the list (deleted or moved, here or by
+  /// sync): an action on the selection applies to the messages still in the list, instead of
+  /// being refused for that one. Messages that are not selected (the reading view's, or ones
+  /// a caller names) stay. When none would stay, all of `ids`: the engine then says why it
+  /// cannot act on them.
+  private func stillListed(_ ids: [MessageID]) -> [MessageID] {
+    guard let messageList, ids.count > 1, !messageList.selectedIDs.isEmpty else { return ids }
+    let selected = messageList.selectedIDs
+    let listed = Set(messageList.messages.map(\.id))
+    let kept = ids.filter { listed.contains($0) || !selected.contains($0) }
+    return kept.isEmpty ? ids : kept
   }
 
   /// Takes messages that left the shown list (moved or deleted) out of its selection.
