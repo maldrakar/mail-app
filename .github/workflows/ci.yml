@@ -36,6 +36,12 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
+      # GitHub's runners sometimes cannot clone from GitHub for some minutes ("could not read
+      # Username", "expected flush after ref listing"): the dependencies are resolved first, with
+      # retries, so that a short outage does not fail the job. The build then uses the clones.
+      - name: Resolve the package's dependencies
+        run: scripts/retry.sh swift package resolve
+
       - name: Run scripts/check.sh
         run: scripts/check.sh
 
@@ -70,6 +76,13 @@ jobs:
           brew install dovecot
           "$(brew --prefix dovecot)/sbin/dovecot" --version
 
+      # As in the `check` job. scripts/integration.sh also builds in a build directory of its
+      # own (.build/test-credentials), which has its own clones.
+      - name: Resolve the package's dependencies
+        run: |
+          scripts/retry.sh swift package resolve
+          scripts/retry.sh swift package --build-path .build/test-credentials resolve
+
       - name: Run scripts/integration.sh
         run: scripts/integration.sh
 
@@ -94,7 +107,13 @@ jobs:
           xcodebuild -version
 
       # The project pins its dependencies with a copy of Package.resolved (scripts/check.sh
-      # checks that it matches); the build uses those versions only.
+      # checks that it matches); the build uses those versions only. Xcode resolves them apart
+      # from SwiftPM, in its own clones: resolved first, with retries, as in the `check` job.
+      - name: Resolve the app's package dependencies
+        run: |
+          scripts/retry.sh xcodebuild -resolvePackageDependencies -project App/MailApp.xcodeproj \
+            -scheme MailApp -onlyUsePackageVersionsFromResolvedFile
+
       - name: Build the app
         run: |
           xcodebuild -project App/MailApp.xcodeproj -scheme MailApp -configuration Debug \
@@ -139,6 +158,10 @@ jobs:
           swift --version
           uname -m
           grep PRETTY_NAME /etc/os-release
+
+      # As in the `check` job.
+      - name: Resolve the package's dependencies
+        run: scripts/retry.sh swift package resolve
 
       - name: Build
         run: swift build
