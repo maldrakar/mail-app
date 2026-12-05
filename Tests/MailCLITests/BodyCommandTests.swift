@@ -319,15 +319,15 @@ struct ShowCommandTests {
     let (harness, server) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
     let before = sessions(server)
-    let result = await harness.run(["show", id])
+    let result = await harness.run(["show", "--raw", id])
     #expect(result.status == 0, "\(result.errors)")
     #expect(result.outputBytes == eightBitBody)
     #expect(result.errors.isEmpty)
     #expect(sessions(server) == before, "no session for a stored body")
-    // --raw is the default.
+    // The flag may follow the id.
     #expect(await harness.run(["show", id, "--raw"]).outputBytes == eightBitBody)
 
-    let document = try json(await harness.run(["show", id, "--json"]).output)
+    let document = try json(await harness.run(["show", "--raw", id, "--json"]).output)
     #expect(
       Set(document.keys) == ["message", "account", "mailbox", "uid", "size", "file", "fetched"])
     #expect(document["message"] as? String == id)
@@ -344,7 +344,7 @@ struct ShowCommandTests {
   @Test func aBodyThatIsNotStoredIsFetchedOnDemand() async throws {
     let (harness, server) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 2)
-    let result = await harness.run(["show", id])
+    let result = await harness.run(["show", "--raw", id])
     #expect(result.status == 0, "\(result.errors)")
     #expect(result.outputBytes == server.body(uid: 2, in: "INBOX"))
     #expect(result.errors.contains("Fetching the message from imap.example.test:993 (22 bytes)..."))
@@ -352,7 +352,7 @@ struct ShowCommandTests {
 
     // Stored now: no session the second time.
     let before = sessions(server)
-    let document = try json(await harness.run(["show", id, "--json"]).output)
+    let document = try json(await harness.run(["show", "--raw", id, "--json"]).output)
     #expect(document["fetched"] as? Bool == false)
     #expect(sessions(server) == before)
     let status = try json(await harness.run(["status", "--json"]).output)
@@ -366,7 +366,7 @@ struct ShowCommandTests {
     try await harness.addAccount("alice@example.test", password: "a", server: server)
     #expect(await harness.run(["sync"]).status == 0)
     let id = try await messageReference(harness, uid: 1)
-    let result = await harness.run(["show", id, "--json"])
+    let result = await harness.run(["show", "--raw", id, "--json"])
     #expect(result.status == 0, "\(result.errors)")
     let document = try json(result.output)
     #expect(document["fetched"] as? Bool == true)
@@ -378,16 +378,16 @@ struct ShowCommandTests {
     let (harness, server) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 2)
     let before = sessions(server)
-    let refused = await harness.run(["show", id], terminal: outputTerminal)
+    let refused = await harness.run(["show", "--raw", id], terminal: outputTerminal)
     #expect(refused.status == ExitStatus.usage)
     #expect(refused.outputBytes.isEmpty)
     #expect(refused.errors.contains("--force"))
     #expect(refused.errors.contains("| less"))
     #expect(sessions(server) == before, "refused before anything is fetched")
-    let machine = await harness.run(["show", id, "--json"], terminal: outputTerminal)
+    let machine = await harness.run(["show", "--raw", id, "--json"], terminal: outputTerminal)
     #expect(machine.status == 0, "JSON holds no raw bytes")
 
-    let forced = await harness.run(["show", id, "--force"], terminal: outputTerminal)
+    let forced = await harness.run(["show", "--raw", id, "--force"], terminal: outputTerminal)
     #expect(forced.status == 0, "\(forced.errors)")
     #expect(forced.outputBytes == server.body(uid: 2, in: "INBOX"))
   }
@@ -396,7 +396,8 @@ struct ShowCommandTests {
     let (harness, _) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
     let file = harness.directory.appendingPathComponent("message.eml")
-    let written = await harness.run(["show", id, "--output", file.path], terminal: outputTerminal)
+    let written = await harness.run(
+      ["show", "--raw", id, "--output", file.path], terminal: outputTerminal)
     #expect(written.status == 0, "\(written.errors)")
     #expect(
       written.output == "Wrote message \(id) (\(eightBitBody.count) bytes) to \(file.path).\n")
@@ -404,14 +405,16 @@ struct ShowCommandTests {
     #expect(permissions(try FileManager.default.attributesOfItem(atPath: file.path)) == 0o600)
 
     try Data("mine".utf8).write(to: file)
-    let refused = await harness.run(["show", id, "--output", file.path, "--json"])
+    let refused = await harness.run(["show", "--raw", id, "--output", file.path, "--json"])
     #expect(refused.status == ExitStatus.failure)
     #expect(
       (try json(refused.errors)["error"] as? [String: Any])?["code"] as? String == "alreadyExists")
     #expect(try Data(contentsOf: file) == Data("mine".utf8))
 
     try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
-    let replaced = await harness.run(["show", id, "--output", file.path, "--force", "--json"])
+    let replaced = await harness.run([
+      "show", "--raw", id, "--output", file.path, "--force", "--json",
+    ])
     #expect(replaced.status == 0, "\(replaced.errors)")
     #expect(try json(replaced.output)["output"] as? String == file.path)
     #expect(try Data(contentsOf: file) == eightBitBody)
@@ -424,7 +427,7 @@ struct ShowCommandTests {
     let target = harness.directory.appendingPathComponent("target")
     let link = harness.directory.appendingPathComponent("link.eml")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
-    let linked = await harness.run(["show", id, "--output", link.path])
+    let linked = await harness.run(["show", "--raw", id, "--output", link.path])
     #expect(linked.status == ExitStatus.failure)
     #expect(!FileManager.default.fileExists(atPath: target.path))
   }
@@ -436,17 +439,17 @@ struct ShowCommandTests {
     harness.failConnections(
       to: "imap.example.test",
       with: MailProviderError(.transient, "connection refused", sessionEnded: true))
-    let result = await harness.run(["show", old, "--json"])
+    let result = await harness.run(["show", "--raw", old, "--json"])
     #expect(result.status == ExitStatus.failure)
     let error = try #require(try json(result.errors)["error"] as? [String: Any])
     #expect(error["code"] as? String == "network")
     #expect((error["message"] as? String)?.contains("is not on this device") == true)
-    let human = await harness.run(["show", old])
+    let human = await harness.run(["show", "--raw", old])
     #expect(human.errors.contains("cannot be reached now"))
     #expect(human.outputBytes.isEmpty)
 
     // A stored one still is.
-    #expect(await harness.run(["show", stored]).outputBytes == eightBitBody)
+    #expect(await harness.run(["show", "--raw", stored]).outputBytes == eightBitBody)
   }
 
   @Test func anAccountThatNeedsAttentionIsNotSignedInToAgain() async throws {
@@ -454,7 +457,7 @@ struct ShowCommandTests {
     let old = try await messageReference(harness, uid: 2)
     // The password changed on the server.
     harness.addServer("alice@example.test", password: "changed", server: server)
-    let rejected = await harness.run(["show", old, "--json"])
+    let rejected = await harness.run(["show", "--raw", old, "--json"])
     #expect(rejected.status == ExitStatus.needsAttention)
     #expect(
       (try json(rejected.errors)["error"] as? [String: Any])?["code"] as? String
@@ -467,7 +470,7 @@ struct ShowCommandTests {
           (try json(await harness.run(["account", "list", "--json"]).output)["accounts"]
             as? [[String: Any]])?.first)))
     let before = server.calls.count
-    let missing = await harness.run(["show", old, "--json"])
+    let missing = await harness.run(["show", "--raw", old, "--json"])
     #expect(missing.status == ExitStatus.needsAttention)
     #expect(
       (try json(missing.errors)["error"] as? [String: Any])?["code"] as? String
@@ -477,17 +480,17 @@ struct ShowCommandTests {
 
   @Test func unknownAndMalformedReferences() async throws {
     let (harness, server) = try await syncedHarness()
-    let unknown = await harness.run(["show", "999999", "--json"])
+    let unknown = await harness.run(["show", "--raw", "999999", "--json"])
     #expect(unknown.status == ExitStatus.failure)
     #expect((try json(unknown.errors)["error"] as? [String: Any])?["code"] as? String == "notFound")
     for bad in ["abc", "0", "-3", "1.5"] {
-      #expect(await harness.run(["show", bad]).status == ExitStatus.usage, "\(bad)")
+      #expect(await harness.run(["show", "--raw", bad]).status == ExitStatus.usage, "\(bad)")
     }
 
     // Gone from the server since the last sync.
     let old = try await messageReference(harness, uid: 2)
     server.remove([2...2], from: "INBOX")
-    let gone = await harness.run(["show", old, "--json"])
+    let gone = await harness.run(["show", "--raw", old, "--json"])
     #expect(gone.status == ExitStatus.failure)
     #expect((try json(gone.errors)["error"] as? [String: Any])?["code"] as? String == "notFound")
   }
@@ -498,10 +501,10 @@ struct ShowCommandTests {
     let old = try await messageReference(harness, uid: 2)
     // Another process holds the writers' lock (a sync --watch).
     let other = try DataDirectoryLock(directory: harness.dataDirectory)
-    let stored = await harness.run(["show", id])
+    let stored = await harness.run(["show", "--raw", id])
     #expect(stored.status == 0, "\(stored.errors)")
     #expect(stored.outputBytes == eightBitBody)
-    let fetched = await harness.run(["show", old, "--json"])
+    let fetched = await harness.run(["show", "--raw", old, "--json"])
     #expect(fetched.status == 0, "\(fetched.errors)")
     withExtendedLifetime(other) {}
   }
@@ -521,7 +524,7 @@ struct ShowCommandTests {
       holdWrite(on: harness.databaseFile, until: finish)
       Thread { finish.signal() }.start()
     }
-    let result = await harness.run(["show", id])
+    let result = await harness.run(["show", "--raw", id])
     #expect(result.status == 0, "\(result.errors)")
     #expect(result.outputBytes == eightBitBody)
   }
@@ -534,7 +537,7 @@ struct ShowCommandTests {
     defer { finish.signal() }
     harness.onCredentialStore { holdWrite(on: harness.databaseFile, until: finish) }
     let output = harness.directory.appendingPathComponent("out.eml")
-    let result = await harness.run(["show", id, "--output", output.path, "--json"])
+    let result = await harness.run(["show", "--raw", id, "--output", output.path, "--json"])
     #expect(result.status == ExitStatus.failure)
     let error = try #require(try json(result.errors)["error"] as? [String: Any])
     #expect(error["code"] as? String == "busy")
@@ -548,16 +551,17 @@ struct ShowCommandTests {
   @Test func aDashIsStandardOutput() async throws {
     let (harness, _) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
-    let piped = await harness.run(["show", id, "--output", "-"])
+    let piped = await harness.run(["show", "--raw", id, "--output", "-"])
     #expect(piped.status == 0, "\(piped.errors)")
     #expect(piped.outputBytes == eightBitBody)
     #expect(!FileManager.default.fileExists(atPath: harness.directory.path + "/-"))
     // Still not to a terminal.
-    let terminal = await harness.run(["show", id, "--output", "-"], terminal: outputTerminal)
+    let terminal = await harness.run(
+      ["show", "--raw", id, "--output", "-"], terminal: outputTerminal)
     #expect(terminal.status == ExitStatus.usage)
     #expect(terminal.outputBytes.isEmpty)
     // With --json, standard output holds the document.
-    let both = await harness.run(["show", id, "--output", "-", "--json"])
+    let both = await harness.run(["show", "--raw", id, "--output", "-", "--json"])
     #expect(both.status == ExitStatus.usage)
   }
 }

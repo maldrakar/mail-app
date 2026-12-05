@@ -17,7 +17,9 @@ Every command takes `--help`, `--json` and `--data-dir <path>`, after the comman
 | `status [--account A]` | Where each account's local copy stands, from the local store only: also its message bodies stored on this device (count and size) and still queued for download. |
 | `mailboxes [--account A]` | Each account's mailboxes with role, message and unread counts, and the bodies stored on this device, from the local store. |
 | `messages [--account A] [--mailbox PATH \| --role ROLE] [--limit N] [--cursor C]` | Messages newest first: by default the unified inbox of every account; `--role` merges another role (`sent`, `archive`, ...); `--mailbox` lists one mailbox of one account. Paging: the next page's cursor is printed on standard error (`More messages: add --cursor C`) or as `nextCursor` in JSON. The ID column (`id` in JSON) names the message for `show`. Flags column: `N` unread, `F` flagged, `A` answered, `D` draft, `X` deleted. |
-| `show <id> [--raw] [--output FILE] [--force]` | Writes a message's raw content (RFC 5322, exactly as the server sent it; not decoded) to standard output, or to `FILE` (`-` is standard output). A body that is not stored on this device is fetched from the server and stored. `<id>` is the message's `id` from `messages --json` (the ID column of `messages`). `--raw` is the default and, for now, the only format. See [Showing a message](#showing-a-message). |
+| `show <id> [--text \| --html \| --raw] [--remote-images] [--output FILE] [--force]` | Shows a message: by default (`--text`) its headers, its text and its attachments, safe for a terminal; `--html` its HTML, sanitised; `--raw` its raw content (RFC 5322, exactly as the server sent it; not decoded). To standard output, or to `FILE` (`-` is standard output). A body that is not stored on this device is fetched from the server and stored. Showing a message changes nothing on it (it is not marked read). `<id>` is the message's `id` from `messages --json` (the ID column of `messages`). See [Showing a message](#showing-a-message). |
+| `attachment list <id>` | Lists a message's attachments: number, the name it is saved under, type, size. See [Attachments](#attachments). |
+| `attachment save <id> (<index> \| --all) [--directory DIR] [--force]` | Saves one attachment (its number from `attachment list`) or every one into `DIR` (default: the current directory), as owner-only files with safe names. See [Attachments](#attachments). |
 | `verify [--account A] [--deep]` | Compares each mailbox's local message count with the server right now (and with `--deep` the UID sets). The acceptance check of stage 1. A message that sync skipped because its header cannot be read is not stored, so its mailbox does not match: `verify --deep` lists it as missing locally and exits with status 3 (see [known limitations](known-limitations.md)). |
 
 `<account>` and `--account` take an account's ID (or a unique prefix of at least four characters, as `account list` shows it), its address, or its name.
@@ -50,13 +52,13 @@ Several processes may use one data directory:
 - Writes take turns. SQLite lets one process write at a time; a write that meets another process's write waits for it to end (SQLite's busy timeout, five seconds) instead of failing. Every write is short (one batch of headers, one body's record), so the wait is a moment. A write still waiting after five seconds fails with code `busy` ("... another mail-app process kept the local database busy for more than 5 seconds"): in `sync`, the account's pass fails (exit 1) and is retried as any local failure is; in other commands, the command fails (exit 1). A failure of the local store is never reported as a network problem.
 - Commands that only read (`account list`, `status`, `mailboxes`, `messages`, `verify`) run while another process syncs: the database is in WAL mode, so reads see the last committed state without waiting. Opening the database checks its schema, which needs SQLite's write lock for a moment, so opening waits the same way (then code `busy`: "Another mail-app process is using the data directory ...").
 - Commands that change the database (`account add`, `account remove`, `account set-password`, `account set-retention`, `sync`) take an exclusive lock on the directory (the file `mail-app.lock` in it). A second one fails at once with code `busy`: "Another mail-app process is using the data directory ...". Stop the other process (for example a `sync --watch`) or wait for it to finish. `sync` takes the lock first, releases it just before its sync engine starts, and the engine takes it again; the engine releases it when it stops, just before `sync` writes its summary and exits. In these two short gaps another command can take the lock. The outcome is never two syncing processes: in the first gap, `sync` fails with `busy` if the other command still holds the lock when the engine starts, or an account the other command removed meanwhile is missing from the run; in the second, the other command runs while `sync` writes its summary, which then shows what the store holds at that moment. The lock is a `flock` lock, which is not reliable on network filesystems such as NFS: keep the data directory on a local disk.
-- `show` does not take that lock, so it works while another process syncs (a `sync --watch` in another terminal, or a one-pass `sync`): the store lets a process that does not sync read stored bodies and fetch bodies on demand next to the one that syncs (only the syncing process deletes or tidies body files; a body being written is never deleted, and a body is served only when its file is complete). `show` writes to the database only to record a fetched or opened body; that write and the sync's writes take turns as above. A body that was fetched but could not be recorded within the five seconds is not kept, and `show` says so (code `busy`).
+- `show` (and `attachment`) does not take that lock, so it works while another process syncs (a `sync --watch` in another terminal, or a one-pass `sync`): the store lets a process that does not sync read stored bodies and fetch bodies on demand next to the one that syncs (only the syncing process deletes or tidies body files; a body being written is never deleted, and a body is served only when its file is complete). `show` writes to the database only to record a fetched or opened body; that write and the sync's writes take turns as above. A body that was fetched but could not be recorded within the five seconds is not kept, and `show` says so (code `busy`).
 
 ### Output
 
 Human output is aligned in columns. On a terminal it is cut to the terminal's width with an ellipsis, uses colours unless `NO_COLOR` is set (or `TERM` is `dumb`), and counts wide characters (CJK, emoji) as two columns. Piped, nothing is cut and nothing is coloured.
 
-Text that does not come from the client itself (mail headers, mailbox names and paths, account names and addresses, server messages and error details, anything read from the database or a server) is never written as it is in human output: control characters (C0, DEL and C1, so every escape sequence and the line breaks LF, CR, VT, FF and NEL) and the Unicode line and paragraph separators (U+2028, U+2029) become spaces, and bidirectional overrides and isolates are removed. Such text stays on its line (in a table, in its cell), so a server or a sender cannot start a line of its own, move the cursor, change colours, set the window title or reorder what is shown. Only the client's own text and the usage and help messages of the argument parser break lines. JSON output keeps the text exact, escaped by the JSON encoder.
+Text that does not come from the client itself (mail headers, mailbox names and paths, account names and addresses, server messages and error details, anything read from the database or a server) is never written as it is in human output: control characters (C0, DEL and C1, so every escape sequence and the line breaks LF, CR, VT, FF and NEL) and the Unicode line and paragraph separators (U+2028, U+2029) become spaces, and bidirectional overrides and isolates are removed. Such text stays on its line (in a table, in its cell), so a server or a sender cannot start a line of its own, move the cursor, change colours, set the window title or reorder what is shown. Only the client's own text and the usage and help messages of the argument parser break lines; the one exception is a message's text in `show` (see [Showing a message](#showing-a-message)), which keeps its line breaks and loses everything else a terminal acts on. JSON output keeps the text exact, escaped by the JSON encoder.
 
 Like other command-line tools, `mail-app` ends silently on SIGPIPE when the reader of its output goes away (`mail-app messages | head`); the exit status is then that of the signal.
 
@@ -89,13 +91,59 @@ Disk use: `status` shows each account's stored bodies and their size (`bodies.do
 
 ### Showing a message
 
-`show <id>` writes the raw message: the bytes exactly as stored, streamed from the file (a large message is never held in memory).
+`show <id>` reads the message through the engine (decision 0021) and writes it in one of three formats:
 
-- Raw mail is the sender's bytes and may hold terminal escape sequences, so `show` refuses to write it to a terminal (exit 64, code `usage`) unless `--force` is given: pipe it (`mail-app show ID | less`), redirect it, or use `--output FILE`. This keeps the guarantee above that no outside text reaches the terminal unsanitised.
+- `--text` (the default): the headers (From, To, Cc, Date, Subject), a blank line, the message's text, and its attachments, numbered for `attachment save`. The text is the plain-text body; a message with only HTML shows a plain rendering of its sanitised HTML (paragraphs, line breaks and list items kept; links and images show only their text; text the HTML hides with an inline style, such as `display: none`, `visibility: hidden`, `opacity: 0` or a zero font size, is left out, but not text a style sheet hides, see [known limitations](known-limitations.md)). The text keeps its line breaks (LF, CR, CRLF, VT, FF, NEL, U+2028 and U+2029 each become one) and loses everything else a terminal would act on: escape sequences are removed whole, with their payload (CSI, OSC such as a window title or a hyperlink, DCS and the other control strings, 7-bit and C1; an unterminated control string hides at most the rest of its line), tabs become spaces, and other control characters (C0, DEL, C1) and bidirectional overrides and isolates are removed. It is safe on a terminal, and written the same way to a pipe or a file. For example:
+
+  ```
+  From: Sender <sender@example.com>
+  To: Alice <alice@example.com>
+  Subject: Report
+
+  Café au lait.
+  Second line.
+
+  Attachments (save them with `mail-app attachment save 42 INDEX` or `--all`):
+    1. report.pdf (application/pdf, 4.9 KB)
+  ```
+
+- `--html`: the HTML sanitised as the app shows it (a whole document; scripts, forms, event handlers and anything that would load by itself removed). Remote images (`http`, `https`) are removed unless `--remote-images` is given, for that call only: nothing is ever loaded, the HTML only keeps their addresses. When images were removed, standard error says how many. A message without HTML gives a document holding its text, escaped.
+- `--raw`: the raw message, the bytes exactly as stored, streamed from the file (a large message is never held in memory). `--remote-images` does not go with it (usage error).
+
+The command line has no way to allow a sender's remote images for good: images stay blocked unless `--remote-images` is given, whatever was chosen for the sender elsewhere.
+
+- HTML and raw mail are the sender's bytes and may hold terminal escape sequences, so `show --html` and `show --raw` refuse to write to a terminal (exit 64, code `usage`) unless `--force` is given: pipe them (`mail-app show ID --raw | less`), redirect them, or use `--output FILE`. This keeps the guarantee above that no outside text reaches the terminal unsanitised.
 - `--output FILE` creates `FILE` owner-only (0600) and refuses an existing one (code `alreadyExists`); with `--force` it replaces it atomically (a temporary file in the same directory, renamed). A symbolic link at `FILE` is not followed. When writing fails half way, nothing is left at `FILE` (and a file `--force` was to replace is unchanged). `--output -` is standard output, with the same refusal of a terminal; it cannot be combined with `--json`.
-- `--json` prints facts only, never the content: `{"message": id, "account": account ID, "mailbox": path, "uid", "size": bytes, "file": the stored body's path, "fetched": bool, "output"?: FILE}`. `fetched` is true when this command downloaded the body. The stored file belongs to the store: read it, never change it; the syncing process may delete it later (evicted, or its message deleted).
+- `--json` with `--raw` prints facts only, never the content: `{"message": id, "account": account ID, "mailbox": path, "uid", "size": bytes, "file": the stored body's path, "fetched": bool, "output"?: FILE}`. `fetched` is true when this command downloaded the body. The stored file belongs to the store: read it, never change it; the syncing process may delete it later (evicted, or its message deleted).
+- `--json` with `--text` or `--html` prints the same facts and the content: `"format": "text"|"html"`, `"subject"?`, `"from"`, `"to"`, `"cc"` (addresses as in a message object), `"date"?` (the Date header), `"text"?` (with `--text`: exact, not sanitised; absent when the message has no text) or `"html"` (with `--html`, sanitised but holding the sender's characters as they are), `"remoteImages": "blocked"|"allowed"`, `"blockedRemoteImages"` (how many the sanitiser removed) and `"attachments"` (as for `attachment list`). With `--output`, the content goes to the file and the document is printed as well. The strings of the document are exact: the text, the HTML, the headers and the attachments' `name` may hold control characters, escape sequences and bidirectional overrides from the sender, so a program must filter them before showing them on a terminal (as `show` without `--json` does).
 - On a fetch, progress goes to standard error (a line when it starts, at most one a second, one when it ends), never in JSON mode.
 - Errors: an unknown id or a message gone from the server: `notFound` (1); a body not on this device while the server cannot be reached: `network` (1, "not on this device ... cannot be reached now"); a body not on this device whose fetch the server answered with a temporary error: `network` too (1, "not on this device, and fetching it failed: host:port was reached, but the server reported an error: ... This may be temporary; try again later."); a rejected password, a missing password or an untrusted certificate: as for `sync` (2); the disk full: `outOfSpace` (1); the database kept busy by another process for more than five seconds: `busy` (1); another local failure: `store` (1); the server refusing the message: `server` (1); interrupted: 130.
+
+### Attachments
+
+`attachment list <id>` lists a message's attachments, fetching the message like `show` when it is not stored:
+
+```
+#  NAME        TYPE             SIZE
+1  report.pdf  application/pdf  4.9 KB
+```
+
+The size is estimated from the encoded size, before decoding. Images that the HTML shows in place (parts with a Content-ID it refers to) are not listed. With `--json`: `{"message", "fetched", "attachments": [{"index", "name"?, "saveAs", "type", "size"}]}`: `index` from 1, `name` the file name exactly as the sender gave it (absent when there is none), `saveAs` the name it is saved under, `type` the media type in lower case, `size` in bytes. A message without attachments: "Message ID has no attachments." on standard error, exit 0.
+
+`attachment save <id> <index>` saves one attachment; `--all` saves every one, in order. Files go into `--directory DIR` (default: the current directory; it must exist) and are created owner-only (0600). For each: "Saved attachment 1 (4.9 KB) to DIR/report.pdf."; with `--json`: `{"message", "directory", "fetched", "saved": [{"index", "name"?, "saveAs", "type", "size", "file"}]}` (`size` is the saved file's).
+
+The sender chooses an attachment's name, so the name a file is saved under (`saveAs`) is made safe:
+
+- Only what follows the last `/` or `\` is kept, so a name is never a path (`../../x.txt` is saved as `x.txt`, `/etc/passwd` as `passwd`).
+- Control characters (NUL included) and invisible format characters (zero-width ones, bidirectional overrides and isolates, the byte order mark) are removed; `: < > " | ? *` become `_`.
+- Spaces and dots at either end are removed, so a name never starts with a dot (never hidden) and is never `.` or `..`.
+- A name left empty (or an attachment without one) becomes `attachment-INDEX`, with an extension for common types (`attachment-2.pdf`).
+- Names Windows reserves (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, with any extension) get a leading `_`.
+- A name longer than 200 bytes (UTF-8) is cut, keeping its extension.
+- Attachments of one message that would get the same name are numbered: `name.pdf`, `name (2).pdf` (the number is kept within the 200 bytes too). Names count as the same when they differ only in case, with full case folding (`Straße` and `STRASSE`, `σοφός` and `ΣΟΦΌΣ`), or in Unicode form, canonical or compatibility (`é` composed or not, the ligature `ﬁ` and `fi`, full-width `Ａ` and `A`): at least everything a file system that ignores case and form (APFS and HFS+ as macOS formats them by default, NTFS) takes for one name.
+- One run never replaces a file it saved itself: when the file system still takes a later name for a file this run saved (by a rule the comparison above does not know), that attachment is saved under the first numbered name that does not exist (`saveAs` and `file` say which).
+
+An existing file is never replaced without `--force`: when any file to save exists (a symbolic link counts, wherever it points), nothing is saved and the command fails with `alreadyExists` (1). With `--force`, each file is written under a new temporary name in `DIR` and renamed over the existing one: a symbolic link is replaced itself, never followed, and a directory in the way is left alone (the command fails). Files saved before a failure or an interrupt stay; with `--json`, the error document lists them: `{"error", "exitCode", "saved": [...]}`, `saved` as on success (empty when nothing was saved). An `<index>` beyond the message's attachments: `notFound` (1); a `DIR` that is not a directory: `notFound` (1); other errors as for `show`.
 
 ## Exit statuses
 
@@ -105,8 +153,8 @@ Disk use: `status` shows each account's stored bodies and their size (`bodies.do
 | 1 | Failure: the network, the server, the store, a full disk, an unknown account or message, another process using the data directory or keeping the database busy; with `sync --bodies`, a body download that did not complete (see [`sync` and bodies](#sync-and-bodies)). |
 | 2 | Needs attention: a rejected password, a missing credential, an untrusted certificate, something the server does not support, a Keychain that refuses access; with `sync --bodies`, also a password rejected during the body download. |
 | 3 | `verify` found a mailbox that does not match the server. |
-| 64 | Usage error (also: `show` refusing to write a raw message to a terminal without `--force`). |
-| 130 | `sync` (one pass) or `show` interrupted; the next `sync` resumes. |
+| 64 | Usage error (also: `show` refusing to write HTML or a raw message to a terminal without `--force`). |
+| 130 | `sync` (one pass), `show` or `attachment` interrupted; the next `sync` resumes. |
 
 ## JSON
 
@@ -117,6 +165,8 @@ Errors go to standard error as one line, and the exit status is non-zero:
 ```json
 {"error":{"code":"authenticationRejected","message":"Sign-in to imap.gmail.com:993 failed: ..."},"exitCode":2}
 ```
+
+The error of `attachment save` also has `"saved"`, the files saved before it (see [Attachments](#attachments)).
 
 Error codes: `usage`, `notFound`, `ambiguous`, `alreadyExists`, `authenticationRejected`, `credentialsMissing`, `network`, `certificate`, `unsupported`, `server`, `platformUnsupported`, `credentialStore`, `store`, `outOfSpace`, `busy`, `interrupted`, `failed`.
 
@@ -143,12 +193,15 @@ An **account** object, used below:
 | `status` | `{"accounts": [{"account", "state": "synced"\|"incomplete"\|"neverSynced", "mailboxes", "syncedMailboxes", "incompleteMailboxes", "messages", "unread", "bodies": bodies}]}` |
 | `mailboxes` | `{"accounts": [{"account", "mailboxes": [{"path", "role", "messages", "unread", "synced", "bodies": {"downloaded", "downloadedBytes"}}]}]}` |
 | `messages` | `{"messages": [message], "nextCursor": "C" or null}` |
-| `show --json` | `{"message", "account", "mailbox", "uid", "size", "file", "fetched", "output"?}` (see [Showing a message](#showing-a-message)) |
+| `show --raw --json` | `{"message", "account", "mailbox", "uid", "size", "file", "fetched", "output"?}` (see [Showing a message](#showing-a-message)) |
+| `show --json` (`--text`, `--html`) | the same, and `{"format", "subject"?, "from", "to", "cc", "date"?, "text"? \| "html", "remoteImages", "blockedRemoteImages", "attachments": [attachment]}` |
+| `attachment list` | `{"message", "fetched", "attachments": [attachment]}`; an **attachment** is `{"index", "name"?, "saveAs", "type", "size"}` (see [Attachments](#attachments)) |
+| `attachment save` | `{"message", "directory", "fetched", "saved": [{"index", "name"?, "saveAs", "type", "size", "file"}]}` |
 | `verify` | `{"result": "match"\|"mismatch"\|"error", "deep": bool, "accounts": [{"account", "result", "error"?, "mailboxes": [{"path", "role", "result": "match"\|"mismatch", "localMessages"?, "serverMessages"?, "missingLocally"?, "extraLocally"?, "differences": [...]}]}]}` |
 
 A **bodies** object, an account's message bodies in the local store: `{"queued", "queuedBytes"` (still to download in the background, inside the retention period; sizes as the headers declare them), `"downloaded", "downloadedBytes"` (stored on this device, inside the retention period or not), `"skippedLarge"` (inside the period, left for on demand because larger than 25 MB), `"failed"}` (inside the period, no longer tried by the background download: refused by the server, given up because the response carrying the body is too large for the client, or set aside for a day after repeated failures).
 
-A **message**: `{"id"` (the message's reference for `show`: the local store's identifier, never reused, so an id names this message or, once the message is deleted locally, none), `"account" (ID), "mailbox" (path), "uid", "date" (received), "sentDate"?, "from": [{"name"?, "address"}], "to": [...], "cc": [...], "subject"?, "flags": ["seen", "answered", "flagged", "deleted", "draft"], "keywords": [...], "size"?, "messageId"?}`.
+A **message**: `{"id"` (the message's reference for `show` and `attachment`: the local store's identifier, never reused, so an id names this message or, once the message is deleted locally, none), `"account" (ID), "mailbox" (path), "uid", "date" (received), "sentDate"?, "from": [{"name"?, "address"}], "to": [...], "cc": [...], "subject"?, "flags": ["seen", "answered", "flagged", "deleted", "draft"], "keywords": [...], "size"?, "messageId"?}`.
 
 Roles: `inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`, `allMail`, `flagged`, `none`. Verify differences: `missingLocally`, `missingOnServer`, `countDiffers`, `validityDiffers`, `uidsDiffer` (deep only). `missingLocally` and `extraLocally` counts are given with `--deep`.
 

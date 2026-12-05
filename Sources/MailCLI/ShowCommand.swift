@@ -17,28 +17,54 @@ import Synchronization
 struct ShowCommand: RunnableCommand {
   static let configuration = CommandConfiguration(
     commandName: "show",
-    abstract: "Write a message's raw content, fetching it when it is not on this device.",
+    abstract: "Show a message (its text, its sanitised HTML or its raw content), fetching it when "
+      + "it is not on this device.",
     discussion: """
       The message is named by its id, as `messages --json` prints it (and the ID column of \
-      `messages`). Its raw content (RFC 5322, exactly as the server sent it, not decoded) is \
-      written to standard output, or to a file with --output (`--output -` is standard \
-      output). A message that is not stored on this device is fetched from the server and \
-      stored.
+      `messages`). A message that is not stored on this device is fetched from the server and \
+      stored. Showing a message changes nothing on it (it is not marked read).
 
-      Raw mail can hold escape sequences from its sender, so it is not written to a terminal \
-      unless --force is given: pipe it (`show ID | less`) or use --output. With --json, only \
-      facts about the stored message are printed, never its content.
+      By default (--text) its headers, its text and its list of attachments are written, with \
+      every control character and escape sequence of the sender removed: the plain-text body, \
+      or the text of the HTML when it has none. --html writes the HTML sanitised as for the \
+      app, with remote images removed unless --remote-images is given. --raw writes the raw \
+      content (RFC 5322, exactly as the server sent it, not decoded). Either goes to standard \
+      output, or to a file with --output (`--output -` is standard output).
+
+      HTML and raw mail can hold escape sequences from the sender, so they are not written to \
+      a terminal unless --force is given: pipe them (`show ID --raw | less`) or use --output. \
+      With --json, --text and --html print a document with the message's headers, its text \
+      or HTML and its attachments; --raw prints only facts about the stored message, never \
+      its content.
 
       Works while another process syncs (for example a sync with --watch).
       """)
+
+  /// What `show` writes.
+  enum Format: String, EnumerableFlag {
+    case text, html, raw
+
+    static func help(for value: Format) -> ArgumentHelp? {
+      switch value {
+      case .text: "Write the headers, the text and the attachments, safe for a terminal (default)."
+      case .html: "Write the HTML, sanitised (a whole document)."
+      case .raw: "Write the raw message, exactly as stored."
+      }
+    }
+  }
 
   @OptionGroup var global: GlobalOptions
 
   @Argument(help: "The message's id, as `messages --json` prints it.")
   var message: String
 
-  @Flag(help: "Write the raw message (the default, and the only format for now).")
-  var raw = false
+  @Flag var format: Format = .text
+
+  @Flag(
+    help: ArgumentHelp(
+      "Keep the HTML's remote images (http and https) for this call; off by default. "
+        + "Nothing is loaded: the HTML only keeps their addresses."))
+  var remoteImages = false
 
   @Option(
     help: ArgumentHelp(
@@ -47,12 +73,15 @@ struct ShowCommand: RunnableCommand {
       valueName: "file"))
   var output: String?
 
-  @Flag(help: "Write the raw message to a terminal; with --output, replace an existing file.")
+  @Flag(help: "Write HTML or a raw message to a terminal; with --output, replace an existing file.")
   var force = false
 
   mutating func validate() throws {
     guard Self.reference(message) != nil else {
       throw ValidationError("\"\(message)\" is not a message id printed by `messages`.")
+    }
+    if remoteImages, format == .raw {
+      throw ValidationError("--remote-images applies to the text and the HTML, not to --raw.")
     }
   }
 
@@ -91,12 +120,19 @@ struct ShowCommand: RunnableCommand {
           + "leave one of them out.")
     }
     let destination = output.flatMap { $0 == "-" ? nil : Self.resolve($0, context) }
-    if !context.json, destination == nil, context.terminal.outputIsTerminal, !force {
+    if format != .text, !context.json, destination == nil, context.terminal.outputIsTerminal,
+      !force
+    {
+      let what: HumanText =
+        format == .raw
+        ? "a raw message can hold escape sequences from its sender"
+        : "HTML holds the sender's characters as they are, escape sequences included"
+      let flag = format == .raw ? " --raw" : " --html"
       throw CLIError(
         .usage,
-        "Standard output is a terminal, and a raw message can hold escape sequences from its "
-          + "sender, so it is not written there. Pipe it (`\(AppIdentity.name) show \(id) | "
-          + "less`), write it to a file with --output, or pass --force.")
+        "Standard output is a terminal, and \(what), so it is not written there. Pipe it "
+          + "(`\(AppIdentity.name) show \(id)\(flag) | less`), write it to a file with --output, "
+          + "or pass --force.")
     }
     if let destination, !force, OutputFile.exists(destination) {
       throw OutputFile.alreadyExists(destination)
@@ -104,18 +140,12 @@ struct ShowCommand: RunnableCommand {
 
     // No lock: a process that does not sync may read bodies and fetch them on demand while
     // another one syncs (see docs/cli.md).
-    let database = try await context.openDatabase()
-    guard let stored = try await database.message(id),
-      let account = try await database.accounts().first(where: { $0.id == stored.accountID })
-    else {
-      throw CLIError(
-        .notFound,
-        "No message has the id \(id). List messages with `\(AppIdentity.name) messages` (the ID "
-          + "column) or `\(AppIdentity.name) messages --json` (id).")
+    let found = try await NamedMessage.find(id, context)
+    if format != .raw {
+      return try await show(found, as: format, to: destination, context)
     }
-    let mailbox =
-      try await database.mailboxes(of: account.id).first { $0.id == stored.mailboxID }?.mailbox
-      .path ?? ""
+    let (database, stored, account, mailbox) =
+      (found.database, found.stored, found.account, found.mailbox)
     let store = try context.credentialStore()
     let engine = context.engine(database: database, store: store)
     let progress = FetchProgress(
@@ -210,11 +240,248 @@ struct ShowCommand: RunnableCommand {
   }
 
   /// A path given on the command line, relative to the current directory.
-  private static func resolve(_ path: String, _ context: CommandContext) -> URL {
+  static func resolve(_ path: String, _ context: CommandContext) -> URL {
     let home = context.environment.homeDirectory.path
     let expanded = path.hasPrefix("~/") ? home + path.dropFirst() : path
     let base = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
     return URL(fileURLWithPath: expanded, relativeTo: base).standardizedFileURL
+  }
+}
+
+// MARK: - Text and HTML
+
+extension ShowCommand {
+  /// The document of `show --json` with --text or --html: the facts of the raw document, the
+  /// message's headers, its text or HTML, and its attachments.
+  struct ReadingDocument: Encodable {
+    var message: String
+    var account: String
+    var mailbox: String
+    var uid: UInt32
+    var size: Int64
+    var file: String
+    var fetched: Bool
+    var output: String?
+    /// `text` or `html`.
+    var format: String
+    var subject: String?
+    var from: [JSONOutput.Address]
+    var to: [JSONOutput.Address]
+    var cc: [JSONOutput.Address]
+    /// The Date header; `null` when absent or unreadable.
+    var date: Date?
+    /// With --text: the message's text, exact; absent when it has none.
+    var text: String?
+    /// With --html: the sanitised HTML document.
+    var html: String?
+    /// `blocked` or `allowed`.
+    var remoteImages: String
+    /// How many remote images the sanitiser removed.
+    var blockedRemoteImages: Int
+    var attachments: [AttachmentInfo]
+  }
+
+  /// Shows `found` as text or HTML.
+  fileprivate func show(
+    _ found: NamedMessage, as format: Format, to destination: URL?, _ context: CommandContext
+  ) async throws -> Int32 {
+    let (remoteImages, force) = (remoteImages, force)
+    // Reading and writing are both interruptible (see ``Interruptible``).
+    return try await Interruptible.run(context) {
+      let read = try await found.read(context, remoteImages: remoteImages ? .allowed : .blocked)
+      let (opened, progress) = (read.message, read.progress)
+      let text = format == .text ? ReadableText.text(of: opened) : nil
+      let html = format == .html ? ReadableText.html(of: opened) : nil
+      let blocked: Int =
+        if case .html(let sanitized) = opened.display { sanitized.blockedRemoteImages } else { 0 }
+      let view = format == .text ? Self.view(of: opened, text: text, context) : ""
+      let bytes = Array(html?.utf8 ?? (view.shown + "\n").utf8)
+      if let destination {
+        try OutputFile.write(to: destination, replacing: force, bytes: bytes)
+      } else if !context.json {
+        if format == .text {
+          context.printLine(view)
+        } else {
+          do {
+            try bytes.withUnsafeBytes { try context.environment.rawOutput.write(bytes: $0) }
+          } catch {
+            throw CLIError(.failed, "Could not write the message: \(error).")
+          }
+        }
+      }
+
+      let content = opened.content
+      if context.json {
+        context.printDocument(
+          ReadingDocument(
+            message: found.id.description, account: found.account.id.description,
+            mailbox: found.mailbox, uid: found.stored.header.uid, size: opened.body.size,
+            file: opened.body.fileURL.path, fetched: progress.fetched,
+            output: destination?.path, format: format.rawValue, subject: content.subject,
+            from: content.from.map(JSONOutput.Address.init),
+            to: content.to.map(JSONOutput.Address.init),
+            cc: content.cc.map(JSONOutput.Address.init), date: content.date, text: text,
+            html: html, remoteImages: remoteImages ? "allowed" : "blocked",
+            blockedRemoteImages: blocked, attachments: AttachmentInfo.list(opened)))
+        return ExitStatus.success
+      }
+      if let destination {
+        let what = format == .text ? "text" : "HTML"
+        context.printLine(
+          "Wrote the \(what) of message \(found.id) (\(BodyText.size(Int64(bytes.count)))) to "
+            + "\(destination.path).")
+      }
+      if format == .html, blocked > 0 {
+        context.note(
+          "\(blocked) remote \(blocked == 1 ? "image was" : "images were") removed; pass "
+            + "--remote-images to keep \(blocked == 1 ? "it" : "them").")
+      }
+      return ExitStatus.success
+    }
+  }
+
+  /// The message for people: its headers, a blank line, its text, and its attachments.
+  static func view(of message: OpenedMessage, text: String?, _ context: CommandContext)
+    -> HumanText
+  {
+    let content = message.content
+    func addresses(_ list: [EmailAddress]) -> String {
+      list.map { address in
+        guard let name = address.name, !name.isEmpty else { return address.address }
+        return "\(name) <\(address.address)>"
+      }.joined(separator: ", ")
+    }
+    var view: HumanText = ""
+    for (label, list): (HumanText, [EmailAddress]) in [
+      ("From", content.from), ("To", content.to), ("Cc", content.cc),
+    ] where !list.isEmpty {
+      view = view + "\(label): \(addresses(list))\n"
+    }
+    if let date = content.date { view = view + "Date: \(context.formatDate(date))\n" }
+    view = view + "Subject: \(content.subject ?? "(no subject)")\n\n"
+    if let text, !text.isEmpty {
+      view = view + "\(lines: text)"
+    } else {
+      view = view + "(This message has no text.)"
+    }
+    let attachments = AttachmentInfo.list(message)
+    if !attachments.isEmpty {
+      view =
+        view + "\n\nAttachments (save them with `\(AppIdentity.name) attachment save "
+        + "\(message.id) INDEX` or `--all`):"
+      for attachment in attachments {
+        view =
+          view
+          + "\n  \(attachment.index). \(attachment.saveAs) (\(attachment.type), "
+          + "\(BodyText.size(Int64(attachment.size))))"
+      }
+    }
+    return view
+  }
+}
+
+/// A stored message named on the command line, with its account and the path of its mailbox.
+struct NamedMessage: Sendable {
+  let id: MessageID
+  let database: MailDatabase
+  let stored: Message
+  let account: Account
+  let mailbox: String
+
+  /// The message with `id`; fails with `notFound` when the store has none.
+  static func find(_ id: MessageID, _ context: CommandContext) async throws -> NamedMessage {
+    let database = try await context.openDatabase()
+    guard let stored = try await database.message(id),
+      let account = try await database.accounts().first(where: { $0.id == stored.accountID })
+    else {
+      throw CLIError(
+        .notFound,
+        "No message has the id \(id). List messages with `\(AppIdentity.name) messages` (the ID "
+          + "column) or `\(AppIdentity.name) messages --json` (id).")
+    }
+    let mailbox =
+      try await database.mailboxes(of: account.id).first { $0.id == stored.mailboxID }?.mailbox
+      .path ?? ""
+    return NamedMessage(
+      id: id, database: database, stored: stored, account: account, mailbox: mailbox)
+  }
+
+  /// Reads the message through the engine (``MailEngine/readMessage(_:remoteImages:options:progress:)``),
+  /// fetching its body when it is not stored; a fetch is reported on standard error. Call it
+  /// inside ``Interruptible/run(_:_:)``, with everything the command writes after it.
+  func read(_ context: CommandContext, remoteImages: RemoteImageChoice) async throws
+    -> ReadMessage
+  {
+    let store = try context.credentialStore()
+    let engine = context.engine(database: database, store: store)
+    let progress = FetchProgress(
+      context: context, server: "\(account.incoming.host):\(account.incoming.port)",
+      declared: stored.header.size)
+    let (id, account) = (id, account)
+    let opened: OpenedMessage
+    do {
+      opened = try await engine.readMessage(id, remoteImages: remoteImages) {
+        progress.report($0)
+      }
+    } catch let error as BodyFetchError where error.storeBusy {
+      if progress.fetched {
+        throw CLIError.storeBusy(
+          "The message was fetched from \(account.incoming.host):\(account.incoming.port) "
+            + "but could not be stored")
+      }
+      throw CLIError.storeBusy("The message could not be read")
+    } catch let error as BodyFetchError {
+      throw CLIError.body(error, account: account, store: store)
+    } catch let error as BodyReadError {
+      throw CLIError(.store, "The stored message could not be read: \(error).")
+    }
+    progress.finish(size: opened.body.size)
+    return ReadMessage(message: opened, progress: progress, engine: engine)
+  }
+}
+
+/// A message read through the engine, with how it was read.
+struct ReadMessage: Sendable {
+  let message: OpenedMessage
+  /// Whether it was fetched.
+  let progress: FetchProgress
+  /// The engine that read it (to save its attachments).
+  let engine: MailEngine
+}
+
+/// Work that SIGINT or SIGTERM stops: it is cancelled, and `interrupted` is thrown.
+///
+/// Listening for the signals makes the process ignore them until it ends (see
+/// ``Signals/interrupts()``), so a command puts everything that may take time or block (reading,
+/// fetching, writing its output to a pipe that may be full or to a file) inside one call.
+enum Interruptible {
+  private enum Outcome<Value: Sendable>: Sendable {
+    case done(Value)
+    case interrupted
+  }
+
+  static func run<Value: Sendable>(
+    _ context: CommandContext, _ work: @escaping @Sendable () async throws -> Value
+  ) async throws -> Value {
+    let interrupts = context.environment.interrupts()
+    let outcome = try await withThrowingTaskGroup(of: Outcome<Value>?.self) { group in
+      group.addTask { .done(try await work()) }
+      group.addTask {
+        for await _ in interrupts { return .interrupted }
+        return nil
+      }
+      while let next = try await group.next() {
+        if let next {
+          group.cancelAll()
+          return next
+        }
+      }
+      return Outcome<Value>.interrupted
+    }
+    switch outcome {
+    case .done(let value): return value
+    case .interrupted: throw CLIError(.interrupted, "Interrupted.")
+    }
   }
 }
 
@@ -279,6 +546,20 @@ enum OutputFile {
 
   static func alreadyExists(_ url: URL) -> CLIError {
     CLIError(.alreadyExists, "\(url.path) already exists; pass --force to replace it.")
+  }
+
+  /// Writes `bytes` to a new file at `url` (see ``write(to:replacing:from:)``).
+  static func write(to url: URL, replacing: Bool, bytes: [UInt8]) throws {
+    var offset = 0
+    try write(to: url, replacing: replacing) { buffer in
+      let count = min(buffer.count, bytes.count - offset)
+      guard count > 0 else { return 0 }
+      bytes.withUnsafeBytes { source in
+        buffer.copyMemory(from: UnsafeRawBufferPointer(rebasing: source[offset..<offset + count]))
+      }
+      offset += count
+      return count
+    }
   }
 
   /// Copies what `source` reads (see ``RawFile/copy(from:to:)``) into a new file at `url`.

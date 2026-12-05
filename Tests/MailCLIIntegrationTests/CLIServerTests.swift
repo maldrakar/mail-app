@@ -216,27 +216,27 @@ struct CLIServerTests {
     let olderID = try #require(ids["older \(mailbox)"])
 
     // Stored by the download: exact bytes, not fetched now.
-    let shown = try client.run(["show", recentID])
+    let shown = try client.run(["show", "--raw", recentID])
     #expect(shown.status == 0, "\(shown.errors)")
     #expect(shown.outputBytes == recent, "the stored body is the fixture, byte for byte")
-    let stored = try json(try client.run(["show", recentID, "--json"]).output)
+    let stored = try json(try client.run(["show", "--raw", recentID, "--json"]).output)
     #expect(stored["fetched"] as? Bool == false)
 
     // Outside the retention period: fetched on demand, then stored.
-    let fetched = try client.run(["show", oldID])
+    let fetched = try client.run(["show", "--raw", oldID])
     #expect(fetched.status == 0, "\(fetched.errors)")
     #expect(fetched.outputBytes == old)
     #expect(fetched.errors.contains("Fetching the message from"))
-    let again = try json(try client.run(["show", oldID, "--json"]).output)
+    let again = try json(try client.run(["show", "--raw", oldID, "--json"]).output)
     #expect(again["fetched"] as? Bool == false)
 
     // While another process syncs.
     let watch = try client.start(["sync", "--watch", "--json"])
     try await watch.waitForOutput("\"type\":\"pass\"")
-    let during = try client.run(["show", olderID, "--json"])
+    let during = try client.run(["show", "--raw", olderID, "--json"])
     #expect(during.status == 0, "\(during.errors)")
     #expect(try json(during.output)["fetched"] as? Bool == true)
-    let duringBytes = try client.run(["show", olderID])
+    let duringBytes = try client.run(["show", "--raw", olderID])
     #expect(duringBytes.outputBytes == older)
     let busy = try client.run(["sync"])
     #expect(busy.status == 1, "a second sync is refused while one runs")
@@ -249,6 +249,80 @@ struct CLIServerTests {
       ((status["accounts"] as? [[String: Any]])?.first)?["bodies"] as? [String: Any])
     #expect((counts["downloaded"] as? Int ?? 0) >= 3)
     try expectVerified(client)
+  }
+
+  /// Reading through the engine: a multipart message stored on the server (outside the
+  /// retention period, so fetched on demand) is shown as text, its attachment listed and saved
+  /// byte for byte.
+  @Test func aMultipartMessageIsReadAndItsAttachmentSaved() throws {
+    let client = try CLIClient(server)
+    defer { client.cleanUp() }
+    let mailbox = "CLIReading-\(UUID().uuidString.prefix(8))"
+    let subject = "multipart \(mailbox)"
+    let attachment = Data((0..<5000).map { UInt8(($0 * 7) % 256) })
+    let raw = Data(
+      ("From: Sender <sender@example.test>\r\nTo: Alice <alice@example.test>\r\n"
+        + "Subject: \(subject)\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMIME-Version: 1.0\r\n"
+        + "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n"
+        + "--b1\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        + "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        + "Caf=C3=A9 au lait.\r\nSecond line.\r\n"
+        + "--b1\r\nContent-Type: application/pdf\r\n"
+        + "Content-Disposition: attachment; filename=\"../report.pdf\"\r\n"
+        + "Content-Transfer-Encoding: base64\r\n\r\n"
+        + attachment.base64EncodedString(options: [
+          .lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed,
+        ])
+        + "\r\n--b1--\r\n").utf8)
+    try server.writeRaw([(raw, Date() - 400 * 86_400)], to: mailbox, of: server.alice)
+    let added = try client.run(
+      [
+        "account", "add", "--email", "alice@example.test", "--host", server.host, "--port",
+        String(server.plainPort), "--security", "none", "--username", server.alice.name,
+        "--password-stdin",
+      ], stdin: server.alice.password + "\n")
+    try #require(added.status == 0, "\(added.errors)")
+    let sync = try client.run(["sync"])
+    try #require(sync.status == 0, "\(sync.output)\(sync.errors)")
+    let id = try #require(try messageIDs(client, mailbox: mailbox)[subject])
+
+    let shown = try client.run(["show", id])
+    #expect(shown.status == 0, "\(shown.errors)")
+    #expect(shown.output.contains("Subject: \(subject)\n"))
+    #expect(shown.output.contains("\n\nCafé au lait.\nSecond line.\n"), "\(shown.output)")
+    #expect(shown.output.contains("  1. report.pdf (application/pdf, "))
+    #expect(shown.errors.contains("Fetching the message from"))
+
+    let listed = try json(try client.run(["attachment", "list", id, "--json"]).output)
+    let attachments = try #require(listed["attachments"] as? [[String: Any]])
+    #expect(attachments.count == 1)
+    #expect(attachments.first?["index"] as? Int == 1)
+    #expect(attachments.first?["name"] as? String == "../report.pdf")
+    #expect(attachments.first?["saveAs"] as? String == "report.pdf")
+    #expect(attachments.first?["type"] as? String == "application/pdf")
+    #expect(listed["fetched"] as? Bool == false, "stored by the first show")
+
+    let directory = client.directory.appendingPathComponent("saved", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    let saved = try client.run(["attachment", "save", id, "1", "--directory", directory.path])
+    #expect(saved.status == 0, "\(saved.errors)")
+    let file = directory.appendingPathComponent("report.pdf")
+    #expect(try Data(contentsOf: file) == attachment, "the attachment, byte for byte")
+    #expect(
+      (try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int)
+        == 0o600)
+    let again = try client.run(["attachment", "save", id, "--all", "--directory", directory.path])
+    #expect(again.status == 1, "an existing file is not replaced")
+    #expect(try Data(contentsOf: file) == attachment)
+
+    // Reading changed no flag on the server.
+    try #require(try client.run(["sync"]).status == 0)
+    let messages = try json(
+      try client.run([
+        "messages", "--account", "alice@example.test", "--mailbox", mailbox, "--json",
+      ]).output)
+    let message = try #require((messages["messages"] as? [[String: Any]])?.first)
+    #expect((message["flags"] as? [String]).map { !$0.contains("seen") } == true, "\(message)")
   }
 
   /// Two processes on one data directory: a one-pass `sync` that stores many batches of
@@ -288,7 +362,7 @@ struct CLIServerTests {
       for _ in 0..<4 {
         group.addTask {
           while sync.process.isRunning {
-            guard let result = try? client.run(["show", recentID]) else { continue }
+            guard let result = try? client.run(["show", "--raw", recentID]) else { continue }
             tally.runs.withLock { $0 += 1 }
             if result.status != 0 || result.outputBytes != recent {
               tally.failures.withLock {
@@ -301,7 +375,7 @@ struct CLIServerTests {
       // Bodies not stored yet: fetched and recorded while the sync writes.
       group.addTask {
         for (id, expected) in zip(oldIDs, olds) {
-          guard let result = try? client.run(["show", id]) else { continue }
+          guard let result = try? client.run(["show", "--raw", id]) else { continue }
           if result.status != 0 || result.outputBytes != expected {
             tally.failures.withLock { $0.append("show \(id): \(result.status) \(result.errors)") }
           }
@@ -317,7 +391,7 @@ struct CLIServerTests {
     // The rows match the server, and every stored body's row and file agree.
     try expectVerified(client)
     for (id, expected) in zip([recentID] + oldIDs, [recent] + olds) {
-      let document = try json(try client.run(["show", id, "--json"]).output)
+      let document = try json(try client.run(["show", "--raw", id, "--json"]).output)
       #expect(document["fetched"] as? Bool == false, "\(id) is stored")
       let file = try #require(document["file"] as? String)
       #expect(try Data(contentsOf: URL(fileURLWithPath: file)) == expected)
@@ -358,15 +432,16 @@ struct CLIServerTests {
       let smallID = try #require(ids["small \(mailbox)"])
       let largeID = try #require(ids["large \(mailbox)"])
       // Stored (fetched on demand if the download left it), exactly.
-      let fetched = try client.run(["show", largeID])
+      let fetched = try client.run(["show", "--raw", largeID])
       try #require(fetched.status == 0, "\(fetched.errors)")
       #expect(fetched.outputBytes == large)
-      try #require(try client.run(["show", smallID]).status == 0)
+      try #require(try client.run(["show", "--raw", smallID]).status == 0)
 
-      let baseline = try client.peakMemory(["show", smallID])
-      let shown = try client.peakMemory(["show", largeID])
+      let baseline = try client.peakMemory(["show", "--raw", smallID])
+      let shown = try client.peakMemory(["show", "--raw", largeID])
       let written = try client.peakMemory([
-        "show", largeID, "--output", client.directory.appendingPathComponent("large.eml").path,
+        "show", "--raw", largeID, "--output",
+        client.directory.appendingPathComponent("large.eml").path,
       ])
       print("MEMORY show: small \(baseline) bytes, large \(shown) bytes, --output \(written) bytes")
       #expect(shown < baseline + 16_000_000, "show of 50 MB: \(shown) bytes, baseline \(baseline)")
