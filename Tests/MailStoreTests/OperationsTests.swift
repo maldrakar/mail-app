@@ -529,6 +529,95 @@ import Testing
     #expect(try await s.store.refetchRequests(of: s.account.id) == [])
   }
 
+  /// A dropped move asks for the message it held back in its target, at the validity it was
+  /// held at, whichever path drops it; a completed move does not.
+  @Test func droppingAMoveAsksForTheMessageItHeldBack() async throws {
+    let s = try await Self.setUp()
+    let refused = try await s.store.record(.move(to: s.archive.id), on: [s.id(1)])
+    let reset = try await s.store.record(.move(to: s.archive.id), on: [s.id(2)])
+    let stale = try await s.store.record(.move(to: s.archive.id), on: [s.id(3)])
+    let done = try await s.store.record(.move(to: s.archive.id), on: [s.id(4)])
+    try await s.store.setProgress("a", holding: StoredUID(uid: 5, uidValidity: 9), of: refused[0])
+    try await s.store.setProgress("b", holding: StoredUID(uid: 6, uidValidity: 9), of: reset[0])
+    // Held at a validity the archive no longer has.
+    try await s.store.setProgress("c", holding: StoredUID(uid: 7, uidValidity: 8), of: stale[0])
+    try await s.store.setProgress("d", holding: StoredUID(uid: 8, uidValidity: 9), of: done[0])
+
+    try await s.store.dropOperation(refused[0], reason: .refused)
+    try await s.store.dropOperation(stale[0], reason: .refused)
+    try await s.store.completeOperation(
+      done[0], revision: 0, newUID: StoredUID(uid: 8, uidValidity: 9))
+    // A reset of the source drops the move within the sync write.
+    try await s.store.resetMailbox(s.inbox.id, syncState: MailboxSyncState(uidValidity: 70))
+    #expect(try await s.store.pendingOperations(of: s.account.id).isEmpty)
+    let held = try await s.store.refetchRequests(of: s.account.id).filter {
+      $0.mailboxID == s.archive.id
+    }
+    #expect(
+      held
+        == [5, 6].map {
+          RefetchRequest(mailboxID: s.archive.id, uid: StoredUID(uid: $0, uidValidity: 9))
+        })
+  }
+
+  /// The row of a proven copy is deleted only while nobody acted on it, checked in the
+  /// deletion's own transaction.
+  @Test func aRowIsRemovedOnlyWithoutOperations() async throws {
+    let s = try await Self.setUp()
+    try await s.store.record(.setFlag(.seen, true), on: [s.id(1)])
+    #expect(
+      try await s.store.removeMessageWithoutOperations(
+        StoredUID(uid: 1, uidValidity: 7), in: s.inbox.id) == false)
+    #expect(try await Self.stored(s.store, s.id(1)) != nil)
+    // Another validity names another message.
+    #expect(
+      try await s.store.removeMessageWithoutOperations(
+        StoredUID(uid: 2, uidValidity: 6), in: s.inbox.id) == false)
+    #expect(
+      try await s.store.removeMessageWithoutOperations(
+        StoredUID(uid: 2, uidValidity: 7), in: s.inbox.id))
+    #expect(try await Self.stored(s.store, s.id(2)) == nil)
+  }
+
+  @Test func theChosenTrashIsOneOfTheAccountsMailboxesAndIsForgottenWithIt() async throws {
+    let s = try await Self.setUp()
+    #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
+    try await s.store.setChosenTrash(s.archive.id, for: s.account.id)
+    #expect(try await s.store.chosenTrash(of: s.account.id) == s.archive.id)
+
+    let other = Fixtures.account("Other")
+    try await s.store.createAccount(other)
+    let otherBoxes = try await s.store.upsertMailboxes(
+      [MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox)], for: other.id)
+    await #expect(
+      throws: MailStoreError.invalidAction("an account's Trash is one of its own mailboxes")
+    ) {
+      try await s.store.setChosenTrash(otherBoxes[0].id, for: s.account.id)
+    }
+    await #expect(throws: MailStoreError.mailboxNotFound(MailboxID(rawValue: 999))) {
+      try await s.store.setChosenTrash(MailboxID(rawValue: 999), for: s.account.id)
+    }
+    let unknown = AccountID()
+    await #expect(throws: MailStoreError.accountNotFound(unknown)) {
+      try await s.store.setChosenTrash(nil, for: unknown)
+    }
+    await #expect(throws: MailStoreError.accountNotFound(unknown)) {
+      try await s.store.chosenTrash(of: unknown)
+    }
+    #expect(try await s.store.chosenTrash(of: s.account.id) == s.archive.id)
+
+    // The mailbox is gone from the server.
+    try await s.store.upsertMailboxes(
+      [
+        MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+        MailboxDescriptor(path: "Trash", delimiter: "/", role: .trash),
+      ], for: s.account.id)
+    #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
+    try await s.store.setChosenTrash(s.trash.id, for: s.account.id)
+    try await s.store.setChosenTrash(nil, for: s.account.id)
+    #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
+  }
+
   // MARK: - Completing
 
   @Test func completingAMoveGivesTheMessageItsNewUID() async throws {

@@ -99,6 +99,12 @@ public struct SyncPolicy: Hashable, Sendable {
   /// send. Actions recorded through the engine itself (``SyncEngine/record(_:on:)``) are sent at
   /// once, whatever this is. `nil` turns the check off. 5 seconds by default.
   public var pendingOperationCheckInterval: Duration? = .seconds(5)
+  /// How long a process that does not sync, and that recorded an action while another process
+  /// holds the data directory's lock, waits for that lock before it leaves the action to the
+  /// holder: another short send (the command-line client's) usually ends within it, and the
+  /// action is then sent by this process. Waited for on the engine's clock. 2 seconds by
+  /// default; zero leaves the action at once.
+  public var sendLockWait: Duration = .seconds(2)
 
   /// Creates a policy.
   public init(

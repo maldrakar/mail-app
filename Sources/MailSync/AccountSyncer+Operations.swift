@@ -15,7 +15,9 @@ import MailStore
 /// failed pass, or for the user, the next pass sends first.
 ///
 /// ## Order
-/// Operations are sent one at a time, in the queue's order. An operation whose message's UID is
+/// Operations are sent in the queue's order: one at a time, or consecutive operations that do the
+/// same thing in one mailbox together, in one request, each with its own outcome (see
+/// `AccountSyncer+Batches.swift`). An operation whose message's UID is
 /// not known (it waits behind a move not yet resolved), and every later operation on the same
 /// message, wait; the operations on other messages go on, since nothing on the server ties two
 /// messages together. One account's queue never waits for another's: each account syncs in its
@@ -59,9 +61,10 @@ import MailStore
 ///    server names the new UID, a move in one step is done; a copy is `copied` and goes on with
 ///    step 3. Otherwise (no UIDPLUS, or a lost answer: the step stays `sent` and the next run
 ///    looks at the source first), the source decides: a message still in the source after a
-///    move in one step was not moved (RFC 6851), and is moved again, with the bound saved
-///    before the first send; a message gone from it, or one copied without a named UID, is
-///    `awaiting` the target's sync.
+///    move in one step was not moved (RFC 6851), and is moved again from step 1, with a new
+///    bound (a message that came into the target since the first one cannot be the moved
+///    message); a message gone from it, or one copied without a named UID, is `awaiting` the
+///    target's sync.
 /// 3. A copied message is removed from the source (only that UID), and the move is done. After
 ///    an interruption the target's validity is read first: a copy proven at another validity
 ///    proves nothing, and the move is dropped as ``MailStore/UndoReason/mailboxReset`` with the
@@ -79,9 +82,13 @@ import MailStore
 /// makes a copy `copied`; the copy is then held back from the store (not a row of its own: it
 /// becomes the moved row once the source is removed), in this sync and every later one until
 /// then. A match of a move in one step still `sent` proves nothing (the move may not have
-/// happened, and the match be another message): it is held back too, and the source decides;
+/// happened, and the match be another message): it is held back too (only the first match; a
+/// later one, in a later sync, is a message of its own), and the source decides;
 /// when the source still holds the message, the held-back message is fetched again as a message
-/// of its own. With no match: a copy whose source still held the message is sent again from
+/// of its own. A message held back either way is saved with the move (``MoveProgress/held``),
+/// and fetched again when the move is dropped, by the sender or by the store within a pass (a
+/// source reset or gone, a refusal), so that it is never left on the server without a row.
+/// With no match: a copy whose source still held the message is sent again from
 /// step 1, once (a duplicate is acceptable, a loss is not); a second miss, or a moved message
 /// that cannot be matched at all, drops the move as ``MailStore/UndoReason/failed``, leaving the
 /// message in its source. A message in neither mailbox is gone, and its operations are dropped
@@ -172,6 +179,14 @@ extension AccountSyncer {
       return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
+    /// The message of the target the move keeps from being stored as a row of its own: the
+    /// proven copy (``Step/copied``), or the match held back (``heldUID``). The store keeps it
+    /// beside the progress and fetches it again when the move is dropped.
+    var held: StoredUID? {
+      let uid = step == .copied ? newUID : heldUID
+      return uid.map { StoredUID(uid: $0, uidValidity: targetValidity) }
+    }
+
     /// The progress at `step`; ``resends`` and ``heldUID`` are kept.
     func with(step: Step, newUID: UInt32? = nil, inSource: Bool? = nil) -> Self {
       var copy = self
@@ -187,6 +202,15 @@ extension AccountSyncer {
     var operation: PendingOperation
     var progress: MoveProgress
     var key: MatchKey
+
+    /// Whether the move, still `sent`, already holds back another message than `uid`: it keeps
+    /// that one, the first match (the lowest UID, which its resolution would take too), and a
+    /// later match is a message of its own. Holding the later one instead would leave the first
+    /// on the server without a row and without a re-fetch when the move is dropped.
+    func holdsAnother(_ uid: UInt32) -> Bool {
+      guard progress.step == .sent, let held = progress.heldUID else { return false }
+      return held != uid
+    }
   }
 
   /// What a message in the target must share with a moved message to be taken for it, above the
@@ -324,6 +348,30 @@ extension AccountSyncer {
     await publishOperations()
   }
 
+  /// Sends the queue once outside the loop, on a session of its own that is closed after (see
+  /// ``SyncEngine/sendPendingOperationsNow(of:)``); while the loop runs, only asks it to send.
+  func sendOutsideLoop() async -> SyncEngine.ImmediateSend {
+    guard !isRunning else {
+      sendNow()
+      return .requested
+    }
+    // Not waited for: this send is asked for now.
+    operationRetryAttempt = 0
+    operationRetryAt = nil
+    do {
+      try await sendPendingOperations()
+    } catch let failure as AccountFailure {
+      operationIssue = SyncIssue(failure.error, reason: failure.reason)
+      await publishOperations()
+    } catch {
+      operationIssue = SyncIssue(
+        MailProviderError(.cancelled, "sending was stopped: \(error)", sessionEnded: true))
+      await publishOperations()
+    }
+    await closeSession()
+    return .attempted(operationIssue)
+  }
+
   /// Keeps the queue for another attempt after the usual backoff.
   private func backOff(_ issue: SyncIssue) {
     operationRetryAttempt += 1
@@ -349,19 +397,23 @@ extension AccountSyncer {
     var waiting = Set<MessageID>()
     // Each operation in each state is sent at most once per run, whatever happens.
     var sent = Set<[Int64]>()
+    // Operations whose batch failed without saying which of them failed: sent one by one.
+    var oneByOne = Set<PendingOperationID>()
     var mailboxes: [MailboxID: Mailbox]?
-    while true {
-      try Task.checkCancellation()
-      let queue = try await database.pendingOperations(of: id)
-      // A message's earliest operation comes first in the queue.
-      guard let operation = queue.first(where: { !waiting.contains($0.messageID) }) else {
-        return
-      }
-      let state = [
+    func state(_ operation: PendingOperation) -> [Int64] {
+      [
         operation.id.rawValue, Int64(operation.revision),
         Int64(operation.progress?.hashValue ?? 0),
       ]
-      guard sent.insert(state).inserted else {
+    }
+    while true {
+      try Task.checkCancellation()
+      // A message's earliest operation comes first in the queue.
+      let ready = try await database.pendingOperations(of: id).filter {
+        !waiting.contains($0.messageID)
+      }
+      guard let operation = ready.first else { return }
+      guard sent.insert(state(operation)).inserted else {
         waiting.insert(operation.messageID)
         continue
       }
@@ -370,8 +422,34 @@ extension AccountSyncer {
           try await database.mailboxes(of: id).map { ($0.id, $0.mailbox) },
           uniquingKeysWith: { first, _ in first })
       }
-      if try await send(operation, mailboxes ?? [:]) == .waiting {
-        waiting.insert(operation.messageID)
+      // The operations right behind it that go in the same request (see `Batches`): each is
+      // its message's earliest, since the batch starts at the earliest ready operation and
+      // takes no message twice.
+      var batch = [operation]
+      var keys = Set<MatchKey>()
+      if !oneByOne.contains(operation.id), try await takesMatchKey(operation, into: &keys) {
+        var messages: Set = [operation.messageID]
+        for next in ready.dropFirst() {
+          guard batch.count < Self.maxBatchSize, Self.batchable(operation, next),
+            !oneByOne.contains(next.id), !sent.contains(state(next)),
+            !messages.contains(next.messageID), try await takesMatchKey(next, into: &keys)
+          else { break }
+          messages.insert(next.messageID)
+          batch.append(next)
+        }
+      }
+      if batch.count == 1 {
+        if try await send(operation, mailboxes ?? [:]) == .waiting {
+          waiting.insert(operation.messageID)
+        }
+        continue
+      }
+      for next in batch.dropFirst() { sent.insert(state(next)) }
+      let outcome = try await sendBatch(batch, mailboxes ?? [:])
+      waiting.formUnion(outcome.waiting)
+      for operation in outcome.oneByOne {
+        sent.remove(state(operation))
+        oneByOne.insert(operation.id)
       }
     }
   }
@@ -434,7 +512,7 @@ extension AccountSyncer {
 
   /// Drops `operation` for a failure that will not pass (see the type's documentation), or
   /// throws for one that may pass or needs the user.
-  private func fail(
+  func fail(
     _ operation: PendingOperation, _ error: MailProviderError, target: Mailbox?
   ) async throws -> SendOutcome {
     if Task.isCancelled { throw CancellationError() }
@@ -497,13 +575,15 @@ extension AccountSyncer {
         return try await fail(operation, error, target: nil)
       }
       if progress.mode == .single && inSource {
-        // Not moved (RFC 6851): moved again, above the bound saved before the first send. A
-        // message of the target held back as its match is another message: fetched again.
-        if let held = progress.heldUID {
-          try await database.requestRefetch(
-            StoredUID(uid: held, uidValidity: progress.targetValidity), in: target.id)
+        // Not moved (RFC 6851). A message of the target held back as its match is another
+        // message: fetched again. The move is sent again from step 1, with a new bound: a
+        // message that came into the target meanwhile (that one included) is below it, so it
+        // cannot be taken for the moved message when the server does not name the new UID.
+        if let held = progress.held {
+          try await database.requestRefetch(held, in: target.id)
         }
-        return try await perform(operation, uid, from: source, to: target, progress)
+        return try await startMove(
+          operation, uid, from: source, to: target, resends: progress.resends)
       }
       try await save(progress.with(step: .awaiting, inSource: inSource), of: operation)
       return .waiting
@@ -536,9 +616,7 @@ extension AccountSyncer {
     let progress = MoveProgress(
       mode: session.writeSupport.move == .singleStep ? .single : .copy, step: .sent,
       targetValidity: bound.validity, targetNext: bound.next, resends: resends)
-    guard try await database.setProgress(progress.text, of: operation.id) else {
-      return .progressed
-    }
+    guard try await save(progress, of: operation) else { return .progressed }
     try operationHook?(.progressSaved)
     return try await perform(operation, uid, from: source, to: target, progress)
   }
@@ -583,9 +661,7 @@ extension AccountSyncer {
       if let newUID = Self.newUID(of: uid, in: newUIDs) {
         var copied = progress.with(step: .copied, newUID: newUID.uid)
         copied.targetValidity = newUID.uidValidity
-        guard try await database.setProgress(copied.text, of: operation.id) else {
-          return .progressed
-        }
+        guard try await save(copied, of: operation) else { return .progressed }
         try operationHook?(.copyRecorded)
         return try await removeSource(operation, uid, from: source, copied)
       }
@@ -630,25 +706,49 @@ extension AccountSyncer {
     return try await removeSource(operation, uid, from: source, progress)
   }
 
+  /// A move whose copy is proven in the target, with the message's UID in the source.
+  struct ProvenCopy {
+    var operation: PendingOperation
+    var uid: StoredUID
+    var progress: MoveProgress
+  }
+
   /// Step 3: removes a copied message from the source, then records the move as done.
-  private func removeSource(
+  func removeSource(
     _ operation: PendingOperation, _ uid: StoredUID, from source: Mailbox,
     _ progress: MoveProgress
   ) async throws -> SendOutcome {
-    guard let newUID = progress.newUID else {
-      // Unreadable progress: sent again from the start.
-      try await database.setProgress(nil, of: operation.id)
-      return .progressed
+    let waiting = try await removeSources(
+      [ProvenCopy(operation: operation, uid: uid, progress: progress)], from: source)
+    return waiting.isEmpty ? .progressed : .waiting
+  }
+
+  /// Step 3 for copied messages of one source at one validity: removes them from the source in
+  /// one request (only their UIDs), then records each move as done.
+  ///
+  /// - Returns: The messages whose move waits (see ``complete(_:_:)``).
+  func removeSources(_ copies: [ProvenCopy], from source: Mailbox) async throws -> Set<MessageID> {
+    var proven: [(copy: ProvenCopy, newUID: UInt32)] = []
+    for copy in copies {
+      guard let newUID = copy.progress.newUID else {
+        // Unreadable progress: sent again from the start.
+        try await database.setProgress(nil, of: copy.operation.id)
+        continue
+      }
+      proven.append((copy, newUID))
     }
+    guard let first = proven.first else { return [] }
     do {
       try await usableSession().removeMessages(
-        in: source.path, validity: MailboxValidity(uidValidity: uid.uidValidity),
-        uids: MessageUIDSet(uids: [uid.uid]))
+        in: source.path, validity: MailboxValidity(uidValidity: first.copy.uid.uidValidity),
+        uids: MessageUIDSet(uids: proven.map(\.copy.uid.uid)))
     } catch let error as MailProviderError {
       switch error.kind {
       case .transient, .cancelled, .authenticationRejected, .credentialsMissing,
         .secureConnectionFailed:
-        return try await fail(operation, error, target: nil)
+        // Thrown: the moves stay `copied`.
+        _ = try await fail(first.copy.operation, error, target: nil)
+        return []
       default:
         // The copy is proven in the target, which is what the user asked for: the move is done.
         if error.sessionEnded { await closeSession() }
@@ -657,16 +757,21 @@ extension AccountSyncer {
           // nothing left under the UID): fetched again, it is shown there as well. A server
           // that can only mark it deleted did what a removal does there, as for a removal for
           // good (see `docs/known-limitations.md`).
-          try await database.requestRefetch(uid, in: source.id)
+          for (copy, _) in proven { try await database.requestRefetch(copy.uid, in: source.id) }
         }
       }
     }
     try operationHook?(.sourceRemoved)
-    return try await complete(
-      operation, StoredUID(uid: newUID, uidValidity: progress.targetValidity))
+    var waiting = Set<MessageID>()
+    for (copy, newUID) in proven {
+      let done = try await complete(
+        copy.operation, StoredUID(uid: newUID, uidValidity: copy.progress.targetValidity))
+      if done == .waiting { waiting.insert(copy.operation.messageID) }
+    }
+    return waiting
   }
 
-  private func complete(_ operation: PendingOperation, _ newUID: StoredUID) async throws
+  func complete(_ operation: PendingOperation, _ newUID: StoredUID) async throws
     -> SendOutcome
   {
     do {
@@ -680,12 +785,18 @@ extension AccountSyncer {
     return .progressed
   }
 
-  private func save(_ progress: MoveProgress, of operation: PendingOperation) async throws {
-    try await database.setProgress(progress.text, of: operation.id)
+  /// Saves the progress, with the message of the target it holds back (``MoveProgress/held``).
+  ///
+  /// - Returns: Whether the operation is still queued.
+  @discardableResult
+  func save(_ progress: MoveProgress, of operation: PendingOperation) async throws
+    -> Bool
+  {
+    try await database.setProgress(progress.text, holding: progress.held, of: operation.id)
   }
 
   /// The message's UID in the target, when the server named it.
-  private static func newUID(of uid: StoredUID, in newUIDs: NewUIDs) -> StoredUID? {
+  static func newUID(of uid: StoredUID, in newUIDs: NewUIDs) -> StoredUID? {
     guard case .reported(let validity, let map) = newUIDs, let new = map[uid.uid],
       let targetValidity = validity.uidValidity
     else { return nil }
@@ -693,7 +804,7 @@ extension AccountSyncer {
   }
 
   /// The target's validity and next UID, read before anything is sent.
-  private func targetBound(_ target: Mailbox, _ session: any MailProviderSession) async throws
+  func targetBound(_ target: Mailbox, _ session: any MailProviderSession) async throws
     -> (validity: UInt32, next: UInt32)
   {
     let status = try await session.status(of: target.path)
@@ -739,7 +850,8 @@ extension AccountSyncer {
   /// Before a sync of `mailbox` at `validity` (the stored messages being at `storedValidity`):
   /// - holds back the proven copies of moves still to remove their source (``heldBack``), and
   ///   deletes a row of their own that an earlier sync stored for one, when that row has no
-  ///   actions of its own, so that each is shown once, as the moved row;
+  ///   actions of its own (checked by the store in the deletion's transaction, so an action
+  ///   recorded meanwhile keeps the row), so that each is shown once, as the moved row;
   /// - settles the moves `awaiting` its sync whose bound belongs to another validity (the
   ///   target was rebuilt since), or that cannot be matched (see `giveUp`);
   /// - keeps the others the sync may resolve (``moveCandidates``).
@@ -747,8 +859,7 @@ extension AccountSyncer {
     async throws
   {
     var candidates: [MoveCandidate] = []
-    let queue = try await database.pendingOperations(of: id)
-    for operation in queue {
+    for operation in try await database.pendingOperations(of: id) {
       guard case .move(let target) = operation.kind, target == mailbox.id,
         let progress = MoveProgress(operation.progress), progress.step != .restart
       else { continue }
@@ -756,11 +867,9 @@ extension AccountSyncer {
         // At another validity the sender drops the move (see `resumeRemoval`).
         guard progress.targetValidity == validity, let newUID = progress.newUID else { continue }
         heldBack[mailbox.id, default: []].insert(newUID)
-        let place = StoredUID(uid: newUID, uidValidity: validity)
-        if storedValidity == validity
-          && !queue.contains(where: { $0.mailboxID == mailbox.id && $0.uid == place })
-        {
-          try await database.removeMessages(uids: [newUID], in: mailbox.id)
+        if storedValidity == validity {
+          try await database.removeMessageWithoutOperations(
+            StoredUID(uid: newUID, uidValidity: validity), in: mailbox.id)
         }
         continue
       }
@@ -847,7 +956,7 @@ extension AccountSyncer {
     for header in batch.sorted(by: { $0.uid < $1.uid }) where !held.contains(header.uid) {
       guard let key = MatchKey(header),
         let index = candidates.firstIndex(where: {
-          $0.key == key && header.uid >= $0.progress.targetNext
+          $0.key == key && header.uid >= $0.progress.targetNext && !$0.holdsAnother(header.uid)
         })
       else {
         kept.append(header)
@@ -860,7 +969,7 @@ extension AccountSyncer {
         // The move's outcome is not known, so this may be another message: the source decides
         // (0020). Until then the message is held back; it is fetched again either way (from
         // the bound when the source no longer holds the moved message, by UID otherwise).
-        if candidate.progress.heldUID != header.uid {
+        if candidate.progress.heldUID == nil {
           var progress = candidate.progress
           progress.heldUID = header.uid
           try await save(progress, of: operation)
@@ -892,8 +1001,8 @@ extension AccountSyncer {
   /// Fetches again what dropped operations asked for in `mailbox` (0020), ignoring the
   /// unchanged-mailbox shortcut and the new-mail floor: the UIDs at the current validity, and
   /// for a request of the whole mailbox every message not stored. A UID that no longer exists is
-  /// simply not delivered. Requests for another validity are discarded (the reset's full fetch
-  /// covers them).
+  /// not delivered, and a row still stored under it is removed. Requests for another validity
+  /// are discarded (the reset's full fetch covers them).
   ///
   /// - Returns: Whether there was any request.
   func serveRefetchRequests(
@@ -908,11 +1017,20 @@ extension AccountSyncer {
       let all = try await usableSession().messageUIDs(in: mailbox.path, validity: validity)
       wanted = all.subtracting(MessageUIDSet(try await database.storedUIDRanges(in: mailbox.id)))
     }
+    var named = MessageUIDSet()
     for request in requests {
-      if let uid = request.uid, uid.uidValidity == validity.uidValidity { wanted.insert(uid.uid) }
+      if let uid = request.uid, uid.uidValidity == validity.uidValidity { named.insert(uid.uid) }
     }
-    try await fetchAndStore(
+    wanted = wanted.union(named)
+    let fetched = try await fetchAndStore(
       wanted, order: .ascending, in: mailbox, validity: validity, state: state)
+    // A UID asked for that the whole fetch did not deliver no longer exists. A row still stored
+    // under it (a move undone back to the UID it had in its source, which the server moved
+    // away) is removed as a message gone: its operations are settled and reported.
+    let gone = named.subtracting(fetched)
+    if !gone.isEmpty {
+      try await database.removeMessages(uids: Array(gone.ascending), in: mailbox.id)
+    }
     try await database.removeRefetchRequests(requests)
     return true
   }

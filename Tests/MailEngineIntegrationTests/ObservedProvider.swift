@@ -19,6 +19,7 @@ final class ProviderObserver: Sendable {
     var delivered: [String: MessageUIDSet] = [:]
     var batches: [String: Int] = [:]
     var trigger: Trigger?
+    var losesNextMoveAnswer = false
   }
 
   private let state = Mutex(State())
@@ -32,6 +33,19 @@ final class ProviderObserver: Sendable {
   /// Every UID delivered to the engine, by mailbox.
   func delivered(in mailbox: String) -> MessageUIDSet {
     state.withLock { $0.delivered[mailbox] ?? MessageUIDSet() }
+  }
+
+  /// Makes the next move go through on the server and its answer get lost on the way back: the
+  /// session ends, as when the connection drops after the command was sent.
+  func loseNextMoveAnswer() {
+    state.withLock { $0.losesNextMoveAnswer = true }
+  }
+
+  fileprivate func takeLostMoveAnswer() -> Bool {
+    state.withLock { state in
+      defer { state.losesNextMoveAnswer = false }
+      return state.losesNextMoveAnswer
+    }
   }
 
   func setTrigger(_ trigger: Trigger) {
@@ -151,7 +165,13 @@ private struct ObservedSession: MailProviderSession {
   func moveMessages(
     in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet, to target: String
   ) async throws -> MoveResult {
-    try await base.moveMessages(in: mailbox, validity: validity, uids: uids, to: target)
+    let result = try await base.moveMessages(
+      in: mailbox, validity: validity, uids: uids, to: target)
+    if observer.takeLostMoveAnswer() {
+      await base.close()
+      throw MailProviderError(.transient, "the move's answer was lost", sessionEnded: true)
+    }
+    return result
   }
 
   func copyMessages(

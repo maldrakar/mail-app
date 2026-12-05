@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailStore
+import Synchronization
 
 /// Keeps the local store equal to the server for every account, through the provider interface
 /// only. The only changes it makes on the server are the user's own, recorded in the store and
@@ -50,6 +51,10 @@ public actor SyncEngine {
 
   private let context: SyncContext
   private var syncers: [AccountID: AccountSyncer] = [:]
+  /// Accounts the engine does not sync whose queue was sent now
+  /// (``sendPendingOperationsNow(of:)``): kept apart from ``syncers``, so that sending never
+  /// makes ``start()`` sync an account nobody added.
+  private var senders: [AccountID: AccountSyncer] = [:]
   private var isRunning = false
   /// Internal for tests (``LifecycleQueue/waitUntilWaiting(_:)``).
   let lifecycle = LifecycleQueue()
@@ -95,6 +100,9 @@ public actor SyncEngine {
         await syncer.update(account)
         return
       }
+      // One that only sent its queue is idle (see `sendPendingOperationsNow`): a syncer of its
+      // own replaces it.
+      senders[account.id] = nil
       let syncer = AccountSyncer(account: account, context: context)
       syncers[account.id] = syncer
       if isRunning { await syncer.start() }
@@ -112,7 +120,7 @@ public actor SyncEngine {
   /// waits for the user keeps waiting. Does nothing for an unknown account.
   package func update(_ account: Account, retrying: Bool) async {
     await lifecycle.run {
-      await syncers[account.id]?.update(account, retrying: retrying)
+      await (syncers[account.id] ?? senders[account.id])?.update(account, retrying: retrying)
     }
   }
 
@@ -120,7 +128,11 @@ public actor SyncEngine {
   /// writes to its data afterwards and it can be deleted from the store.
   public func remove(_ id: AccountID) async {
     await lifecycle.run {
-      guard let syncer = syncers.removeValue(forKey: id) else { return }
+      let sender = senders.removeValue(forKey: id)
+      guard let syncer = syncers.removeValue(forKey: id) else {
+        if sender != nil { context.hub.remove(id) }
+        return
+      }
       await syncer.stop()
       context.hub.remove(id)
     }
@@ -143,6 +155,7 @@ public actor SyncEngine {
         throw error
       }
       syncers[id] = nil
+      senders[id] = nil
       context.hub.remove(id)
       // The rows are gone, so the files are no body of anything any more. When deleting them
       // fails, the next start deletes them (`removeAccounts(notIn:)`).
@@ -230,46 +243,56 @@ public actor SyncEngine {
     return recorded
   }
 
+  /// Applies to each of `messages` the action `plan` chooses for it from where it is, all in
+  /// one transaction (see ``MailStore/MailDatabase/record(on:planning:)``), and sends them as
+  /// ``record(_:on:)`` does: for several actions in one call, such as a move of several
+  /// accounts' messages, each to its own account's mailbox.
+  ///
+  /// - Returns: The operations queued or merged into, in order.
+  /// - Throws: What `plan` throws, and the store's errors; nothing is recorded then.
+  @discardableResult
+  public func record(
+    on messages: [MessageID],
+    planning plan: @escaping @Sendable (MessagePlace) throws -> MessageAction
+  ) async throws -> [PendingOperationID] {
+    let accounts = Mutex(Set<AccountID>())
+    let recorded = try await context.database.record(on: messages) { place in
+      accounts.withLock { _ = $0.insert(place.accountID) }
+      return try plan(place)
+    }
+    for account in accounts.withLock({ $0 }) { await syncers[account]?.sendSoon() }
+    return recorded
+  }
+
   /// Deletes `messages` as the user means it (0020): a message outside the Trash is moved to
-  /// its account's Trash (the mailbox with the trash role); a message in the Trash is removed
-  /// for good, which callers confirm with the user first. Recorded and sent as
-  /// ``record(_:on:)`` does, one transaction per account and kind of action.
+  /// its account's Trash; a message in the Trash is removed for good, only when the caller
+  /// confirms it (`confirmingRemoval`, after asking the user). `confirmingRemoval` applies to
+  /// the whole call: every message of it that is in its Trash is removed for good. Recorded and
+  /// sent as ``record(on:planning:)`` does: the whole call in one transaction, each message's
+  /// place and Trash read in it.
+  ///
+  /// An account's Trash is the mailbox its server marks as Trash; only when none is marked, the
+  /// mailbox the user chose (``MailStore/MailDatabase/setChosenTrash(_:for:)``). The server's
+  /// mark wins: on Gmail, delete must be a move to the marked Trash.
   ///
   /// - Returns: The operations queued, in order.
-  /// - Throws: ``MessageDeletionError`` for an account without a Trash, before anything is
-  ///   recorded; ``MailStore/MailStoreError/messageNotFound(_:)`` for a message not shown; the
-  ///   store's errors.
+  /// - Throws: ``MessageDeletionError`` for an account without a Trash, or a message in the
+  ///   Trash without `confirmingRemoval`; ``MailStore/MailStoreError/messageNotFound(_:)`` for
+  ///   a message not shown; the store's errors. Nothing is recorded then.
   @discardableResult
-  public func delete(_ messages: [MessageID]) async throws -> [PendingOperationID] {
-    var trashes: [AccountID: MailboxID] = [:]
-    var groups: [(action: MessageAction, messages: [MessageID])] = []
-    func add(_ action: MessageAction, _ message: MessageID) {
-      if let index = groups.firstIndex(where: { $0.action == action }) {
-        groups[index].messages.append(message)
-      } else {
-        groups.append((action, [message]))
+  public func delete(_ messages: [MessageID], confirmingRemoval: Bool = false) async throws
+    -> [PendingOperationID]
+  {
+    try await record(on: messages) { place in
+      guard let trash = place.trash else {
+        throw MessageDeletionError(.noTrash, account: place.accountID)
       }
+      guard place.mailboxID == trash else { return .move(to: trash) }
+      guard confirmingRemoval else {
+        throw MessageDeletionError(.removalNotConfirmed, account: place.accountID)
+      }
+      return .remove
     }
-    for message in messages {
-      guard let found = try await context.database.message(message) else {
-        throw MailStoreError.messageNotFound(message)
-      }
-      let trash: MailboxID
-      if let known = trashes[found.accountID] {
-        trash = known
-      } else {
-        guard
-          let mailbox = try await context.database.mailboxes(of: found.accountID)
-            .first(where: { $0.mailbox.role == .trash })
-        else { throw MessageDeletionError(.noTrash, account: found.accountID) }
-        trash = mailbox.id
-        trashes[found.accountID] = trash
-      }
-      add(found.mailboxID == trash ? .remove : .move(to: trash), message)
-    }
-    var recorded: [PendingOperationID] = []
-    for group in groups { recorded += try await record(group.action, on: group.messages) }
-    return recorded
   }
 
   /// Sends the queue of the user's changes of one account, or of every account when `account`
@@ -278,6 +301,43 @@ public actor SyncEngine {
   public func sendPendingOperations(of account: AccountID? = nil) async {
     let targets = account.map { syncers[$0].map { [$0] } ?? [] } ?? Array(syncers.values)
     for syncer in targets { await syncer.sendNow() }
+  }
+
+  /// What ``sendPendingOperationsNow(of:)`` did.
+  public enum ImmediateSend: Hashable, Sendable {
+    /// The account syncs in this engine: its task was asked to send the queue at once.
+    case requested
+    /// The queue was sent now, outside sync. Operations left in it wait for the failure given
+    /// (one that may pass, or one that needs the user), or with `nil` for their turn: a move
+    /// whose new identifier only the target's sync can prove, or an action behind it.
+    case attempted(SyncIssue?)
+  }
+
+  /// Sends one account's queue now and returns once it is sent: for a process that may send
+  /// (it holds the data directory's lock) and does not sync the account. When the account's
+  /// task runs, it is only asked to send at once, as ``sendPendingOperations(of:)`` does.
+  ///
+  /// An account the engine does not know is not added to it: it is sent for on the side, and
+  /// neither ``accountIDs`` nor ``start()`` include it until it is added. A failure is not
+  /// held for the user as in sync (a rejected password is tried again by the next call); it is
+  /// reported in the result and in the account's status (``AccountSyncStatus/operations``).
+  ///
+  /// Accounts may be sent for at the same time, but each by one call at a time; the caller
+  /// keeps it from running at the same time as a start, an addition or a removal of that
+  /// account.
+  public func sendPendingOperationsNow(of account: Account) async -> ImmediateSend {
+    let syncer = await lifecycle.run {
+      if let known = syncers[account.id] ?? senders[account.id] { return known }
+      let added = AccountSyncer(account: account, context: context)
+      senders[account.id] = added
+      return added
+    }
+    return await syncer.sendOutsideLoop()
+  }
+
+  /// Whether the account syncs in this engine (its task runs).
+  public func isSyncing(_ account: AccountID) async -> Bool {
+    await syncers[account]?.isRunning ?? false
   }
 
   // MARK: Status
@@ -374,10 +434,15 @@ public actor SyncEngine {
 public struct MessageDeletionError: Error, Hashable, Sendable {
   /// What prevents it.
   public enum Kind: Hashable, Sendable {
-    /// The account has no mailbox with the trash role, so a deletion would remove the message
-    /// for good without a way back (0020); the core refuses rather than guess. Removing for
-    /// good stays available as ``MailStore/MessageAction/remove``.
+    /// The account has no mailbox with the trash role and the user chose none, so a deletion
+    /// would remove the message for good without a way back (0020); the core refuses rather
+    /// than guess. Choosing a Trash (``MailStore/MailDatabase/setChosenTrash(_:for:)``) lets
+    /// deletion go on; removing for good stays available as
+    /// ``MailStore/MessageAction/remove``.
     case noTrash
+    /// The message is in the Trash, where deleting removes it for good, and the caller did not
+    /// confirm that (0020).
+    case removalNotConfirmed
   }
 
   /// What prevents it.

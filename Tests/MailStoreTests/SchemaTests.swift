@@ -16,7 +16,7 @@ import Testing
         try ["account", "mailbox", "message"].filter { try db.tableExists($0) }
       )
     }
-    #expect(applied == ["v1", "v2", "v3", "v4"])
+    #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(completed)
     #expect(tables == ["account", "mailbox", "message"])
   }
@@ -50,7 +50,7 @@ import Testing
     // Opening a pool may create and drop a scratch table to set up WAL files, which bumps
     // `schema_version`; the schema itself and the applied migrations must not change.
     #expect(after.objects == before.objects)
-    #expect(after.migrations == ["v1", "v2", "v3", "v4"])
+    #expect(after.migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(try await reopened.accounts() == [account])
   }
 
@@ -99,7 +99,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -183,7 +183,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -266,18 +266,27 @@ import Testing
         }
       )
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6"])
     #expect(foreignKeyFailures == 0)
     #expect(integrity == ["ok"])
-    // Everything but the rebuilt table itself is as before, its indexes and triggers included.
-    let isMessageTable = { (object: String) in object.hasPrefix("table message ") }
-    #expect(before.filter { !isMessageTable($0) }.allSatisfy(after.contains))
+    // Everything but the rebuilt table itself is as before, its indexes and triggers included;
+    // the account table has only v6's column more.
+    let isChangedTable = { (object: String) in
+      object.hasPrefix("table message ") || object.hasPrefix("table account ")
+    }
+    #expect(before.filter { !isChangedTable($0) }.allSatisfy(after.contains))
+    let accountBefore = try #require(before.first { $0.hasPrefix("table account ") })
+    #expect(accountBefore.hasSuffix(" )"))
+    #expect(
+      after.first { $0.hasPrefix("table account ") }
+        == accountBefore.dropLast()
+        + ", trashMailboxId INTEGER REFERENCES mailbox(id) ON DELETE SET NULL)")
     let added = after.filter { !before.contains($0) }.map {
       $0.split(separator: " ").prefix(2).joined(separator: " ")
     }
     #expect(
       Set(added) == [
-        "table message", "index message_removed", "table pendingOperation",
+        "table account", "table message", "index message_removed", "table pendingOperation",
         "index pendingOperation_account",
         "index pendingOperation_message", "index pendingOperation_mailbox",
         "index pendingOperation_target", "index pendingOperation_flag", "table undoneAction",
@@ -311,6 +320,87 @@ import Testing
     try await store.forgetStoredBodies([MessageID(rawValue: 12)])
     try await store.upsertMailboxes([], for: account.id)
     #expect(try await Self.garbage(store) == [20, 13, 12, 11].map(MessageID.init(rawValue:)))
+  }
+
+  /// A database left by a v4 build with moves under way is upgraded in place: the message each
+  /// move holds back, which the v4 build saved only in the move's progress (a copied move's new
+  /// UID, or a match held back), is kept beside the progress, so that dropping the move asks
+  /// for it to be fetched again. A progress that names nothing, or cannot be read, holds nothing.
+  @Test func v5UpgradesAV4DatabaseWithMovesUnderWay() async throws {
+    let directory = Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let url = directory.appending(path: "mail.sqlite")
+    let account = Fixtures.account()
+    let progress = [
+      21:
+        #"{"heldUID":6,"inSource":false,"mode":"single","step":"awaiting","targetNext":5,"targetValidity":50}"#,
+      22: #"{"mode":"copy","newUID":7,"step":"copied","targetNext":5,"targetValidity":50}"#,
+      23: #"{"mode":"single","step":"sent","targetNext":5,"targetValidity":50}"#,
+      24: "not what a build writes",
+    ]
+    do {
+      let queue = try DatabaseQueue(path: url.path)
+      try Schema.migrator.migrate(queue, upTo: "v4")
+      try await queue.write { db in
+        try db.execute(
+          sql: """
+            INSERT INTO account (id, displayName, emailAddress, providerKind, incomingHost,
+              incomingPort, incomingSecurity, incomingUsername, outgoingHost, outgoingPort,
+              outgoingSecurity, outgoingUsername, bodyRetentionDays)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+          arguments: Rows.accountArguments(account))
+        try db.execute(
+          sql: """
+            INSERT INTO mailbox (id, accountId, path, delimiter, role, uidValidity, uidNext)
+            VALUES (7, :account, 'INBOX', '/', 'inbox', 42, 9),
+              (8, :account, 'Archive', '/', 'archive', 50, 5)
+            """,
+          arguments: ["account": account.id.rawValue.uuidString])
+        // Each message moved to the archive, without a UID there until the move is resolved.
+        for (operation, uid) in [(21, 1), (22, 2), (23, 3), (24, 4)] {
+          try db.execute(
+            sql: """
+              INSERT INTO message (id, mailboxId, subject, receivedDate, size, isSeen, bodyState)
+              VALUES (?, 8, ?, 1780000000000, 1000, 0, 'notDownloaded')
+              """,
+            arguments: [10 + uid, "Message \(uid)"])
+          try db.execute(
+            sql: """
+              INSERT INTO pendingOperation (id, accountId, messageId, kind, mailboxId, uid,
+                uidValidity, targetMailboxId, progress)
+              VALUES (?, ?, ?, 'move', 7, ?, 42, 8, ?)
+              """,
+            arguments: [
+              operation, account.id.rawValue.uuidString, 10 + uid, uid, progress[operation],
+            ])
+        }
+      }
+    }
+
+    let store = try MailDatabase.open(at: url)
+    let held = try await store.writer.read { db in
+      try Row.fetchAll(
+        db, sql: "SELECT id, heldUid, heldUidValidity FROM pendingOperation ORDER BY id"
+      ).map { "\($0["id"] as Int64) \($0["heldUid"] as Int64?) \($0["heldUidValidity"] as Int64?)" }
+    }
+    #expect(
+      held == [
+        "21 Optional(6) Optional(50)", "22 Optional(7) Optional(50)", "23 nil nil", "24 nil nil",
+      ])
+    #expect(try await store.pendingOperations(of: account.id).count == 4)
+
+    // A reset of the source drops every move: the messages they held are fetched again.
+    try await store.resetMailbox(
+      MailboxID(rawValue: 7), syncState: MailboxSyncState(uidValidity: 43))
+    #expect(try await store.pendingOperations(of: account.id).isEmpty)
+    let archive = MailboxID(rawValue: 8)
+    #expect(
+      try await store.refetchRequests(of: account.id).filter { $0.mailboxID == archive }
+        == [6, 7].map {
+          RefetchRequest(mailboxID: archive, uid: StoredUID(uid: $0, uidValidity: 50))
+        })
   }
 
   /// Every way a stored body stops being valid lists its file for deletion, in the same

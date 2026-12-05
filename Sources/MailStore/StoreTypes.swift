@@ -50,6 +50,29 @@ public enum MessageAction: Hashable, Sendable {
   case remove
 }
 
+/// Where a message is when an action is chosen for it
+/// (``MailDatabase/record(on:planning:)``).
+public struct MessagePlace: Hashable, Sendable {
+  /// The message.
+  public var message: MessageID
+  /// Its account.
+  public var accountID: AccountID
+  /// The mailbox it is in.
+  public var mailboxID: MailboxID
+  /// Its account's Trash (0020): the mailbox the server marks as Trash (the first by path when
+  /// it marks several); only when it marks none, the one the user chose
+  /// (``MailDatabase/setChosenTrash(_:for:)``); `nil` without either.
+  public var trash: MailboxID?
+
+  /// Creates a value.
+  public init(message: MessageID, accountID: AccountID, mailboxID: MailboxID, trash: MailboxID?) {
+    self.message = message
+    self.accountID = accountID
+    self.mailboxID = mailboxID
+    self.trash = trash
+  }
+}
+
 /// The identifier of a pending operation: its place in its account's queue (operations of an
 /// account are sent in ascending order). Never reused.
 public struct PendingOperationID: RawRepresentable, Hashable, Comparable, Sendable {

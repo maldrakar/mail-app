@@ -11,7 +11,59 @@ enum Schema {
     migrator.registerMigration("v2", migrate: v2)
     migrator.registerMigration("v3", migrate: v3)
     migrator.registerMigration("v4", migrate: v4)
+    migrator.registerMigration("v5", migrate: v5)
+    migrator.registerMigration("v6", migrate: v6)
     return migrator
+  }
+
+  /// The Trash the user chose for an account whose server marks no mailbox as Trash (0020):
+  /// `account.trashMailboxId`, one of the account's mailboxes or `NULL`. Forgotten (`NULL`)
+  /// when that mailbox's row is deleted (the mailbox is gone from the server, or the account).
+  private static func v6(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        ALTER TABLE account ADD COLUMN trashMailboxId INTEGER
+          REFERENCES mailbox(id) ON DELETE SET NULL;
+        """)
+  }
+
+  /// A message of a move's target that the sending side keeps from being stored as a row of its
+  /// own while the move is resolved (a proven copy whose source is still to be removed, or a
+  /// match held back until the source decides): `pendingOperation.heldUid` with the target's
+  /// validity it belongs to (`heldUidValidity`), both set or both `NULL`. When the move is
+  /// dropped, the store asks for that message to be fetched again, so that it is shown.
+  ///
+  /// Moves a v4 build left under way are filled in from the sending side's progress, which
+  /// already named that message: the new UID of a `copied` move, or else the `heldUID`, at
+  /// `targetValidity`. A progress that cannot be read, or names none, holds nothing.
+  private static func v5(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        ALTER TABLE pendingOperation ADD COLUMN heldUid INTEGER
+          CHECK (heldUid BETWEEN 1 AND 4294967295);
+        ALTER TABLE pendingOperation ADD COLUMN heldUidValidity INTEGER
+          CHECK ((heldUid IS NULL) = (heldUidValidity IS NULL)
+            AND (heldUidValidity IS NULL OR heldUidValidity BETWEEN 0 AND 4294967295));
+
+        CREATE TEMPORARY TABLE heldByProgress AS
+          SELECT id,
+            CASE json_extract(progress, '$.step')
+              WHEN 'copied' THEN json_extract(progress, '$.newUID')
+              ELSE json_extract(progress, '$.heldUID')
+            END AS uid,
+            json_extract(progress, '$.targetValidity') AS validity
+          FROM pendingOperation
+          WHERE kind = 'move' AND CASE WHEN json_valid(progress) THEN 1 ELSE 0 END;
+        UPDATE pendingOperation
+          SET heldUid = (SELECT uid FROM heldByProgress WHERE heldByProgress.id = pendingOperation.id),
+            heldUidValidity = (
+              SELECT validity FROM heldByProgress WHERE heldByProgress.id = pendingOperation.id)
+          WHERE id IN (
+            SELECT id FROM heldByProgress
+            WHERE typeof(uid) = 'integer' AND uid BETWEEN 1 AND 4294967295
+              AND typeof(validity) = 'integer' AND validity BETWEEN 0 AND 4294967295);
+        DROP TABLE heldByProgress;
+        """)
   }
 
   /// The user's actions on messages, applied locally at once and queued for the server (0020).

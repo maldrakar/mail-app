@@ -215,6 +215,10 @@ public struct BodyDownloadStatus: Hashable, Sendable {
 /// Where sending one account's queue of the user's changes stands (0020), as the syncing
 /// process last saw it. Actions undone because they could not be sent are reported by the store
 /// (``MailStore/MailDatabase/undoneActions(of:)``), not here.
+///
+/// Why the queue waits (``issue``, ``nextAttempt``) is known only to the process that sends it:
+/// the store does not keep it. Another process (one that records actions while this one syncs)
+/// sees the operations in the queue and the actions undone, not the failure that holds them.
 public struct PendingOperationsStatus: Hashable, Sendable {
   /// Operations in the queue: recorded and not yet confirmed by the server. Counted when the
   /// syncing process last went through the queue.
