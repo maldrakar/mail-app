@@ -41,6 +41,6 @@ This folder holds the project's architectural and key product decisions, one per
 | [0017](0017-portable-core-linux.md) | Portable core, command-line client on Linux later | Accepted |
 | [0018](0018-body-download-defaults.md) | Body download defaults | Accepted |
 | [0019](0019-macos-app-structure.md) | Structure of the macOS app | Accepted |
-| [0020](0020-user-changes-local-first.md) | Changes made by the user: local first, through a queue | Proposed |
+| [0020](0020-user-changes-local-first.md) | Changes made by the user: local first, through a queue | Accepted |
 | [0021](0021-message-reading-mime-html.md) | Reading a message: MIME parsing and HTML sanitising | Accepted |
 | [0022](0022-local-store-encryption.md) | Encryption of the local store | Accepted |
