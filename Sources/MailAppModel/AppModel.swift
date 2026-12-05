@@ -1,5 +1,4 @@
 import Foundation
-import MailContent
 import MailCredentials
 import MailEngine
 import MailModel
@@ -67,10 +66,6 @@ public final class AppModel {
   public let reader: MessageReader
   /// Where sync stands for each account, as the engine last reported it.
   private(set) var syncStatus = SyncStatus()
-
-  /// Decodes the charsets the built-in tables lack, for showing stored headers
-  /// (``MessageList/subject(of:additionalCharsets:)``); the environment's.
-  public var additionalCharsets: (any CharsetDecoder)? { environment.additionalCharsets }
 
   /// How many messages a page of a message list holds. Tests make it small.
   @ObservationIgnored var messagePageSize = MessageList.defaultPageSize
@@ -178,7 +173,8 @@ public final class AppModel {
       let item = mailboxes.values.lazy.flatMap({ $0 }).first(where: { $0.id == id })
     else { return }
     messageList = MessageList(
-      database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize)
+      database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize,
+      additionalCharsets: environment.additionalCharsets)
   }
 
   /// Selects a message of the shown list (or none) and reads it for the reading view. Reading

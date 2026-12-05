@@ -54,6 +54,17 @@
       #expect(decoder.decode([], charset: sample.charset) == "")
     }
 
+    /// KOI8-U is built in, so mail never reaches this decoder with it; where both read it, they
+    /// agree on every byte.
+    @Test func aBuiltInSetReadsAsTheBuiltInTableReadsIt() throws {
+      let everyByte = (0...255).map { UInt8($0) }
+      let builtIn = try #require(Charset(name: "KOI8-U")?.decode(everyByte))
+      // But for ESC, which this decoder never lets through.
+      let expected = String(
+        String.UnicodeScalarView(builtIn.unicodeScalars.map { $0 == "\u{1B}" ? "\u{FFFD}" : $0 }))
+      #expect(decoder.decode(everyByte, charset: "KOI8-U") == expected)
+    }
+
     @Test func aliasesAndLanguageSuffixesAreAccepted() {
       let shiftJIS: [UInt8] = [147, 250, 150, 123, 140, 234]
       for name in ["SJIS", "csShiftJIS", "MS_Kanji", "x-sjis", "windows-31j", "Shift_JIS*ja"] {
@@ -82,6 +93,45 @@
       // GBK under GB2312, and GB18030 under GBK: 丂, the euro sign, a four-byte character.
       #expect(decoder.decode([129, 64, 0x80], charset: "GB2312") == "丂€")
       #expect(decoder.decode([129, 64, 149, 50, 130, 54], charset: "GBK") == "丂𠀀")
+      // Windows-950 under Big5: box drawing.
+      #expect(decoder.decode([164, 164, 0xF9, 0xDD], charset: "Big5") == "中╔")
+      // greek, hebrew and arabic as ISO sets, not as the Mac sets CoreFoundation reads them as.
+      #expect(decoder.decode([0xE1, 0xE2], charset: "greek") == "αβ")
+      #expect(decoder.decode([0xE0, 0xE1], charset: "hebrew") == "אב")
+      #expect(decoder.decode([0xC7, 0xC8], charset: "arabic") == "اب")
+    }
+
+    /// UTF-16 and UTF-32 follow a byte-order mark, are big-endian without one, and never keep
+    /// the mark; whatever the machine's order.
+    @Test func unicodeFormsFollowTheirByteOrderMark() {
+      #expect(decoder.decode([0, 0x41, 0, 0x42], charset: "UTF-16") == "AB")
+      #expect(decoder.decode([0xFE, 0xFF, 0, 0x41], charset: "UTF-16") == "A")
+      #expect(decoder.decode([0xFF, 0xFE, 0x41, 0], charset: "UTF-16") == "A")
+      #expect(decoder.decode([0xFF, 0xFE, 0x41, 0], charset: "UCS-2") == "A")
+      #expect(decoder.decode([0x41, 0], charset: "UTF16LE") == "A")
+      #expect(decoder.decode([0xFE, 0xFF, 0, 0x41], charset: "UTF-16BE") == "A")
+      #expect(decoder.decode([0, 0, 0, 0x41], charset: "UTF-32") == "A")
+      #expect(decoder.decode([0xFF, 0xFE, 0, 0, 0x41, 0, 0, 0], charset: "UTF-32") == "A")
+      // Malformed: a lone high surrogate; a code unit cut off at the end, which sends the text
+      // through the lossy path, which drops the mark too and skips whole code units.
+      #expect(
+        decoder.decode([0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00], charset: "UTF-16") == "\u{FFFD}A")
+      #expect(
+        decoder.decode([0xFF, 0xFE, 0x41, 0x00, 0x42], charset: "UTF-16LE") == "A\u{FFFD}")
+      #expect(
+        decoder.decode([0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00, 0x42], charset: "UTF-16")
+          == "\u{FFFD}A\u{FFFD}")
+      #expect(
+        decoder.decode([0, 0x41, 0xD8, 0x00, 0, 0x42, 0], charset: "UTF-16") == "A\u{FFFD}B\u{FFFD}"
+      )
+    }
+
+    /// US-ASCII under a name the built-in tables lack refuses eight-bit bytes, as the built-in
+    /// US-ASCII does, rather than reading them as Latin-1 with C1 controls.
+    @Test func asciiRefusesEightBitBytes() {
+      #expect(decoder.decode([0x41, 0x42], charset: "ISO646-IRV:1983") == "AB")
+      #expect(decoder.decode([0x41, 0x80, 0xE9], charset: "ISO646-IRV:1983") == nil)
+      #expect(decoder.decode([0x41, 0x80], charset: "us") == nil)
     }
 
     @Test func unknownAndUnacceptableNamesAreNotHandled() {
@@ -90,6 +140,11 @@
         "shift_jis//TRANSLIT", "../../../etc/passwd", "/usr/share/i18n", "char", "CHAR",
         "wchar_t", "euc-jp\u{0}", "日本", String(repeating: "a", count: 65),
         "shift_jis" + String(repeating: "-", count: 60),
+        // Names only iconv knows: its own escapes, machine-order and internal forms.
+        "JAVA", "C99", "UCS-2-INTERNAL", "UTF-16-INTERNAL", "UCS-4-INTERNAL", "UTF-32-INTERNAL",
+        "UCS-2-SWAPPED", "UNICODELITTLE", "UCS-2LE", "UTF-8-MAC",
+        // UTF-7, refused as browsers refuse it.
+        "UTF-7", "utf-7", "UTF7", "UTF-7-IMAP", "UNICODE-1-1-UTF-7", "CSUNICODE11UTF7",
       ]
       for name in names {
         #expect(
@@ -156,7 +211,11 @@
 
     @Test func everyByteValueInEverySetGivesBoundedText() {
       let everyByte = (0...255).map { UInt8($0) }
-      for charset in Self.hostileCharsets + ["UTF-16", "UTF-7", "Big5-HKSCS", "ISO-2022-KR"] {
+      let others = [
+        "UTF-16", "UTF-16LE", "UTF-32", "Big5-HKSCS", "ISO-2022-JP-2", "ISO-2022-CN",
+        "HZ-GB-2312", "EUC-TW", "windows-874", "KOI8-U",
+      ]
+      for charset in Self.hostileCharsets + others {
         let text = decoder.decode(everyByte, charset: charset)
         #expect(text != nil, "\(charset)")
         if let text { Self.expectBounded(text, from: everyByte, charset: charset) }
@@ -167,7 +226,7 @@
 
     /// The sets hostile input is decoded in: the multi-byte and stateful sets mail uses.
     static let hostileCharsets = [
-      "ISO-2022-JP", "Shift_JIS", "EUC-JP", "GB18030", "Big5", "EUC-KR", "KOI8-U",
+      "ISO-2022-JP", "Shift_JIS", "EUC-JP", "GB18030", "Big5", "EUC-KR", "ISO-2022-KR",
     ]
 
     /// Each input byte gives at most one character (U+FFFD when invalid), of at most four
@@ -202,32 +261,42 @@
       return bytes
     }
 
-    /// 10 MB of random bytes in each set decode within the suite's time limit: the decoder is
-    /// linear, so a quadratic step would not finish. No test measures the clock.
-    @Test(arguments: hostileCharsets)
-    func tenMegabytesOfGarbageDecode(_ charset: String) throws {
-      let bytes = Self.randomBytes(10_000_000, seed: 0xC4A2_5E70 &+ UInt64(charset.utf8.count))
-      let text = try #require(decoder.decode(bytes, charset: charset))
-      Self.expectBounded(text, from: bytes, charset: charset)
+    /// `count` random bytes in `charset` decode to bounded text. Run within a time limit, a
+    /// quadratic step would not finish; no test measures the clock.
+    static func expectRandomBytesDecode(_ count: Int, charset: String) throws {
+      let bytes = randomBytes(count, seed: 0xC4A2_5E70 &+ UInt64(charset.utf8.count))
+      let text = try #require(SystemCharsetDecoder().decode(bytes, charset: charset))
+      expectBounded(text, from: bytes, charset: charset)
       #expect(text.unicodeScalars.count > bytes.count / 10, "\(charset)")
     }
 
     /// Repeated patterns that make a converter fail at every character or keep it in a state:
     /// lead bytes alone, a valid byte and an invalid one in turn, cut-off four-byte sequences,
-    /// escape sequences and shifts. 256 KB of each, in each set.
-    @Test(arguments: hostileCharsets)
-    func hostilePatternsDecode(_ charset: String) throws {
+    /// escape sequences and shifts; `size` bytes of each in `charset` decode to bounded text.
+    static func expectPatternsDecode(_ size: Int, charset: String) throws {
       let patterns: [[UInt8]] = [
         [0x81], [0xFF], [0x41, 0x81], [0x81, 0x30, 0x81], [0x95, 0x32, 0x82], [0x1B],
         [0x1B, 0x24], [0x1B, 0x24, 0x42], [0x1B, 0x24, 0x42, 0x30], [0x0E, 0x41, 0x0F],
         [0x2B, 0x80], [0x7E, 0x7B, 0xFF], [0x8E], [0x8F, 0xA1],
       ]
       for pattern in patterns {
-        let bytes = Array(
-          repeatElement(pattern, count: 262_144 / pattern.count).joined())
-        let text = try #require(decoder.decode(bytes, charset: charset), "\(pattern)")
-        Self.expectBounded(text, from: bytes, charset: charset)
+        let bytes = Array(repeatElement(pattern, count: size / pattern.count).joined())
+        let text = try #require(
+          SystemCharsetDecoder().decode(bytes, charset: charset), "\(pattern)")
+        expectBounded(text, from: bytes, charset: charset)
       }
+    }
+
+    /// 1 MB of random bytes in each set (10 MB in ``SystemCharsetDecoderStressTests``).
+    @Test(arguments: hostileCharsets)
+    func randomBytesDecode(_ charset: String) throws {
+      try Self.expectRandomBytesDecode(1_000_000, charset: charset)
+    }
+
+    /// 64 KB of each hostile pattern in each set (256 KB in ``SystemCharsetDecoderStressTests``).
+    @Test(arguments: hostileCharsets)
+    func hostilePatternsDecode(_ charset: String) throws {
+      try Self.expectPatternsDecode(65_536, charset: charset)
     }
 
     // MARK: Through the parser
@@ -266,7 +335,9 @@
     /// Headers stored by sync with the encoded-words it could not decode read as text.
     @Test func storedHeadersAreDecoded() {
       let raw = "=?ISO-2022-JP?B?GyRCN29MPiVGJTklSBsoQg==?="
-      #expect(StoredHeaderText.decode("Re: " + raw, additionalCharsets: decoder) == "Re: 件名テスト")
+      #expect(
+        StoredHeaderText.decode("Re: " + raw, additionalCharsets: decoder, limit: 100)
+          == "Re: 件名テスト")
       var header = MessageHeader(
         uid: 1, subject: raw, from: [EmailAddress(name: "=?Big5?B?pKSk5Q==?=", address: "a@b.c")],
         receivedDate: Date(timeIntervalSince1970: 0))
@@ -274,6 +345,26 @@
       #expect(header.subject == "件名テスト")
       #expect(header.from.first?.name == "中文")
       #expect(header.from.first?.address == "a@b.c")
+    }
+  }
+
+  /// The hostile-input tests of ``SystemCharsetDecoderTests`` at ten and four times their size:
+  /// 10 MB of random bytes and 256 KB of each pattern in each set. Opt-in, as they take some
+  /// 10 seconds in a debug build:
+  ///
+  ///     MAIL_CHARSET_STRESS=1 swift test --filter SystemCharsetDecoderStressTests
+  @Suite(
+    .enabled(if: ProcessInfo.processInfo.environment["MAIL_CHARSET_STRESS"] == "1"),
+    .timeLimit(.minutes(1)))
+  struct SystemCharsetDecoderStressTests {
+    @Test(arguments: SystemCharsetDecoderTests.hostileCharsets)
+    func tenMegabytesOfRandomBytesDecode(_ charset: String) throws {
+      try SystemCharsetDecoderTests.expectRandomBytesDecode(10_000_000, charset: charset)
+    }
+
+    @Test(arguments: SystemCharsetDecoderTests.hostileCharsets)
+    func largeHostilePatternsDecode(_ charset: String) throws {
+      try SystemCharsetDecoderTests.expectPatternsDecode(262_144, charset: charset)
     }
   }
 

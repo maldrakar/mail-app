@@ -1,6 +1,5 @@
 #if canImport(SwiftUI)
   import MailAppModel
-  import MailContent
   import MailModel
   import SwiftUI
 
@@ -10,8 +9,6 @@
     let list: MessageList
     let title: String
     let select: @MainActor @Sendable (MessageID?) -> Void
-    /// Decodes the charsets the built-in tables lack in the stored headers.
-    var additionalCharsets: (any CharsetDecoder)?
 
     var body: some View {
       content
@@ -36,7 +33,7 @@
       } else {
         List(selection: Binding(get: { list.selection }, set: { select($0) })) {
           ForEach(list.messages) { message in
-            MessageRow(message: message, additionalCharsets: additionalCharsets)
+            MessageRow(message: message)
               .onAppear {
                 if message.id == list.messages.last?.id { list.loadMore() }
               }
@@ -55,7 +52,6 @@
   /// A message in the list: sender, subject, date, and whether it is unread or flagged.
   private struct MessageRow: View {
     let message: Message
-    let additionalCharsets: (any CharsetDecoder)?
 
     var body: some View {
       let unread = MessageList.isUnread(message)
@@ -67,7 +63,7 @@
           .accessibilityHidden(!unread)
         VStack(alignment: .leading, spacing: 2) {
           HStack(alignment: .firstTextBaseline) {
-            Text(MessageList.sender(of: message, additionalCharsets: additionalCharsets))
+            Text(MessageList.sender(of: message))
               .fontWeight(unread ? .semibold : .regular)
               .lineLimit(1)
             Spacer(minLength: 8)
@@ -80,7 +76,7 @@
               .font(.caption)
               .foregroundStyle(.secondary)
           }
-          Text(MessageList.subject(of: message, additionalCharsets: additionalCharsets))
+          Text(MessageList.subject(of: message))
             .lineLimit(1)
             .foregroundStyle(.secondary)
         }

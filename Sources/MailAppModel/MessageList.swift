@@ -23,6 +23,13 @@ import Observation
 /// only a page whose rows changed hands them over, and only then is ``messages`` rebuilt (on
 /// the main actor, in time linear in the messages loaded).
 ///
+/// ## Stored headers
+/// Sync keeps encoded-words in charsets the built-in tables lack as written. Given additional
+/// charsets, a page decodes them in its rows' subjects and first senders' names when the rows
+/// arrive, away from the main actor and only in a bounded prefix of each
+/// (``MailContent/StoredHeaderText``): ``messages`` hold the text as shown, and showing a row
+/// decodes nothing.
+///
 /// ## Selection
 /// The selection is a message's identifier, which the store never reuses: it stays as it is
 /// whatever the list's updates do, and the message keeps its identity (and so its row) when
@@ -86,14 +93,19 @@ public final class MessageList {
 
   @ObservationIgnored private let database: MailDatabase
   @ObservationIgnored private let pageSize: Int
+  @ObservationIgnored private let additionalCharsets: (any CharsetDecoder)?
   @ObservationIgnored private var pages: [Page] = []
   @ObservationIgnored private var tasks: [Task<Void, Never>?] = []
   @ObservationIgnored private var generations = 0
 
-  init(database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize) {
+  init(
+    database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize,
+    additionalCharsets: (any CharsetDecoder)? = nil
+  ) {
     self.database = database
     self.mailbox = mailbox
     self.pageSize = max(pageSize, 1)
+    self.additionalCharsets = additionalCharsets
     addPage(start: nil)
   }
 
@@ -142,9 +154,14 @@ public final class MessageList {
     let values = database.observeMessages(
       in: mailbox.id, after: pages[index].start, limit: pages[index].limit)
     tasks[index]?.cancel()
+    let additionalCharsets = additionalCharsets
     tasks[index] = Task { [weak self] in
       do {
         for try await value in values {
+          var value = value
+          if let additionalCharsets {
+            value = await Self.decodingStoredHeaders(value, additionalCharsets: additionalCharsets)
+          }
           self?.received(value, page: index, generation: generation)
         }
       } catch is CancellationError {
@@ -202,6 +219,27 @@ public final class MessageList {
     close()
   }
 
+  /// `page` with the encoded-words sync kept in its rows' subjects and first senders' names
+  /// decoded, in a bounded prefix of each; on the global executor, not the main actor.
+  @concurrent nonisolated private static func decodingStoredHeaders(
+    _ page: MessagePage, additionalCharsets: any CharsetDecoder
+  ) async -> MessagePage {
+    var page = page
+    for index in page.messages.indices {
+      var header = page.messages[index].header
+      header.subject = header.subject.map {
+        StoredHeaderText.decode(
+          $0, additionalCharsets: additionalCharsets, limit: StoredHeaderText.subjectLimit)
+      }
+      if let name = header.from.first?.name {
+        header.from[0].name = StoredHeaderText.decode(
+          name, additionalCharsets: additionalCharsets, limit: StoredHeaderText.nameLimit)
+      }
+      page.messages[index].header = header
+    }
+    return page
+  }
+
   /// Joins the pages into ``messages``, each message once (a message whose date changed can
   /// be in two pages for a moment).
   private func rebuild() {
@@ -220,30 +258,18 @@ public final class MessageList {
 
   // MARK: Showing a message in the list
 
-  /// Who sent a message: the first sender's name, or its address. Encoded-words in charsets
-  /// the built-in tables lack are decoded with `additionalCharsets`
-  /// (``MailContent/StoredHeaderText``).
-  public static func sender(
-    of message: Message, additionalCharsets: (any CharsetDecoder)? = nil
-  ) -> String {
+  /// Who sent a message: the first sender's name, or its address.
+  public static func sender(of message: Message) -> String {
     guard let first = message.header.from.first else { return "(no sender)" }
-    if let name = first.name.map({
-      StoredHeaderText.decode($0, additionalCharsets: additionalCharsets)
-    })?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+    if let name = first.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
       return name
     }
     return first.address
   }
 
-  /// A message's subject, or "(no subject)". Encoded-words in charsets the built-in tables
-  /// lack are decoded with `additionalCharsets` (``MailContent/StoredHeaderText``).
-  public static func subject(
-    of message: Message, additionalCharsets: (any CharsetDecoder)? = nil
-  ) -> String {
-    let subject =
-      message.header.subject.map {
-        StoredHeaderText.decode($0, additionalCharsets: additionalCharsets)
-      }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  /// A message's subject, or "(no subject)".
+  public static func subject(of message: Message) -> String {
+    let subject = message.header.subject?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return subject.isEmpty ? "(no subject)" : subject
   }
 

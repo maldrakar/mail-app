@@ -67,12 +67,9 @@
       await until { !list.isLoading }
       let stored = try #require(list.messages.first)
 
-      // The list decodes the words sync stored as written.
-      #expect(stored.header.subject == Self.encodedSubject)
-      #expect(
-        MessageList.subject(of: stored, additionalCharsets: model.additionalCharsets) == "件名テスト")
-      #expect(MessageList.sender(of: stored, additionalCharsets: model.additionalCharsets) == "差出人")
-      #expect(MessageList.subject(of: stored) == Self.encodedSubject)
+      // The list decoded the words sync stored as written when its page arrived.
+      #expect(MessageList.subject(of: stored) == "件名テスト")
+      #expect(MessageList.sender(of: stored) == "差出人")
 
       // The reading view decodes the body and the header it parses.
       model.selectMessage(stored.id)

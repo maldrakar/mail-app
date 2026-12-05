@@ -183,8 +183,8 @@ let package = Package(
     .testTarget(
       name: "MailAppModelTests",
       dependencies: [
-        "MailAppModel", "MailContentApple", "MailCredentials", "MailEngine", "MailModel",
-        "MailProvider", "MailProviderTestSupport", "MailStore", "MailSync",
+        "MailAppModel", "MailContent", "MailContentApple", "MailCredentials", "MailEngine",
+        "MailModel", "MailProvider", "MailProviderTestSupport", "MailStore", "MailSync",
         // To hold a write transaction from a second connection while the store opens.
         .product(name: "GRDB", package: "GRDB.swift"),
       ],

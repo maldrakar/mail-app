@@ -39,12 +39,9 @@
 
     @ViewBuilder private var content: some View {
       if let list = model.messageList {
-        MessageListView(
-          list: list, title: selectedMailboxName, select: model.selectMessage,
-          additionalCharsets: model.additionalCharsets
-        )
-        // A new list (another mailbox) starts at its top.
-        .id(list.mailbox.id)
+        MessageListView(list: list, title: selectedMailboxName, select: model.selectMessage)
+          // A new list (another mailbox) starts at its top.
+          .id(list.mailbox.id)
       } else {
         ContentUnavailableView(
           "No Mailbox Selected", systemImage: "tray",
