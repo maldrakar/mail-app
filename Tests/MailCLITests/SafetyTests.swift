@@ -113,14 +113,14 @@ struct TerminalSafetyTests {
     #expect(await harness.run(["sync", "--bodies"]).status == 0)
     for uid in [1, 2] {
       let id = try await messageReference(harness, uid: uid)
-      let refused = await harness.run(["show", id], terminal: outputTerminal)
+      let refused = await harness.run(["show", id, "--raw"], terminal: outputTerminal)
       #expect(refused.status == ExitStatus.usage)
       #expect(refused.outputBytes.isEmpty, "no byte of the message on the terminal")
       expectTerminalSafe(refused.errors, "show on a terminal, stderr")
-      let machine = await harness.run(["show", id, "--json"], terminal: outputTerminal)
+      let machine = await harness.run(["show", id, "--raw", "--json"], terminal: outputTerminal)
       expectTerminalSafe(machine.output, "show --json on a terminal")
       expectTerminalSafe(machine.errors, "show --json on a terminal, stderr")
-      let piped = await harness.run(["show", id])
+      let piped = await harness.run(["show", id, "--raw"])
       #expect(piped.outputBytes == raw, "a pipe gets the exact bytes")
       expectTerminalSafe(piped.errors, "show to a pipe, stderr")
     }
@@ -386,6 +386,14 @@ private func transcript(_ value: String) async throws -> [Run] {
   try await other.addAccount("alice@example.test", password: "a", server: mail)
   _ = await other.run(["sync"])
   runs.append(Run(label: "messages with header fields", result: await other.run(["messages"])))
+  // (Not `show`: the fake server writes the header fields into the raw message as they are, so
+  // a line break there really ends the header, and the rest is the message's text.)
+  runs.append(
+    Run(
+      label: "attachment list of header fields on a terminal",
+      result: await other.run(
+        ["attachment", "list", try await messageReference(other, uid: 1)],
+        terminal: outputTerminal)))
   other.failSecretReads(with: .temporarilyUnavailable("denied \(value)"))
   runs.append(Run(label: "sync with a failing Keychain", result: await other.run(["sync"])))
   runs.append(Run(label: "verify with a failing Keychain", result: await other.run(["verify"])))

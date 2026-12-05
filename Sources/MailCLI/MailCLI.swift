@@ -96,7 +96,7 @@ protocol RunnableCommand: ParsableCommand {
 struct RootCommand: ParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: AppIdentity.name,
-    abstract: "A mail client for the terminal: sync IMAP accounts and list their mail.",
+    abstract: "A mail client for the terminal: sync IMAP accounts, list and read their mail.",
     discussion: """
       Every command takes --json (machine-readable output) and --data-dir. Exit status: \
       0 success, 1 failure, 2 needs attention (for example a rejected password), 3 verify \
@@ -105,7 +105,7 @@ struct RootCommand: ParsableCommand {
     version: AppIdentity.versionLine,
     subcommands: [
       AccountCommand.self, SyncCommand.self, StatusCommand.self, MailboxesCommand.self,
-      MessagesCommand.self, ShowCommand.self, VerifyCommand.self,
+      MessagesCommand.self, ShowCommand.self, AttachmentCommand.self, VerifyCommand.self,
     ])
 }
 

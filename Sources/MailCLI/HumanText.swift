@@ -5,7 +5,9 @@
 /// The literals are ours and are shown as written; only they (and the argument parser's usage
 /// and help, ``init(parserMessage:)``) may break a line. Every interpolated value is shown
 /// sanitised (``TextWidth/sanitize(_:)``: no control characters, no line breaks of any kind),
-/// so it stays inside its line and cannot forge one or move the cursor. ``raw`` keeps every
+/// so it stays inside its line and cannot forge one or move the cursor. The one exception is a
+/// message's body text, put in with `\(lines: text)`: its line breaks are kept, everything else a
+/// terminal would act on is removed (``TextWidth/sanitizeLines(_:)``). ``raw`` keeps every
 /// value exact, for JSON, whose encoder escapes it.
 ///
 /// The functions that write human output take this type, not `String`: a value can reach them
@@ -18,6 +20,8 @@ struct HumanText: Hashable, Sendable, ExpressibleByStringInterpolation,
     case ours(String, Style?)
     /// A value from outside, shown sanitised.
     case outside(String)
+    /// Text from outside whose lines are kept (a message's body), shown sanitised line by line.
+    case outsideLines(String)
   }
 
   private var pieces: [Piece]
@@ -67,6 +71,13 @@ struct HumanText: Hashable, Sendable, ExpressibleByStringInterpolation,
     mutating func appendInterpolation<Value>(_ value: Value) {
       pieces.append(.outside(String(describing: value)))
     }
+
+    /// Text from outside that keeps its line breaks: a message's body, and nothing else. It
+    /// is shown as ``TextWidth/sanitizeLines(_:)`` shows it: no control character, no escape
+    /// sequence; its lines are the only ones from outside that reach human output.
+    mutating func appendInterpolation(lines text: String) {
+      pieces.append(.outsideLines(text))
+    }
   }
 
   /// Joins two texts, each keeping what is ours and what is not.
@@ -80,7 +91,7 @@ struct HumanText: Hashable, Sendable, ExpressibleByStringInterpolation,
   var raw: String {
     pieces.map { piece in
       switch piece {
-      case .ours(let text, _), .outside(let text): text
+      case .ours(let text, _), .outside(let text), .outsideLines(let text): text
       }
     }.joined()
   }
@@ -93,6 +104,7 @@ struct HumanText: Hashable, Sendable, ExpressibleByStringInterpolation,
       switch piece {
       case .ours(let text, let style): style?.apply(text, enabled: colors) ?? text
       case .outside(let text): TextWidth.sanitize(text)
+      case .outsideLines(let text): TextWidth.sanitizeLines(text)
       }
     }.joined()
   }

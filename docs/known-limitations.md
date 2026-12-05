@@ -56,6 +56,8 @@ What the sync core and the command-line client knowingly leave open at the end o
 
 - **`sync --watch` holds the data-directory lock for as long as it runs.** Other commands that change the data (`account add`, `account remove`, `account set-password`, `account set-retention`, another `sync`) fail with `busy` until it is stopped.
 - **An interrupted `sync` can stay blocked on its output.** When standard output is a pipe that nobody reads, an interrupted `sync` stays blocked writing to it and does not exit until the reader reads or goes away.
+- **The text of an HTML-only message is a plain rendering.** `show` turns the sanitised HTML into text itself: paragraphs, line breaks and list items are kept, but links show only their text (not where they lead), images only their absence, and tables become cells separated by spaces. Only a few named entities are decoded (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`) besides numeric ones. Use `show --html` to see the message as sent.
+- **Remote images cannot be allowed per sender from the command line.** `show --html` keeps a message's remote images only for the call that passes `--remote-images`; there is no command to allow a sender's images for good or to list the senders allowed.
 - **The Gmail outgoing-server preset is unconfirmed.** The preset stores Gmail's documented outgoing server, but nothing sends mail yet, so it has never been used.
 
 ## Credentials

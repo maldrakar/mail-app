@@ -177,8 +177,12 @@ final class Harness: Sendable {
   private let busyTimeout = Mutex<TimeInterval>(MailDatabase.busyTimeout)
   /// Run when a command asks for the credential store (after it listed the accounts).
   private let credentialStoreHook = Mutex<(@Sendable () -> Void)?>(nil)
-  private let interruptStream: AsyncStream<Int32>
-  private let interruptContinuation: AsyncStream<Int32>.Continuation
+  private struct Interrupts {
+    var listeners: [UUID: AsyncStream<Int32>.Continuation] = [:]
+    /// Interrupts sent while nothing listened, for the next listener.
+    var pending = 0
+  }
+  private let interrupts = Mutex(Interrupts())
   /// Whether the harness keeps its database open (see the type's documentation).
   private let keepsDatabaseOpen: Bool
   private let keptDatabase = Mutex<MailDatabase?>(nil)
@@ -188,7 +192,6 @@ final class Harness: Sendable {
   init(keepsDatabaseOpen: Bool = true) throws {
     directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       "mail-cli-tests-\(UUID().uuidString)", isDirectory: true)
-    (interruptStream, interruptContinuation) = AsyncStream<Int32>.makeStream()
     self.keepsDatabaseOpen = keepsDatabaseOpen
   }
 
@@ -230,9 +233,31 @@ final class Harness: Sendable {
   /// The database file.
   var databaseFile: URL { dataDirectory.appendingPathComponent(AppIdentity.databaseFileName) }
 
-  /// Sends an interrupting signal to the running command.
+  /// Sends an interrupting signal to the running command: to every stream of interrupts it
+  /// listens to, or, when none is listened to yet, to the next one it asks for.
   func interrupt() {
-    interruptContinuation.yield(2)
+    let listeners = interrupts.withLock { state in
+      if state.listeners.isEmpty { state.pending += 1 }
+      return Array(state.listeners.values)
+    }
+    for listener in listeners { listener.yield(2) }
+  }
+
+  /// A new stream of interrupts, as the process's signal handling gives each caller: one that
+  /// an earlier command stopped listening to does not end the next command's.
+  private func interruptStream() -> AsyncStream<Int32> {
+    let (stream, continuation) = AsyncStream<Int32>.makeStream()
+    let id = UUID()
+    continuation.onTermination = { [weak self] _ in
+      self?.interrupts.withLock { _ = $0.listeners.removeValue(forKey: id) }
+    }
+    let pending = interrupts.withLock { state in
+      state.listeners[id] = continuation
+      defer { state.pending = 0 }
+      return state.pending
+    }
+    for _ in 0..<pending { continuation.yield(2) }
+    return stream
   }
 
   func environment(
@@ -240,7 +265,6 @@ final class Harness: Sendable {
     output: CapturedOutput, errors: CapturedOutput,
     timeZone: TimeZone = TimeZone(identifier: "UTC")!
   ) -> CLIEnvironment {
-    let stream = interruptStream
     var environment = CLIEnvironment(
       output: output, rawOutput: output, errorOutput: errors, input: input, terminal: terminal,
       variables: [:], homeDirectory: directory, timeZone: timeZone,
@@ -257,7 +281,7 @@ final class Harness: Sendable {
           failure: hostFailures.withLock { $0[account.incoming.host] })
       },
       clock: clock, reportBug: { Issue.record("engine bug: \($0)") },
-      interrupts: { stream })
+      interrupts: { [self] in interruptStream() })
     environment.databaseBusyTimeout = busyTimeout.withLock { $0 }
     return environment
   }
