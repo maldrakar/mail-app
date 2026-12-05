@@ -18,6 +18,12 @@ package struct BodyTarget: Hashable, Sendable {
   /// The size the header declares (the server's own count), if known.
   package var declaredSize: Int64?
   package var receivedDate: Date
+
+  /// ``uid`` with its validity, or `nil` while the message has no UID.
+  package var storedUID: StoredUID? {
+    guard let uid, let uidValidity else { return nil }
+    return StoredUID(uid: uid, uidValidity: uidValidity)
+  }
 }
 
 /// What the store records about one message's body.
@@ -474,14 +480,37 @@ extension MailDatabase {
     }
   }
 
-  /// Deletes one message (the server says it no longer exists). By identifier rather than UID,
-  /// so a message stored since with the same UID (after a mailbox reset) is never touched.
-  /// Its pending operations are settled as ``removeMessages(uids:in:syncState:)`` describes,
-  /// in the same transaction.
-  package func removeMessage(_ message: MessageID) async throws {
+  /// Deletes one message the server says no longer exists under `uid` in `mailbox`: where the
+  /// caller found it before asking (a ``BodyTarget``).
+  ///
+  /// Nothing changes unless the message's row is still in `mailbox` with that UID and
+  /// validity. A message the user moved since (its move pending, or completed and the row given
+  /// its UID in the target) is not touched: its UID in `mailbox` is expected to vanish, and the
+  /// move resolves what happened, as ``removeMessages(uids:in:syncState:)`` leaves it. By
+  /// identifier as well, so a message stored since under the same UID (after a mailbox reset)
+  /// is never touched either. The pending operations of the deleted message are settled as
+  /// ``removeMessages(uids:in:syncState:)`` describes, in the same transaction.
+  ///
+  /// - Returns: Whether the message was deleted.
+  @discardableResult
+  package func removeMessage(_ message: MessageID, in mailbox: MailboxID, uid: StoredUID)
+    async throws -> Bool
+  {
     try await writer.write { db in
+      guard
+        try Bool.fetchOne(
+          db,
+          sql: """
+            SELECT EXISTS (SELECT 1 FROM message
+              WHERE id = ? AND mailboxId = ? AND uid = ? AND uidValidity = ?)
+            """,
+          arguments: [
+            message.rawValue, mailbox.rawValue, Int64(uid.uid), Int64(uid.uidValidity),
+          ]) == true
+      else { return false }
       try Self.settleOperations(ofGoneMessage: message.rawValue, db)
       try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message.rawValue])
+      return true
     }
   }
 

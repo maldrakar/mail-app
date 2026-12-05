@@ -340,7 +340,9 @@ extension AccountSyncer {
         }
         return nil
       case .messageNotFound:
-        try await database.removeMessage(target.messageID)
+        if let uid = target.storedUID {
+          try await database.removeMessage(target.messageID, in: target.mailboxID, uid: uid)
+        }
         return nil
       case .mailboxReset:
         try await database.resetMailbox(target.mailboxID)

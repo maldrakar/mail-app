@@ -285,6 +285,75 @@ import Testing
       ])
   }
 
+  @Test func resetKeepsARowAlreadyAtTheNewValidity() async throws {
+    let s = try await Self.setUp()
+    // A move into the never-synced Trash completed before the Trash's first sync.
+    let move = try await s.store.record(.move(to: s.trash.id), on: [s.id(1)])
+    try await s.store.completeOperation(
+      move[0], revision: 0, newUID: StoredUID(uid: 5, uidValidity: 3))
+
+    try await s.store.resetMailbox(s.trash.id, syncState: MailboxSyncState(uidValidity: 3))
+    let kept = try #require(try await Self.stored(s.store, s.id(1)))
+    #expect(kept.mailbox == s.trash.id && kept.uid == 5 && kept.uidValidity == 3)
+    try await s.store.resetMailbox(s.trash.id, syncState: MailboxSyncState(uidValidity: 4))
+    #expect(try await Self.stored(s.store, s.id(1)) == nil)
+  }
+
+  @Test func removingOneMessageTheServerNoLongerHasChecksItIsStillWhereItWasFetched() async throws {
+    let s = try await Self.setUp()
+    func uid(_ uid: UInt32, _ validity: UInt32 = 7) -> StoredUID {
+      StoredUID(uid: uid, uidValidity: validity)
+    }
+    // A pending move: the UID it left behind vanishes, the move resolves it.
+    let move = try await s.store.record(.move(to: s.archive.id), on: [s.id(1)])
+    #expect(try await s.store.removeMessage(s.id(1), in: s.inbox.id, uid: uid(1)) == false)
+    #expect(try await Self.stored(s.store, s.id(1))?.mailbox == s.archive.id)
+    #expect(try await s.store.pendingOperations(of: s.account.id).map(\.id) == move)
+    // The move completed: the message has its UID in the archive now.
+    try await s.store.completeOperation(move[0], revision: 0, newUID: uid(3, 9))
+    #expect(try await s.store.removeMessage(s.id(1), in: s.inbox.id, uid: uid(1)) == false)
+    #expect(try await Self.stored(s.store, s.id(1))?.uid == 3)
+    // A UID of another validity, or of another mailbox, names something else.
+    #expect(try await s.store.removeMessage(s.id(2), in: s.inbox.id, uid: uid(2, 6)) == false)
+    #expect(try await s.store.removeMessage(s.id(2), in: s.archive.id, uid: uid(2, 9)) == false)
+    #expect(try await Self.stored(s.store, s.id(2)) != nil)
+    #expect(try await s.store.undoneActions(of: s.account.id) == [])
+
+    // Still there: deleted, a pending change dropped and reported, nothing to fetch again.
+    try await s.store.record(.setFlag(.seen, true), on: [s.id(2)])
+    #expect(try await s.store.removeMessage(s.id(2), in: s.inbox.id, uid: uid(2)))
+    #expect(try await Self.stored(s.store, s.id(2)) == nil)
+    let undone = try await s.store.undoneActions(of: s.account.id)
+    #expect(undone.map(\.action) == [.setFlag(.seen, true)])
+    #expect(undone.map(\.reason) == [.messageGone])
+    #expect(try await s.store.refetchRequests(of: s.account.id) == [])
+    // A message removed for good is gone as asked.
+    try await s.store.record(.remove, on: [s.id(3)])
+    #expect(try await s.store.removeMessage(s.id(3), in: s.inbox.id, uid: uid(3)))
+    #expect(try await Self.stored(s.store, s.id(3)) == nil)
+    #expect(try await s.store.undoneActions(of: s.account.id).count == 1)
+    #expect(try await s.store.pendingOperations(of: s.account.id) == [])
+  }
+
+  @Test func aMailboxGoneFromTheServerTakesARemovalAsDone() async throws {
+    let s = try await Self.setUp()
+    let archived = try await Self.shown(s.store, in: s.archive.id)
+    try #require(archived.count == 2)
+    try await s.store.record(.remove, on: [archived[0]])
+    try await s.store.record(.setFlag(.seen, true), on: [archived[1]])
+
+    try await s.store.upsertMailboxes(
+      [
+        MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+        MailboxDescriptor(path: "Trash", delimiter: "/", role: .trash),
+      ], for: s.account.id)
+    #expect(try await s.store.pendingOperations(of: s.account.id) == [])
+    // Only the flag change is reported undone.
+    let undone = try await s.store.undoneActions(of: s.account.id)
+    #expect(undone.map(\.messageID) == [archived[1]])
+    #expect(undone.map(\.reason) == [.mailboxGone])
+  }
+
   // MARK: - Dropping
 
   @Test func droppingRestoresTheRecordedFlags() async throws {
@@ -331,6 +400,43 @@ import Testing
     let undone = try await s.store.undoneActions(of: s.account.id)
     #expect(undone.map(\.reason) == [.refused, .targetMailboxGone])
     #expect(undone.map(\.action) == [.move(toPath: "Archive"), .move(toPath: "Trash")])
+  }
+
+  @Test func droppingAMoveDeletesTheMessageWhenItsPlaceInTheSourceIsGone() async throws {
+    let s = try await Self.setUp()
+    // Its UID in the source was given to another message.
+    let move = try await s.store.record(.move(to: s.archive.id), on: [s.id(2)])
+    let archived = try #require(try await Self.shown(s.store, in: s.archive.id).last)
+    let back = try await s.store.record(.move(to: s.inbox.id), on: [archived])
+    try await s.store.completeOperation(
+      back[0], revision: 0, newUID: StoredUID(uid: 2, uidValidity: 7))
+    try await s.store.dropOperation(move[0], reason: .refused)
+    #expect(try await Self.stored(s.store, s.id(2)) == nil)
+    #expect(try await Self.stored(s.store, archived)?.uid == 2)
+
+    // Its source has another validity since (as a first write of a new validity stores it).
+    let other = try await s.store.record(.move(to: s.archive.id), on: [s.id(3)])
+    try await s.store.writeMessages([], to: s.inbox.id, syncState: MailboxSyncState(uidValidity: 8))
+    try await s.store.dropOperation(other[0], reason: .refused)
+    #expect(try await Self.stored(s.store, s.id(3)) == nil)
+
+    let undone = try await s.store.undoneActions(of: s.account.id)
+    #expect(undone.map(\.messageID) == [s.id(2), s.id(3)])
+    #expect(undone.allSatisfy { $0.reason == .refused && $0.action == .move(toPath: "Archive") })
+    #expect(try await s.store.pendingOperations(of: s.account.id) == [])
+  }
+
+  @Test func undoneActionsAreObserved() async throws {
+    let s = try await Self.setUp()
+    var updates = s.store.observeUndoneActions(of: s.account.id).makeAsyncIterator()
+    #expect(try await updates.next() == [])
+
+    let seen = try await s.store.record(.setFlag(.seen, true), on: [s.id(1)])
+    try await s.store.dropOperation(seen[0], reason: .refused)
+    let listed = try #require(try await updates.next())
+    #expect(listed.map(\.operationID) == seen)
+    try await s.store.removeUndoneActions(listed.map(\.id))
+    #expect(try await updates.next() == [])
   }
 
   @Test func droppingForAMessageGoneFromTheServerDeletesItsRow() async throws {
@@ -408,10 +514,11 @@ import Testing
     try await s.store.dropOperation(move[0], reason: .failed)
     try await s.store.dropOperation(gone[0], reason: .messageGone)
 
+    // Not the message the server reported gone.
     let requests = try await s.store.refetchRequests(of: s.account.id)
     #expect(
       requests
-        == [1, 2, 3].map {
+        == [1, 2].map {
           RefetchRequest(mailboxID: s.inbox.id, uid: StoredUID(uid: $0, uidValidity: 7))
         })
     try #require(!requests.isEmpty)

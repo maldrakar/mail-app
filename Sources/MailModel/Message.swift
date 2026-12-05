@@ -139,7 +139,8 @@ public struct Message: Identifiable, Hashable, Sendable {
   /// Whether the body has been downloaded.
   public var bodyState: BodyState
 
-  /// Creates a message value whose UID is the one in its header.
+  /// Creates a message value whose UID is the one in its header: none when the header's is 0,
+  /// which is never a valid UID.
   public init(
     id: MessageID,
     accountID: AccountID,
@@ -152,8 +153,8 @@ public struct Message: Identifiable, Hashable, Sendable {
       bodyState: bodyState)
   }
 
-  /// Creates a message value whose UID may be unknown; the header's `uid` is set to match (0
-  /// when `uid` is `nil`).
+  /// Creates a message value whose UID may be unknown (`nil`, or 0, which is never a valid UID
+  /// and is taken as unknown); the header's `uid` is set to match (0 when unknown).
   public init(
     id: MessageID,
     accountID: AccountID,
@@ -162,6 +163,7 @@ public struct Message: Identifiable, Hashable, Sendable {
     header: MessageHeader,
     bodyState: BodyState
   ) {
+    let uid = uid == 0 ? nil : uid
     self.id = id
     self.accountID = accountID
     self.mailboxID = mailboxID

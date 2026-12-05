@@ -188,6 +188,14 @@ extension MailDatabase {
   ///   message further. A row of the target without pending operations that holds the same UID
   ///   (the target's sync stored the message before the move was resolved) is deleted, so the
   ///   message is shown once, with its own identifier and body.
+  ///
+  ///   Known gap, for the sending side to handle: while a move is unresolved, the target's sync
+  ///   can store the server's copy of the moved message as a second row of the target (a new
+  ///   UID there, not known to belong to the moved message), shown beside the moved row. If the
+  ///   user acts on that copy, the copy gets pending operations of its own, and completing the
+  ///   move with that UID as `newUID` throws ``MailStoreError/uidInUse(_:uid:)``, changing
+  ///   nothing: the move stays queued and the message stays shown twice until one of the two
+  ///   rows' operations is completed or dropped. The store does not resolve this.
   /// - A removal deletes the message's row and every operation on it.
   ///
   /// - Returns: `false`, changing nothing, when the operation is no longer queued or a later
@@ -268,8 +276,9 @@ extension MailDatabase {
   ///
   /// The message's server state is then to be fetched again (``refetchRequests(of:)``): its
   /// UID when the row stays with one; when the row is deleted, each UID the dropped operations
-  /// recorded that is still valid (the message may not be gone after all), and every message of
-  /// the mailbox a move was to put it back in when its UID there was not known.
+  /// recorded that is still valid (the message may not be gone after all), except for
+  /// ``UndoReason/messageGone`` (the server just said it is), and every message of the mailbox
+  /// a move was to put it back in when its UID there was not known.
   ///
   /// - Returns: The undone actions, newest first; empty when the operation is no longer queued.
   @discardableResult
@@ -525,8 +534,8 @@ extension MailDatabase {
     if deletes {
       try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [first.messageID])
       // What the server has under the UIDs the operations recorded, where still valid: the
-      // message itself if it was not gone after all.
-      for op in dropped {
+      // message itself if it was not gone after all. Not when the server just said it is.
+      for op in dropped where reason != .messageGone {
         guard let uid = op.uid, let validity = op.uidValidity,
           try Int64.fetchOne(
             db, sql: "SELECT uidValidity FROM mailbox WHERE id = ?", arguments: [op.mailboxID])
@@ -672,6 +681,12 @@ extension MailDatabase {
   /// earliest operation of each message that names one: a move to one of them goes back to
   /// its source (``UndoReason/targetMailboxGone``); any other operation is dropped as
   /// ``UndoReason/mailboxGone`` (the row deleted). Afterwards no operation names them.
+  ///
+  /// A message the user removed for good whose operations would be dropped as
+  /// ``UndoReason/mailboxGone`` is treated as one the server reports gone
+  /// (``settleOperations(ofGoneMessage:_:)``): a mailbox gone from the server takes its
+  /// messages with it, so the removal is done as asked; its operations leave the queue
+  /// silently, nothing is reported, and the row is deleted.
   static func dropOperations(inRemovedMailboxes removed: Set<Int64>, _ db: Database) throws {
     guard !removed.isEmpty else { return }
     let list = Array(repeating: "?", count: removed.count).joined(separator: ", ")
@@ -694,6 +709,10 @@ extension MailDatabase {
       else { continue }
       if first.kind == .move, !removed.contains(first.mailboxID) {
         try drop(from: first, reason: .targetMailboxGone, db)
+      } else if operations.contains(where: { $0.kind == .remove }) {
+        try db.execute(
+          sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [message])
+        try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message])
       } else {
         try drop(from: first, reason: .mailboxGone, db)
       }

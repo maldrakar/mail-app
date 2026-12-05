@@ -185,7 +185,9 @@ public final class MailDatabase: Sendable {
   /// Pending operations that a deleted mailbox makes impossible are dropped first, in the same
   /// transaction, and recorded as undone: a move to it goes back to its source
   /// (``UndoReason/targetMailboxGone``); any other operation in it, or on a message in it,
-  /// is dropped as ``UndoReason/mailboxGone``, which deletes the message's row.
+  /// is dropped as ``UndoReason/mailboxGone``, which deletes the message's row. A message the
+  /// user removed for good is gone with the mailbox, as asked: its operations leave the queue
+  /// silently, as when the server reports the message gone.
   ///
   /// - Returns: The account's mailboxes after the change, ordered by path.
   /// - Throws: ``MailStoreError/accountNotFound(_:)`` if the account is not stored.
@@ -273,14 +275,19 @@ public final class MailDatabase: Sendable {
   private static func mailboxSummaries(_ db: Database, _ account: AccountID) throws
     -> [MailboxSummary]
   {
+    // Shown rows are all rows minus the few a pending removal hides, so that each count is
+    // read from an index alone (on a 50,000-message mailbox, filtering on `isRemoved` directly
+    // made the counts several times slower).
     let rows = try Row.fetchAll(
       db,
       sql: """
         SELECT mailbox.*,
-          (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND isRemoved = 0)
+          (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id)
+            - (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND isRemoved = 1)
             AS totalCount,
-          (SELECT COUNT(*) FROM message
-            WHERE mailboxId = mailbox.id AND isRemoved = 0 AND isSeen = 0) AS unreadCount,
+          (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND isSeen = 0)
+            - (SELECT COUNT(*) FROM message
+              WHERE mailboxId = mailbox.id AND isRemoved = 1 AND isSeen = 0) AS unreadCount,
           (SELECT COUNT(*) FROM message WHERE mailboxId = mailbox.id AND uid IS NOT NULL)
             + (SELECT COUNT(*) FROM pendingOperation
               WHERE \(Self.movedAwayCondition)) AS identifiedCount

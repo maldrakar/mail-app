@@ -119,6 +119,9 @@ enum Schema {
           WHERE bodyState = 'notDownloaded' AND bodyFailure IS NULL;
         CREATE INDEX message_body_stored ON message(mailboxId, receivedDate)
           WHERE bodyState = 'downloaded';
+        -- The few rows hidden by a pending removal, so that a mailbox's counts stay covered by
+        -- the indexes above: all rows minus these.
+        CREATE INDEX message_removed ON message(mailboxId) WHERE isRemoved = 1;
 
         CREATE TRIGGER message_body_deleted AFTER DELETE ON message
           WHEN old.bodyState = 'downloaded'

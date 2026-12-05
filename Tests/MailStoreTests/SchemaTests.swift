@@ -277,7 +277,8 @@ import Testing
     }
     #expect(
       Set(added) == [
-        "table message", "table pendingOperation", "index pendingOperation_account",
+        "table message", "index message_removed", "table pendingOperation",
+        "index pendingOperation_account",
         "index pendingOperation_message", "index pendingOperation_mailbox",
         "index pendingOperation_target", "index pendingOperation_flag", "table undoneAction",
         "index undoneAction_account", "table refetchRequest",
