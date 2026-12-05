@@ -97,7 +97,7 @@ public struct ReadingMessage: Sendable, Identifiable {
       blockedRemoteImages = 0
     }
     self.problems = problems
-    attachments = content.attachments.enumerated().map { AttachmentItem(index: $0, part: $1) }
+    attachments = opened.attachments.enumerated().map { AttachmentItem(index: $0, part: $1) }
   }
 
   /// Whether remote images were removed, so that the view says so and offers to load them.

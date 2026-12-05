@@ -71,9 +71,13 @@ extension MailEngine {
     } else {
       display = .empty
     }
+    var shown: Set<String> = []
+    if case .html(let sanitized) = display { shown = sanitized.inlineImages }
+    let parts = content.parts(showing: shown)
     return OpenedMessage(
       message: stored, body: body, content: content, display: display, remoteImages: policy,
-      sender: sender, senderAllowsRemoteImages: senderAllows)
+      sender: sender, senderAllowsRemoteImages: senderAllows, inlineParts: parts.inline,
+      attachments: parts.attachments)
   }
 
   /// The body, mapped. A body the store deleted between returning it and its mapping (the
@@ -227,13 +231,16 @@ public struct OpenedMessage: Sendable {
   public let sender: SenderAddress?
   /// Whether the user allows remote images from ``sender``.
   public let senderAllowsRemoteImages: Bool
+  /// The images ``display`` shows in place (``MailContent/ReadableMessage/parts(showing:)``).
+  public let inlineParts: [MessagePart]
+  /// Every other part of the message, in its order: attachments, attached messages, and the
+  /// images ``display`` does not show in place. A part is never in neither list.
+  public let attachments: [MessagePart]
 
   /// The message's identifier.
   public var id: MessageID { message.id }
   /// The account the message belongs to.
   public var accountID: AccountID { message.accountID }
-  /// The attachments, in the order of the message (see ``MailContent/ReadableMessage/attachments``).
-  public var attachments: [MessagePart] { content.attachments }
 }
 
 /// An attachment could not be saved.

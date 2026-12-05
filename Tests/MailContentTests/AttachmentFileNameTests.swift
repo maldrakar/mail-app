@@ -67,6 +67,24 @@ struct AttachmentFileNameTests {
     #expect(safe(nil, index: 1, type: "image/png") == "attachment-1.png")
   }
 
+  /// A reserved name is caught however it comes about: with white space or dots around its
+  /// stem, or left by the cut of a long name (which trims what follows the stem), and the `_`
+  /// it gets never takes the name over the limit.
+  @Test func reservedNamesAreCaughtAfterTheCut() {
+    let cases = [
+      ("CON .txt", "_CON .txt"), ("con.", "_con"), ("nul ", "_nul"), (" aux.pdf", "_aux.pdf"),
+      ("CON" + String(repeating: " ", count: 250) + "x.txt", "_CON.txt"),
+      ("nul" + String(repeating: "\u{3000}", count: 80) + "y.pdf", "_nul.pdf"),
+      ("COM1" + String(repeating: ".", count: 250) + "z.log", "_COM1.log"),
+    ]
+    for (name, expected) in cases {
+      #expect(safe(name) == expected, "\(name.debugDescription)")
+    }
+    let long = safe("CON." + String(repeating: "a", count: 300))
+    #expect(long.utf8.count == AttachmentFileName.maximumBytes)
+    #expect(long.hasPrefix("_CON.aaa"))
+  }
+
   @Test func longNamesAreCutKeepingTheirExtension() {
     let long = safe(String(repeating: "é", count: 300) + ".pdf")
     #expect(long.utf8.count <= AttachmentFileName.maximumBytes)

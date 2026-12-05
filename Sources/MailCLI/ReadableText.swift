@@ -75,10 +75,20 @@ enum HTMLText {
     var hidden: Bool { removed || invisible || zeroSize }
 
     /// The state of a child whose inline style declares `style` (``Tag/declarations(_:)``).
-    /// A declaration counts only when its value is exactly one valid token, as a browser
-    /// ignores an invalid one: `display: none`; `opacity` a number or percentage of zero or
-    /// less; `visibility: hidden` or `collapse` (`visible` shows again); `font-size` a zero
-    /// length or percentage (`0`, `0px`, `0.0em`, `0%`).
+    ///
+    /// A declaration hides only when its value is exactly one valid value that hides, as a
+    /// browser ignores an invalid one: `display: none`; `opacity` a number or percentage of
+    /// zero or less; `visibility: hidden` or `collapse`; `font-size` a zero length or
+    /// percentage (`0`, `0px`, `0.0em`, `0%`), or a length relative to the parent's font
+    /// (`em`, `ex`, `ch`, `cap`, `ic`, `%`) under a parent whose size is zero, which computes
+    /// to zero too. Any other value that a browser could read as showing the text shows it
+    /// again under a hiding parent: for `visibility`, `visible`, `initial`, `revert` and
+    /// functions such as `var()`; for `font-size`, keywords (`medium`, `smaller`, `initial`,
+    /// `revert` and the like), functions (`calc()`, `min()`, `var()` and the like, not worked
+    /// out here) and other non-zero lengths. Only `inherit`, `unset` and invalid values keep
+    /// the parent's state. Where a browser may or may not show the text (`revert`, whose result
+    /// depends on the browser's own style sheet; a function), the text is shown: the text
+    /// must never hide what the HTML view shows.
     func child(_ style: [String: String]) -> Shown {
       var shown = self
       if style["display"] == "none" { shown.removed = true }
@@ -86,15 +96,46 @@ enum HTMLText {
         let number = Self.number(opacity.hasSuffix("%") ? String(opacity.dropLast()) : opacity)
         if let number, number <= 0 { shown.removed = true }
       }
-      switch style["visibility"] {
-      case "hidden", "collapse": shown.invisible = true
-      case "visible": shown.invisible = false
-      default: break
+      if let visibility = style["visibility"] {
+        switch visibility {
+        case "hidden", "collapse": shown.invisible = true
+        case "visible", "initial", "revert", "revert-layer": shown.invisible = false
+        default: if Self.isFunction(visibility) { shown.invisible = false }
+        }
       }
-      if let size = style["font-size"], let length = Self.length(size) {
-        shown.zeroSize = length == 0
+      if let size = style["font-size"] {
+        shown.zeroSize = Self.isZeroFontSize(size, underZero: zeroSize)
       }
       return shown
+    }
+
+    /// The keywords of `font-size` that give a size of their own, never zero: absolute and
+    /// relative sizes, and the global keywords that do not inherit.
+    private static let fontSizeKeywords: Set<String> = [
+      "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large",
+      "-webkit-xxx-large", "smaller", "larger", "math", "initial", "revert", "revert-layer",
+    ]
+
+    /// The units of a length relative to the parent's font: such a size, under a parent whose
+    /// size is zero, is zero.
+    private static let parentFontUnits: Set<String> = ["em", "ex", "ch", "cap", "ic", "%"]
+
+    /// Whether `font-size: value` makes the size zero, under a parent whose size is zero or not.
+    private static func isZeroFontSize(_ value: String, underZero parentIsZero: Bool) -> Bool {
+      if value == "inherit" || value == "unset" { return parentIsZero }
+      if fontSizeKeywords.contains(value) || isFunction(value) { return false }
+      // An invalid value is ignored.
+      guard let (amount, unit) = length(value) else { return parentIsZero }
+      if amount == 0 { return true }
+      return parentFontUnits.contains(unit) ? parentIsZero : false
+    }
+
+    /// Whether `value` is one CSS function (`calc(...)`, `var(...)`): a name, then parentheses
+    /// that close at its end.
+    private static func isFunction(_ value: String) -> Bool {
+      guard let open = value.firstIndex(of: "("), open > value.startIndex, value.hasSuffix(")")
+      else { return false }
+      return value[..<open].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
     }
 
     /// The units of a CSS length.
@@ -105,9 +146,10 @@ enum HTMLText {
       "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
     ]
 
-    /// The value of a non-negative length or percentage token (`0`, `12px`, `0.0em`, `50%`):
-    /// a number with a length unit or `%`, or a zero without one; `nil` for anything else.
-    private static func length(_ token: String) -> Double? {
+    /// The value and unit of a non-negative length or percentage token (`0`, `12px`, `0.0em`,
+    /// `50%`): a number with a length unit or `%`, or a zero without one (unit `""`); `nil`
+    /// for anything else.
+    private static func length(_ token: String) -> (value: Double, unit: String)? {
       let digits = token.prefix { $0.isASCII && ($0.isNumber || "+-.eE".contains($0)) }
       var unit = String(token.dropFirst(digits.count))
       var numberText = String(digits)
@@ -117,8 +159,8 @@ enum HTMLText {
         unit = String(last) + unit
       }
       guard let value = number(numberText), value >= 0 else { return nil }
-      if unit.isEmpty { return value == 0 ? 0 : nil }
-      return unit == "%" || lengthUnits.contains(unit) ? value : nil
+      if unit.isEmpty { return value == 0 ? (0, "") : nil }
+      return unit == "%" || lengthUnits.contains(unit) ? (value, unit) : nil
     }
 
     /// The value of a CSS number token (`0`, `-1`, `.5`, `0.0`, `1e3`); `nil` for anything

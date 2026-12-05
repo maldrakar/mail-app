@@ -55,8 +55,8 @@ struct AttachmentListCommand: RunnableCommand {
       The message is named by its id, as `messages --json` prints it. Each attachment is shown \
       with its number (for `attachment save`), the name it is saved under, its type and its \
       size (estimated before decoding). Images that the HTML shows in place (an image in the \
-      HTML's multipart/related whose Content-ID the HTML refers to with a cid: address) are \
-      not listed; every other part is.
+      HTML's multipart/related whose Content-ID the sanitised HTML names with a cid: address, \
+      in an img source or an element's background) are not listed; every other part is.
       """)
 
   @OptionGroup var global: GlobalOptions

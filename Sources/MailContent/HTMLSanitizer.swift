@@ -110,7 +110,7 @@ public struct HTMLSanitizer: Sendable {
       let depthLimitReached = normalized.depthLimitReached || builder.depthLimitReached
       return SanitizedHTML(
         html: try Self.serialise(output),
-        blockedRemoteImages: builder.blockedRemoteImages,
+        blockedRemoteImages: builder.blockedRemoteImages, inlineImages: builder.inlineImages,
         problems: (depthLimitReached ? [.depthLimitReached] : [])
           + (builder.styleTooLarge ? [.styleTooLarge] : []))
     } catch {
@@ -135,7 +135,7 @@ public struct HTMLSanitizer: Sendable {
     } catch {
       html = ""
     }
-    return SanitizedHTML(html: html, blockedRemoteImages: 0, problems: [problem])
+    return SanitizedHTML(html: html, blockedRemoteImages: 0, inlineImages: [], problems: [problem])
   }
 
   private static func serialise(_ document: Document) throws -> String {
@@ -158,6 +158,13 @@ public struct SanitizedHTML: Sendable, Hashable {
   /// drops the markers and counts nothing for them, as it can no longer tell them from a
   /// sender's.
   public let blockedRemoteImages: Int
+  /// The `cid:` addresses (RFC 2392) of the images the document shows in place, as written in
+  /// it: `img` sources, and images of `background` and `background-image` in `style`
+  /// attributes. Images of `<style>` elements are not among them, as their rules may match
+  /// nothing. The same whether remote images are kept or not; empty when the result is text
+  /// (``SanitizerProblem/inputTooLarge`` and the like). Give it to
+  /// ``ReadableMessage/parts(showing:)`` to know which parts to list as attachments.
+  public let inlineImages: Set<String>
   /// What limited the result; empty when the whole HTML was sanitised.
   public let problems: [SanitizerProblem]
 
@@ -209,6 +216,12 @@ private struct CleanTreeBuilder {
   }
 
   var blockedRemoteImages: Int { blockedImages + css.blockedRemoteImages }
+
+  /// The `cid:` addresses of the `img` sources kept.
+  private(set) var imageSources: Set<String> = []
+
+  /// The `cid:` addresses of the images the document shows in place (``SanitizedHTML/inlineImages``).
+  var inlineImages: Set<String> { imageSources.union(css.backgroundImages) }
 
   mutating func build(from source: Document) throws -> Document {
     let output = Document.createShell("")
@@ -319,6 +332,7 @@ private struct CleanTreeBuilder {
         switch URLFilter.image(value) {
         case .local(let address):
           try copy.attr(key, address)
+          if URLFilter.scheme(of: address) == "cid" { imageSources.insert(address) }
         case .remote(let address):
           if css.remoteImagesAllowed {
             try copy.attr(key, address)

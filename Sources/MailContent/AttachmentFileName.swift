@@ -41,9 +41,16 @@ public enum AttachmentFileName {
         scalars.append(scalar)
       }
     }
-    var name = trimmed(String(scalars))
+    let name = trimmed(String(scalars))
     guard !name.isEmpty else { return fallback(index: index, mediaType: mediaType) }
-    if isReserved(name) { name = "_" + name }
+    // The cut can leave a reserved name (`CON` and spaces it trims), so it is checked last; the
+    // `_` it adds can take the name over the limit again, and a second cut keeps that `_`.
+    let short = limited(name)
+    return isReserved(short) ? limited("_" + short) : short
+  }
+
+  /// `name` cut to ``maximumBytes`` when it is longer.
+  private static func limited(_ name: String) -> String {
     guard name.utf8.count > maximumBytes else { return name }
     let (stem, suffix) = split(name)
     let cut = prefix(stem, bytes: maximumBytes - suffix.utf8.count)

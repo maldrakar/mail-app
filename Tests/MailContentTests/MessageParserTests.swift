@@ -212,8 +212,9 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
         --rel--
         """))
     #expect(parsed.html == #"<p>Logo: <img src="cid:logo%40example.com"></p>"#)
-    #expect(parsed.attachments.isEmpty)
-    #expect(parsed.inlineParts.count == 1)
+    #expect(parsed.inlineCandidates.count == 1)
+    #expect(shown(parsed).inline.count == 1)
+    #expect(shown(parsed).attachments.isEmpty)
     let image = try #require(parsed.part(contentID: "cid:logo%40example.com"))
     #expect(image.mediaType == "image/png")
     #expect(image.contentID == "logo@example.com")
@@ -232,70 +233,123 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
           + "Content-Type: text/html; charset=utf-8\n\n\(html)\n\(rest)--rel--\n"))
   }
 
-  /// Only an image the HTML shows in place is an inline part; anything else with a Content-ID
-  /// is an attachment, or no client would show it.
-  @Test func onlyImagesTheHTMLRefersToAreInline() throws {
+  /// The inline parts and attachments of `parsed` once its HTML is sanitised with `limits`, as
+  /// the engine sorts them; checks on the way that no part is lost and that the remote-image
+  /// choice changes nothing.
+  private func shown(
+    _ parsed: ReadableMessage, limits: HTMLSanitizer.Limits = HTMLSanitizer.Limits(),
+    sourceLocation: SourceLocation = #_sourceLocation
+  ) -> (inline: [MessagePart], attachments: [MessagePart]) {
+    let sanitizer = HTMLSanitizer(limits: limits)
+    let blocked = sanitizer.sanitize(parsed.html ?? "", remoteImages: .blocked)
+    let allowed = sanitizer.sanitize(parsed.html ?? "", remoteImages: .allowed)
+    #expect(blocked.inlineImages == allowed.inlineImages, sourceLocation: sourceLocation)
+    let parts = parsed.parts(showing: blocked.inlineImages)
+    #expect(
+      parts.inline.count + parts.attachments.count == parsed.attachments.count,
+      sourceLocation: sourceLocation)
+    return parts
+  }
+
+  /// Only an image the sanitised HTML shows in place is an inline part; anything else with a
+  /// Content-ID is an attachment, or no client would show it.
+  @Test func onlyImagesTheHTMLShowsAreInline() throws {
     // A PDF with a Content-ID.
     let pdf = related(
       html: "<p>hello</p>",
       ["Content-Type: application/pdf; name=\"secret.pdf\"\nContent-ID: <x1>\n\n%PDF-1.4"])
-    #expect(pdf.inlineParts.isEmpty)
-    #expect(pdf.attachments.map(\.fileName) == ["secret.pdf"])
+    #expect(pdf.inlineCandidates.isEmpty)
+    #expect(shown(pdf).attachments.map(\.fileName) == ["secret.pdf"])
     // Even when the HTML names it: only images are shown in place.
     let named = related(
       html: "<a href=\"cid:x1\">x</a><img src=\"cid:x1\">",
       ["Content-Type: application/pdf; name=\"secret.pdf\"\nContent-ID: <x1>\n\n%PDF-1.4"])
-    #expect(named.inlineParts.isEmpty)
-    #expect(named.attachments.map(\.fileName) == ["secret.pdf"])
-    // An image the HTML never refers to.
-    let unreferenced = related(
-      html: "<p>hello <img src=\"cid:other\"></p>",
-      ["Content-Type: image/png; name=\"photo.png\"\nContent-ID: <photo@x>\n\nPNG"])
-    #expect(unreferenced.inlineParts.isEmpty)
-    #expect(unreferenced.attachments.map(\.fileName) == ["photo.png"])
+    #expect(shown(named).inline.isEmpty)
+    #expect(shown(named).attachments.map(\.fileName) == ["secret.pdf"])
     // A non-image marked inline.
     let inline = related(
       html: "<img src=\"cid:doc\">",
       [
         "Content-Type: text/plain; name=\"doc.txt\"\nContent-ID: <doc>\nContent-Disposition: inline\n\nText"
       ])
-    #expect(inline.inlineParts.isEmpty)
-    #expect(inline.attachments.map(\.fileName) == ["doc.txt"])
-    // An image marked as an attachment, though referred to.
+    #expect(shown(inline).inline.isEmpty)
+    #expect(shown(inline).attachments.map(\.fileName) == ["doc.txt"])
+    // An image marked as an attachment, though shown.
     let attached = related(
       html: "<img src=\"cid:pic\">",
       [
         "Content-Type: image/gif; name=\"pic.gif\"\nContent-ID: <pic>\nContent-Disposition: attachment\n\nGIF"
       ])
-    #expect(attached.inlineParts.isEmpty)
-    #expect(attached.attachments.map(\.fileName) == ["pic.gif"])
+    #expect(shown(attached).inline.isEmpty)
+    #expect(shown(attached).attachments.map(\.fileName) == ["pic.gif"])
+
+    // An image the sanitised HTML does not show, whatever the source seems to say: never
+    // referred to, or only where the sanitiser drops it or where nothing loads it (text, a
+    // link), or only in a style sheet, whose rules may match nothing (then it is listed, and
+    // shown too where a rule applies).
+    let image = ["Content-Type: image/png; name=\"photo.png\"\nContent-ID: <pic@x>\n\nPNG"]
+    for html in [
+      "<p>hello <img src=\"cid:other\"></p>", "<img srcset=\"cid:pic@x 1x\">",
+      "<table><tr><td background=\"cid:pic@x\">x</td></tr></table>",
+      "<a href=\"cid:pic@x\">x</a>", "<p>see cid:pic@x</p>", "<p>see <b>cid:pic@x</b></p>",
+      "<style>p { background: url(cid:pic@x) }</style><p>x</p>",
+      "<ul style=\"list-style-image: url(cid:pic@x)\"><li>x</li></ul>",
+      "<div style=\"background: url(cid:pic@x) expression(x)\">x</div>",
+      "<!-- <img src=\"cid:pic@x\"> -->", "<noscript><img src=\"cid:pic@x\"></noscript>",
+      "<img src=\"cid:pic@xx\"><img src=\"acid:pic@x\">",
+    ] {
+      let parsed = related(html: html, image)
+      #expect(parsed.inlineCandidates.count == 1, "\(html)")
+      #expect(shown(parsed).inline.isEmpty, "\(html)")
+      #expect(shown(parsed).attachments.map(\.fileName) == ["photo.png"], "\(html)")
+    }
+
+    // HTML over the sanitiser's limits is shown as text: every image is listed.
+    let large = related(html: "<img src=\"cid:pic@x\">" + String(repeating: "x", count: 100), image)
+    #expect(shown(large, limits: HTMLSanitizer.Limits(maximumInputBytes: 50)).inline.isEmpty)
+    #expect(shown(large).inline.count == 1)
+
+    // Two images whose Content-IDs differ only in case: the one the web view finds is shown,
+    // the other is listed.
+    let twins = related(
+      html: "<img src=\"cid:A@x\">",
+      [
+        "Content-Type: image/png\nContent-ID: <a@x>\n\nPNG",
+        "Content-Type: image/png\nContent-ID: <A@x>\n\nPNG",
+      ])
+    #expect(shown(twins).inline.map(\.contentID) == ["A@x"])
+    #expect(shown(twins).attachments.map(\.contentID) == ["a@x"])
+    #expect(twins.part(contentID: "A@x")?.contentID == "A@x")
   }
 
-  /// A referred image is inline however the address writes its Content-ID (case, percent and
-  /// character references, angle brackets), in an attribute or in CSS; and the lookup the web
-  /// view uses still finds it.
-  @Test func referencedImagesAreInlineAndFound() throws {
-    let images = [
-      ("<Logo@Example.com>", "image/png"), ("<a b@x>", "image/gif"), ("<bg@x>", "image/jpeg"),
-      ("<q&r@x>", "image/png"), ("<angle@x>", "image/png"), ("<kept@x>", "image/png"),
+  /// A shown image is inline however the address writes its Content-ID (case, percent and
+  /// character references, also inside the scheme, angle brackets, line breaks, CSS escapes),
+  /// in an `img` or an element's background; and the lookup the web view uses finds it.
+  @Test func shownImagesAreInlineAndFound() throws {
+    let ids = [
+      "Logo@Example.com", "a b@x", "bg@x", "q&r@x", "angle@x", "raw@x", "lt@x", "ent@x",
+      "colon@x", "newline@x", "esc@x", "kept@x",
     ]
     let parsed = related(
       html: """
         <img src="CID:logo%40example.com"><img src='cid:a%20b@x'>\
         <div style="background: url(&quot;cid:bg@x&quot;)">x</div>\
         <img src="cid:q&amp;r&#64;x"><img src=cid:%3Cangle@x%3E>\
+        <img src="cid:<raw@x>"><img src="cid:&lt;lt@x&gt;"><img src="c&#105;d:ent@x">\
+        <img src="cid&colon;colon@x"><img src="cid:new
+        line@x"><p style="background-image:url(ci\\64:esc@x)">x</p>\
         <p>acid:kept@x is not an address</p>
         """,
-      images.map { "Content-Type: \($1)\nContent-ID: \($0)\n\nIMG" })
-    #expect(
-      parsed.inlineParts.map(\.contentID) == [
-        "Logo@Example.com", "a b@x", "bg@x", "q&r@x", "angle@x",
-      ])
-    #expect(parsed.attachments.map(\.contentID) == ["kept@x"])
+      ids.map { "Content-Type: image/png\nContent-ID: <\($0)>\n\nIMG" })
+    #expect(shown(parsed).inline.map(\.contentID) == ids.dropLast())
+    #expect(shown(parsed).attachments.map(\.contentID) == ["kept@x"])
     // As the web view's handler asks: what follows `cid:`, percent-decoded.
-    for id in ["logo@example.com", "a b@x", "bg@x", "q&r@x", "<angle@x>"] {
+    for id in [
+      "logo@example.com", "a b@x", "bg@x", "q&r@x", "<angle@x>", "<raw@x>", "<lt@x>", "ent@x",
+      "colon@x", "newline@x", "esc@x",
+    ] {
       let part = try #require(parsed.part(contentID: id), "\(id)")
-      #expect(parsed.inlineParts.contains { $0.contentID == part.contentID }, "\(id)")
+      #expect(shown(parsed).inline.contains { $0.contentID == part.contentID }, "\(id)")
     }
   }
 
@@ -335,8 +389,8 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
         """))
     #expect(parsed.html == #"<img src="cid:pic">"#)
     #expect(parsed.plainText == "Text body.")
-    #expect(parsed.inlineParts.map(\.contentID) == ["pic"])
-    #expect(parsed.attachments.map(\.fileName) == ["notes.txt"])
+    #expect(shown(parsed).inline.map(\.contentID) == ["pic"])
+    #expect(shown(parsed).attachments.map(\.fileName) == ["notes.txt"])
     #expect(parsed.problems.isEmpty)
   }
 

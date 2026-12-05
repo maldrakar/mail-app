@@ -74,6 +74,14 @@ struct CSSSanitizer {
   var remoteImagesAllowed: Bool
   /// How many remote image addresses were removed because remote images are off.
   private(set) var blockedRemoteImages = 0
+  /// The `cid:` addresses, as written out, of the images kept in the `background` and
+  /// `background-image` declarations of `style` attributes: images an element shows in place.
+  /// Those of `<style>` elements are not among them, as a rule may match nothing.
+  private(set) var backgroundImages: Set<String> = []
+  /// Whether a `style` attribute is being read.
+  private var readingAttribute = false
+  /// The local image addresses written for the declaration being written.
+  private var writtenImages: [String] = []
 
   init(remoteImagesAllowed: Bool) {
     self.remoteImagesAllowed = remoteImagesAllowed
@@ -85,6 +93,8 @@ struct CSSSanitizer {
   mutating func declarations(_ text: String) -> String {
     var parser = ComponentParser(tokens: CSSTokenizer.tokens(text))
     let components = parser.all()
+    readingAttribute = true
+    defer { readingAttribute = false }
     return declarationList(components)
   }
 
@@ -268,8 +278,15 @@ struct CSSSanitizer {
       else { return nil }
     }
     var writer = CSSWriter()
+    writtenImages.removeAll()
     guard write(value, into: &writer, imageAllowed: Self.imageProperties.contains(name)) else {
       return nil
+    }
+    // Only a declaration that is kept shows its images.
+    if readingAttribute, name == "background" || name == "background-image" {
+      for address in writtenImages where URLFilter.scheme(of: address) == "cid" {
+        backgroundImages.insert(address)
+      }
     }
     return name + ":" + writer.text + (important ? "!important" : "")
   }
@@ -322,6 +339,7 @@ struct CSSSanitizer {
     switch URLFilter.image(address) {
     case .local(let kept):
       writer.writeURL(kept)
+      writtenImages.append(kept)
     case .remote(let kept):
       if remoteImagesAllowed {
         writer.writeURL(kept)
