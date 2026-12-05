@@ -508,6 +508,41 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// A Trash chosen while the server marks one (chosen before the server marked it, say) does
+  /// not count: a message in the chosen mailbox is not in the Trash, so deleting it moves it to
+  /// the marked Trash without asking to remove it for good.
+  @Test func theMarkedTrashWinsOverAChosenOne() async throws {
+    let fixture = try await synced { $0.appendMessages(1, to: "Archive") }
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    await until { (try? mailbox(model, account, "Archive").totalCount) == 1 }
+    let archive = try mailbox(model, account, "Archive")
+    try await #require(model.actionEngine).setChosenTrash(archive.id, account.id)
+    let list = try await select(model, account, "Archive")
+    let id = try #require(list.messages.first?.id)
+    fixture.recorder.clear()
+
+    await model.delete([id])
+    try #require(model.prompt == nil, "asked: \(String(describing: model.prompt))")
+    #expect(fixture.recorder.commands == [.delete([id], confirmingRemoval: false)])
+    await until { list.messages.isEmpty }
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 1 }
+    await eventually { server.uids(in: "Trash").count == 1 && server.uids(in: "Archive").isEmpty }
+
+    // In the marked Trash, it is asked about.
+    let trash = try await select(model, account, "Trash")
+    await model.delete(trash.messages.map(\.id))
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.inTrash == [id])
+    model.cancelPrompt()
+    #expect(model.actionFailure == nil)
+    await model.stopSync()
+  }
+
   // MARK: Moving
 
   @Test func aMoveOffersTheMessagesOwnAccountOnly() async throws {
