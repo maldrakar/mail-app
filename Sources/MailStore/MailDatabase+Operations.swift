@@ -361,6 +361,17 @@ extension MailDatabase {
     }
   }
 
+  /// Asks for the message with `uid` in `mailbox` to be fetched again (``refetchRequests(of:)``):
+  /// for the sending side, a message it knows the server holds there that is not stored (an
+  /// original whose removal after a proven copy failed, or a message of a move's target held
+  /// back as the move's match until the move's outcome was known).
+  package func requestRefetch(_ uid: StoredUID, in mailbox: MailboxID) async throws {
+    try await writer.write { db in
+      try Self.requestRefetch(
+        mailbox: mailbox.rawValue, uid: Int64(uid.uid), validity: Int64(uid.uidValidity), db)
+    }
+  }
+
   /// Removes re-fetch requests that were served. Unknown ones are ignored.
   package func removeRefetchRequests(_ requests: [RefetchRequest]) async throws {
     try await writer.write { db in

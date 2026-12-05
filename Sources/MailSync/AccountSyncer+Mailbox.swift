@@ -42,11 +42,12 @@ extension AccountSyncer {
     var known = MessageUIDSet()
     var storedCount = storedCount
     if let validity = current.uidValidity {
-      try await prepareMoveResolution(into: mailbox, validity: validity)
+      try await prepareMoveResolution(
+        into: mailbox, validity: validity, storedValidity: state.uidValidity)
     }
     defer {
       moveCandidates[mailbox.id] = nil
-      claimedCopies[mailbox.id] = nil
+      heldBack[mailbox.id] = nil
     }
     if state.uidValidity != nil && state.uidValidity == current.uidValidity {
       // Targeted work first; the stored count is stale after it.

@@ -144,9 +144,10 @@ actor AccountSyncer {
   var operationsMayInterrupt = false
   /// The moves being resolved in the mailbox being synchronised, by target mailbox.
   var moveCandidates: [MailboxID: [MoveCandidate]] = [:]
-  /// The UIDs of the mailbox being synchronised taken as copies of moved messages whose source
-  /// is still to be removed: not stored as rows of their own (they become the moved rows).
-  var claimedCopies: [MailboxID: Set<UInt32>] = [:]
+  /// The UIDs of the mailbox being synchronised that are held back from the store: proven
+  /// copies of moved messages whose source is still to be removed (they become the moved rows),
+  /// and matches of moves in one step whose outcome the source is still to decide.
+  var heldBack: [MailboxID: Set<UInt32>] = [:]
   /// For tests: called at each step of sending a move; a ``MailStore/SimulatedCrash`` it throws
   /// ends the run there as if the process had died.
   var operationHook: (@Sendable (OperationStep) throws -> Void)?
