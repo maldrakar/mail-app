@@ -238,6 +238,69 @@ struct MailboxesAndMessagesTests {
     await model.stopSync()
   }
 
+  @Test func newMailOnAFirstPageThatHasOlderMessagesKeepsMoreAndTheNextPageThenLoads()
+    async throws
+  {
+    let server = servers.add("imap.example.test", password: "secret")
+    server.appendMessages(8, to: "INBOX")
+    let model = await openModel(pageSize: 5)
+    let account = try await add(model, "alice@example.test", at: "imap.example.test")
+    await model.startSync()
+    await passes(model, account.id, atLeast: 1)
+    let list = try await select(model, try await inbox(model, account.id, holding: 8))
+    #expect(subjects(list) == samples(8, through: 4))
+    #expect(list.hasMore)
+
+    // The first page grows for the new message: its query now asks for more rows than its
+    // range and the older messages hold.
+    server.append(FakeMailServer.sampleHeader(9), to: "INBOX")
+    nextPeriodicSync()
+    await until { model.messageList?.messages.first?.header.subject == "Message 9" }
+
+    #expect(subjects(list) == samples(9, through: 4))
+    #expect(list.hasMore)
+    await loadMore(list)
+    #expect(subjects(list) == samples(9, through: 1))
+    #expect(!list.hasMore)
+    await model.stopSync()
+  }
+
+  @Test func anOlderMessageStoredAfterAllWereLoadedCanBeReached() async throws {
+    let server = servers.add("imap.example.test", password: "secret")
+    server.appendMessages(5, to: "INBOX")
+    let model = await openModel(pageSize: 5)
+    let account = try await add(model, "alice@example.test", at: "imap.example.test")
+    await model.startSync()
+    await passes(model, account.id, atLeast: 1)
+    let list = try await select(model, try await inbox(model, account.id, holding: 5))
+
+    // New mail grows the first page to the whole mailbox, with room to spare in its query.
+    var newest: UInt32 = 0
+    for index in 6...17 { newest = server.append(FakeMailServer.sampleHeader(index), to: "INBOX") }
+    nextPeriodicSync()
+    await until { model.messageList?.messages.count == 17 }
+    #expect(subjects(list) == samples(17, through: 1))
+    #expect(!list.hasMore)
+
+    // A message older than all of them is stored (another client moved it here).
+    await passes(model, account.id, atLeast: 2)
+    server.append(header("Older", at: 30), to: "INBOX")
+    nextPeriodicSync()
+    _ = try await inbox(model, account.id, holding: 18)
+    // A later write that the list shows: by then it has read the store with the older message.
+    await passes(model, account.id, atLeast: 3)
+    server.setFlags([.seen], uid: newest, in: "INBOX")
+    nextPeriodicSync()
+    await until { model.messageList?.messages.first.map { !MessageList.isUnread($0) } == true }
+
+    #expect(subjects(list) == samples(17, through: 1))
+    #expect(list.hasMore)
+    await loadMore(list)
+    #expect(subjects(list) == samples(17, through: 1) + ["Older"])
+    #expect(!list.hasMore)
+    await model.stopSync()
+  }
+
   @Test func aLastPageOpenAtTheMailboxsEndKeepsItsRowsWhenMailSortsAmongThem() async throws {
     let server = servers.add("imap.example.test", password: "secret")
     server.appendMessages(8, to: "INBOX")

@@ -179,8 +179,9 @@ public final class MessageList {
         observe(page: index)
         return
       }
-      rows = Array(inRange)
+      // Rows past the range are older than it (compared before `rows` is cut to the range).
       page.hasOlder = value.nextCursor != nil || inRange.count < rows.count
+      rows = Array(inRange)
     } else {
       page.hasOlder = false
     }
