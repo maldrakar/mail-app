@@ -10,9 +10,11 @@ package struct BodyTarget: Hashable, Sendable {
   package var mailboxID: MailboxID
   /// The mailbox's path on the server.
   package var mailboxPath: String
-  /// The validity the message's UID belongs to; `nil` when the mailbox was never synchronised.
+  /// The validity the message's UID belongs to; `nil` when it has no UID.
   package var uidValidity: UInt32?
-  package var uid: UInt32
+  /// The message's UID in its mailbox; `nil` while it has none (a pending move put it there
+  /// and its UID there is not proven yet): its body cannot be fetched meanwhile.
+  package var uid: UInt32?
   /// The size the header declares (the server's own count), if known.
   package var declaredSize: Int64?
   package var receivedDate: Date
@@ -96,12 +98,12 @@ extension MailDatabase {
   private static let targetSelection = """
     SELECT message.id, message.mailboxId, message.uid, message.size, message.receivedDate,
       message.bodyState, message.bodySize, message.bodyDownloadedAt, message.bodyOpenedAt,
-      message.bodyFailure, mailbox.path, mailbox.uidValidity, mailbox.accountId
+      message.bodyFailure, mailbox.path, message.uidValidity, mailbox.accountId
     FROM message JOIN mailbox ON mailbox.id = message.mailboxId
     """
 
   private static func target(_ row: Row) throws -> BodyTarget {
-    let uid: Int64 = row["uid"]
+    let uid: Int64? = row["uid"]
     let validity: Int64? = row["uidValidity"]
     return BodyTarget(
       messageID: MessageID(rawValue: row["id"]),
@@ -109,7 +111,7 @@ extension MailDatabase {
       mailboxID: MailboxID(rawValue: row["mailboxId"]),
       mailboxPath: row["path"],
       uidValidity: validity.map { UInt32(truncatingIfNeeded: $0) },
-      uid: UInt32(truncatingIfNeeded: uid),
+      uid: uid.map { UInt32(truncatingIfNeeded: $0) },
       declaredSize: row["size"],
       receivedDate: Rows.date(millis: row["receivedDate"]))
   }
@@ -146,8 +148,9 @@ extension MailDatabase {
   }
 
   /// The next bodies the background download wants for an account, in its order: not
-  /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, in a
-  /// mailbox that was synchronised and is not in `excludedMailboxes`.
+  /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, with
+  /// a UID and not removed for good by the user, in a mailbox that was synchronised and is not
+  /// in `excludedMailboxes`.
   package func bodyQueue(
     of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
     excludingMessages excludedMessages: Set<MessageID> = [], limit: Int
@@ -176,6 +179,7 @@ extension MailDatabase {
             AND message.bodyFailure IS NULL AND message.receivedDate >= ?
             AND (message.size IS NULL OR message.size <= ?)
             AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= ?)
+            AND message.uid IS NOT NULL AND message.isRemoved = 0
             AND mailbox.uidValidity IS NOT NULL \(exclusion)
           ORDER BY \(Self.queueOrder)
           LIMIT ?
@@ -205,6 +209,7 @@ extension MailDatabase {
             SELECT message.*, (message.bodyState = 'notDownloaded'
               AND message.bodyFailure IS NULL AND message.receivedDate >= :from
               AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= :now)
+              AND message.uid IS NOT NULL AND message.isRemoved = 0
               AND mailbox.uidValidity IS NOT NULL) AS wanted
             FROM message JOIN mailbox ON mailbox.id = message.mailboxId
             WHERE mailbox.accountId = :account
@@ -471,8 +476,11 @@ extension MailDatabase {
 
   /// Deletes one message (the server says it no longer exists). By identifier rather than UID,
   /// so a message stored since with the same UID (after a mailbox reset) is never touched.
+  /// Its pending operations are settled as ``removeMessages(uids:in:syncState:)`` describes,
+  /// in the same transaction.
   package func removeMessage(_ message: MessageID) async throws {
     try await writer.write { db in
+      try Self.settleOperations(ofGoneMessage: message.rawValue, db)
       try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message.rawValue])
     }
   }

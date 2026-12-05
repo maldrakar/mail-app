@@ -156,9 +156,11 @@ extension MailEngine {
         continue
       }
       var comparison = MailboxComparison(
-        path: mailbox.path, role: local.mailbox.role, storedCount: local.totalCount,
+        path: mailbox.path, role: local.mailbox.role, storedCount: local.identifiedCount,
         serverCount: status.messageCount, differences: [])
-      if local.totalCount != status.messageCount { comparison.differences.append(.countDiffers) }
+      if local.identifiedCount != status.messageCount {
+        comparison.differences.append(.countDiffers)
+      }
       let state = try await database.syncState(of: local.id)
       if let validity = state.uidValidity, MailboxValidity(uidValidity: validity) != status.validity
       {
@@ -195,7 +197,7 @@ extension MailEngine {
 
   private static func missingOnServer(_ local: MailboxSummary) -> MailboxComparison {
     MailboxComparison(
-      path: local.mailbox.path, role: local.mailbox.role, storedCount: local.totalCount,
+      path: local.mailbox.path, role: local.mailbox.role, storedCount: local.identifiedCount,
       serverCount: nil, differences: [.missingOnServer])
   }
 }

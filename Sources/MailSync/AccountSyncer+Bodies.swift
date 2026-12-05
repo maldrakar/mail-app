@@ -410,16 +410,18 @@ extension AccountSyncer {
     _ target: BodyTarget, on session: any MailProviderSession, into bodies: BodyStore,
     opened: Bool, progress: ((Int64) -> Void)?
   ) async throws -> MessageBody {
-    guard let validity = target.uidValidity else {
+    // The store queues only messages with a UID, and an on-demand fetch of one without is
+    // refused before (`SyncEngine.body(of:progress:)`).
+    guard let validity = target.uidValidity, let uid = target.uid else {
       throw BodyDownloadFailure(
         error: MailProviderError(
-          .permanent, "the message's mailbox was never synchronised", sessionEnded: false),
+          .permanent, "the message has no UID in its mailbox", sessionEnded: false),
         received: 0)
     }
     var writer = try bodies.beginWrite(target.messageID, of: target.accountID)
     do {
       try await session.fetchBody(
-        in: target.mailboxPath, validity: MailboxValidity(uidValidity: validity), uid: target.uid
+        in: target.mailboxPath, validity: MailboxValidity(uidValidity: validity), uid: uid
       ) { stream in
         for try await chunk in stream {
           try Task.checkCancellation()
