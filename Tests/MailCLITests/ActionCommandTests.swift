@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import MailModel
 import MailProvider
 import MailProviderTestSupport
@@ -522,6 +523,65 @@ struct ActionCommandTests {
     #expect(bob.uids(in: "INBOX").count == 1, "bob's second message stays")
     #expect(bob.uids(in: "Deleted").isEmpty)
     #expect(try await ids(harness, "bob@example.test")["Message 1"] == nil)
+  }
+
+  /// Runs a delete in two parts whose second part fails: another process syncs, so the first
+  /// part is recorded and left to it (waiting on the clock for the send lock); meanwhile
+  /// another process holds a write transaction, so the second part finds the database busy.
+  private func deleteFailingInItsSecondPart(_ harness: Harness, _ arguments: [String]) async throws
+    -> Harness.Result
+  {
+    let lock = try DataDirectoryLock(directory: harness.dataDirectory)
+    defer { lock.release() }
+    harness.setBusyTimeout(0.02)
+    defer { harness.setBusyTimeout(MailDatabase.busyTimeout) }
+    let running = Task { await harness.run(arguments) }
+    await harness.clock.waitForSleepers(1)
+    let finish = DispatchSemaphore(value: 0)
+    defer { finish.signal() }
+    let file = harness.databaseFile
+    let holding = await withCheckedContinuation { (began: CheckedContinuation<Bool, Never>) in
+      Thread {
+        guard let writer = try? DatabaseQueue(path: file.path) else {
+          began.resume(returning: false)
+          return
+        }
+        try? writer.inDatabase { db in
+          do {
+            try db.execute(sql: "BEGIN IMMEDIATE")
+          } catch {
+            began.resume(returning: false)
+            return
+          }
+          began.resume(returning: true)
+          finish.wait()
+          try db.execute(sql: "ROLLBACK")
+        }
+      }.start()
+    }
+    #expect(holding, "another process holds a write transaction")
+    harness.clock.advance(by: .seconds(3))
+    return await running.value
+  }
+
+  /// When the second part of a delete fails, the first stays recorded; the line naming the
+  /// messages not changed is an error, on standard error.
+  @Test func aFailedSecondPartIsReportedOnStandardError() async throws {
+    let alice = server()
+    let bob = server(mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let a = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    let b = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+
+    let result = try await deleteFailingInItsSecondPart(harness, ["delete", "--for-good", a, b])
+    #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")
+    #expect(result.errors.contains("Not recorded: message \(b)."), "\(result.errors)")
+    #expect(!result.output.contains("Not recorded"), "\(result.output)")
+    #expect(result.output.contains("Moved 1 message to the Trash."), "\(result.output)")
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
+    #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 0)
+    #expect(try await ids(harness, "bob@example.test")["Message 1"] == b)
+    #expect(!wrote(alice) && !wrote(bob))
   }
 
   @Test func aMarkedTrashWinsOverTrashOption() async throws {
