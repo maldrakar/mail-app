@@ -126,6 +126,24 @@
       )
     }
 
+    /// An invalid UTF-32 code unit (a surrogate, a value beyond U+10FFFF, or one cut off at the
+    /// end) is one U+FFFD, as an invalid code unit is in UTF-16.
+    @Test func anInvalidUTF32CodeUnitIsOneReplacementCharacter() {
+      let replaced: [(bytes: [UInt8], charset: String, text: String)] = [
+        ([0, 0x11, 0, 0], "UTF-32", "\u{FFFD}"),
+        ([0xFF, 0xFF, 0xFF, 0xFF], "UTF-32", "\u{FFFD}"),
+        ([0, 0, 0xD8, 0], "UTF-32", "\u{FFFD}"),
+        ([0, 0, 0, 0x41, 0x7F, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0x42], "UTF-32BE", "A\u{FFFD}B"),
+        ([0x41, 0, 0, 0, 0, 0, 0x11, 0, 0x42, 0, 0, 0], "UTF-32LE", "A\u{FFFD}B"),
+        ([0xFF, 0xFE, 0, 0, 0, 0, 0x11, 0, 0x41, 0, 0, 0], "UTF-32", "\u{FFFD}A"),
+        ([0, 0, 0, 0x41, 0, 0x11, 0, 0, 0, 0x01, 0xF6], "UTF-32", "A\u{FFFD}\u{FFFD}"),
+        ([0, 0, 0, 0x1B, 0, 0x11, 0, 0, 0, 0x01, 0xF6, 0x00], "UTF-32", "\u{FFFD}\u{FFFD}😀"),
+      ]
+      for (bytes, charset, text) in replaced {
+        #expect(decoder.decode(bytes, charset: charset) == text, "\(charset) \(bytes)")
+      }
+    }
+
     /// US-ASCII under a name the built-in tables lack refuses eight-bit bytes, as the built-in
     /// US-ASCII does, rather than reading them as Latin-1 with C1 controls.
     @Test func asciiRefusesEightBitBytes() {
