@@ -448,6 +448,29 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
     #expect(plain.problems == [.unknownCharset("X-Reversed")])
   }
 
+  @Test func headerFieldTextAndTheMessageAgreeOnAdditionalCharsets() throws {
+    struct Reversed: CharsetDecoder {
+      func decode(_ bytes: [UInt8], charset: String) -> String? {
+        guard charset.lowercased() == "x-reversed" else { return nil }
+        return String(decoding: bytes.reversed(), as: UTF8.self)
+      }
+    }
+    let parsed = MessageParser(additionalCharsets: Reversed()).parse(
+      message(
+        """
+        X-Note: =?x-reversed?Q?olleh?= there
+        Content-Type: text/plain
+
+        x
+        """))
+    let field = try #require(parsed.headerFields(named: "x-note").first)
+    #expect(parsed.header("X-Note") == "hello there")
+    #expect(parsed.text(of: field) == "hello there")
+    #expect(field.text(additionalCharsets: Reversed()) == "hello there")
+    // The bare field knows the built-in charsets only, as its documentation says.
+    #expect(field.text == "=?x-reversed?Q?olleh?= there")
+  }
+
   @Test func addressListsWithGroupsCommentsAndEncodedNames() {
     let parsed = parse(
       message(

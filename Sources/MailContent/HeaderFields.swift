@@ -13,7 +13,18 @@ public struct HeaderField: Sendable, Hashable {
   }
 
   /// The value unfolded, with RFC 2047 encoded-words decoded and outer white space trimmed.
-  public var text: String { HeaderText.decode(rawValue).trimmingASCIIWhitespace() }
+  ///
+  /// Decodes words in the built-in charsets only (``CharsetDecoder`` lists them); a word in any
+  /// other charset stays as written, even when the message was parsed with an additional
+  /// decoder. ``ReadableMessage/text(of:)`` decodes with the parser's additional decoder, as
+  /// ``ReadableMessage/header(_:)`` does.
+  public var text: String { text(additionalCharsets: nil) }
+
+  /// The value unfolded, with RFC 2047 encoded-words decoded (in the built-in charsets, then
+  /// with `additionalCharsets`) and outer white space trimmed.
+  public func text(additionalCharsets: (any CharsetDecoder)?) -> String {
+    HeaderText.decode(rawValue, additional: additionalCharsets).trimmingASCIIWhitespace()
+  }
 }
 
 /// A header block's fields as byte ranges of the source, and where the body after it starts.

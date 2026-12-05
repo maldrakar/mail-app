@@ -63,6 +63,25 @@ import Testing
     #expect(decode("a=b?c") == "a=b?c")
   }
 
+  @Test func wordsThatCannotBeDecodedKeepTheWhiteSpaceAroundThem() {
+    struct Refusing: CharsetDecoder {
+      func decode(_ bytes: [UInt8], charset: String) -> String? { nil }
+    }
+    func decode(_ text: String) -> String {
+      HeaderText.decode(Array(text.utf8), additional: Refusing())
+    }
+    // The additional decoder is asked, refuses, and the words stay as written.
+    #expect(decode("=?x-no?q?a?= =?x-no?q?b?= c") == "=?x-no?q?a?= =?x-no?q?b?= c")
+    #expect(decode("=?x-no?q?a?=\r\n =?x-no?q?b?=") == "=?x-no?q?a?= =?x-no?q?b?=")
+    #expect(decode("=?x-no?q?a?= =?utf-8?q?b?=") == "=?x-no?q?a?= b")
+    #expect(decode("=?utf-8?q?a?= =?x-no?q?b?=") == "a =?x-no?q?b?=")
+    #expect(decode("=?utf-8?q?a?= =?x-no?q?b?= =?utf-8?q?c?=") == "a =?x-no?q?b?= c")
+    // Built-in charsets: joined bytes that are invalid keep the space too.
+    #expect(self.decode("=?utf-8?q?ok?= =?utf-8?B?/w==?=") == "=?utf-8?q?ok?= =?utf-8?B?/w==?=")
+    // Decoded neighbours still lose it.
+    #expect(decode("=?utf-8?q?a?= =?utf-8?q?b?= =?iso-8859-1?q?c?=") == "abc")
+  }
+
   @Test func languageSuffixAndAliasesAreAccepted() {
     #expect(decode("=?UTF-8*ru?Q?=D0=B4=D0=B0?=") == "да")
     #expect(decode("=?cp1251?Q?=E4=E0?=") == "да")

@@ -75,7 +75,13 @@ public struct ReadableMessage: Sendable {
     guard let field = headerFields.first(where: { $0.name.lowercased() == key }) else {
       return nil
     }
-    return HeaderText.decode(field.rawValue, additional: additional).trimmingASCIIWhitespace()
+    return text(of: field)
+  }
+
+  /// The decoded text of a header field, with the parser's additional charset decoder (unlike
+  /// ``HeaderField/text``, which knows the built-in charsets only).
+  public func text(of field: HeaderField) -> String {
+    field.text(additionalCharsets: additional)
   }
 
   /// The header fields named `name` (in any case), in order.
