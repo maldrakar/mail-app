@@ -116,9 +116,15 @@ import Testing
   }
 
   /// The most steps the first pass may take per input byte, and the most bytes the first pass
-  /// and the whole sanitiser may write per input byte, whatever the input.
+  /// and the whole sanitiser may write per input byte, whatever the input. Measured worst
+  /// cases, among the hostile shapes and floods of every formatting element with every block:
+  /// 3.9 steps per byte (`<a><b><p>` repeated); the first pass writes 5.5 bytes per byte for
+  /// formatting elements reopened in each new paragraph (`<b><p>` or `<a><b><p>` repeated:
+  /// every element gets the normaliser's prefix and an end tag, and the formatting elements are
+  /// opened again in each paragraph), 3.67 for a flood of `<a>` or `<a><p>`, 3.0 for one of
+  /// `<p>`; the sanitiser writes at most 3.5.
   static let stepsPerByte = 4
-  static let normalizedBytesPerByte = 3
+  static let normalizedBytesPerByte = 6
   static let sanitisedBytesPerByte = 4
 
   /// The guard against work more than linear in the input, without timing anything: for every

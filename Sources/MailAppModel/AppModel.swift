@@ -80,6 +80,9 @@ public final class AppModel {
   @ObservationIgnored private var statusTask: Task<Void, Never>?
   /// Hand each account's mailboxes over to ``mailboxes``, one task per account.
   @ObservationIgnored private var mailboxTasks: [AccountID: Task<Void, Never>] = [:]
+  /// Whether the copies of opened attachments that an earlier run left were removed, once this
+  /// model first held the store's lock.
+  @ObservationIgnored private var removedLeftoverCopies = false
 
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
@@ -128,6 +131,12 @@ public final class AppModel {
     syncState = .starting
     do {
       try await engine.start()
+      if !removedLeftoverCopies {
+        // The lock is this copy of the app's now: what an earlier run left (one that did not
+        // quit normally, or quit without the lock) is nobody's.
+        removedLeftoverCopies = true
+        await reader.copies.removeLeftoversAwayFromCaller()
+      }
       syncState = .running
     } catch DataDirectoryLockError.busy {
       syncState = .busy(
@@ -185,10 +194,16 @@ public final class AppModel {
     reader.show(id)
   }
 
-  /// Removes the temporary copies of opened attachments. The app calls it when it quits; the
-  /// store's open removes those an earlier run left.
+  /// Removes the temporary copies of opened attachments; the app calls it when it quits. While
+  /// this model holds the store's lock (sync runs), every copy goes; otherwise another copy of
+  /// the app may hold it and use the copies it opened, so only this model's own go. The first
+  /// start of sync removes those an earlier run left.
   public func removeOpenedAttachmentCopies() {
-    reader.removeTemporaryCopies()
+    if syncState == .running {
+      reader.removeTemporaryCopies()
+    } else {
+      reader.copies.removeOwn()
+    }
   }
 
   /// A new, empty form to add an account with.
@@ -211,10 +226,7 @@ public final class AppModel {
     } else {
       storeState = .opening
       let environment = environment
-      let copies = reader.copies
       task = Task {
-        // What an earlier run of the app left (one that did not quit normally).
-        await copies.removeAllAwayFromCaller()
         let database = try await environment.openDatabase()
         return MailEngine(
           database: database, credentialStore: environment.credentialStore,

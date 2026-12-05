@@ -164,6 +164,66 @@ import Testing
     #expect(names().isEmpty)
   }
 
+  /// The file is prepared (marked) once it exists, before anything is written to it and before
+  /// it has its final name; a failure to prepare it fails the save, with nothing left behind.
+  @Test func theFileIsPreparedBeforeItHasItsName() throws {
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("notes.txt")
+    let folder = folder
+    var prepared = 0
+    try AttachmentFile.create(
+      at: file, from: { pieces },
+      preparing: { descriptor in
+        prepared += 1
+        var status = stat()
+        #expect(fstat(descriptor, &status) == 0)
+        #expect(status.st_size == 0)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        #expect(names.count == 1)
+        #expect(!names.contains("notes.txt"))
+      })
+    #expect(prepared == 1)
+    #expect(try Data(contentsOf: file) == content)
+
+    struct Refused: Error, Equatable {}
+    let other = folder.appendingPathComponent("other.txt")
+    #expect(throws: Refused()) {
+      try AttachmentFile.create(at: other, from: { pieces }, preparing: { _ in throw Refused() })
+    }
+    // Directly under the final name too (no hard links).
+    #expect(throws: Refused()) {
+      try AttachmentFile.create(
+        at: other, from: { pieces }, link: { _, _ in ENOTSUP },
+        preparing: { _ in
+          if !FileManager.default.fileExists(atPath: other.path) { return }
+          throw Refused()
+        })
+    }
+    #expect(names() == ["notes.txt"])
+  }
+
+  /// A file that took the name of the one created is never deleted in its place: the one
+  /// created is compared while it is still open.
+  @Test func aFileThatReplacedTheCreatedOneIsNotRemoved() throws {
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("notes.txt")
+    let theirs = folder.appendingPathComponent("theirs.txt")
+    #expect(FileManager.default.createFile(atPath: file.path, contents: Data("ours".utf8)))
+    #expect(FileManager.default.createFile(atPath: theirs.path, contents: Data("theirs".utf8)))
+    let descriptor = open(file.path, O_RDONLY | O_CLOEXEC)
+    try #require(descriptor >= 0)
+    defer { _ = close(descriptor) }
+    #expect(rename(theirs.path, file.path) == 0)
+    AttachmentFile.removeIfOpen(file, descriptor)
+    #expect(try Data(contentsOf: file) == Data("theirs".utf8))
+
+    let ours = open(file.path, O_RDONLY | O_CLOEXEC)
+    try #require(ours >= 0)
+    defer { _ = close(ours) }
+    AttachmentFile.removeIfOpen(file, ours)
+    #expect(names().isEmpty)
+  }
+
   /// A save cancelled while it writes deletes what it wrote.
   @Test func aCancelledSaveLeavesNothing() async throws {
     defer { try? FileManager.default.removeItem(at: folder) }

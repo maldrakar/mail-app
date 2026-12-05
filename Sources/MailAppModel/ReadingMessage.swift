@@ -97,7 +97,7 @@ public struct ReadingMessage: Sendable, Identifiable {
       blockedRemoteImages = 0
     }
     self.problems = problems
-    attachments = content.attachments.enumerated().map { AttachmentItem(index: $0, part: $1) }
+    attachments = opened.attachments.enumerated().map { AttachmentItem(index: $0, part: $1) }
   }
 
   /// Whether remote images were removed, so that the view says so and offers to load them.
@@ -174,7 +174,8 @@ public struct ReadingMessage: Sendable, Identifiable {
 public struct AttachmentItem: Sendable, Identifiable {
   /// Its position among the message's attachments.
   public let id: Int
-  /// A name safe to show and to use as a file name (``AttachmentNames/safeFileName(_:mediaType:)``).
+  /// A name safe to show and to use as a file name
+  /// (``AttachmentNames/safeFileName(_:index:mediaType:)``).
   public let name: String
   /// The media type in lower case.
   public let mediaType: String
@@ -189,7 +190,7 @@ public struct AttachmentItem: Sendable, Identifiable {
   init(index: Int, part: MessagePart) {
     id = index
     self.part = part
-    name = AttachmentNames.safeFileName(part.fileName, mediaType: part.mediaType)
+    name = AttachmentNames.safeFileName(part.fileName, index: index + 1, mediaType: part.mediaType)
     mediaType = part.mediaType
     size = part.estimatedSize
     opensInDefaultApp = !AttachmentNames.runsOrInstalls(name)

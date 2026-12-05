@@ -120,6 +120,10 @@ private struct Pass {
   let maximumNodes: Int
   var output: [UInt8] = []
   var depthLimitReached = false
+  /// The work done, for the tests that check it stays linear in the input. Every loop must add
+  /// its iterations here, above all every search over the open elements (`stack`,
+  /// `positions`) or the list of formatting elements (`formatting`, `markers`): a search that
+  /// does not count is one that could turn quadratic unnoticed.
   var steps = 0
   /// The nodes written: elements, attributes, runs of text, empty comments.
   var nodes = 0

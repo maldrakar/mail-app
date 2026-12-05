@@ -420,52 +420,14 @@ struct ReadingCommandTests {
     #expect(saved[0]["name"] as? String == "../../escape.txt", "the sender's name, exact")
   }
 
-  @Test func namesAreMadeSafe() {
-    let cases: [(String?, String)] = [
-      ("../../escape.txt", "escape.txt"),
-      ("/etc/passwd", "passwd"),
-      ("C:\\Windows\\evil.dll", "evil.dll"),
-      ("a\u{0}b.txt", "ab.txt"),
-      (".hidden", "hidden"),
-      ("...bashrc", "bashrc"),
-      ("report/", "attachment-3.pdf"),
-      ("..", "attachment-3.pdf"),
-      (". . .", "attachment-3.pdf"),
-      ("", "attachment-3.pdf"),
-      (nil, "attachment-3.pdf"),
-      ("\u{1B}[2J\u{7}", "[2J"),
-      ("name. . ", "name"),
-      ("  spaced.txt  ", "spaced.txt"),
-      ("a:b?c*d<e>f|g\"h.txt", "a_b_c_d_e_f_g_h.txt"),
-      ("\u{202E}fdp.exe", "fdp.exe"),
-      ("zero\u{200B}width\u{FEFF}.txt", "zerowidth.txt"),
-      ("CON", "_CON"), ("con.txt", "_con.txt"), ("Lpt9.log", "_Lpt9.log"), ("nul", "_nul"),
-      ("COM10.txt", "COM10.txt"), ("console.txt", "console.txt"),
-      ("Résumé.pdf", "Résumé.pdf"),
-      // Invisible characters and direction marks.
-      ("a\u{3164}b\u{115F}c\u{1160}d\u{FFA0}e.txt", "abcde.txt"),
-      ("tag\u{E0041}\u{E007F}s\u{180E}\u{061C}.txt", "tags.txt"),
-      ("\u{200E}l\u{200F}r\u{061C}m\u{00AD}.txt", "lrm.txt"),
-      ("\u{3164}", "attachment-3.pdf"),
-    ]
-    for (name, expected) in cases {
-      #expect(
-        AttachmentName.safe(name, index: 3, mediaType: "application/pdf") == expected,
-        "\(name.debugDescription)")
-    }
+  /// Each name is made safe by the core's cleaner (its cases are in `MailContentTests`), then
+  /// numbered where two would share one.
+  @Test func namesAreMadeSafeAndDistinct() {
     #expect(
-      AttachmentName.safe(nil, index: 1, mediaType: "application/x-unknown") == "attachment-1")
-    #expect(AttachmentName.safe(nil, index: 2, mediaType: "message/rfc822") == "attachment-2.eml")
-
-    let long = AttachmentName.safe(
-      String(repeating: "é", count: 300) + ".pdf", index: 1, mediaType: "application/pdf")
-    #expect(long.utf8.count <= AttachmentName.maximumBytes)
-    #expect(long.hasSuffix("é.pdf"))
-    let noExtension = AttachmentName.safe(
-      String(repeating: "日", count: 300), index: 1, mediaType: "application/pdf")
-    #expect(noExtension.utf8.count <= AttachmentName.maximumBytes)
-    #expect(noExtension.unicodeScalars.allSatisfy { $0 == "日" })
-
+      AttachmentName.names([
+        ("../../escape.txt", "text/plain"), (nil, "application/pdf"), ("\u{E000}", "image/png"),
+        ("CON.txt", "text/plain"),
+      ]) == ["escape.txt", "attachment-2.pdf", "attachment-3.png", "_CON.txt"])
     #expect(
       AttachmentName.names([
         ("same.txt", "text/plain"), ("SAME.txt", "text/plain"), ("same.txt", "text/plain"),
@@ -553,6 +515,63 @@ struct ReadingCommandTests {
       ])
   }
 
+  @Test func theQuarantineValueHasTheSystemsFormat() throws {
+    let id = try #require(UUID(uuidString: "A831AD01-9B94-4C04-870C-00B25346690B"))
+    #expect(
+      Quarantine.value(at: Date(timeIntervalSince1970: 1_796_449_282.7), id: id)
+        == "0081;6b13a402;mail-app;A831AD01-9B94-4C04-870C-00B25346690B")
+    #expect(
+      Quarantine.value(at: Date(timeIntervalSince1970: 255), id: id).hasPrefix("0081;000000ff;"))
+  }
+
+  #if canImport(Darwin)
+    /// The quarantine attribute of the file at `url`, if it has one.
+    func quarantine(_ url: URL) -> String? {
+      let size = getxattr(url.path, Quarantine.attribute, nil, 0, 0, XATTR_NOFOLLOW)
+      guard size > 0 else { return nil }
+      var bytes = [UInt8](repeating: 0, count: size)
+      let read = getxattr(url.path, Quarantine.attribute, &bytes, size, 0, XATTR_NOFOLLOW)
+      guard read == size else { return nil }
+      return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Every file written from a message carries macOS's quarantine: attachments saved, with
+    /// or without replacing a file, and what `show --output` writes, in every format.
+    @Test func filesWrittenFromAMessageAreQuarantined() async throws {
+      let body = multipartMessage(
+        html: "<p>Hello</p>",
+        attachments: [
+          TestAttachment(
+            name: "filename=\"run.command\"", type: "application/octet-stream",
+            content: Data("#!/bin/sh\n".utf8))
+        ])
+      let (harness, _) = try await synced([body])
+      let id = try await messageReference(harness, uid: 1)
+      let directory = harness.directory.appendingPathComponent("saved", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      let file = directory.appendingPathComponent("run.command")
+      let expected = #/0081;[0-9a-f]{8};mail-app;[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}/#
+
+      for arguments in [[], ["--force"]] {
+        let saved = await harness.run(
+          ["attachment", "save", id, "1", "--directory", directory.path] + arguments)
+        #expect(saved.status == 0, "\(saved.errors)")
+        let value = try #require(quarantine(file), "\(arguments)")
+        #expect(value.wholeMatch(of: expected) != nil, "\(value)")
+      }
+      for format in [[], ["--html"], ["--raw"]] {
+        let output = harness.directory.appendingPathComponent("shown-\(format.first ?? "text")")
+        for force in [[], ["--force"]] {
+          let shown = await harness.run(
+            ["show", id, "--output", output.path] + format + force, terminal: outputTerminal)
+          #expect(shown.status == 0, "\(shown.errors)")
+          let value = try #require(quarantine(output), "\(format) \(force)")
+          #expect(value.wholeMatch(of: expected) != nil, "\(value)")
+        }
+      }
+    }
+  #endif
+
   @Test func exitStatusesAreThoseOfShow() async throws {
     let body = multipartMessage(
       text: "One file.",
@@ -625,7 +644,8 @@ struct ReadingCommandTests {
     for (one, other) in [
       ("Straße.txt", "STRASSE.txt"), ("ﬁle.txt", "FILE.txt"), ("ﬁle.txt", "file.txt"),
       ("σοφός.txt", "ΣΟΦΌΣ.txt"), ("σοφός", "ΣΟΦΌΣ"), ("µ.txt", "μ.txt"), ("ſ.txt", "S.txt"),
-      ("Cafe\u{301}.txt", "CAFÉ.txt"), ("ＡＢ.txt", "ab.txt"),
+      ("Cafe\u{301}.txt", "CAFÉ.txt"), ("ＡＢ.txt", "ab.txt"), ("ẞ.txt", "ß.txt"),
+      ("ẞ.txt", "ss.txt"), ("STRAẞE", "strasse"),
     ] {
       #expect(AttachmentName.key(one) == AttachmentName.key(other), "\(one) and \(other)")
     }
@@ -638,7 +658,7 @@ struct ReadingCommandTests {
 
   @Test func numberedNamesStayWithinTheLimit() {
     for stem in [String(repeating: "a", count: 196), String(repeating: "é", count: 98)] {
-      let name = AttachmentName.safe(stem + ".pdf", index: 1, mediaType: "application/pdf")
+      let name = AttachmentName.names([(stem + ".pdf", "application/pdf")])[0]
       #expect(name.utf8.count == AttachmentName.maximumBytes)
       let names = AttachmentName.names(
         Array(repeating: (fileName: stem + ".pdf", mediaType: "application/pdf"), count: 12))
@@ -803,5 +823,98 @@ struct ReadingCommandTests {
       #expect(!text.contains(hidden), "\(hidden) in \(text.debugDescription)")
     }
     #expect(text == "visible\n\nshownone\n\nshowntwo\n\nend", "\(text.debugDescription)")
+  }
+
+  /// A declaration hides text only when a browser would apply it: a `;` inside quotes or
+  /// parentheses does not end a declaration, and a value that is not exactly one valid token
+  /// is ignored. Through `show`, after the sanitiser.
+  @Test func textTheHTMLOnlySeemsToHideIsShown() async throws {
+    let html = """
+      <p style='font-family:"a;display:none;b"'>quoted</p>\
+      <p style="font-size:0zz">unknownunit</p><p style="font-size:0x">badunit</p>\
+      <p style="font-size:0 0">twosizes</p><p style="opacity:0 0">twoopacities</p>\
+      <p style="font-size:0px">gonepx</p>\
+      <div style="font-size:0"><p style="font-size:medium">keyword</p>\
+      <p style="font-size:small">smallkeyword</p>\
+      <p style="font-size:calc(1em + 2px)">calculated</p>\
+      <p style="font-size:initial">initialsize</p>\
+      <p style="font-size:1em">relativeem</p><p style="font-size:50%">relativepercent</p></div>\
+      <div style="visibility:hidden"><p style="visibility:initial">initialvisibility</p></div>
+      """
+    let (harness, _) = try await synced([multipartMessage(html: html)])
+    let id = try await messageReference(harness, uid: 1)
+    let text = try #require(
+      try json(await harness.run(["show", id, "--json"]).output)["text"] as? String)
+    for shown in [
+      "quoted", "unknownunit", "badunit", "twosizes", "twoopacities", "keyword", "smallkeyword",
+      "calculated", "initialsize", "initialvisibility",
+    ] {
+      #expect(text.contains(shown), "\(shown) not in \(text.debugDescription)")
+    }
+    // A size relative to the parent's font is zero under a zero-sized parent, in WebKit too.
+    for hidden in ["gonepx", "relativeem", "relativepercent"] {
+      #expect(!text.contains(hidden), "\(hidden) in \(text.debugDescription)")
+    }
+  }
+
+  /// The inline-style reading on its own, without the sanitiser in front of it.
+  @Test func onlyValidDeclarationsHideText() {
+    let shown = [
+      #"<p style='font-family:"a;display:none;b"'>X</p>"#,
+      #"<p style="font-family:&quot;a;display:none;b&quot;">X</p>"#,
+      #"<p style="font-family:'a\';display:none;b'">X</p>"#,
+      #"<p style="background:url(a;display:none)">X</p>"#,
+      #"<p style="font-size:0zz">X</p>"#, #"<p style="font-size:0x">X</p>"#,
+      #"<p style="font-size:0 0">X</p>"#, #"<p style="font-size:0e">X</p>"#,
+      #"<p style="font-size:-0x">X</p>"#, #"<p style="opacity:0 0">X</p>"#,
+      #"<p style="opacity:0px">X</p>"#, #"<p style="display:none none">X</p>"#,
+      #"<p style="display:none important">X</p>"#, #"<p style="visibility:hidden 1">X</p>"#,
+      #"<div style="visibility:hidden"><p style="visibility:visible">X</p></div>"#,
+      // Under a zero-sized or invisible parent, any value that gives a size or visibility of
+      // its own shows the text again.
+      #"<div style="font-size:0"><p style="font-size:medium">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:xx-small">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:smaller">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:initial">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:revert">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:calc(1em + 2px)">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:max(1em, 2px)">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:var(--size)">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:12px">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:1rem">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:2vw">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:1lh">X</p></div>"#,
+      #"<div style="visibility:hidden"><p style="visibility:initial">X</p></div>"#,
+      #"<div style="visibility:hidden"><p style="visibility:revert">X</p></div>"#,
+      #"<div style="visibility:hidden"><p style="visibility:var(--v)">X</p></div>"#,
+    ]
+    for html in shown {
+      #expect(HTMLText.text(from: html).contains("X"), "\(html)")
+    }
+    let hidden = [
+      #"<p style="display:none">X</p>"#, #"<p style="DISPLAY : NONE ! important">X</p>"#,
+      #"<p style="color:red;display:none!IMPORTANT">X</p>"#, #"<p style="font-size:0">X</p>"#,
+      #"<p style="font-size:0.0em">X</p>"#, #"<p style="font-size:0PX">X</p>"#,
+      #"<p style="font-size:0%">X</p>"#, #"<p style="font-size:+.0e0rem">X</p>"#,
+      #"<p style="opacity:0">X</p>"#, #"<p style="opacity:0.0">X</p>"#,
+      #"<p style="opacity:0%">X</p>"#, #"<p style="opacity:-1">X</p>"#,
+      #"<p style="visibility:collapse">X</p>"#,
+      #"<p style="font-family:&quot;a;b&quot;;display:none">X</p>"#,
+      #"<div style="visibility:hidden"><p style="visibility:bogus">X</p></div>"#,
+      // Only `inherit`, `unset`, invalid values and sizes relative to a zero parent's font
+      // keep the parent's state.
+      #"<div style="visibility:hidden"><p style="visibility:inherit">X</p></div>"#,
+      #"<div style="visibility:hidden"><p style="visibility:unset">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:inherit">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:unset">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:bogus">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:1em">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:50%">X</p></div>"#,
+      #"<div style="font-size:0"><p style="font-size:2ex">X</p></div>"#,
+      #"<div style="font-size:12px"><p style="font-size:0em">X</p></div>"#,
+    ]
+    for html in hidden {
+      #expect(!HTMLText.text(from: html).contains("X"), "\(html)")
+    }
   }
 }

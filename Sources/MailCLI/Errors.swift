@@ -137,8 +137,8 @@ struct CLIError: Error, Hashable, Sendable {
       return CLIError(
         .network,
         "Some message headers in \(path) on \(server) are too large or unreadable (\(count) "
-          + "met in this pass, each ending the connection); what arrived is stored, and the "
-          + "next sync goes on with the rest.")
+          + "met in one fetch of headers, each ending the connection); what arrived is "
+          + "stored, and the next sync goes on with the rest.")
     case .listingWithoutInbox(let listed)?:
       let what: HumanText =
         switch listed {

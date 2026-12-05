@@ -2,6 +2,7 @@ import Dispatch
 import Foundation
 import MailContent
 import MailEngine
+import Synchronization
 
 #if canImport(Darwin)
   import Darwin
@@ -13,30 +14,16 @@ import MailEngine
 
 /// File names for attachments, which come from the sender.
 public enum AttachmentNames {
-  /// The longest file name, in UTF-8 bytes, that file systems take.
-  static let maximumBytes = 255
-
-  /// A file name made from the sender's `name` that names one file in a folder, visible, and
-  /// that shows what it is:
-  /// - control characters, Unicode format characters (bidirectional controls, zero-width
-  ///   characters) and line or paragraph separators become spaces, so the name cannot hide or
-  ///   reorder its extension; runs of white space become one space;
-  /// - path separators (`/`, `\` and `:`, which Finder shows as `/`) become `_`;
-  /// - leading dots (a hidden file, `.` and `..`) and white space, and trailing dots and white
-  ///   space, are removed;
-  /// - an empty result becomes "Attachment";
-  /// - a name without an extension gets the one of its media type, for a few common types
-  ///   (``extensions``);
-  /// - a name longer than 255 bytes is shortened, keeping its extension.
-  public static func safeFileName(_ name: String?, mediaType: String) -> String {
-    var text = ReadingMessage.displayText(name ?? "")
-    text = String(
-      text.unicodeScalars.map { "/\\:".unicodeScalars.contains($0) ? "_" : Character($0) })
-    while let first = text.first, first == "." || first == " " { text.removeFirst() }
-    while let last = text.last, last == "." || last == " " { text.removeLast() }
-    if text.isEmpty { text = "Attachment" }
-    if pathExtension(text) == nil, let known = extensions[mediaType] { text += "." + known }
-    return shortened(text)
+  /// A file name made from the sender's `name` for the `index`-th attachment of its message
+  /// (from 1), which names one file in a folder, visible, and shows what it is: the name the
+  /// command-line client saves it under (``MailContent/AttachmentFileName``: never a path,
+  /// hidden or reserved, nothing invisible that could hide or reorder its extension, at most
+  /// 200 bytes; `attachment-INDEX` when nothing is left), and then, when it has no extension,
+  /// the one of its media type for a few common types (``extensions``).
+  public static func safeFileName(_ name: String?, index: Int, mediaType: String) -> String {
+    let safe = AttachmentFileName.safe(name, index: index, mediaType: mediaType)
+    guard pathExtension(safe) == nil, let known = extensions[mediaType] else { return safe }
+    return safe + "." + known
   }
 
   /// The extensions given to a name that has none, by media type.
@@ -51,24 +38,6 @@ public enum AttachmentNames {
     guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return nil }
     let found = name[name.index(after: dot)...].lowercased()
     return found.isEmpty ? nil : found
-  }
-
-  /// `name` cut to ``maximumBytes`` bytes of UTF-8 on a character boundary, its extension
-  /// (up to 16 bytes) kept.
-  private static func shortened(_ name: String) -> String {
-    guard name.utf8.count > maximumBytes else { return name }
-    var stem = name
-    var suffix = ""
-    if let dot = name.lastIndex(of: "."), dot != name.startIndex {
-      let candidate = String(name[dot...])
-      if candidate.utf8.count <= 16 {
-        suffix = candidate
-        stem = String(name[..<dot])
-      }
-    }
-    while stem.utf8.count + suffix.utf8.count > maximumBytes { stem.removeLast() }
-    while let last = stem.last, last == "." || last == " " { stem.removeLast() }
-    return stem + suffix
   }
 
   /// The extensions of files that run programs or install or change something when opened,
@@ -265,10 +234,21 @@ final class FileWorkExecutor: TaskExecutor {
 
 /// The temporary copies of attachments opened in their default app: each in a folder of its
 /// own (mode 0700) under one folder in the app's container, written owner-only (0600) under
-/// its safe name; all removed when the app quits and when it starts next.
+/// its safe name.
+///
+/// Every copy of the app shares that folder, so only the one that holds the store's lock (the
+/// one that syncs) removes what others left: those of an earlier run once it has the lock
+/// (``removeLeftovers()``), and all of them when it quits; a copy of the app without the lock
+/// removes only its own (``removeOwn()``).
 final class AttachmentCopies: Sendable {
+  /// The name the folder had before it was kept out of Spotlight; a folder under that name
+  /// beside ``root`` is removed with the leftovers.
+  static let formerFolderName = "Opened Attachments"
+
   /// The folder holding every copy; `nil` when this app opens no attachments.
   let root: URL?
+  /// The names of the folders under ``root`` that this object made.
+  private let own = Mutex<Set<String>>([])
 
   init(root: URL?) {
     self.root = root
@@ -281,8 +261,11 @@ final class AttachmentCopies: Sendable {
     guard let root else {
       throw AttachmentFailure("Attachments cannot be opened here: the app has no folder for them.")
     }
+    let name = UUID().uuidString
+    // Noted before the folder exists, so that ``removeLeftovers()`` never takes it.
+    own.withLock { _ = $0.insert(name) }
     return try await FileWorkExecutor.run {
-      let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+      let folder = root.appendingPathComponent(name, isDirectory: true)
       try Self.makeOwnerOnlyFolder(root)
       try Self.makeOwnerOnlyFolder(folder)
       let file = folder.appendingPathComponent(item.name, isDirectory: false)
@@ -291,16 +274,45 @@ final class AttachmentCopies: Sendable {
     }
   }
 
-  /// Removes every copy. Safe to call at any time; a copy still open in another app is gone
-  /// for it too.
+  /// Removes every copy, those of other copies of the app included. Safe to call at any time;
+  /// a copy still open in another app is gone for it too.
   func removeAll() {
     guard let root else { return }
+    own.withLock { $0.removeAll() }
     try? FileManager.default.removeItem(at: root)
   }
 
-  /// ``removeAll()``, away from the caller's actor.
-  @concurrent func removeAllAwayFromCaller() async {
-    removeAll()
+  /// Removes the copies this object made, and only those.
+  func removeOwn() {
+    guard let root else { return }
+    let names = own.withLock { names in
+      defer { names.removeAll() }
+      return names
+    }
+    for name in names {
+      try? FileManager.default.removeItem(at: root.appendingPathComponent(name, isDirectory: true))
+    }
+  }
+
+  /// Removes every copy but those this object made (what an earlier run left), and the folder
+  /// under its former name.
+  func removeLeftovers() {
+    guard let root else { return }
+    let manager = FileManager.default
+    if root.lastPathComponent != Self.formerFolderName {
+      try? manager.removeItem(
+        at: root.deletingLastPathComponent().appendingPathComponent(
+          Self.formerFolderName, isDirectory: true))
+    }
+    let names = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+    for name in names where !own.withLock({ $0.contains(name) }) {
+      try? manager.removeItem(at: root.appendingPathComponent(name))
+    }
+  }
+
+  /// ``removeLeftovers()``, away from the caller's actor.
+  @concurrent func removeLeftoversAwayFromCaller() async {
+    removeLeftovers()
   }
 
   /// Creates `folder` owner-only, or makes an existing one owner-only.

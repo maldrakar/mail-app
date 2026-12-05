@@ -16,7 +16,7 @@ The command-line client on macOS is a first-class app, not a test tool: it grows
 |---|---------|--------|
 | 0 | Foundations: decisions accepted; repository, check script and CI in place | done |
 | 1 | Sync core: several IMAP accounts and their message bodies sync into a local store, checked against the server through the command-line client | done |
-| 2 | Read mail on macOS, and act on it: marking read, moving and deleting are sent to the server | not started |
+| 2 | Read mail on macOS, and act on it: marking read, moving and deleting are sent to the server | in progress: reading works in the command-line client and the macOS app; acting on mail is not built yet |
 | 3 | Compose and send | not started |
 | 4 | Smart inbox v1: built-in groups from rule-based signals | not started |
 | 5 | Sign-in for Google and Microsoft (OAuth), provider verification | not started |

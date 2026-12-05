@@ -42,7 +42,12 @@ public struct HTMLSanitizer: Sendable {
   /// cells with 16 attributes 1.1 KB per node; the 3.4 million elements that fit in 10 MB
   /// would take about 4 GB). At this limit, with ``defaultMaximumStyleBytes``, the largest
   /// peak measured is 570 MB: 400,000 nodes of text kept apart, then a 255 KB `style`
-  /// attribute of commas (`docs/known-limitations.md` lists the other shapes). Newsletters
+  /// attribute of commas (`docs/known-limitations.md` lists the other shapes). That input
+  /// leaves most of the 10 MB unused; filling the rest (about 7.7 MB) with `"` in an attribute
+  /// or `&` in text, which every serialisation escapes (`&quot;`, `&amp;`: up to 6 bytes per
+  /// byte, in the first pass's output and again in the sanitised output, whose buffer may hold
+  /// twice that while it grows), adds about 200 MB: a worst case of about 800 MB, computed,
+  /// not measured. Newsletters
   /// stay under it up to the 10 MB input limit: one laid out with tables, inline styles and
   /// links has about 38,000 nodes per MB (9 MB: 342,369 nodes, 449 MB).
   public static let defaultMaximumNodes = 400_000
@@ -105,7 +110,7 @@ public struct HTMLSanitizer: Sendable {
       let depthLimitReached = normalized.depthLimitReached || builder.depthLimitReached
       return SanitizedHTML(
         html: try Self.serialise(output),
-        blockedRemoteImages: builder.blockedRemoteImages,
+        blockedRemoteImages: builder.blockedRemoteImages, inlineImages: builder.inlineImages,
         problems: (depthLimitReached ? [.depthLimitReached] : [])
           + (builder.styleTooLarge ? [.styleTooLarge] : []))
     } catch {
@@ -130,7 +135,7 @@ public struct HTMLSanitizer: Sendable {
     } catch {
       html = ""
     }
-    return SanitizedHTML(html: html, blockedRemoteImages: 0, problems: [problem])
+    return SanitizedHTML(html: html, blockedRemoteImages: 0, inlineImages: [], problems: [problem])
   }
 
   private static func serialise(_ document: Document) throws -> String {
@@ -153,6 +158,13 @@ public struct SanitizedHTML: Sendable, Hashable {
   /// drops the markers and counts nothing for them, as it can no longer tell them from a
   /// sender's.
   public let blockedRemoteImages: Int
+  /// The `cid:` addresses (RFC 2392) of the images the document shows in place, as written in
+  /// it: `img` sources, and images of `background` and `background-image` in `style`
+  /// attributes. Images of `<style>` elements are not among them, as their rules may match
+  /// nothing. The same whether remote images are kept or not; empty when the result is text
+  /// (``SanitizerProblem/inputTooLarge`` and the like). Give it to
+  /// ``ReadableMessage/parts(showing:)`` to know which parts to list as attachments.
+  public let inlineImages: Set<String>
   /// What limited the result; empty when the whole HTML was sanitised.
   public let problems: [SanitizerProblem]
 
@@ -204,6 +216,12 @@ private struct CleanTreeBuilder {
   }
 
   var blockedRemoteImages: Int { blockedImages + css.blockedRemoteImages }
+
+  /// The `cid:` addresses of the `img` sources kept.
+  private(set) var imageSources: Set<String> = []
+
+  /// The `cid:` addresses of the images the document shows in place (``SanitizedHTML/inlineImages``).
+  var inlineImages: Set<String> { imageSources.union(css.backgroundImages) }
 
   mutating func build(from source: Document) throws -> Document {
     let output = Document.createShell("")
@@ -314,6 +332,7 @@ private struct CleanTreeBuilder {
         switch URLFilter.image(value) {
         case .local(let address):
           try copy.attr(key, address)
+          if URLFilter.scheme(of: address) == "cid" { imageSources.insert(address) }
         case .remote(let address):
           if css.remoteImagesAllowed {
             try copy.attr(key, address)
