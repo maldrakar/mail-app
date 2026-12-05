@@ -42,6 +42,9 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-asn1.git", from: "1.0.0"),
     // Argument parsing for the command-line client. Apache-2.0.
     .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
+    // HTML parsing for the sanitiser (0021). MIT. Pinned exactly and upgraded deliberately, like
+    // swift-nio-imap (0016), with the sanitiser's tests as the check.
+    .package(url: "https://github.com/scinfu/SwiftSoup.git", exact: "2.14.5"),
   ],
   targets: [
     // The command-line client: a thin entry point over MailCLI.
@@ -93,11 +96,14 @@ let package = Package(
       dependencies: ["MailModel", "MailProvider", "MailStore"],
       swiftSettings: strictSettings
     ),
-    // Reading a stored message (0021): MIME parsing, transfer encodings, charsets, header text.
-    // Portable, no Apple API and no NIO.
+    // Reading a stored message (0021): MIME parsing, transfer encodings, charsets, header text,
+    // HTML sanitising. Portable, no Apple API and no NIO.
     .target(
       name: "MailContent",
-      dependencies: ["MailModel"],
+      dependencies: [
+        "MailModel",
+        .product(name: "SwiftSoup", package: "SwiftSoup"),
+      ],
       swiftSettings: strictSettings
     ),
     .target(
@@ -209,7 +215,11 @@ let package = Package(
     ),
     .testTarget(
       name: "MailContentTests",
-      dependencies: ["MailContent", "MailModel"],
+      dependencies: [
+        "MailContent", "MailModel",
+        // To parse the sanitiser's output again and check the tree.
+        .product(name: "SwiftSoup", package: "SwiftSoup"),
+      ],
       swiftSettings: strictSettings
     ),
     .testTarget(
