@@ -148,6 +148,18 @@ struct FailingReadsStore: CredentialStore {
   func deleteSecret(for account: AccountID) async throws {
     try await base.deleteSecret(for: account)
   }
+
+  func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
+    throw failure
+  }
+
+  func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    try await base.setSeparateOutgoingSecret(secret, for: account)
+  }
+
+  func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+    try await base.deleteSeparateOutgoingSecret(for: account)
+  }
 }
 
 /// A command-line client wired to fake servers (by email address), an in-memory credential

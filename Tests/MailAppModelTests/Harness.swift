@@ -100,12 +100,18 @@ struct CheckingProvider: MailProvider {
 
 /// An in-memory credential store that tells what it holds, and whose writes can be made to fail.
 final class RecordingCredentialStore: CredentialStore {
-  private let state = Mutex((secrets: [AccountID: AccountSecret](), failsWrites: false))
+  private let state = Mutex(
+    (
+      secrets: [AccountID: AccountSecret](), outgoing: [AccountID: AccountSecret](),
+      failsWrites: false
+    ))
   /// Every write of a secret passes it first: closed, it holds them.
   let writes = Gate()
 
-  /// Every stored secret.
+  /// Every stored account's secret.
   var secrets: [AccountID: AccountSecret] { state.withLock { $0.secrets } }
+  /// Every stored separate outgoing secret.
+  var outgoingSecrets: [AccountID: AccountSecret] { state.withLock { $0.outgoing } }
 
   /// Makes storing secrets fail (`true`) or work again.
   func failWrites(_ fail: Bool) { state.withLock { $0.failsWrites = fail } }
@@ -123,7 +129,26 @@ final class RecordingCredentialStore: CredentialStore {
   }
 
   func deleteSecret(for account: AccountID) async throws {
-    _ = state.withLock { $0.secrets.removeValue(forKey: account) }
+    state.withLock {
+      $0.secrets[account] = nil
+      $0.outgoing[account] = nil
+    }
+  }
+
+  func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
+    state.withLock { $0.outgoing[account] }
+  }
+
+  func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    await writes.pass()
+    try state.withLock { state in
+      if state.failsWrites { throw CredentialStoreError.failed("writes fail in this test") }
+      state.outgoing[account] = secret
+    }
+  }
+
+  func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+    state.withLock { $0.outgoing[account] = nil }
   }
 }
 

@@ -15,8 +15,10 @@
   /// `useDataProtectionKeychain: false` and `synchronizable: false`, which on macOS selects the
   /// login keychain.
   public struct KeychainConfiguration: Hashable, Sendable {
-    /// The item's service attribute (`kSecAttrService`); one service holds one item per
-    /// account. The account attribute is the account's identifier.
+    /// The items' service attribute (`kSecAttrService`); one service holds an account's items
+    /// (its secret, and its separate outgoing secret when it has one). The account attribute
+    /// is the account's identifier, followed by
+    /// ``KeychainCredentialStore/outgoingAccountSuffix`` for the outgoing secret.
     public var service: String
     /// The keychain access group (`kSecAttrAccessGroup`) to keep items in, for sharing between
     /// the apps of one team; `nil` uses the app's default group. Must be one of the app's
@@ -44,12 +46,21 @@
     }
   }
 
-  /// A ``MailCredentials/CredentialStore`` backed by the system Keychain (0012): one generic
-  /// password item per account, under the configured service.
+  /// A ``MailCredentials/CredentialStore`` backed by the system Keychain (0012): generic password
+  /// items under the configured service, one per account for its secret and, when the account
+  /// has one, a second for its separate outgoing secret.
   ///
   /// Items are readable after the device's first unlock (`kSecAttrAccessibleAfterFirstUnlock`),
   /// so background sync works while the device is locked. Secrets are never logged; errors carry
   /// the OSStatus and the system's message for it only.
+  ///
+  /// ## The account's items
+  /// Both items have the same class, service, access group, synchronizable attribute and
+  /// accessibility; only the account attribute (`kSecAttrAccount`) and the label tell them
+  /// apart. The account's secret is under the account's identifier (a UUID string), as it
+  /// always was; the separate outgoing secret is under the identifier followed by
+  /// ``outgoingAccountSuffix``, which no identifier contains, so neither item is ever found for
+  /// the other or for another account.
   ///
   /// ## One kind of item
   /// ``KeychainConfiguration/synchronizable`` is app-wide configuration, not a per-call choice.
@@ -61,6 +72,10 @@
   /// file-based login keychain (``KeychainConfiguration/useDataProtectionKeychain`` `false`)
   /// there is only one kind.
   public struct KeychainCredentialStore: CredentialStore {
+    /// What follows the account's identifier in the account attribute of the item that holds
+    /// its separate outgoing secret.
+    public static let outgoingAccountSuffix = "/outgoing"
+
     /// Where items are kept.
     public let configuration: KeychainConfiguration
 
@@ -70,7 +85,61 @@
     }
 
     public func secret(for account: AccountID) async throws -> AccountSecret? {
-      var query = baseQuery(account)
+      try read(.account(account))
+    }
+
+    public func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+      try write(secret, .account(account))
+    }
+
+    /// Removes the account's items of the configured kind, the separate outgoing secret's
+    /// first; items of the other kind stay.
+    public func deleteSecret(for account: AccountID) async throws {
+      try delete(.outgoing(account))
+      try delete(.account(account))
+    }
+
+    public func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
+      try read(.outgoing(account))
+    }
+
+    public func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID)
+      async throws
+    {
+      try write(secret, .outgoing(account))
+    }
+
+    public func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+      try delete(.outgoing(account))
+    }
+
+    /// One of an account's items.
+    private enum Item {
+      /// The account's secret.
+      case account(AccountID)
+      /// The account's separate outgoing secret.
+      case outgoing(AccountID)
+
+      /// The item's account attribute.
+      var key: String {
+        switch self {
+        case .account(let account): account.description
+        case .outgoing(let account):
+          account.description + KeychainCredentialStore.outgoingAccountSuffix
+        }
+      }
+
+      /// The item's label, which Keychain Access shows.
+      var label: String {
+        switch self {
+        case .account(let account): "Mail account \(account)"
+        case .outgoing(let account): "Mail account \(account) (outgoing server)"
+        }
+      }
+    }
+
+    private func read(_ item: Item) throws -> AccountSecret? {
+      var query = baseQuery(item)
       query[kSecReturnData] = true
       query[kSecMatchLimit] = kSecMatchLimitOne
       var result: CFTypeRef?
@@ -86,9 +155,9 @@
       return secret
     }
 
-    public func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    private func write(_ secret: AccountSecret, _ item: Item) throws {
       let data = secret.keychainData()
-      let query = baseQuery(account)
+      let query = baseQuery(item)
       var attributes: [CFString: Any] = [kSecValueData: data]
       if configuration.useDataProtectionKeychain {
         attributes[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
@@ -96,28 +165,27 @@
       // Update in place, so a failure never leaves the account without its old secret.
       let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
       if updated == errSecItemNotFound {
-        var item = query
-        item.merge(attributes) { _, new in new }
-        item[kSecAttrLabel] = "Mail account \(account)"
-        try Self.check(SecItemAdd(item as CFDictionary, nil), "adding")
+        var added = query
+        added.merge(attributes) { _, new in new }
+        added[kSecAttrLabel] = item.label
+        try Self.check(SecItemAdd(added as CFDictionary, nil), "adding")
       } else {
         try Self.check(updated, "updating")
       }
     }
 
-    /// Removes the account's item of the configured kind; an item of the other kind stays.
-    public func deleteSecret(for account: AccountID) async throws {
-      let status = SecItemDelete(baseQuery(account) as CFDictionary)
+    private func delete(_ item: Item) throws {
+      let status = SecItemDelete(baseQuery(item) as CFDictionary)
       if status == errSecItemNotFound { return }
       try Self.check(status, "removing")
     }
 
-    /// The query for the account's item of the configured kind.
-    private func baseQuery(_ account: AccountID) -> [CFString: Any] {
+    /// The query for the item of the configured kind.
+    private func baseQuery(_ item: Item) -> [CFString: Any] {
       var query: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword,
         kSecAttrService: configuration.service,
-        kSecAttrAccount: account.description,
+        kSecAttrAccount: item.key,
         kSecUseDataProtectionKeychain: configuration.useDataProtectionKeychain,
       ]
       // The file-based keychain has no synchronizable items and ignores the attribute in
