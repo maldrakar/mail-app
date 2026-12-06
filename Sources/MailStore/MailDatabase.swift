@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import MailModel
+import Synchronization
 
 /// The local mail store: accounts, mailboxes with their sync state, and message headers.
 ///
@@ -17,6 +18,9 @@ import MailModel
 public final class MailDatabase: Sendable {
   /// The underlying database. Internal so that tests can inspect it.
   let writer: any DatabaseWriter
+  /// Called at the end of every outbox transition's transaction; what it throws rolls the
+  /// transition back. For tests.
+  let outboxTestHook = Mutex<(@Sendable (OutboxTransition) throws -> Void)?>(nil)
 
   private init(writer: any DatabaseWriter) throws {
     self.writer = writer
@@ -146,15 +150,47 @@ public final class MailDatabase: Sendable {
     }
   }
 
-  /// Deletes an account with all its mailboxes, messages, pending operations and undone
-  /// actions. Does nothing if it is not stored.
+  /// Deletes an account with all its mailboxes, messages, pending operations, undone actions,
+  /// drafts and sending settings, unless its outbox holds unsent mail. Does nothing if it is not
+  /// stored.
+  ///
+  /// Same as ``deleteAccount(_:discardingUnsentMail:)`` without the user's consent to discard
+  /// unsent mail.
+  ///
+  /// - Throws: ``MailModel/OutgoingMailError/unsentMail(_:count:)`` when the account's outbox
+  ///   holds unsent mail; nothing is deleted then.
   public func deleteAccount(_ id: AccountID) async throws {
+    try await deleteAccount(id, discardingUnsentMail: false)
+  }
+
+  /// Deletes an account with all its mailboxes, messages, pending operations, undone actions,
+  /// drafts (0027: kept on this device only, for this account) and sending settings, in one
+  /// transaction. Does nothing if it is not stored.
+  ///
+  /// Its outbox goes too: messages that are sent and wait only for their Sent copy at once;
+  /// unsent ones (``MailModel/OutboxState/isUnsent``) only with `discardingUnsentMail`, the
+  /// user's consent to discard them (0026). The files the deleted rows named are deleted with
+  /// the account's directory (``BodyStore/removeAccount(_:)``).
+  ///
+  /// - Throws: ``MailModel/OutgoingMailError/unsentMail(_:count:)`` when the outbox holds unsent
+  ///   mail and `discardingUnsentMail` is false; nothing is deleted then.
+  public func deleteAccount(_ id: AccountID, discardingUnsentMail: Bool) async throws {
     try await writer.write { db in
-      // Operations name their messages and mailboxes without cascading; they go first.
-      try db.execute(
-        sql: "DELETE FROM pendingOperation WHERE accountId = ?", arguments: [id.rawValue.uuidString]
-      )
-      try db.execute(sql: "DELETE FROM account WHERE id = ?", arguments: [id.rawValue.uuidString])
+      let key = id.rawValue.uuidString
+      let unsent =
+        try Int.fetchOne(
+          db,
+          sql:
+            "SELECT COUNT(*) FROM outboxEntry WHERE accountId = ? AND state <> 'sentCopyWaiting'",
+          arguments: [key]) ?? 0
+      if unsent > 0 && !discardingUnsentMail {
+        throw OutgoingMailError.unsentMail(id, count: unsent)
+      }
+      // The outbox keeps its account (`RESTRICT`); operations name their messages and mailboxes
+      // without cascading. They go first.
+      try db.execute(sql: "DELETE FROM outboxEntry WHERE accountId = ?", arguments: [key])
+      try db.execute(sql: "DELETE FROM pendingOperation WHERE accountId = ?", arguments: [key])
+      try db.execute(sql: "DELETE FROM account WHERE id = ?", arguments: [key])
     }
   }
 

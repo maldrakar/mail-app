@@ -550,6 +550,8 @@ extension AccountSyncer {
       try await database.completeOperation(operation.id, revision: operation.revision)
       return .progressed
 
+    case .append: return .waiting
+
     case .remove:
       // A message already gone is as the user wanted: the removal is done.
       do {

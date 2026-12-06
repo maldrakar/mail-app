@@ -96,6 +96,10 @@ public struct PendingOperation: Hashable, Sendable {
     case move(to: MailboxID)
     /// Removes the message for good.
     case remove
+    /// Appends the message, a Sent copy stored by this device (0026), to ``mailboxID`` from
+    /// its local file: ``uid`` is always `nil`; the server names the copy's UID, given to
+    /// ``MailDatabase/completeOperation(_:revision:newUID:)``. Never reported as undone.
+    case append
   }
 
   /// The operation's identifier and place in the queue.

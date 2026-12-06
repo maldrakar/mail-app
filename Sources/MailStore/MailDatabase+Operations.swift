@@ -129,6 +129,9 @@ extension MailDatabase {
           """,
         arguments: [message.rawValue])
     else { throw MailStoreError.messageNotFound(message) }
+    guard try !isKeptSentCopy(message.rawValue, db) else {
+      throw MailStoreError.invalidAction(keptSentCopyRefusal)
+    }
     let account: String = row["accountId"]
     let mailbox: Int64 = row["mailboxId"]
     let location: [(any DatabaseValueConvertible)?] = [
@@ -193,6 +196,10 @@ extension MailDatabase {
       return [id]
     }
   }
+
+  /// Why ``record(_:on:)`` refuses an action on a Sent copy kept on this device only.
+  static let keptSentCopyRefusal =
+    "a Sent copy kept on this device only can be retried or discarded, nothing else"
 
   /// The columns of the flags an action sets, one per flag.
   private static func actionColumns(_ flags: MessageFlags) throws -> [String] {
@@ -270,10 +277,13 @@ extension MailDatabase {
   ///   nothing: the move stays queued and the message stays shown twice until one of the two
   ///   rows' operations is completed or dropped. The store does not resolve this.
   /// - A removal deletes the message's row and every operation on it.
+  /// - An append (a Sent copy) leaves the queue and its `newUID` (required) is stored as a
+  ///   move's is, in the mailbox it was appended to; the copy's file is let go (the body is the
+  ///   server's from then on).
   ///
   /// - Returns: `false`, changing nothing, when the operation is no longer queued or a later
   ///   action was merged into it since `revision` (it must then be sent again).
-  /// - Throws: ``MailStoreError/invalidAction(_:)`` for a move without `newUID`;
+  /// - Throws: ``MailStoreError/invalidAction(_:)`` for a move or an append without `newUID`;
   ///   ``MailStoreError/uidInUse(_:uid:)`` when a row of the target with pending operations of
   ///   its own holds `newUID`.
   @discardableResult
@@ -297,6 +307,14 @@ extension MailDatabase {
         }
         try db.execute(sql: "DELETE FROM pendingOperation WHERE id = ?", arguments: [op.id])
         try Self.storeMovedUID(newUID, of: op.messageID, in: target, after: op.id, db)
+      case .append:
+        guard let newUID else {
+          throw MailStoreError.invalidAction("a completed append needs the message's new UID")
+        }
+        try db.execute(sql: "DELETE FROM pendingOperation WHERE id = ?", arguments: [op.id])
+        try Self.storeMovedUID(newUID, of: op.messageID, in: op.mailboxID, after: op.id, db)
+        // The server holds the copy: the copy and its file are let go.
+        try db.execute(sql: "DELETE FROM sentCopy WHERE messageId = ?", arguments: [op.messageID])
       }
       return true
     }
@@ -355,6 +373,10 @@ extension MailDatabase {
   /// move held back in its target (see ``setProgress(_:holding:of:)``), whatever the reason:
   /// the server may hold it there, and nothing else would store it.
   ///
+  /// An append (a Sent copy) is never recorded as undone and never deletes its copy, whatever
+  /// the reason: the copy is kept on this device only (``KeptSentCopyReason``), as
+  /// ``keepSentCopyOnDevice(_:serverAnswer:at:)`` does.
+  ///
   /// - Returns: The undone actions, newest first; empty when the operation is no longer queued.
   @discardableResult
   package func dropOperation(_ operation: PendingOperationID, reason: UndoReason) async throws
@@ -362,6 +384,10 @@ extension MailDatabase {
   {
     try await writer.write { db in
       guard let op = try Self.operationRow(operation, db) else { return [] }
+      if op.kind == .append {
+        return try Self.keepSentCopy(
+          op, Self.keptReason(droppedFor: reason), serverAnswer: nil, at: nil, db)
+      }
       return try Self.drop(from: op, reason: reason, db)
     }
   }
@@ -593,7 +619,7 @@ extension MailDatabase {
   /// One row of `pendingOperation`.
   struct OperationRow {
     enum Kind: String {
-      case flag, move, remove
+      case flag, move, remove, append
     }
 
     var id: Int64
@@ -650,12 +676,23 @@ extension MailDatabase {
         operationKind = .move(to: MailboxID(rawValue: targetMailboxID))
       case .remove:
         operationKind = .remove
+      case .append:
+        operationKind = .append
       }
       return PendingOperation(
         id: PendingOperationID(rawValue: id), accountID: try Rows.accountID(accountID),
         messageID: MessageID(rawValue: messageID), kind: operationKind,
         mailboxID: MailboxID(rawValue: mailboxID),
         uid: storedUID, revision: revision, progress: progress)
+    }
+
+    /// The mailbox a move or an append puts the message in.
+    var placedMailboxID: Int64? {
+      switch kind {
+      case .move: targetMailboxID
+      case .append: mailboxID
+      case .flag, .remove: nil
+      }
     }
 
     var storedUID: StoredUID? {
@@ -711,8 +748,11 @@ extension MailDatabase {
         } else {
           deletes = true
         }
-      } else if all[..<start].last(where: { $0.kind == .move })?.targetMailboxID == move.mailboxID {
-        // An earlier move, still pending, put the message there and names it when it completes.
+      } else if all[..<start].last(where: { $0.placedMailboxID != nil })?.placedMailboxID
+        == move.mailboxID
+      {
+        // An earlier move or append, still pending, put the message there and names it when it
+        // completes.
         restoredPlace = (move.mailboxID, nil, nil)
       } else {
         deletes = true
@@ -724,7 +764,8 @@ extension MailDatabase {
     let dropped = all[start...]
 
     var undone: [UndoneAction] = []
-    for op in dropped.reversed() {
+    // An append is the store's own, not the user's action: never reported as undone.
+    for op in dropped.reversed() where op.kind != .append {
       undone.append(try recordUndone(op, droppedBy: first.id, reason: reason, message, db))
     }
     try releaseHeld(dropped, db)
@@ -905,6 +946,10 @@ extension MailDatabase {
   /// (``settleOperations(ofGoneMessage:_:)``): a mailbox gone from the server takes its
   /// messages with it, so the removal is done as asked; its operations leave the queue
   /// silently, nothing is reported, and the row is deleted.
+  ///
+  /// A Sent copy whose append's mailbox is about to be deleted is kept on this device only
+  /// (``KeptSentCopyReason/sentMailboxGone``, see ``keepSentCopy(_:_:serverAnswer:at:_:)``),
+  /// wherever its message is, removed for good or not: the server never held it.
   static func dropOperations(inRemovedMailboxes removed: Set<Int64>, _ db: Database) throws {
     guard !removed.isEmpty else { return }
     let list = Array(repeating: "?", count: removed.count).joined(separator: ", ")
@@ -932,6 +977,8 @@ extension MailDatabase {
         try db.execute(
           sql: "DELETE FROM pendingOperation WHERE messageId = ?", arguments: [message])
         try db.execute(sql: "DELETE FROM message WHERE id = ?", arguments: [message])
+      } else if first.kind == .append {
+        try keepSentCopy(first, .sentMailboxGone, serverAnswer: nil, at: nil, db)
       } else {
         try drop(from: first, reason: .mailboxGone, db)
       }
