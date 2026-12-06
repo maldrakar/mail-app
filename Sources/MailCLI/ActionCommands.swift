@@ -567,12 +567,13 @@ struct ActionRun: Sendable {
   }
 
   /// Whether `error`, thrown by an engine's action, proves that it recorded nothing: the engine
-  /// throws these before it records, or in the transaction that records. Others (an unusable
+  /// throws these before it records, or in the transaction that records. `CancellationError`
+  /// too: once an action is recorded, cancelling it does not make it throw. Others (an unusable
   /// lock file, a failed read of the store) may come after it recorded.
   static func recordedNothing(_ error: any Error) -> Bool {
     switch error {
     case MailStoreError.messageNotFound, MailStoreError.mailboxNotFound,
-      MailStoreError.invalidAction, is MessageDeletionError:
+      MailStoreError.invalidAction, is MessageDeletionError, is CancellationError:
       true
     default:
       false

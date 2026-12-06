@@ -820,18 +820,20 @@ struct ActionCommandTests {
   }
 
   /// The second part of a delete failed: its messages are "not recorded" only for an error the
-  /// engine throws before it records or in the transaction that records; for any other, which
-  /// may come after the engine recorded, they may or may not have been recorded.
+  /// engine throws before it records or in the transaction that records (an interrupt too: a
+  /// cancelled action does not throw once recorded); for any other, which may come after the
+  /// engine recorded, they may or may not have been recorded.
   @Test func aFailedSecondPartIsNotRecordedOnlyWhenTheErrorProvesIt() {
     let part = [MessageID(rawValue: 7)]
     let proving: [any Error] = [
       MailStoreError.messageNotFound(part[0]),
       MailStoreError.mailboxNotFound(MailboxID(rawValue: 1)),
       MailStoreError.invalidAction("no"), MessageDeletionError(.noTrash, account: AccountID()),
+      CancellationError(),
     ]
     let notProving: [any Error] = [
       DataDirectoryLockError.unusable(directory: URL(fileURLWithPath: "/nowhere"), code: 13),
-      MailStoreError.corruptValue(column: "flags", value: "?"), CancellationError(),
+      MailStoreError.corruptValue(column: "flags", value: "?"),
     ]
     for error in proving { #expect(ActionRun.recordedNothing(error), "\(error)") }
     for error in notProving { #expect(!ActionRun.recordedNothing(error), "\(error)") }
