@@ -579,7 +579,7 @@ import Testing
 /// A scheduler that delivers each observed value immediately, on the thread that produced it,
 /// and then signals on ``deliveries``: once a signal is received, the value is in the
 /// observation's buffer. This makes buffering tests deterministic without sleeping.
-private final class DeliverySignallingScheduler: ValueObservationScheduler {
+final class DeliverySignallingScheduler: ValueObservationScheduler {
   let deliveries: AsyncStream<Void>
   private let continuation: AsyncStream<Void>.Continuation
 

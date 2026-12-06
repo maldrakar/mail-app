@@ -109,6 +109,8 @@ extension AccountSyncer {
       }
       return BatchOutcome()
 
+    case .append: return BatchOutcome(oneByOne: batch)
+
     case .remove:
       do {
         try await usableSession().removeMessages(in: source.path, validity: validity, uids: uids)
