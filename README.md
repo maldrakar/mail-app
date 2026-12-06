@@ -8,11 +8,11 @@ The working name is `mail-app`; it may change.
 
 ## Status
 
-Stage 1 is done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server. Stage 2, reading mail on macOS and acting on it, is in progress: the command-line client and an early macOS app read mail; acting on it is not built yet. See [ROADMAP.md](ROADMAP.md) for the stages.
+Stages 1 and 2 are done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server; the command-line client and an early macOS app read mail and act on it (mark read or unread, flag, move, delete), and the changes are sent to the server. Sending mail is not built yet. See [ROADMAP.md](ROADMAP.md) for the stages.
 
 ## Command-line client
 
-Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, shows a message as text (fetching it when it is not stored), saves its attachments, and checks that the local copy matches the server. It does not send mail or change messages yet. It runs on macOS; passwords are kept in the macOS login keychain only.
+Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, shows a message as text (fetching it when it is not stored), saves its attachments, marks messages read or unread and flagged or unflagged, moves and deletes them (on the server too), and checks that the local copy matches the server. It does not send mail yet. It runs on macOS; passwords are kept in the macOS login keychain only.
 
 Gmail currently needs an [app password](https://myaccount.google.com/apppasswords) (2-Step Verification must be on); signing in with your Google account comes in a later stage. iCloud, Yandex, Mail.ru and Fastmail also need app passwords.
 
@@ -27,6 +27,9 @@ $BIN messages --limit 20                 # the unified inbox, newest first, with
 $BIN show 1234                           # a message as text (headers, text, attachments), by its ID
 $BIN show 1234 --raw | less              # its raw content (RFC 5322), as the server sent it
 $BIN attachment save 1234 --all          # save its attachments into the current directory
+$BIN mark --read 1234                    # mark it read, here and on the server
+$BIN move --role archive 1234            # move it to its account's archive
+$BIN delete 1234                         # move it to its account's Trash
 $BIN sync --bodies                       # one pass, then wait until the bodies are downloaded
 $BIN account set-retention you@gmail.com 30   # keep bodies of the last 30 days (or: all)
 $BIN verify --deep                       # does every mailbox match the server right now?
@@ -39,7 +42,7 @@ Things to know:
 - After each new build, macOS asks whether `mail-app` may use its Keychain items (a local build has no stable signature); choose **Always Allow**. Over SSH the Keychain cannot ask and refuses access: run the command once in a Terminal on the Mac.
 - `--password-stdin` is for pipes and files; typed on a terminal, standard input echoes the password. Leave the flag out to get a prompt that does not echo.
 - IMAP servers are reached over TLS (port 993); STARTTLS is not supported yet.
-- `sync --watch` and other commands that change the data can't run twice at once on the same data directory; reading commands and `show` work alongside them.
+- `sync --watch` and other commands that change the data can't run twice at once on the same data directory; reading commands and `show` work alongside them. `mark`, `move` and `delete` are recorded alongside them too, and a running `sync` sends them.
 - Message bodies are stored as files next to the database (in `MailBodies.noindex`, which Spotlight does not index); `status` shows how much disk they use. With Gmail, a message that is in another folder too is also in All Mail, so its body is stored twice.
 - `show` writes a message as text made safe for a terminal. `show --raw` (the message as the server sent it) and `show --html` (its sanitised HTML) can include terminal escape sequences, so they refuse to write to a terminal: pipe them to a pager or use `--output FILE`.
 

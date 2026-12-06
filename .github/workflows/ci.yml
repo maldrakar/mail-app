@@ -39,8 +39,11 @@ jobs:
       # GitHub's runners sometimes cannot clone from GitHub for some minutes ("could not read
       # Username", "expected flush after ref listing"): the dependencies are resolved first, with
       # retries, so that a short outage does not fail the job. The build then uses the clones.
+      # `--force-resolved-versions` takes the versions in Package.resolved and fails when the file
+      # is out of date, rather than rewriting it before scripts/check.sh compares it with the
+      # app's copy.
       - name: Resolve the package's dependencies
-        run: scripts/retry.sh swift package resolve
+        run: scripts/retry.sh swift package resolve --force-resolved-versions
 
       - name: Run scripts/check.sh
         run: scripts/check.sh
@@ -80,8 +83,9 @@ jobs:
       # own (.build/test-credentials), which has its own clones.
       - name: Resolve the package's dependencies
         run: |
-          scripts/retry.sh swift package resolve
-          scripts/retry.sh swift package --build-path .build/test-credentials resolve
+          scripts/retry.sh swift package resolve --force-resolved-versions
+          scripts/retry.sh swift package --build-path .build/test-credentials resolve \
+            --force-resolved-versions
 
       - name: Run scripts/integration.sh
         run: scripts/integration.sh
@@ -161,7 +165,7 @@ jobs:
 
       # As in the `check` job.
       - name: Resolve the package's dependencies
-        run: scripts/retry.sh swift package resolve
+        run: scripts/retry.sh swift package resolve --force-resolved-versions
 
       - name: Build
         run: swift build

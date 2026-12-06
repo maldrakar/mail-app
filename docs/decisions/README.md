@@ -45,3 +45,4 @@ This folder holds the project's architectural and key product decisions, one per
 | [0021](0021-message-reading-mime-html.md) | Reading a message: MIME parsing and HTML sanitising | Accepted |
 | [0022](0022-local-store-encryption.md) | Encryption of the local store | Accepted |
 | [0023](0023-xcode-27.md) | Xcode 27 and the JSON project format | Accepted |
+| [0024](0024-body-download-defaults-core-lock.md) | Body download defaults, with one syncing process enforced by the core (supersedes 0018) | Proposed |

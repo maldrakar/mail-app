@@ -16,10 +16,11 @@
   ///   `x-mac-ce` and so on. VISCII and JOHAB, which CoreFoundation names but cannot convert,
   ///   are converted by iconv alone, and so are Mac Hebrew and Mac Arabic (`x-mac-hebrew`,
   ///   `x-mac-arabic`), where CoreFoundation adds direction overrides around spaces and
-  ///   punctuation. UTF-7 and its aliases are refused, as browsers refuse them: its base64
-  ///   runs can hide any text behind ASCII. Names iconv knows and
-  ///   CoreFoundation does not (its own `JAVA`, `C99`, `*-INTERNAL` and the machine-byte-order
-  ///   forms, the locale's `char` and `wchar_t`) are never used. An RFC 2231 language suffix
+  ///   punctuation; the two bytes of Mac Hebrew that iconv reads wrongly are corrected
+  ///   (``macHebrewTable``). UTF-7 and its aliases are refused, as browsers refuse them: its
+  ///   base64 runs can hide any text behind ASCII. Names iconv knows and CoreFoundation does
+  ///   not (its own `JAVA`, `C99`, `*-INTERNAL` and the machine-byte-order forms, the
+  ///   locale's `char` and `wchar_t`) are never used. An RFC 2231 language suffix
   ///   (`*ja`) is dropped; names with other characters than ASCII letters, digits and `-_.:+`,
   ///   or longer than 64 bytes, are refused, so a sender's name never selects a converter
   ///   option (`//IGNORE`) or a file. A refused or unknown name gives `nil`; no charset is
@@ -53,7 +54,9 @@
   /// - Cost: time and memory linear in the input, whatever it holds. CoreFoundation converts
   ///   in one pass and stops at the first invalid byte. In the lossy pass every call of iconv
   ///   consumes input or produces output, each invalid byte is skipped by one call, and the
-  ///   text grows by a bounded number of bytes per input byte.
+  ///   text grows by a bounded number of bytes per input byte. Each input byte gives at most
+  ///   one character (U+FFFD when invalid), except Mac Hebrew's ligature byte, which gives two;
+  ///   and at most four UTF-8 bytes in every set.
   public struct SystemCharsetDecoder: CharsetDecoder {
     /// Creates a decoder.
     public init() {}
@@ -67,6 +70,9 @@
       if encoding == CFStringBuiltInEncodings.ASCII.rawValue {
         guard input.allSatisfy({ $0 < 0x80 }) else { return nil }
         return Self.finished(String(decoding: input, as: UTF8.self))
+      }
+      if encoding == Self.macHebrew, let table = Self.macHebrewTable {
+        return Self.decode(input, table: table)
       }
       var names = [label]
       if let canonical = CFStringConvertEncodingToIANACharSetName(encoding) {
@@ -152,7 +158,8 @@
     /// Hebrew and Mac Arabic do not (``iconvOnly``): CoreFoundation wraps spaces and
     /// punctuation in direction overrides (U+202D or U+202E, then U+202C) and writes a Hebrew
     /// ligature as three characters, so 73 and 72 of their 256 byte values read differently
-    /// there, as up to three characters each, where iconv reads one.
+    /// there, as up to three characters each, where iconv reads one (two bytes of Mac Hebrew
+    /// wrongly, see ``macHebrewTable``).
     static let iconvNames: [CFStringEncoding: String] = {
       let names: [(CFStringEncodings, String)] = [
         (.macCyrillic, "MacCyrillic"), (.macUkrainian, "MacUkraine"), (.macGreek, "MacGreek"),
@@ -168,11 +175,33 @@
 
     /// Sets that CoreFoundation could convert but iconv alone does: Mac Hebrew and Mac Arabic,
     /// which CoreFoundation reads with characters added (see ``iconvNames``), up to three for
-    /// one byte. iconv gives one character per byte.
+    /// one byte. iconv gives one character per byte; Mac Hebrew is read through
+    /// ``macHebrewTable``, built from iconv, which gives two for one byte.
     static let iconvOnly: Set<CFStringEncoding> = [
-      CFStringEncoding(CFStringEncodings.macHebrew.rawValue),
-      CFStringEncoding(CFStringEncodings.macArabic.rawValue),
+      macHebrew, CFStringEncoding(CFStringEncodings.macArabic.rawValue),
     ]
+
+    /// Mac Hebrew.
+    static let macHebrew = CFStringEncoding(CFStringEncodings.macHebrew.rawValue)
+
+    /// The UTF-8 of each Mac Hebrew byte value: as iconv reads it, but for the two bytes iconv
+    /// reads otherwise than CoreFoundation (less its direction overrides). 0xC0, the ligature
+    /// of lamed and holam, which iconv reads as the holam alone, is both (U+05DC U+05B9;
+    /// CoreFoundation puts the private-use U+F86A before them); 0xDE, qamats qatan, which iconv
+    /// reads as the private-use U+F87F, is U+05C7. So one byte gives at most two characters
+    /// (0xC0) and at most four UTF-8 bytes (0xC0 too). Bytes 0xC2 to 0xC5 read as the
+    /// private-use U+F89B to U+F89E, in iconv and CoreFoundation alike. ESC is U+FFFD, as in
+    /// ``lossy(_:converter:gb18030:unit:)``. `nil` when iconv does not know the set.
+    static let macHebrewTable: [[UInt8]]? = {
+      guard let converter = converter(["MacHebrew"]) else { return nil }
+      defer { _ = iconv_close(converter) }
+      var table = (0...255).map { byte in
+        Array(lossy([UInt8(byte)][...], converter: converter, gb18030: false, unit: 1).utf8)
+      }
+      table[0xC0] = Array("\u{05DC}\u{05B9}".utf8)
+      table[0xDE] = Array("\u{05C7}".utf8)
+      return table
+    }()
 
     /// The CoreFoundation encoding named `name`, when it knows one, can convert it (or iconv
     /// can, under ``iconvNames``), and it is not refused.
@@ -241,6 +270,23 @@
       var text = string as String
       text.makeContiguousUTF8()
       return text
+    }
+
+    /// The text of single-byte `bytes` through `table`, the UTF-8 of each byte value, written
+    /// into one buffer of exactly the text's size.
+    private static func decode(_ bytes: ArraySlice<UInt8>, table: [[UInt8]]) -> String {
+      var length = 0
+      for byte in bytes { length += table[Int(byte)].count }
+      return String(unsafeUninitializedCapacity: length) { buffer in
+        var count = 0
+        for byte in bytes {
+          for unit in table[Int(byte)] {
+            buffer[count] = unit
+            count += 1
+          }
+        }
+        return count
+      }
     }
 
     /// U+FFFD.
