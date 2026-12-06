@@ -313,6 +313,15 @@ final class SMTPServerSession {
     try await channel.eventLoop.submit { handler.value.resume() }.get()
   }
 
+  /// From now on reads as much as the socket holds per read event, as SwiftNIO does by default
+  /// (after `start(readSize:)`).
+  func readInLargePieces() async throws {
+    try await channel.setOption(
+      ChannelOptions.recvAllocator, value: AdaptiveRecvByteBufferAllocator()
+    ).get()
+    try await channel.setOption(ChannelOptions.maxMessagesPerRead, value: 16).get()
+  }
+
   /// Bytes that arrived before TLS was put on the connection.
   func plaintextBeforeTLS() async throws -> [UInt8] {
     let handler = self.handler
@@ -394,6 +403,29 @@ final class SMTPServerSession {
       }
       searched = buffer.count
       guard try await fill() else { return nil }
+    }
+  }
+
+  /// Reads the DATA content and its terminator, comparing them with `expected` and its
+  /// terminator as they arrive, without keeping them: for messages too large to collect. Returns
+  /// whether exactly that arrived; `expected` must end with CRLF and need no dot-stuffing.
+  func readData(matching expected: [UInt8]) async throws -> Bool {
+    let wire = expected + Array(".\r\n".utf8)
+    var offset = 0
+    while true {
+      let count = min(buffer.count, wire.count - offset)
+      if count > 0 {
+        let equal = buffer.withUnsafeBytes { received in
+          wire.withUnsafeBytes { wire in
+            memcmp(received.baseAddress!, wire.baseAddress! + offset, count) == 0
+          }
+        }
+        guard equal else { return false }
+        buffer.removeFirst(count)
+        offset += count
+      }
+      if offset == wire.count { return true }
+      guard try await fill() else { return false }
     }
   }
 

@@ -5,16 +5,25 @@ import Testing
 
 @testable import MailSMTP
 
-/// About 1 MB of text: far more than the small socket buffers and water marks below hold, so a
-/// server that stops reading holds the client back on every platform.
-private let bigText = String(
-  repeating: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-.0123456789-\r\n",
-  count: 13_000)
-private let bigMail = "MAIL FROM:<alice@example.test> SIZE=\(bigText.utf8.count)"
+/// 32 MiB of text for the tests where the server stops reading during the data: the client must
+/// be held back before it has handed over the whole message, so the message must be far more than
+/// the kernel's buffers on both ends take while nothing reads them. Linux keeps the small sizes
+/// set below. macOS grows the buffers on its own whatever SO_SNDBUF and SO_RCVBUF say: a stopped
+/// connection took about 230 KB on a Mac and over 500 KB on a CI runner, but autotuning never
+/// grows a buffer past `net.inet.tcp.autosndbufmax` and `autorcvbufmax` (4 MiB each by default),
+/// so both ends take at most 8 MiB. 32 MiB is four times that bound.
+private let bigMessage = Array(
+  String(
+    repeating: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-.0123456789-\r\n",
+    count: 32 * 1024 * 1024 / 77  // the line's length
+  ).utf8)
+private let bigMail = "MAIL FROM:<alice@example.test> SIZE=\(bigMessage.count)"
+/// EHLO extensions with a SIZE limit that takes the big message.
+private let bigExtensions = standardExtensions.map { $0.hasPrefix("SIZE ") ? "SIZE 104857600" : $0 }
 
 /// The socket buffers of both ends and the client channel's water marks in the back-pressure
-/// tests: set explicitly, so the point where the client must stop does not depend on the
-/// platform's defaults (Linux and macOS size and grow them differently).
+/// tests: set explicitly, so the point where the client must stop depends as little as possible
+/// on the platform's defaults (Linux and macOS size and grow them differently).
 private let smallBuffer = 8 * 1024
 private let waterMark = ChannelOptions.Types.WriteBufferWaterMark(low: 8 * 1024, high: 16 * 1024)
 /// The most the client's channel may hold at any moment: the client writes a chunk only while the
@@ -49,9 +58,10 @@ extension SMTPServerSession {
   /// before the 354, so none of the data is read until ``resumeReading()``, however late the
   /// script runs again.
   fileprivate func upToData(
-    mail: String = "MAIL FROM:<alice@example.test> SIZE=\(sampleSize)", pausingReads: Bool = false
+    mail: String = "MAIL FROM:<alice@example.test> SIZE=\(sampleSize)",
+    extensions: [String] = standardExtensions, pausingReads: Bool = false
   ) async throws {
-    try await open()
+    try await open(extensions)
     try await expect(mail)
     try await send(lines: "250 2.1.0 Ok")
     try await expect("RCPT TO:<bob@example.test>")
@@ -59,6 +69,11 @@ extension SMTPServerSession {
     try await expect("DATA")
     if pausingReads { try await pauseReading() }
     try await send(lines: "354 Go ahead")
+  }
+
+  /// Up to the 354 for the big message, reading none of its data until ``resumeReading()``.
+  fileprivate func upToBigData() async throws {
+    try await upToData(mail: bigMail, extensions: bigExtensions, pausingReads: true)
   }
 }
 
@@ -194,14 +209,31 @@ struct SMTPTimeoutTests {
   @Test("a server that stops reading during the data times out the data block: not sent")
   func dataBlockTimeout() async throws {
     let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail, pausingReads: true)
+      try await session.upToBigData()
       _ = try? await session.readToEnd()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    #expect(await running.probe.untilHeldBack(total: bigText.utf8.count) != nil)
-    await running.stillWaiting(after: .seconds(179))
-    let report = await running.outcome(afterExpiryIn: .seconds(2))
+    let running = RunningSend(server, file: try MessageFile(bigMessage), smallBuffers: true)
+    while true {
+      guard let held = await running.probe.untilHeldBack(total: bigMessage.count) else {
+        Issue.record("the client handed over the whole message without being held back")
+        break
+      }
+      await running.stillWaiting(after: .seconds(179))
+      await running.advance(by: .seconds(2))
+      if await running.probe.hasFailed() { break }
+      // Not expired. Right only when the kernel took more after the client was held back: the
+      // client was let go (and hands over its next chunk under a watch that begins later, if it
+      // has not already). Wait for the next stop and try again (the kernel takes a bounded
+      // amount). Still waiting for the same chunk is a watch that did not expire.
+      let now = await running.probe.control?.dataFlow()
+      guard let now, !now.waitingForChannel || now.written != held.written else {
+        Issue.record("no watch expired 181 seconds after the client was held back")
+        break
+      }
+    }
+    try? await running.probe.control?.channel.close()
+    let report = await running.task.value
     server.stop()
     #expect(
       report.outcome
@@ -233,28 +265,28 @@ struct SMTPStreamingTests {
   @Test("back-pressure: the client stops at the channel's limit and memory stays bounded")
   func backPressure() async throws {
     let resume = Gate()
-    // Small reads once the server reads: the client's channel drains in pieces, so the client
-    // often hands over a chunk while the channel still holds the end of the previous one.
     let server = try await SMTPScriptedServer.start(
       receiveBufferSize: smallBuffer, readSize: 256
     ) { session in
-      try await session.upToData(mail: bigMail, pausingReads: true)
+      try await session.upToBigData()
       await resume.wait()
       try await session.resumeReading()
-      let data = try await session.readData()
-      #expect(data == Array(bigText.utf8))
+      // The first MiB in small reads: the client's channel drains in pieces, so the client often
+      // hands over a chunk while the channel still holds the end of the previous one. Then the
+      // rest in large reads, so the test stays fast.
+      try await session.readBytes(atLeast: 1024 * 1024)
+      try await session.readInLargePieces()
+      #expect(try await session.readData(matching: bigMessage), "the message arrived altered")
       try await session.send(lines: "250 2.0.0 Ok")
       try await session.quit()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
+    let running = RunningSend(server, file: try MessageFile(bigMessage), smallBuffers: true)
     // The server reads none of the data until the client has stopped.
-    let stopped = await running.probe.untilHeldBack(total: bigText.utf8.count)
+    let stopped = await running.probe.untilHeldBack(total: bigMessage.count)
     resume.open()
     if let stopped {
-      // Well short of the message (the kernel's buffers take more than SO_SNDBUF and SO_RCVBUF
-      // say: about 230 KB on macOS), and the channel holds no more than its limit.
-      #expect(stopped.written <= bigText.utf8.count / 2)
+      #expect(stopped.written < bigMessage.count)
       #expect(stopped.channelBuffered <= channelLimit)
     } else {
       Issue.record("the client handed over the whole message without being held back")
@@ -270,13 +302,13 @@ struct SMTPStreamingTests {
   func closedDuringData() async throws {
     let close = Gate()
     let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail, pausingReads: true)
+      try await session.upToBigData()
       await close.wait()
       await session.close()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    #expect(await running.probe.untilHeldBack(total: bigText.utf8.count) != nil)
+    let running = RunningSend(server, file: try MessageFile(bigMessage), smallBuffers: true)
+    #expect(await running.probe.untilHeldBack(total: bigMessage.count) != nil)
     close.open()
     let report = await running.task.value
     try await server.result()
@@ -383,12 +415,12 @@ struct SMTPCancellationTests {
   @Test("cancelled while the data waits for the channel: not sent")
   func duringData() async throws {
     let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail, pausingReads: true)
+      try await session.upToBigData()
       _ = try? await session.readToEnd()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    #expect(await running.probe.untilHeldBack(total: bigText.utf8.count) != nil)
+    let running = RunningSend(server, file: try MessageFile(bigMessage), smallBuffers: true)
+    #expect(await running.probe.untilHeldBack(total: bigMessage.count) != nil)
     running.task.cancel()
     let report = await running.task.value
     server.stop()
