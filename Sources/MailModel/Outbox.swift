@@ -44,7 +44,7 @@ public struct OutgoingFile: Hashable, Sendable {
 /// What the store keeps about a message written for sending (0026): its envelope, and a summary
 /// of its header for lists and for its Sent copy. The message itself is the file of the outbox
 /// entry; every attempt sends those same bytes.
-public struct OutgoingMessage: Hashable, Sendable {
+public struct OutboxMessage: Hashable, Sendable {
   /// What it was written as: a draft returned from the outbox is written as that again.
   public var kind: DraftKind
   /// The envelope's sender: the account's address.
@@ -276,7 +276,7 @@ public struct OutboxEntry: Identifiable, Hashable, Sendable {
   /// Its state, or the saved step of its current attempt.
   public var state: OutboxState
   /// The envelope and a summary of the header.
-  public var message: OutgoingMessage
+  public var message: OutboxMessage
   /// The message as it is sent: no Bcc header.
   public var file: OutgoingFile
   /// The message for the Sent copy, with its Bcc header, when it differs from ``file``.
@@ -305,7 +305,7 @@ public struct OutboxEntry: Identifiable, Hashable, Sendable {
 
   /// Creates a value.
   public init(
-    id: OutboxEntryID, accountID: AccountID, state: OutboxState, message: OutgoingMessage,
+    id: OutboxEntryID, accountID: AccountID, state: OutboxState, message: OutboxMessage,
     file: OutgoingFile, sentCopyFile: OutgoingFile?, queuedAt: Date, attemptCount: Int,
     attemptStartedAt: Date?, failureCount: Int, firstFailureAt: Date?, lastError: SendFailure?,
     lastErrorAt: Date?, retryAfter: Date?, sentAt: Date?, accountHold: SendingHold?

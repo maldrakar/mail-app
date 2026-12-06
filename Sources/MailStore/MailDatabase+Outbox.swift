@@ -97,7 +97,7 @@ extension MailDatabase {
   ///   for another account.
   @discardableResult
   package func queueOutgoing(
-    _ message: OutgoingMessage, file: OutgoingFile, sentCopyFile: OutgoingFile? = nil,
+    _ message: OutboxMessage, file: OutgoingFile, sentCopyFile: OutgoingFile? = nil,
     of account: AccountID, replacing draft: DraftID? = nil, at date: Date
   ) async throws -> OutboxEntryID {
     let hook = outboxTestHook.withLock { $0 }
@@ -592,7 +592,7 @@ extension MailDatabase {
         throw MailStoreError.corruptValue(column: "kind", value: kindText)
       }
       let recipients: [String] = try Rows.decodeJSON(row["recipients"], decoder)
-      let message = OutgoingMessage(
+      let message = OutboxMessage(
         kind: kind, sender: row["sender"], recipients: recipients,
         requiresUTF8: row["requiresUtf8"], messageIDHeader: row["messageIdHeader"],
         date: Rows.date(millis: row["sentDate"]),

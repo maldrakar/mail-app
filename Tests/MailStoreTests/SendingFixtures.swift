@@ -49,9 +49,9 @@ struct SendingWorld: Sendable {
 
   static func message(
     from account: Account, subject: String, bcc: [EmailAddress] = [], kind: DraftKind = .new
-  ) -> OutgoingMessage {
+  ) -> OutboxMessage {
     let to = [EmailAddress(name: "Friend", address: "friend@example.org")]
-    return OutgoingMessage(
+    return OutboxMessage(
       kind: kind, sender: account.emailAddress,
       recipients: (to + bcc).map(\.address),
       messageIDHeader: "<\(UUID().uuidString)@example.com>", date: start,
