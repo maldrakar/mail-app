@@ -772,6 +772,98 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// The user chose to remove an account's messages for good, and the account gains a Trash
+  /// before they confirm: the delete, planned again at the confirmation, moves them to that
+  /// Trash instead.
+  @Test func aTrashThatAppearsBeforeTheConfirmationTakesTheMessages() async throws {
+    let fixture = try await synced { $0.deleteMailbox("Trash") }
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let list = try await select(model, account, "Inbox")
+    let ids = list.messages.map(\.id)
+    let selected = [ids[0], ids[1]]
+    fixture.recorder.clear()
+
+    await model.delete(selected)
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseRemovalForGood(for: choice)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.withoutTrash == selected)
+
+    server.addMailbox(FakeMailServer.mailbox("Trash", role: .trash))
+    nextPeriodicSync()
+    await until { model.mailboxes[account.id]?.contains { $0.role == .trash } == true }
+    await model.confirmRemoval(confirmation)
+    #expect(model.prompt == nil)
+    #expect(model.actionFailure == nil)
+    #expect(fixture.recorder.commands == [.delete(selected, confirmingRemoval: false)])
+    await until { list.messages.map(\.id) == [ids[2]] }
+    await until { (try? mailbox(model, account, "Trash").totalCount) == 2 }
+    await eventually { server.uids(in: "Trash").count == 2 && server.uids(in: "INBOX").count == 1 }
+    await model.stopSync()
+  }
+
+  /// As above, the account's own mailbox that holds one of the messages becoming its Trash: the
+  /// message there is removed for good, as the user confirmed, without a new question; the
+  /// other moves to that Trash.
+  @Test func aMessageInTheMailboxThatBecomesTheTrashIsRemovedAsConfirmed() async throws {
+    let fixture = try await synced { server in
+      server.deleteMailbox("Trash")
+      server.addMailbox(FakeMailServer.mailbox("Bin"))
+      server.appendMessages(1, to: "Bin")
+    }
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    await until { (try? mailbox(model, account, "Bin").totalCount) == 1 }
+    let inBin = try #require(try await select(model, account, "Bin").messages.first?.id)
+    let inbox = try await select(model, account, "Inbox")
+    let outside = inbox.messages[0].id
+    let selected = [inBin, outside]
+    fixture.recorder.clear()
+
+    await model.delete(selected)
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseRemovalForGood(for: choice)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.inTrash.isEmpty)
+    #expect(confirmation.withoutTrash == selected)
+
+    // The server marks Bin as its Trash: only the listing changes, Bin keeps its messages.
+    server.overrideListing(
+      FakeMailServer.standardMailboxes.filter { $0.path != "Trash" }
+        + [FakeMailServer.mailbox("Bin", role: .trash)])
+    nextPeriodicSync()
+    await until { (try? mailbox(model, account, "Bin"))?.role == .trash }
+    await model.confirmRemoval(confirmation)
+    #expect(model.prompt == nil)
+    #expect(model.actionFailure == nil)
+    #expect(
+      fixture.recorder.commands == [
+        .delete([outside], confirmingRemoval: false), .delete([inBin], confirmingRemoval: true),
+      ])
+    await until { inbox.messages.count == 2 }
+    await until { (try? mailbox(model, account, "Bin").totalCount) == 1 }
+    await eventually {
+      server.uids(in: "Bin").count == 1 && server.header(uid: 1, in: "Bin") == nil
+        && server.uids(in: "INBOX").count == 2
+    }
+    await model.stopSync()
+  }
+
   /// A Trash chosen while the server marks one (chosen before the server marked it, say) does
   /// not count: a message in the chosen mailbox is not in the Trash, so deleting it moves it to
   /// the marked Trash without asking to remove it for good.
