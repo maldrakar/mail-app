@@ -1,6 +1,6 @@
 # 0018. Body download defaults
 
-- Status: Accepted
+- Status: Superseded by 0024
 - Date: 2026-12-02
 
 ## Context

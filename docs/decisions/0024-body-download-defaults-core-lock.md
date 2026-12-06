@@ -1,6 +1,6 @@
 # 0024. Body download defaults, with one syncing process enforced by the core
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-06
 
 ## Context
