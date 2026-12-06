@@ -790,6 +790,50 @@ struct ActionCommandTests {
     #expect(!wrote(alice) && !wrote(bob))
   }
 
+  /// The second part of a delete fails because its message is no longer there (another process
+  /// removed it while the first part waited for the send lock): an error that proves nothing of
+  /// it was recorded, so the command says it was not ("Not recorded", `notRecorded`).
+  @Test(arguments: [false, true]) func aSecondPartWhoseMessageIsGoneIsNotRecorded(asJSON: Bool)
+    async throws
+  {
+    let alice = server()
+    let bob = server(mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let a = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    let b = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+    let bob1 = MessageID(rawValue: try #require(Int64(b)))
+
+    let lock = try DataDirectoryLock(directory: harness.dataDirectory)
+    defer { lock.release() }
+    let running = Task {
+      await harness.run(["delete", "--for-good", a, b] + (asJSON ? ["--json"] : []))
+    }
+    await harness.clock.waitForSleepers(1)
+    try await MailDatabase.open(at: harness.databaseFile).record(.remove, on: [bob1])
+    harness.clock.advance(by: .seconds(3))
+    let result = await running.value
+
+    #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")
+    if asJSON {
+      let document = try json(result.output)
+      #expect(
+        (document["error"] as? [String: Any])?["code"] as? String == "notFound", "\(document)")
+      #expect(document["notRecorded"] as? [String] == [b], "\(document)")
+      #expect(document["mayBeRecorded"] == nil, "\(document)")
+      #expect(try deliveries(result.output)["alice@example.test"]?["movedToTrash"] as? Int == 1)
+    } else {
+      #expect(
+        result.errors.contains("Not recorded: message \(b). No message has the id \(b)."),
+        "\(result.errors)")
+      #expect(!result.errors.contains("May or may not"), "\(result.errors)")
+      #expect(result.output.contains("Moved 1 message to the Trash."), "\(result.output)")
+    }
+    // Only the other process's removal is queued for bob.
+    #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 1)
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
+    #expect(!wrote(alice) && !wrote(bob))
+  }
+
   /// SIGINT between the two parts of a delete: the first stays recorded, the second is not
   /// recorded; the command exits 130 and names its messages (`error`, `notRecorded`).
   @Test func anInterruptBetweenThePartsLeavesTheFirstRecorded() async throws {
