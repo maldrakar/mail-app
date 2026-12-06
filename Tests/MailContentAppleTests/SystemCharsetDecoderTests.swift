@@ -91,6 +91,48 @@
       #expect(decoder.decode([0x41, 0x1B, 0x42], charset: "VISCII") == "A\u{FFFD}B")
     }
 
+    /// Every byte of Mac Hebrew and Mac Arabic reads as CoreFoundation reads it without the
+    /// characters it adds (direction overrides, and the private-use mark before Mac Hebrew's
+    /// ligature), but for ESC. The only private-use characters left are Mac Hebrew's 0xC2 to
+    /// 0xC5, which CoreFoundation reads so too.
+    @Test func macHebrewAndMacArabicReadAsCoreFoundationReadsThemWithoutItsAdditions() {
+      let added: Set<UInt32> = [0x202C, 0x202D, 0x202E, 0xF86A]
+      let sets: [(String, CFStringEncodings)] = [
+        ("x-mac-hebrew", .macHebrew), ("x-mac-arabic", .macArabic),
+      ]
+      for (charset, encoding) in sets {
+        for value in 0...255 where value != 0x1B {
+          let byte = [UInt8(value)]
+          let system = byte.withUnsafeBufferPointer {
+            CFStringCreateWithBytes(
+              nil, $0.baseAddress, 1, CFStringEncoding(encoding.rawValue), false)
+          }
+          let expected = (system as String?).map {
+            String(String.UnicodeScalarView($0.unicodeScalars.filter { !added.contains($0.value) }))
+          }
+          let text = decoder.decode(byte, charset: charset)
+          #expect(text == expected, "\(charset) \(value)")
+          let privateUse = text?.unicodeScalars.contains { (0xE000...0xF8FF).contains($0.value) }
+          let known = charset == "x-mac-hebrew" && (0xC2...0xC5).contains(value)
+          #expect(privateUse == known, "\(charset) \(value)")
+        }
+      }
+      // The ligature of lamed and holam, and qamats qatan, in a word.
+      #expect(
+        decoder.decode([0xC0, 0xDE, 0xE0], charset: "x-mac-hebrew") == "\u{05DC}\u{05B9}\u{05C7}א")
+      #expect(decoder.decode([0x41, 0x1B], charset: "x-mac-hebrew") == "A\u{FFFD}")
+    }
+
+    /// Mac Hebrew's ligature byte is its largest: 20 MB of it give 40 million characters in
+    /// 80 MB of UTF-8, four bytes per byte, as the bound allows; checked here at 1 MB.
+    @Test func macHebrewLigaturesStayWithinTheBound() throws {
+      let bytes = [UInt8](repeating: 0xC0, count: 1_000_000)
+      let text = try #require(decoder.decode(bytes, charset: "x-mac-hebrew"))
+      #expect(text.unicodeScalars.count == 2 * bytes.count)
+      #expect(text.utf8.count == 4 * bytes.count)
+      Self.expectBounded(text, from: bytes, charset: "x-mac-hebrew")
+    }
+
     /// KOI8-U is built in, so mail never reaches this decoder with it; where both read it, they
     /// agree on every byte.
     @Test func aBuiltInSetReadsAsTheBuiltInTableReadsIt() throws {
@@ -286,14 +328,16 @@
       "ISO-2022-JP", "Shift_JIS", "EUC-JP", "GB18030", "Big5", "EUC-KR", "ISO-2022-KR", "JOHAB",
     ]
 
-    /// Each input byte gives at most one character (U+FFFD when invalid), of at most four
-    /// UTF-8 bytes; no ESC is left.
+    /// Each input byte gives at most one character (U+FFFD when invalid), two in Mac Hebrew
+    /// (its ligature byte), and at most four UTF-8 bytes in every set; no ESC is left.
     static func expectBounded(
       _ text: String, from bytes: [UInt8], charset: String,
       sourceLocation: SourceLocation = #_sourceLocation
     ) {
+      let characters = charset.lowercased() == "x-mac-hebrew" ? 2 : 1
       #expect(
-        text.unicodeScalars.count <= bytes.count, "\(charset)", sourceLocation: sourceLocation)
+        text.unicodeScalars.count <= characters * bytes.count, "\(charset)",
+        sourceLocation: sourceLocation)
       #expect(text.utf8.count <= 4 * bytes.count, "\(charset)", sourceLocation: sourceLocation)
       let escape = text.utf8.withContiguousStorageIfAvailable { $0.contains(0x1B) }
       #expect(escape == false, "\(charset)", sourceLocation: sourceLocation)
