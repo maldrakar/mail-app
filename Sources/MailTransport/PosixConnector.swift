@@ -14,9 +14,10 @@ public struct PosixConnector: Sendable {
   /// channel's event loop to add the protocol's handlers above, and returns what it returns.
   ///
   /// `connectTimeout` bounds the TCP connect, which then fails with
-  /// `ChannelError.connectTimeout`. A protocol client takes its connect deadline (its
-  /// ``TimeoutClock``'s time plus the same timeout) before calling this, and fails when the TLS
-  /// handshake and the server's greeting are not done by that deadline.
+  /// `ChannelError.connectTimeout`. A protocol client takes its connect deadline
+  /// (``TimeoutClock/deadline(after:)`` with the same timeout) before calling this, and gives it
+  /// to the ``TimeoutWatcher`` that `initialize` sets up, whose watch then fails the connection
+  /// when the TLS handshake and the server's greeting are not done by that deadline.
   public func connect<Output: Sendable>(
     host: String, port: Int, tls: TLSClientSetup?, connectTimeout: Duration,
     initialize: @escaping @Sendable (any Channel) throws -> Output

@@ -2,7 +2,6 @@ import Foundation
 import MailTransport
 import NIOCore
 import NIOIMAP
-import Synchronization
 
 /// The seam between the connection and the network stack.
 ///
@@ -52,12 +51,6 @@ struct PipelineHandles: Sendable {
   var statistics: TransportStatistics
 }
 
-/// Counters for tests and diagnostics.
-final class TransportStatistics: Sendable {
-  /// Bytes of decrypted IMAP data received from the server.
-  let bytesReceived = Atomic<Int>(0)
-}
-
 typealias ResponseSequence = NIOThrowingAsyncSequenceProducer<
   Response, any Error, NIOAsyncSequenceProducerBackPressureStrategies.HighLowWatermark,
   ResponseBridge.Delegate
@@ -74,14 +67,13 @@ extension IMAPTransport {
     -> PipelineHandles
   {
     let limit = configuration.effectiveResponseSizeLimit
-    let connectTimeout = TimeAmount(configuration.connectTimeout)
-    let deadline = clock.now() + connectTimeout
+    let deadline = clock.deadline(after: configuration.connectTimeout)
     return try await connect(configuration) { channel in
       let statistics = TransportStatistics()
       let tracker = ActivityTracker(statistics: statistics, clock: clock)
       let bridge = ResponseBridge(
         tracker: tracker,
-        watch: .init(timeout: connectTimeout, error: .connectTimeout, deadline: deadline),
+        watch: .init(deadline: deadline, error: IMAPError.connectTimeout),
         clock: clock)
       let operations = channel.pipeline.syncOperations
       try operations.addHandler(tracker)
