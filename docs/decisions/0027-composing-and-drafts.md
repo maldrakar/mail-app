@@ -1,6 +1,6 @@
 # 0027. Composing: format, replies, attachments, drafts
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-06
 
 ## Context

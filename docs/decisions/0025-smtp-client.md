@@ -1,6 +1,6 @@
 # 0025. SMTP client
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-06
 
 ## Context
