@@ -1,4 +1,5 @@
 import Foundation
+import MailTransport
 
 /// How to reach one IMAP server, and the limits the client applies to the connection.
 ///
@@ -71,37 +72,12 @@ public struct IMAPConfiguration: Sendable, Hashable {
     case plaintextLoopbackOnlyForTesting
   }
 
-  /// Settings for implicit TLS.
-  public struct TLSOptions: Sendable, Hashable {
-    /// Which certificate authorities are trusted.
-    public var trustRoots: TrustRoots
-    /// The name the server certificate is verified against. `nil` means the configuration's
-    /// host.
-    ///
-    /// What is verified, besides a certificate chain to one of ``trustRoots``:
-    /// - When the name is a DNS name, it is sent in SNI, and the certificate must carry a
-    ///   matching DNS name in its subjectAltName: equal ignoring case, or a wildcard `*.` that
-    ///   stands for exactly one leftmost label. IP-address entries never satisfy a DNS name, even
-    ///   when they equal the address actually connected to.
-    /// - When the name is an IP address literal, no SNI is sent, and the certificate must carry
-    ///   an IP-address entry equal to the address actually connected to.
-    public var serverName: String?
+  /// Settings for implicit TLS: the shared transport's ``MailTransport/TLSOptions``.
+  public typealias TLSOptions = MailTransport.TLSOptions
 
-    /// Creates TLS settings. The default trusts the system's certificate authorities.
-    public init(trustRoots: TrustRoots = .system, serverName: String? = nil) {
-      self.trustRoots = trustRoots
-      self.serverName = serverName
-    }
-  }
-
-  /// The certificate authorities a TLS connection trusts.
-  public enum TrustRoots: Sendable, Hashable {
-    /// The platform's trust store.
-    case system
-    /// Only the given certificates, PEM-encoded (one or more `BEGIN CERTIFICATE` blocks), for
-    /// example a self-hosted server's own certificate authority or a test server's certificate.
-    case pemCertificates(Data)
-  }
+  /// The certificate authorities a TLS connection trusts: the shared transport's
+  /// ``MailTransport/TrustRoots``.
+  public typealias TrustRoots = MailTransport.TrustRoots
 }
 
 extension IMAPConfiguration {
@@ -116,26 +92,13 @@ extension IMAPConfiguration {
       throw .invalidConfiguration("port \(port) is out of range")
     }
     guard !host.isEmpty else { throw .invalidConfiguration("the host is empty") }
-    if case .plaintextLoopbackOnlyForTesting = security, !Self.isLoopback(host) {
+    if case .plaintextLoopbackOnlyForTesting = security, !HostAddress.isLoopback(host) {
       throw .invalidConfiguration(
         "plaintext is allowed only to a loopback address, not to \(host)")
     }
     guard connectTimeout > .zero, commandInactivityTimeout > .zero else {
       throw .invalidConfiguration("timeouts must be positive")
     }
-  }
-
-  static func isLoopback(_ host: String) -> Bool {
-    let lowered = host.lowercased()
-    if lowered == "localhost" || lowered == "::1" || lowered == "[::1]" { return true }
-    let parts = lowered.split(separator: ".", omittingEmptySubsequences: false)
-    return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
-  }
-
-  static func isIPAddress(_ host: String) -> Bool {
-    if host.contains(":") { return true }
-    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-    return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil }
   }
 }
 

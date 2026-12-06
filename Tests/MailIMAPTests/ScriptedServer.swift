@@ -1,4 +1,5 @@
 import Foundation
+import MailTransport
 import NIOCore
 import NIOPosix
 import NIOSSL

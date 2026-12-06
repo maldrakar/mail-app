@@ -2,6 +2,7 @@ import MailCredentials
 import MailIMAP
 import MailModel
 import MailProvider
+import MailTransport
 
 /// The IMAP implementation of ``MailProvider/MailProvider``, on top of `MailIMAP`.
 ///

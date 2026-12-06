@@ -32,6 +32,7 @@ let package = Package(
     .library(name: "MailProviderIMAP", targets: ["MailProviderIMAP"]),
     .library(name: "MailStore", targets: ["MailStore"]),
     .library(name: "MailSync", targets: ["MailSync"]),
+    .library(name: "MailTransport", targets: ["MailTransport"]),
   ],
   dependencies: [
     .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
@@ -129,13 +130,30 @@ let package = Package(
       dependencies: [
         "MailContent",
         "MailModel",
+        "MailTransport",
         .product(name: "NIOIMAP", package: "swift-nio-imap"),
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOSSL", package: "swift-nio-ssl"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    // What the mail protocol clients share to open a connection (0025): TLS with its trust roots
+    // and server-name check, connecting with a timeout, and the timeout clock. Portable.
+    .target(
+      name: "MailTransport",
+      dependencies: [
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "NIOPosix", package: "swift-nio"),
         .product(name: "NIOSSL", package: "swift-nio-ssl"),
         .product(name: "NIOTLS", package: "swift-nio"),
         .product(name: "SwiftASN1", package: "swift-asn1"),
       ],
+      swiftSettings: strictSettings
+    ),
+    // Test data shared by the transport's and the IMAP client's tests: test certificates and a
+    // seeded random generator.
+    .target(
+      name: "MailTransportTestSupport",
       swiftSettings: strictSettings
     ),
     .target(
@@ -151,7 +169,7 @@ let package = Package(
     // The IMAP implementation of the provider interface, on top of MailIMAP.
     .target(
       name: "MailProviderIMAP",
-      dependencies: ["MailCredentials", "MailIMAP", "MailModel", "MailProvider"],
+      dependencies: ["MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailTransport"],
       swiftSettings: strictSettings
     ),
     // A scripted fake provider for tests of code that uses the provider interface.
@@ -260,8 +278,19 @@ let package = Package(
         "MailContent",
         "MailIMAP",
         "MailModel",
+        "MailTransport",
+        "MailTransportTestSupport",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "NIOPosix", package: "swift-nio"),
+        .product(name: "NIOSSL", package: "swift-nio-ssl"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailTransportTests",
+      dependencies: [
+        "MailTransport",
+        "MailTransportTestSupport",
         .product(name: "NIOSSL", package: "swift-nio-ssl"),
       ],
       swiftSettings: strictSettings

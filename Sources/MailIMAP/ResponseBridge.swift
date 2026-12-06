@@ -1,14 +1,7 @@
+import MailTransport
 import NIOCore
 import NIOIMAP
 import Synchronization
-
-/// The time source of the timeouts. Production uses the system's monotonic clock; tests use a
-/// clock they advance by hand, so no timeout depends on how fast a loaded machine runs.
-struct TimeoutClock: Sendable {
-  let now: @Sendable () -> NIODeadline
-
-  static let system = TimeoutClock(now: { .now() })
-}
 
 /// Records when decrypted bytes last arrived, below the IMAP codec, so the inactivity timeout sees
 /// progress even while one long response element is still incomplete.

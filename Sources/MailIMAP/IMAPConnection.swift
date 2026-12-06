@@ -1,5 +1,6 @@
 import Foundation
 import MailModel
+import MailTransport
 import NIOCore
 import NIOIMAP
 import NIOSSL

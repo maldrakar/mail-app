@@ -1,8 +1,7 @@
 import Foundation
+import MailTransport
 import NIOCore
 import NIOIMAP
-import NIOPosix
-import NIOSSL
 import Synchronization
 
 /// The seam between the connection and the network stack.
@@ -20,75 +19,28 @@ protocol IMAPTransport: Sendable {
   ) async throws -> PipelineHandles
 }
 
-/// SwiftNIO sockets (NIOPosix) with TLS from swift-nio-ssl (BoringSSL). Used on every platform
-/// for now.
+/// SwiftNIO sockets (NIOPosix) with TLS from swift-nio-ssl (BoringSSL), through the shared
+/// transport's ``PosixConnector``. Used on every platform for now.
 struct PosixTransport: IMAPTransport {
   func connect(
     _ configuration: IMAPConfiguration,
     installPipeline: @escaping @Sendable (any Channel) throws -> PipelineHandles
   ) async throws -> PipelineHandles {
     let tls = try Self.makeTLS(configuration)
-    let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
-      .connectTimeout(TimeAmount(configuration.connectTimeout))
-      .channelOption(
-        ChannelOptions.recvAllocator,
-        value: AdaptiveRecvByteBufferAllocator(minimum: 1024, initial: 16_384, maximum: 65_536))
-    return try await bootstrap.connect(host: configuration.host, port: configuration.port) {
-      channel in
-      channel.eventLoop.makeCompletedFuture {
-        if let tls {
-          let handler = try NIOSSLClientHandler(
-            context: tls.context, serverHostname: tls.serverName)
-          try channel.pipeline.syncOperations.addHandler(handler)
-          if let name = tls.serverName {
-            try channel.pipeline.syncOperations.addHandler(ServerNameVerifier(serverName: name))
-          }
-        }
-        return try installPipeline(channel)
-      }
-    }
+    return try await PosixConnector().connect(
+      host: configuration.host, port: configuration.port, tls: tls,
+      connectTimeout: configuration.connectTimeout, initialize: installPipeline)
   }
 
-  private struct TLSSetup: Sendable {
-    var context: NIOSSLContext
-    /// The DNS name to verify and send in SNI, or `nil` to verify the peer's IP address.
-    var serverName: String?
-  }
-
-  private static func makeTLS(_ configuration: IMAPConfiguration) throws -> TLSSetup? {
+  private static func makeTLS(_ configuration: IMAPConfiguration) throws(IMAPError)
+    -> TLSClientSetup?
+  {
     guard case .tls(let options) = configuration.security else { return nil }
-    var tls = TLSConfiguration.makeClientConfiguration()
-    tls.certificateVerification = .fullVerification
-    tls.minimumTLSVersion = .tlsv12
-    switch options.trustRoots {
-    case .system:
-      tls.trustRoots = .default
-    case .pemCertificates(let pem):
-      let certificates: [NIOSSLCertificate]
-      do {
-        certificates = try NIOSSLCertificate.fromPEMBytes(Array(pem))
-      } catch {
-        throw IMAPError.invalidConfiguration("the trust root PEM cannot be read: \(error)")
-      }
-      guard !certificates.isEmpty else {
-        throw IMAPError.invalidConfiguration("the trust root PEM holds no certificate")
-      }
-      tls.trustRoots = .certificates(certificates)
-    }
-    let context: NIOSSLContext
     do {
-      context = try NIOSSLContext(configuration: tls)
+      return try TLSClientSetup(options: options, host: configuration.host)
     } catch {
-      throw IMAPError.invalidConfiguration("TLS cannot be set up: \(error)")
+      throw .invalidConfiguration(error.detail)
     }
-    // The name to verify is the configured server name, else the host. A DNS name goes into SNI
-    // and must match a DNS entry of the certificate (swift-nio-ssl's check plus
-    // ServerNameVerifier, which refuses IP entries for it). An IP address cannot go into SNI;
-    // without a name, swift-nio-ssl checks the certificate's IP entries against the peer's
-    // address.
-    let name = options.serverName ?? configuration.host
-    return TLSSetup(
-      context: context, serverName: IMAPConfiguration.isIPAddress(name) ? nil : name)
   }
 }
 
