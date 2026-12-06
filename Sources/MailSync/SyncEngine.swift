@@ -52,7 +52,8 @@ public actor SyncEngine {
   private let context: SyncContext
   private var syncers: [AccountID: AccountSyncer] = [:]
   /// Accounts the engine does not sync whose queue was sent now
-  /// (``sendPendingOperationsNow(of:)``): kept apart from ``syncers``, so that sending never
+  /// (``sendPendingOperationsNow(of:)``), or is sent while the engine runs
+  /// (``sendWhileRunning(_:since:)``): kept apart from ``syncers``, so that sending never
   /// makes ``start()`` sync an account nobody added.
   private var senders: [AccountID: AccountSyncer] = [:]
   private var isRunning = false
@@ -100,9 +101,9 @@ public actor SyncEngine {
         await syncer.update(account)
         return
       }
-      // One that only sent its queue is idle (see `sendPendingOperationsNow`): a syncer of its
-      // own replaces it.
-      senders[account.id] = nil
+      // One that only sends its queue (see `sendPendingOperationsNow`, `sendWhileRunning`) is
+      // stopped: a syncer of its own replaces it.
+      await senders.removeValue(forKey: account.id)?.stop()
       let syncer = AccountSyncer(account: account, context: context)
       syncers[account.id] = syncer
       if isRunning { await syncer.start() }
@@ -129,6 +130,7 @@ public actor SyncEngine {
   public func remove(_ id: AccountID) async {
     await lifecycle.run {
       let sender = senders.removeValue(forKey: id)
+      await sender?.stop()
       guard let syncer = syncers.removeValue(forKey: id) else {
         if sender != nil { context.hub.remove(id) }
         return
@@ -148,10 +150,16 @@ public actor SyncEngine {
     try await lifecycle.run {
       let syncer = syncers[id]
       await syncer?.stop()
+      let sender = senders[id]
+      let wasSending = await sender?.isRunning ?? false
+      await sender?.stop()
       do {
         try await deleteData()
       } catch {
-        if isRunning { await syncer?.start() }
+        if isRunning {
+          await syncer?.start()
+          if wasSending { await sender?.start(sendingOnly: true) }
+        }
         throw error
       }
       syncers[id] = nil
@@ -189,11 +197,78 @@ public actor SyncEngine {
 
   /// Stops syncing every account and returns once all of them have stopped.
   public func stop() async {
+    await stop(sendingLeftOperations: false)
+  }
+
+  /// Stops syncing every account (and sending for those of ``sendWhileRunning(_:since:)``), and
+  /// returns once all of them have stopped. With `sendingLeftOperations`, each of these accounts
+  /// then looks once more at its queue, and sends it when it holds operations its last send did
+  /// not leave in it: what another process recorded and left to this one while it ran, such as
+  /// an action recorded during a single pass after the pass's own send. The accounts send at
+  /// the same time (0011), and never while their task runs. Once only: an operation recorded
+  /// after this look is left to the next process that sends. A queue left as it was by the last
+  /// send (waiting for a server, or a move's turn), and an account held for the user (a
+  /// rejected password), are not touched. Cancelling the call ends these sends; what they did
+  /// not send stays queued.
+  ///
+  /// The caller keeps it from sending while another process may send (it holds the data
+  /// directory's lock).
+  package func stop(sendingLeftOperations: Bool) async {
     await lifecycle.run {
       isRunning = false
-      let all = Array(syncers.values)
+      let all = Array(syncers.values) + Array(senders.values)
       await withTaskGroup(of: Void.self) { group in
         for syncer in all { group.addTask { await syncer.stop() } }
+      }
+      guard sendingLeftOperations else { return }
+      await withTaskGroup(of: Void.self) { group in
+        for syncer in all { group.addTask { await syncer.sendWhatWasRecordedSinceLastRun() } }
+      }
+    }
+  }
+
+  /// The queues of the user's actions of every stored account as they stand now, for
+  /// ``sendWhileRunning(_:since:)``.
+  package func queueSnapshot() async throws -> QueueSnapshot {
+    var signatures: [AccountID: [Int64]] = [:]
+    for account in try await context.database.accounts() {
+      signatures[account.id] = AccountSyncer.signature(
+        of: try await context.database.pendingOperations(of: account.id))
+    }
+    return QueueSnapshot(signatures: signatures)
+  }
+
+  /// The queues of the stored accounts at one moment (``queueSnapshot()``).
+  package struct QueueSnapshot: Sendable {
+    fileprivate var signatures: [AccountID: [Int64]]
+  }
+
+  /// While the engine runs, sends the queues of `accounts` that it does not sync, without
+  /// syncing them: each such account gets a task of its own (0011) that looks at its queue as a
+  /// syncing account does between passes (``SyncPolicy/pendingOperationCheckInterval``), and
+  /// sends it when it holds operations it did not hold in `snapshot` or after the task's last
+  /// send: actions another process recorded and left to this one, because this process holds
+  /// the data directory's lock. A queue unchanged since `snapshot` (an old operation waiting
+  /// for a password the server rejects) is not touched. For a process that syncs only some of
+  /// the stored accounts (the command-line client's `sync --account`); ``stop()`` ends these
+  /// tasks, and neither ``accountIDs`` nor ``isSyncing(_:)`` include their accounts.
+  ///
+  /// Does nothing while the engine is stopped. An account added to the engine afterwards
+  /// (``add(_:)``) is synced instead.
+  package func sendWhileRunning(_ accounts: [Account], since snapshot: QueueSnapshot) async {
+    await lifecycle.run {
+      guard isRunning else { return }
+      for account in accounts where syncers[account.id] == nil {
+        let sender: AccountSyncer
+        if let known = senders[account.id] {
+          sender = known
+        } else {
+          sender = AccountSyncer(account: account, context: context)
+          senders[account.id] = sender
+        }
+        guard await !sender.isRunning else { continue }
+        await sender.setLastQueueSignature(snapshot.signatures[account.id] ?? [])
+        await sender.start(sendingOnly: true)
       }
     }
   }

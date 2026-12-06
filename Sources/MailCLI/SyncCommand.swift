@@ -125,8 +125,14 @@ struct SyncCommand: RunnableCommand {
       group.cancelAll()
       return result
     }
-    // Returns once every account has stopped; every batch already written is consistent.
-    await engine.stop()
+    // Returns once every account has stopped; every batch already written is consistent. After
+    // one pass, each account first sends the actions another process recorded during it and
+    // left to this one (it holds the data directory's lock); SIGINT or SIGTERM cuts that short.
+    if case .finished = outcome {
+      _ = try? await Cancellable.run(context) { await engine.stop(sendingLeftActions: true) }
+    } else {
+      await engine.stop()
+    }
     // What the store holds now; the status's counts may be older.
     var bodyCounts: [AccountID: BodyDownloadStatus] = [:]
     for account in targets {

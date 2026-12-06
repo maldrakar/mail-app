@@ -15,8 +15,11 @@ public enum ActionDelivery: Hashable, Sendable {
   /// with `nil`, for their turn (a move whose new identifier only the target's sync proves, or
   /// an action waiting behind it). The next send or sync of the store sends them.
   case queued(SyncIssue?)
-  /// Recorded only: another process (or another engine of this process) syncs the store, and
-  /// sends the queue.
+  /// Recorded only: another process (or another engine of this process) holds the data
+  /// directory's lock, so this one may not send. The holder cannot be told apart: one that
+  /// syncs, or sends while it runs (``MailEngine/start(only:)``), sends it with its check of
+  /// the queue or its last look before it lets go of the lock; one that does neither (the
+  /// command-line client adding an account) leaves it to the next send or sync of the store.
   case leftForSyncingProcess
 }
 
@@ -59,8 +62,11 @@ public struct ActionResult: Hashable, Sendable {
 /// - In a process while another one holds the lock, the action is recorded, and the process
 ///   waits for the lock, at most ``MailSync/SyncPolicy/sendLockWait`` on the engine's clock:
 ///   another short send usually ends within it, and the action is then sent as above. Otherwise
-///   ``ActionDelivery/leftForSyncingProcess``: the holder finds it in the queue (a syncing
-///   process with its check of the queue, a short send with its last look).
+///   ``ActionDelivery/leftForSyncingProcess``: a holder that syncs or sends finds it in the
+///   queue (a syncing process with its check of the queue, for the accounts it syncs and those
+///   it only sends for, see ``start(only:)``; a single pass or a short send with its last look,
+///   see ``stop(sendingLeftActions:)``). A holder that does neither (the command-line client
+///   while it adds or removes an account) leaves it to the next send or sync.
 ///
 /// An action the server cannot apply is undone in the store and reported until dismissed
 /// (``undoneActionUpdates(of:)``, ``dismissUndoneActions(_:)``). Where sending stands, per

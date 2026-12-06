@@ -12,7 +12,10 @@ import MailStore
 /// that has a step left, and when the check of the queue
 /// (``SyncPolicy/pendingOperationCheckInterval``) finds actions recorded by another process.
 /// Between passes this happens only after a successful pass; while the account waits to retry a
-/// failed pass, or for the user, the next pass sends first.
+/// failed pass, or for the user, the next pass sends first. An engine that stops after one pass
+/// may look at the queue once more (``AccountSyncer/sendWhatWasRecordedSinceLastRun()``). An
+/// account the engine does not sync may have a task that only sends, with the same check
+/// (``SyncEngine/sendWhileRunning(_:since:)``).
 ///
 /// ## Order
 /// Operations are sent in the queue's order: one at a time, or consecutive operations that do the
@@ -390,6 +393,27 @@ extension AccountSyncer {
     }
     await closeSession()
     return .attempted(operationIssue)
+  }
+
+  /// The last look, once the account's task has stopped (see
+  /// ``SyncEngine/stop(sendingLeftOperations:)``): sends the queue once, outside the loop, when
+  /// it holds operations the last run did not leave in it (actions another process recorded
+  /// and left to this one since). A queue the last run left as it is (an operation waiting for
+  /// a server that does not answer, or for a move's turn) is not touched, and neither is an
+  /// account held for the user (a rejected password): no sign-in that would fail again.
+  func sendWhatWasRecordedSinceLastRun() async {
+    guard !isRunning, heldIssue == nil, !Task.isCancelled,
+      let signature = try? await queueSignature(),
+      !signature.isEmpty && signature != lastQueueSignature
+    else { return }
+    _ = await sendOutsideLoop()
+  }
+
+  /// The queue as this process last knew it (``lastQueueSignature``), before a task that only
+  /// sends starts (``SyncEngine/sendWhileRunning(_:since:)``): what was recorded after it is
+  /// sent by the task's check.
+  func setLastQueueSignature(_ signature: [Int64]) {
+    lastQueueSignature = signature
   }
 
   /// Keeps the queue for another attempt after the usual backoff.

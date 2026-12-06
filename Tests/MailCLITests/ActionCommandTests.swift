@@ -184,10 +184,13 @@ struct ActionCommandTests {
     #expect(result.status == 0, "\(result.errors)")
     #expect(result.output.hasPrefix(summary + "\n"), "\(result.output)")
     #expect(result.output.contains("\nalice@example.test"), "\(result.output)")
+    // The holder may be a process that never sends (`account add`): nothing is promised.
     #expect(
       result.output.contains(
-        ": recorded and queued for the syncing process: another mail-app process is syncing "
-          + "this data directory"), "\(result.output)")
+        ": recorded, not sent yet: another mail-app process holds this data directory now. A "
+          + "sync that is running (for example with --watch) sends it; if none is, the next "
+          + "`mail-app sync`, action on this account or `mail-app status --send` does."),
+      "\(result.output)")
     #expect(!wrote(alice), "nothing is sent while another process holds the lock")
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
     let human = await harness.run(["status"])
@@ -200,12 +203,86 @@ struct ActionCommandTests {
     #expect(delivery["result"] as? String == "leftForSyncingProcess")
     #expect(!wrote(alice))
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 2)
+    let send = try await runWhileLocked(harness, ["status", "--send"])
+    #expect(send.status == 0, "\(send.errors)")
+    #expect(
+      send.output.contains(
+        "alice@example.test: the queue was not sent: another mail-app process holds this data "
+          + "directory now. A sync of this account that is running sends it; if none is, the next "
+          + "`mail-app sync` does, or `mail-app status --send` once that process has ended."),
+      "\(send.output)")
+    #expect(!wrote(alice))
 
     // Once the lock is free, `status --send` sends the queue.
     let sent = try await operations(harness, ["--send"])["alice@example.test"]
     #expect((sent?["send"] as? [String: Any])?["result"] as? String == "sent", "\(sent ?? [:])")
     #expect(sent?["pending"] as? Int == 0)
     #expect(wrote(alice))
+  }
+
+  /// While `sync --watch --account` syncs one account, it holds the data directory's lock, so
+  /// an action on another account is left to it: it sends that account's queue, without
+  /// syncing the account, at its next look at the queue.
+  @Test func aWatchOfOneAccountSendsTheActionsOfAnotherLeftToIt() async throws {
+    let alice = server()
+    let bob = server()
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let id = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+    let output = CapturedOutput()
+    let watch = Task {
+      await harness.run(
+        ["sync", "--watch", "--account", "alice@example.test", "--json"], output: output)
+    }
+    await output.waitFor("\"type\":\"pass\"")
+    // Alice's task and Bob's wait for their next look at their queue.
+    await harness.clock.waitForSleepers(2)
+    try #require(harness.clock.sleeperDeadlines.count == 2, "No task sends Bob's queue")
+    let mark = Task { await harness.run(["mark", "--flagged", id, "--json"]) }
+    await harness.clock.waitForSleepers(3)
+    harness.clock.advance(by: .seconds(3))
+    let marked = await mark.value
+    #expect(marked.status == 0, "\(marked.errors)")
+    let delivery = try #require(try deliveries(marked.output)["bob@example.test"])
+    #expect(delivery["result"] as? String == "leftForSyncingProcess")
+    #expect(!wrote(bob))
+    let callsBefore = bob.calls.count
+
+    // The next look, 5 seconds after the pass, finds Bob's action and sends it.
+    harness.clock.advance(by: .seconds(2))
+    await harness.clock.waitForSleepers(2)
+    #expect(bob.header(uid: 1, in: "INBOX")?.flags.contains(.flagged) == true)
+    harness.interrupt()
+    let result = await watch.value
+    #expect(result.status == 0, "\(result.errors)")
+    #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 0)
+    // Bob's queue was only sent: the watch did not sync his mailboxes.
+    #expect(!bob.calls.dropFirst(callsBefore).contains(.listMailboxes), "\(bob.calls)")
+  }
+
+  /// A one-pass `sync` holds the data directory's lock until it ends, so an action recorded
+  /// during its pass, after its own send, is left to it: it sends it before it ends.
+  @Test func aOnePassSyncSendsAnActionLeftToItDuringThePass() async throws {
+    let alice = server()
+    let harness = try await synced(["alice@example.test": alice])
+    let id = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    // The sync's session stays open after its pass until released: the sync holds the lock.
+    alice.holdCloses()
+    let sync = Task { await harness.run(["sync"]) }
+    await alice.waitForHeldCloses(1)
+    let mark = Task { await harness.run(["mark", "--read", id, "--json"]) }
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(by: .seconds(3))
+    let marked = await mark.value
+    #expect(marked.status == 0, "\(marked.errors)")
+    let delivery = try #require(try deliveries(marked.output)["alice@example.test"])
+    #expect(delivery["result"] as? String == "leftForSyncingProcess")
+    #expect(!wrote(alice))
+
+    alice.releaseCloses()
+    let result = await sync.value
+    #expect(result.status == 0, "\(result.errors)")
+    #expect(alice.header(uid: 1, in: "INBOX")?.flags.contains(.seen) == true)
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 0)
   }
 
   // MARK: Failures

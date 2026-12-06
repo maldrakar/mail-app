@@ -50,7 +50,9 @@ public final class ManualSyncClock: SyncClock {
     var sleepers: [UInt64: Sleeper] = [:]
     var cancelledBeforeSleeping: Set<UInt64> = []
     var nextID: UInt64 = 0
-    var waiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    var waiters: [(id: UInt64, count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    /// Waiters cancelled before they waited, or after they were woken.
+    var cancelledWaiters: Set<UInt64> = []
 
     /// Removes and returns the waiters that `sleepers.count` satisfies.
     mutating func readyWaiters() -> [CheckedContinuation<Void, Never>] {
@@ -127,15 +129,34 @@ public final class ManualSyncClock: SyncClock {
     for sleeper in woken { sleeper.continuation.resume() }
   }
 
-  /// Returns once at least `count` tasks are asleep on the clock at the same time.
+  /// Returns once at least `count` tasks are asleep on the clock at the same time, or once the
+  /// calling task is cancelled: a test past its time limit then goes on (and fails) instead of
+  /// waiting for ever.
   public func waitForSleepers(_ count: Int = 1) async {
-    await withCheckedContinuation { continuation in
-      let ready = state.withLock { state -> Bool in
-        if state.sleepers.count >= count { return true }
-        state.waiters.append((count, continuation))
-        return false
+    let id = state.withLock { state in
+      state.nextID += 1
+      return state.nextID
+    }
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        let ready = state.withLock { state -> Bool in
+          if state.sleepers.count >= count || state.cancelledWaiters.remove(id) != nil {
+            return true
+          }
+          state.waiters.append((id, count, continuation))
+          return false
+        }
+        if ready { continuation.resume() }
       }
-      if ready { continuation.resume() }
+    } onCancel: {
+      let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+        if let index = state.waiters.firstIndex(where: { $0.id == id }) {
+          return state.waiters.remove(at: index).continuation
+        }
+        state.cancelledWaiters.insert(id)
+        return nil
+      }
+      waiter?.resume()
     }
   }
 }

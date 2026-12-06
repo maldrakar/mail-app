@@ -233,8 +233,24 @@ public actor MailEngine {
   /// Stops syncing and returns once every account has stopped. The store is consistent, and
   /// the next ``start()`` resumes where sync stopped. Releases the data directory's lock.
   public func stop() async {
+    await stop(sendingLeftActions: false)
+  }
+
+  /// Stops syncing as ``stop()`` does. With `sendingLeftActions`, before it releases the data
+  /// directory's lock, every account this engine synced (or sent for, see
+  /// ``start(only:)``) looks once more at its queue of the user's actions, and sends it when it
+  /// holds actions recorded since the account's last send: those another process recorded
+  /// while this one held the lock, and left to it. For a run that syncs once and ends (the
+  /// command-line client's one-pass `sync`), so that it does not leave them unsent. The
+  /// accounts send at the same time (0011). Once only: an action recorded after this look is
+  /// left to the next process that sends. A queue the last send left as it was, and an account
+  /// that waits for the user (a rejected password), are not touched. Cancelling the call ends
+  /// these sends (what they did not send stays queued) and still stops. Nothing is sent by an
+  /// engine that was not started while another process may hold the lock.
+  public func stop(sendingLeftActions: Bool) async {
     await lifecycle.run {
-      await sync.stop()
+      let mayLook = sendingLeftActions && (syncLock != nil || lockedDirectory == nil)
+      await sync.stop(sendingLeftOperations: mayLook)
       syncLock?.release()
       syncLock = nil
     }
@@ -341,6 +357,14 @@ extension MailEngine {
   /// Starts syncing only the stored accounts in `accounts`; the others are not synced by this
   /// engine. For a command-line run that syncs one account (`sync --account`).
   ///
+  /// While it runs, the engine holds the data directory's lock, so another process that records
+  /// an action on one of the other accounts leaves the action to it. The engine therefore also
+  /// sends, without syncing them, the queues of the other stored accounts: each in a task of its
+  /// own that looks at its queue every ``MailSync/SyncPolicy/pendingOperationCheckInterval``, as
+  /// a syncing account does, and sends what was recorded since the lock was taken (a queue
+  /// unchanged since then, such as an old operation waiting for a rejected password, is not
+  /// touched). ``stop()`` ends them.
+  ///
   /// Accounts this engine already knows (added through it, or by an earlier start) start too;
   /// an account whose queue an action only sent is not one of them. Identifiers of accounts
   /// that are not stored (removed meanwhile, for example) are ignored.
@@ -351,14 +375,18 @@ extension MailEngine {
   @discardableResult
   public func start(only accounts: Set<AccountID>) async throws -> Set<AccountID> {
     try await lifecycle.run {
-      try await whileHoldingSyncLock {
+      // Read before the lock is taken: what another process records after it is left to this one.
+      let before = try await sync.queueSnapshot()
+      return try await whileHoldingSyncLock {
+        let stored = try await database.accounts()
         let known = Set(await sync.accountIDs)
-        for account in try await database.accounts()
-        where accounts.contains(account.id) && !known.contains(account.id) {
+        for account in stored where accounts.contains(account.id) && !known.contains(account.id) {
           await sync.add(account)
         }
         await sync.start()
-        return accounts.intersection(await sync.accountIDs)
+        let syncing = Set(await sync.accountIDs)
+        await sync.sendWhileRunning(stored.filter { !syncing.contains($0.id) }, since: before)
+        return accounts.intersection(syncing)
       }
     }
   }
