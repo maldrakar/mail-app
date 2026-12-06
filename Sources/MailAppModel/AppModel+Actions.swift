@@ -152,7 +152,8 @@ extension AppModel {
   /// good.
   ///
   /// When a step fails after an earlier one was recorded, ``actionFailure`` says how many
-  /// messages were moved to the Trash, how many removed for good and how many not changed.
+  /// messages were moved to the Trash, how many removed for good and how many not changed; or,
+  /// when the failure may have come after its step recorded, how many may have been changed.
   private func delete(
     _ ids: [MessageID], confirmed: Set<MessageID>, removingForGood: Set<AccountID>
   ) async {
@@ -214,7 +215,9 @@ extension AppModel {
       } catch is MessageDeletionError {
         continue
       } catch {
-        actionFailure = Self.deleteFailure(error, moved: moved, removed: removed, remaining.count)
+        actionFailure = Self.deleteFailure(
+          error, moved: moved, removed: removed, remaining.count,
+          restMayHaveChanged: !Self.recordedNothing(error))
         return
       }
     }
@@ -393,19 +396,41 @@ extension AppModel {
   }
 
   /// Why a delete failed, after earlier steps of it moved `moved` messages to the Trash and
-  /// removed `removed` for good, with `unchanged` messages left as they were.
+  /// removed `removed` for good, with `unchanged` messages left as they were; with
+  /// `restMayHaveChanged`, the failing step may have recorded them.
   private static func deleteFailure(
-    _ error: any Error, moved: Int, removed: Int, _ unchanged: Int
+    _ error: any Error, moved: Int, removed: Int, _ unchanged: Int,
+    restMayHaveChanged: Bool = false
   ) -> String {
-    guard let done = deleteOutcome(moved: moved, removed: removed, unchanged: unchanged) else {
+    guard
+      let done = deleteOutcome(
+        moved: moved, removed: removed, unchanged: unchanged,
+        restMayHaveChanged: restMayHaveChanged)
+    else {
       return failure("Deleting", unchanged, error)
     }
     return failure("Deleting", moved + removed + unchanged, error, done: done)
   }
 
+  /// Whether `error`, thrown by an engine's action, proves that it recorded nothing: the engine
+  /// throws these before it records, or in the transaction that records. Others (an unusable
+  /// lock file, a failed read of the store) may come after it recorded.
+  private static func recordedNothing(_ error: any Error) -> Bool {
+    switch error {
+    case MailStoreError.messageNotFound, MailStoreError.mailboxNotFound,
+      MailStoreError.invalidAction, is MessageDeletionError:
+      true
+    default:
+      false
+    }
+  }
+
   /// "Of these 3 messages, 1 was moved to the Trash, 1 was removed for good and 1 was not
-  /// changed."; `nil` when nothing was recorded.
-  private static func deleteOutcome(moved: Int, removed: Int, unchanged: Int) -> String? {
+  /// changed." (with `restMayHaveChanged`, "1 may or may not have been changed"); `nil` when
+  /// nothing was recorded.
+  private static func deleteOutcome(
+    moved: Int, removed: Int, unchanged: Int, restMayHaveChanged: Bool = false
+  ) -> String? {
     guard moved + removed > 0 else { return nil }
     func count(_ count: Int, _ what: String) -> String {
       "\(count) \(count == 1 ? "was" : "were") \(what)"
@@ -413,7 +438,11 @@ extension AppModel {
     var parts: [String] = []
     if moved > 0 { parts.append(count(moved, "moved to the Trash")) }
     if removed > 0 { parts.append(count(removed, "removed for good")) }
-    if unchanged > 0 { parts.append(count(unchanged, "not changed")) }
+    if unchanged > 0 {
+      parts.append(
+        restMayHaveChanged
+          ? "\(unchanged) may or may not have been changed" : count(unchanged, "not changed"))
+    }
     let list =
       parts.count == 1
       ? parts[0] : parts.dropLast().joined(separator: ", ") + " and " + parts[parts.count - 1]
