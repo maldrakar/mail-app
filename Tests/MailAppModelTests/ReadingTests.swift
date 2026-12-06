@@ -232,11 +232,13 @@ struct ReadingTests {
     defer { fixture.directory.remove() }
     await fixture.model.stopSync()
     let id = try fixture.id("Old")
-    fixture.server.failNext(
-      .openSession, with: MailProviderError(.transient, "offline", sessionEnded: true))
+    servers.setAnswering(false, at: Self.host)
 
+    // Opening the message also marks it read, and with sync stopped that action sends the
+    // change itself, on a session of its own, while the body is being fetched: either may sign
+    // in first, and both fail offline.
     fixture.model.selectMessage(id)
-    await until { fixture.reader.readsUnderWay == 0 }
+    await until { fixture.reader.readsUnderWay == 0 && fixture.model.actionsUnderWay == 0 }
     guard case .failed(id, let failure) = fixture.reader.state else {
       Issue.record("not failed: \(fixture.reader.state)")
       return
@@ -244,6 +246,7 @@ struct ReadingTests {
     #expect(failure.kind == .notAvailableOffline)
     #expect(!fixture.fetchedBodies.contains(5))
 
+    servers.setAnswering(true, at: Self.host)
     fixture.reader.retry()
     let message = try await settled(fixture.reader)
     #expect(message.id == id)

@@ -17,6 +17,7 @@ final class Servers: Sendable {
   private struct Entry {
     var server: FakeMailServer
     var password: String
+    var answers = true
   }
 
   private let entries = Mutex<[String: Entry]>([:])
@@ -39,6 +40,12 @@ final class Servers: Sendable {
     entries.withLock { $0[host]?.password = password }
   }
 
+  /// Makes the server at `host` answer (`true`) or not, as when this Mac goes offline: while
+  /// it does not, every sign-in there fails as one that reaches no server.
+  func setAnswering(_ answering: Bool, at host: String) {
+    entries.withLock { $0[host]?.answers = answering }
+  }
+
   /// The environment on `store`, reaching these servers, with sync on the manual clock. With
   /// `syncing`, opening the model starts sync.
   func environment(
@@ -57,9 +64,12 @@ final class Servers: Sendable {
     return environment
   }
 
-  /// The server at `host` and the password it accepts, looked up at each sign-in.
+  /// The server at `host` and the password it accepts, looked up at each sign-in; `nil` while
+  /// none answers there.
   fileprivate func entry(_ host: String) -> (server: FakeMailServer, password: String)? {
-    entries.withLock { $0[host].map { ($0.server, $0.password) } }
+    entries.withLock { entries in
+      entries[host].flatMap { $0.answers ? ($0.server, $0.password) : nil }
+    }
   }
 }
 

@@ -343,13 +343,16 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
       ids.map { "Content-Type: image/png\nContent-ID: <\($0)>\n\nIMG" })
     #expect(shown(parsed).inline.map(\.contentID) == ids.dropLast())
     #expect(shown(parsed).attachments.map(\.contentID) == ["kept@x"])
-    // As the web view's handler asks: what follows `cid:`, percent-decoded.
+    // Found by the Content-ID itself, and by a `cid:` address as the web view's handler passes
+    // it (as written: the lookup takes the scheme off and percent-decodes once).
     for id in [
       "logo@example.com", "a b@x", "bg@x", "q&r@x", "<angle@x>", "<raw@x>", "<lt@x>", "ent@x",
       "colon@x", "newline@x", "esc@x",
     ] {
       let part = try #require(parsed.part(contentID: id), "\(id)")
       #expect(shown(parsed).inline.contains { $0.contentID == part.contentID }, "\(id)")
+      let address = "cid:" + (id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id)
+      #expect(parsed.part(contentID: address)?.contentID == part.contentID, "\(address)")
     }
   }
 
