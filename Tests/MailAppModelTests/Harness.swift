@@ -77,6 +77,20 @@ final class Servers: Sendable {
 /// provider does, and is refused unless it is the server's password. Without a server, nothing
 /// answers at that host.
 struct CheckingProvider: MailProvider {
+  var filesSentMessagesItself: Bool { false }
+
+  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    let failure = OutgoingFailure(
+      .notConfigured, detail: "this test provider has no outgoing server")
+    return SubmissionResult(outcome: .notSent(failure), server: nil)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    throw OutgoingFailure(.notConfigured, detail: "this test provider has no outgoing server")
+  }
+
   let host: String
   let servers: Servers
   let accountID: AccountID

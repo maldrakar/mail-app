@@ -385,6 +385,18 @@ private final class BodyObserver: Sendable {
 }
 
 private struct BodyObservedProvider: MailProvider {
+  var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
+
+  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    await base.submit(message, envelope: envelope)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await base.checkOutgoingServer()
+  }
+
   let base: any MailProvider
   let observer: BodyObserver
 
@@ -407,6 +419,13 @@ private final class ChunkIterator: @unchecked Sendable {
 }
 
 private struct BodyObservedSession: MailProviderSession {
+  func appendMessage(
+    from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?
+  ) async throws -> NewUID {
+    try await base.appendMessage(
+      from: file, to: mailbox, flags: flags, receivedDate: receivedDate)
+  }
+
   let base: any MailProviderSession
   let observer: BodyObserver
 

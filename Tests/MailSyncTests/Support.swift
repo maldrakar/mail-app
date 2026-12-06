@@ -122,6 +122,18 @@ final class Gate: Sendable {
 /// A provider whose first sign-in waits at a gate and is then rejected (a server that delays a
 /// failed login); later sign-ins reach the fake server.
 final class FirstSignInRejected: MailProvider {
+  var filesSentMessagesItself: Bool { FakeMailProvider(server: server).filesSentMessagesItself }
+
+  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await FakeMailProvider(server: server).checkOutgoingServer()
+  }
+
   let gate = Gate()
   private let server: FakeMailServer
   private let attempts = Mutex(0)
@@ -144,6 +156,18 @@ final class FirstSignInRejected: MailProvider {
 /// A provider that, like a real one, looks for the credential before connecting: without it,
 /// it fails with "credentials missing" and the fake server sees no session at all.
 final class CredentialCheckingProvider: MailProvider {
+  var filesSentMessagesItself: Bool { FakeMailProvider(server: server).filesSentMessagesItself }
+
+  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await FakeMailProvider(server: server).checkOutgoingServer()
+  }
+
   private let server: FakeMailServer
   private let state = Mutex((present: false, checks: 0))
 

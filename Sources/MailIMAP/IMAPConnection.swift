@@ -42,7 +42,7 @@ import Synchronization
 /// its socket when it is deinitialized.
 public actor IMAPConnection {
   let configuration: IMAPConfiguration
-  private let handles: PipelineHandles
+  let handles: PipelineHandles
   private var responses: ResponseSequence.AsyncIterator
   let limit: Int
 
@@ -308,6 +308,14 @@ public actor IMAPConnection {
 
   /// Starts a command: checks the state and cancellation, then sends it.
   func send(_ command: Command) throws -> Command.Tag {
+    let tag = Command.Tag(try startCommand())!
+    write(.tagged(TaggedCommand(tag: tag, command: command)))
+    return tag
+  }
+
+  /// Checks the state and cancellation, marks the connection busy, starts the command's
+  /// inactivity watch and returns the new tag's text; the caller writes the command.
+  func startCommand() throws -> String {
     switch state {
     case .ready: break
     case .busy: throw IMAPError.commandInProgress
@@ -316,17 +324,41 @@ public actor IMAPConnection {
     try Task.checkCancellation()
     state = .busy
     tagCounter += 1
-    let tag = Command.Tag("A\(tagCounter)")!
     currentUID = nil
     readingFetchResponse = false
+    restartWatch()
+    return "A\(tagCounter)"
+  }
+
+  /// Starts the running command's inactivity watch again: the time without activity counts
+  /// from now (for progress the bridge cannot see, such as the server reading what is sent).
+  func restartWatch() {
     handles.control.beginWatch(
       timeout: TimeAmount(configuration.commandInactivityTimeout), error: .inactivityTimeout)
-    write(.tagged(TaggedCommand(tag: tag, command: command)))
-    return tag
+  }
+
+  /// Whether the connection is closed: by the caller, by the server, or after a failure.
+  package var isClosed: Bool {
+    if case .closed = state { return true }
+    return false
   }
 
   func write(_ part: CommandStreamPart) {
     handles.channel.writeAndFlush(IMAPClientHandler.Message.part(part), promise: nil)
+  }
+
+  /// Writes `part` and waits until it was handed to the network, which is after the server's
+  /// continuation request when `part` waits for one. Cancelling the calling task closes the
+  /// channel (the write then fails).
+  func writeAndWait(_ part: CommandStreamPart) async throws {
+    let channel = handles.channel
+    let written = channel.eventLoop.makePromise(of: Void.self)
+    channel.writeAndFlush(IMAPClientHandler.Message.part(part), promise: written)
+    try await withTaskCancellationHandler {
+      try await written.futureResult.get()
+    } onCancel: {
+      channel.close(promise: nil)
+    }
   }
 
   /// The next response of the running command. Every failure closes the connection.

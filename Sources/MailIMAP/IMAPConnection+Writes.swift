@@ -1,4 +1,6 @@
+import Foundation
 import MailModel
+import NIOCore
 import NIOIMAP
 
 // MARK: - Changing messages
@@ -103,6 +105,165 @@ extension IMAPConnection {
     for group in groups {
       try await run(.uidExpunge(try Self.uidSet(group)), name: "UID EXPUNGE")
     }
+  }
+
+  // MARK: Adding a message
+
+  /// Adds the message in `file` to the mailbox `path` (`APPEND`), with `flags` and, when given,
+  /// `internalDate` as its internal date (sent in UTC, to the second); without one the server
+  /// sets the time of the append. Needs no selected mailbox.
+  ///
+  /// The message is read from the file in chunks of ``appendChunkSize`` bytes while it is sent,
+  /// never held whole: its size is taken when the call starts, and that many bytes are sent.
+  /// The server's silence while it reads the message does not count against
+  /// ``IMAPConfiguration/commandInactivityTimeout`` as long as it keeps taking the bytes; a
+  /// chunk the network does not take within that time fails the command.
+  ///
+  /// The server may refuse the APPEND before it asks for the message (`NO [TRYCREATE]` when the
+  /// mailbox does not exist, or over quota) or after the message. Both are
+  /// ``IMAPError/commandFailed(command:response:)`` with the server's code and text; after a
+  /// refusal that came before the whole message was sent, the connection is **closed**
+  /// (``isClosed``): the IMAP layer cannot go on in the middle of a message.
+  ///
+  /// - Returns: The new message's UID and the mailbox's UIDVALIDITY when the server reported
+  ///   them with `APPENDUID` (UIDPLUS, RFC 4315) naming exactly one message; `nil` otherwise.
+  /// - Throws: ``IMAPError/invalidArgument(_:)`` (nothing sent) for a file that cannot be read,
+  ///   an empty one, or a date IMAP cannot carry; ``IMAPError/invalidArgument(_:)`` with the
+  ///   connection closed when the file fails or shrinks while it is sent;
+  ///   ``IMAPError/commandFailed(command:response:)``; `CancellationError`; or a connection
+  ///   error, after which the message may or may not have been added.
+  public func append(
+    messageAt file: URL, to path: String, flags: MessageFlags = [], internalDate: Date? = nil
+  ) async throws -> AppendedUID? {
+    let handle: FileHandle
+    let size: Int
+    do {
+      handle = try FileHandle(forReadingFrom: file)
+      size = Int(try handle.seekToEnd())
+      try handle.seek(toOffset: 0)
+    } catch {
+      throw IMAPError.invalidArgument("the message file cannot be read: \(error)")
+    }
+    defer { try? handle.close() }
+    guard size > 0 else { throw IMAPError.invalidArgument("the message file is empty") }
+    var date: ServerMessageDate?
+    if let internalDate {
+      guard let converted = Self.serverDate(internalDate) else {
+        throw IMAPError.invalidArgument("the date \(internalDate) cannot be sent to the server")
+      }
+      date = converted
+    }
+    let tagText = try startCommand()
+    let tag = Command.Tag(tagText)!
+    handles.answers.arm(tag: tagText)
+    defer { handles.answers.disarm() }
+    do {
+      write(.append(.start(tag: tag, appendingTo: mailboxName(path))))
+      let options = AppendOptions(flagList: Self.systemFlags(flags), internalDate: date)
+      let message = AppendMessage(options: options, data: AppendData(byteCount: size))
+      write(.append(.beginMessage(message: message)))
+      var remaining = size
+      while remaining > 0 {
+        try Task.checkCancellation()
+        let chunk: Data
+        do {
+          chunk = try handle.read(upToCount: min(Self.appendChunkSize, remaining)) ?? Data()
+        } catch {
+          throw IMAPError.invalidArgument("the message file cannot be read: \(error)")
+        }
+        guard !chunk.isEmpty else {
+          throw IMAPError.invalidArgument("the message file became shorter while it was sent")
+        }
+        remaining -= chunk.count
+        try await writeAndWait(.append(.messageBytes(ByteBuffer(bytes: chunk))))
+        // The server took the bytes: that is progress, though nothing arrived.
+        restartWatch()
+      }
+      write(.append(.endMessage))
+      write(.append(.finish))
+      while true {
+        let response = try await nextResponse()
+        guard case .tagged(let tagged) = response else { continue }
+        let text = try complete(tagged, tag: tag, name: "APPEND")
+        guard case .uidAppend(let code)? = text.code, code.uids.set.count == 1,
+          let uid = code.uids.set.first
+        else { return nil }
+        return AppendedUID(uidValidity: UInt32(code.uidValidity), uid: uid.rawValue)
+      }
+    } catch {
+      throw await appendFailure(error, tag: tag)
+    }
+  }
+
+  /// How many bytes of a message ``append(messageAt:to:flags:internalDate:)`` reads and sends at
+  /// a time.
+  static let appendChunkSize = 64 * 1024
+
+  /// The error to throw for an APPEND that failed with `error`. A refusal answered after the
+  /// message leaves the connection usable; any other failure closes it, and the server's tagged
+  /// answer, when it came while the message was being sent (see ``EarlyAnswerSniffer``), wins
+  /// over the failure it caused.
+  private func appendFailure(_ error: any Error, tag: Command.Tag) async -> any Error {
+    if case IMAPError.commandFailed = error { return error }
+    var cause = error
+    if !isClosed {
+      if error is CancellationError || error is IMAPError || Task.isCancelled {
+        return fail(Task.isCancelled ? CancellationError() : error)
+      }
+      // A write failed: the channel failed or is closing. Read what came before it ended.
+      handles.channel.close(promise: nil)
+      do {
+        while true { _ = try await nextResponse() }
+      } catch {
+        cause = error
+      }
+    }
+    if cause is CancellationError { return cause }
+    guard let line = await handles.answers.takeAnswer(),
+      let tagged = Self.taggedResponse(line), tagged.tag == tag
+    else { return cause }
+    switch tagged.state {
+    case .no(let text):
+      return IMAPError.commandFailed(command: "APPEND", response: Self.response(.no, text))
+    case .bad(let text):
+      return IMAPError.commandFailed(command: "APPEND", response: Self.response(.bad, text))
+    case .ok:
+      return IMAPError.protocolViolation("APPEND was answered OK before its message was sent")
+    }
+  }
+
+  /// The tagged response in `line` (one response line with its CRLF), if it is one.
+  static func taggedResponse(_ line: [UInt8]) -> TaggedResponse? {
+    var parser = ResponseParser()
+    var buffer = ByteBuffer(bytes: line)
+    guard case .response(.tagged(let tagged))? = try? parser.parseResponseStream(buffer: &buffer)
+    else { return nil }
+    return tagged
+  }
+
+  /// `date` as IMAP's internal date, in UTC to the second; `nil` outside the years IMAP allows.
+  static func serverDate(_ date: Date) -> ServerMessageDate? {
+    guard let utc = TimeZone(secondsFromGMT: 0) else { return nil }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = utc
+    let parts = calendar.dateComponents(
+      [.year, .month, .day, .hour, .minute, .second], from: date)
+    guard let year = parts.year, let month = parts.month, let day = parts.day,
+      let hour = parts.hour, let minute = parts.minute, let second = parts.second,
+      let components = ServerMessageDate.Components(
+        year: year, month: month, day: day, hour: hour, minute: minute, second: second,
+        timeZoneMinutes: 0)
+    else { return nil }
+    return ServerMessageDate(components)
+  }
+
+  /// The system flags of `flags`, in a fixed order (may be empty).
+  static func systemFlags(_ flags: MessageFlags) -> [Flag] {
+    let system: [(MessageFlags, Flag)] = [
+      (.seen, .seen), (.answered, .answered), (.flagged, .flagged), (.deleted, .deleted),
+      (.draft, .draft),
+    ]
+    return system.filter { flags.contains($0.0) }.map(\.1)
   }
 
   private func requireWritableSelection() throws -> SelectedMailbox {
@@ -221,12 +382,7 @@ extension IMAPConnection {
   /// - Throws: ``IMAPError/invalidArgument(_:)`` when there is none, or a keyword is not an IMAP
   ///   atom (it could not be sent as it is).
   static func flagList(_ flags: MessageFlags, keywords: Set<String>) throws -> [Flag] {
-    var list: [Flag] = []
-    let system: [(MessageFlags, Flag)] = [
-      (.seen, .seen), (.answered, .answered), (.flagged, .flagged), (.deleted, .deleted),
-      (.draft, .draft),
-    ]
-    for (flag, imap) in system where flags.contains(flag) { list.append(imap) }
+    var list = systemFlags(flags)
     for keyword in keywords.sorted() {
       guard let valid = Flag.Keyword(keyword) else {
         throw IMAPError.invalidArgument("\"\(keyword)\" cannot be sent as a keyword")
@@ -235,5 +391,20 @@ extension IMAPConnection {
     }
     guard !list.isEmpty else { throw IMAPError.invalidArgument("no flag to store") }
     return list
+  }
+}
+
+/// Where ``IMAPConnection/append(messageAt:to:flags:internalDate:)`` put a message, as the
+/// server reported it with `APPENDUID` (RFC 4315).
+public struct AppendedUID: Sendable, Hashable {
+  /// The mailbox's UIDVALIDITY.
+  public var uidValidity: UInt32
+  /// The new message's UID.
+  public var uid: UInt32
+
+  /// Creates a value.
+  public init(uidValidity: UInt32, uid: UInt32) {
+    self.uidValidity = uidValidity
+    self.uid = uid
   }
 }
