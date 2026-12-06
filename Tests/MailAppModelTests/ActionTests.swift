@@ -25,6 +25,7 @@ struct ActionTests {
     case setFlagged(Bool, [MessageID])
     case move([MessageID], [AccountID: MailboxID])
     case delete([MessageID], confirmingRemoval: Bool)
+    case removeForGood([MessageID])
     case setChosenTrash(MailboxID?, AccountID)
     case dismiss([UndoneActionID])
   }
@@ -60,6 +61,10 @@ struct ActionTests {
       wrapped.delete = { @MainActor [self] ids, confirming in
         record(.delete(ids, confirmingRemoval: confirming))
         return try await engine.delete(ids, confirming)
+      }
+      wrapped.removeForGood = { @MainActor [self] ids in
+        record(.removeForGood(ids))
+        return try await engine.removeForGood(ids)
       }
       wrapped.setChosenTrash = { @MainActor [self] mailbox, account in
         record(.setChosenTrash(mailbox, account))
@@ -470,6 +475,14 @@ struct ActionTests {
     #expect(choice.accountName == account.displayName)
     #expect(choice.mailboxes.map(\.name) == ["Archive", "Bin", "Drafts", "Junk", "Sent"])
     #expect(choice.suggested == bin.id)
+    // The other choice, removing for good, is offered too.
+    #expect(choice.accountMessages == 1)
+    #expect(
+      choice.message
+        == "The server of \(account.displayName) marks no mailbox as its Trash. Choose the "
+        + "mailbox that deleted messages of this account go to; it stays this account's Trash "
+        + "until that mailbox is gone from the server. Or delete the selected message of this "
+        + "account permanently, without a Trash; the next delete asks again.")
     #expect(fixture.recorder.commands.isEmpty)
     model.cancelPrompt()
     #expect(model.prompt == nil)
@@ -509,6 +522,178 @@ struct ActionTests {
     #expect(fixture.recorder.commands.isEmpty)
     model.cancelPrompt()
     #expect(list.messages.map(\.id) == [ids[2]])
+    await model.stopSync()
+  }
+
+  /// Without a Trash, the user may remove the messages for good instead of choosing one (0020):
+  /// only after a confirmation that names them; cancelled at either step, nothing happens; and
+  /// nothing is kept, so the next delete asks again.
+  @Test func withoutATrashTheUserMayRemoveForGoodOnceConfirmed() async throws {
+    let fixture = try await synced { $0.deleteMailbox("Trash") }
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let account = fixture.accounts[0]
+    let engine = try #require(model.actionEngine)
+    let list = try await select(model, account, "Inbox")
+    let ids = list.messages.map(\.id)
+    let selected = [ids[0], ids[1]]
+    model.selectMessages(Set(selected))
+    fixture.recorder.clear()
+
+    // Both choices are offered; nothing is recorded.
+    await model.delete(selected)
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(choice.accountMessages == 2)
+    #expect(
+      choice.message.hasSuffix(
+        "Or delete the 2 selected messages of this account permanently, without a Trash; the "
+          + "next delete asks again."))
+    #expect(fixture.recorder.commands.isEmpty)
+
+    // Cancelled at the first step: nothing happens.
+    model.cancelPrompt()
+    #expect(model.prompt == nil)
+
+    // Removing for good chosen: a confirmation that names what happens and to how many; still
+    // nothing recorded, and no Trash kept.
+    await model.delete(selected)
+    guard case .chooseTrash(let again) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseRemovalForGood(for: again)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.messages == selected)
+    #expect(confirmation.inTrash.isEmpty)
+    #expect(confirmation.withoutTrash == selected)
+    #expect(confirmation.accountsWithoutTrash == [account.displayName])
+    #expect(confirmation.movingToTrash == 0)
+    #expect(confirmation.title == "Delete 2 Messages Permanently?")
+    #expect(
+      confirmation.message
+        == "These 2 messages belong to \(account.displayName), which has no Trash. Deleting "
+        + "them removes them for good, on the server too. This cannot be undone.")
+    #expect(fixture.recorder.commands.isEmpty)
+    #expect(try await engine.chosenTrash(account.id) == nil)
+
+    // Cancelled at the second step: nothing happens.
+    model.cancelPrompt()
+    #expect(model.prompt == nil)
+    await settled(model)
+    #expect(fixture.recorder.commands.isEmpty)
+    #expect(list.messages.count == 3)
+    #expect(list.selectedIDs == Set(selected))
+    #expect(server.uids(in: "INBOX").count == 3)
+
+    // Confirmed: exactly the selected messages are removed for good, on the server too, and no
+    // Trash is kept.
+    await model.delete(selected)
+    guard case .chooseTrash(let third) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseRemovalForGood(for: third)
+    guard case .confirmRemoval(let confirmed) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmed == confirmation)
+    await model.confirmRemoval(confirmed)
+    #expect(model.prompt == nil)
+    #expect(model.actionFailure == nil)
+    #expect(fixture.recorder.commands == [.removeForGood(selected)])
+    #expect(list.selectedIDs.isEmpty)
+    await until { list.messages.map(\.id) == [ids[2]] }
+    await eventually { server.uids(in: "INBOX").count == 1 }
+    #expect(server.header(uid: 1, in: "INBOX")?.subject == "Message 1")
+    for path in ["Archive", "Drafts", "Junk", "Sent"] {
+      #expect(server.uids(in: path).isEmpty, "\(path) received a message")
+    }
+    #expect(try await engine.chosenTrash(account.id) == nil)
+
+    // The next delete asks again.
+    fixture.recorder.clear()
+    await model.delete([ids[2]])
+    guard case .chooseTrash(let next) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(next.accountMessages == 1)
+    #expect(fixture.recorder.commands.isEmpty)
+    model.cancelPrompt()
+    #expect(list.messages.map(\.id) == [ids[2]])
+    await model.stopSync()
+  }
+
+  /// A delete across accounts, one without a Trash: removing that account's messages for good
+  /// is confirmed together with what the delete does to the others (here, one in its Trash and
+  /// one moving there), and carried out in parts: the moves, the removals in the Trash, then
+  /// the removals without a Trash.
+  @Test func removingForGoodWithoutATrashAcrossAccountsIsConfirmedWithTheRest() async throws {
+    var index = 0
+    let fixture = try await synced(["imap.one.test", "imap.two.test"]) { server in
+      if index == 0 { server.deleteMailbox("Trash") } else { server.appendMessages(1, to: "Trash") }
+      index += 1
+    }
+    let model = fixture.model
+    let (one, two) = (fixture.accounts[0], fixture.accounts[1])
+    let (serverOne, serverTwo) = (fixture.servers[0], fixture.servers[1])
+    await until { (try? mailbox(model, two, "Trash").totalCount) == 1 }
+    let inTrash = try #require(try await select(model, two, "Trash").messages.first?.id)
+    let outside = try #require(try await select(model, two, "Inbox").messages.first?.id)
+    let withoutTrash = try #require(try await select(model, one, "Inbox").messages.first?.id)
+    fixture.recorder.clear()
+
+    let ids = [withoutTrash, outside, inTrash]
+    await model.delete(ids)
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(choice.account == one.id)
+    #expect(choice.accountMessages == 1)
+    await model.chooseRemovalForGood(for: choice)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    #expect(confirmation.inTrash == [inTrash])
+    #expect(confirmation.withoutTrash == [withoutTrash])
+    #expect(confirmation.movingToTrash == 1)
+    #expect(confirmation.title == "Delete 2 Messages Permanently?")
+    #expect(
+      confirmation.message
+        == "1 of the 3 selected messages is in the Trash. Deleting it there removes it for good, "
+        + "on the server too. 1 of the 3 selected messages belongs to \(one.displayName), which "
+        + "has no Trash. Deleting it removes it for good, on the server too. This cannot be "
+        + "undone. The other message moves to the Trash.")
+    #expect(fixture.recorder.commands.isEmpty)
+
+    await model.confirmRemoval(confirmation)
+    #expect(model.prompt == nil)
+    #expect(model.actionFailure == nil)
+    #expect(
+      fixture.recorder.commands == [
+        .delete([outside], confirmingRemoval: false), .delete([inTrash], confirmingRemoval: true),
+        .removeForGood([withoutTrash]),
+      ])
+    await until {
+      (try? mailbox(model, one, "Inbox").totalCount) == 2
+        && (try? mailbox(model, two, "Inbox").totalCount) == 2
+        && (try? mailbox(model, two, "Trash").totalCount) == 1
+    }
+    await eventually {
+      serverOne.uids(in: "INBOX").count == 2 && serverTwo.uids(in: "INBOX").count == 2
+        && serverTwo.uids(in: "Trash").count == 1
+        && serverTwo.header(uid: 1, in: "Trash") == nil
+    }
+    #expect(try await #require(model.actionEngine).chosenTrash(one.id) == nil)
     await model.stopSync()
   }
 

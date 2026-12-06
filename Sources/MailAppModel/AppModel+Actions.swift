@@ -15,7 +15,8 @@ import MailSync
 ///
 /// Delete never removes a message for good without the user's confirmation: messages in their
 /// account's Trash wait for ``confirmRemoval(_:)`` (``ActionPrompt/confirmRemoval(_:)``), and an
-/// account without a Trash for ``chooseTrash(_:for:)`` (``ActionPrompt/chooseTrash(_:)``).
+/// account without a Trash for ``chooseTrash(_:for:)`` (``ActionPrompt/chooseTrash(_:)``), or
+/// for ``chooseRemovalForGood(for:)`` and then ``confirmRemoval(_:)``.
 ///
 /// Every action names its messages, which may belong to several accounts (0011); a move names
 /// its target per account. An action on the selection leaves out the selected messages that
@@ -87,18 +88,21 @@ extension AppModel {
 
   /// Deletes messages (0020): those outside their account's Trash move there; those in it are
   /// removed for good, only once the user confirmed it (``prompt`` asks, naming which of them
-  /// are in the Trash). An account without a Trash first asks the user to choose one.
+  /// are in the Trash). An account without a Trash first asks the user to choose one, or to
+  /// remove its messages for good instead.
   public func delete(_ ids: [MessageID]) async {
-    await delete(stillListed(ids), confirmed: [])
+    await delete(stillListed(ids), confirmed: [], removingForGood: [])
   }
 
   /// The user confirmed a removal that ``prompt`` asked about: removes for good its messages
-  /// in the Trash, and moves the others of the same delete to the Trash. Only this model makes
-  /// a confirmation, so only one the user was asked about can be confirmed. A message that
-  /// reached the Trash since is asked about again.
+  /// in the Trash and those of accounts without a Trash, and moves the others of the same
+  /// delete to the Trash. Only this model makes a confirmation, so only one the user was asked
+  /// about can be confirmed. A message that reached the Trash since is asked about again.
   public func confirmRemoval(_ confirmation: RemovalConfirmation) async {
     if prompt == .confirmRemoval(confirmation) { prompt = nil }
-    await delete(confirmation.messages, confirmed: Set(confirmation.inTrash))
+    await delete(
+      confirmation.messages, confirmed: Set(confirmation.inTrash + confirmation.withoutTrash),
+      removingForGood: confirmation.removingForGood)
   }
 
   /// The user chose `mailbox` as the Trash of the account a ``prompt`` asked about: keeps it
@@ -114,7 +118,20 @@ extension AppModel {
       actionFailure = "The Trash could not be chosen. \(Self.failureDetail(error))"
       return
     }
-    await delete(choice.messages, confirmed: [])
+    await delete(choice.messages, confirmed: [], removingForGood: choice.removingForGood)
+  }
+
+  /// The user chose, for the account a ``prompt`` asked a Trash for, to remove its messages of
+  /// the delete for good instead (0020): nothing is stored and nothing is deleted yet; the
+  /// delete is planned again, and ``prompt`` asks to confirm the removal
+  /// (``ActionPrompt/confirmRemoval(_:)``, naming those messages), or first asks about
+  /// another account without a Trash. The next delete in that account asks again.
+  public func chooseRemovalForGood(for choice: TrashChoice) async {
+    if prompt == .chooseTrash(choice) { prompt = nil }
+    await delete(
+      choice.messages, confirmed: [],
+      removingForGood: choice.removingForGood.union([choice.account])
+    )
   }
 
   /// Leaves the question ``prompt`` asks unanswered: the delete it belongs to does nothing.
@@ -123,15 +140,19 @@ extension AppModel {
   }
 
   /// Deletes `ids`, removing for good only messages in `confirmed` (which the user confirmed);
-  /// asks (``prompt``) when an account has no Trash, or when messages in the Trash are not all
-  /// confirmed. The messages that move to the Trash and the confirmed ones are recorded apart,
-  /// the confirmed ones last, so that a message that reached the Trash after the user was
-  /// asked is never removed with them: the engine refuses it, and it is asked about.
+  /// asks (``prompt``) when an account has no Trash and is not in `removingForGood` (the
+  /// accounts whose messages the user chose to remove for good instead), or when the messages
+  /// it would remove for good are not all confirmed. The messages that move to the Trash, the
+  /// confirmed ones in the Trash and the confirmed ones without a Trash are recorded apart, in
+  /// that order, so that a message that reached the Trash after the user was asked is never
+  /// removed with them: the engine refuses it, and it is asked about.
   ///
   /// A message that a delete under way is carrying out is left to it (Delete chosen twice
   /// quickly): deleting it again would find it in the Trash already, and ask to remove it for
   /// good.
-  private func delete(_ ids: [MessageID], confirmed: Set<MessageID>) async {
+  private func delete(
+    _ ids: [MessageID], confirmed: Set<MessageID>, removingForGood: Set<AccountID>
+  ) async {
     guard let engine = actionEngine else {
       actionFailure = "Deleting could not be done: the mail store is not open."
       return
@@ -150,35 +171,37 @@ extension AppModel {
     for _ in 0..<3 {
       let plan: DeletePlan
       do {
-        plan = try await deletePlan(remaining, engine: engine)
+        plan = try await deletePlan(remaining, removingForGood: removingForGood, engine: engine)
       } catch {
         actionFailure = Self.failure("Deleting", remaining.count, error)
         return
       }
-      let removing: [MessageID]
-      switch plan {
-      case .chooseTrash(let choice):
+      if let choice = plan.choice {
         prompt = .chooseTrash(choice)
         return
-      case .confirm(let confirmation):
-        guard Set(confirmation.inTrash).isSubset(of: confirmed) else {
-          prompt = .confirmRemoval(confirmation)
-          return
-        }
-        removing = confirmation.inTrash
-      case .moveToTrash:
-        removing = []
       }
-      let moving = remaining.filter { !removing.contains($0) }
+      let confirmation = plan.confirmation
+      guard Set(confirmation.inTrash + confirmation.withoutTrash).isSubset(of: confirmed) else {
+        prompt = .confirmRemoval(confirmation)
+        return
+      }
+      let moving = remaining.filter {
+        !confirmation.inTrash.contains($0) && !confirmation.withoutTrash.contains($0)
+      }
       do {
         if !moving.isEmpty {
           _ = try await engine.delete(moving, false)
           deselect(moving)
-          remaining = removing
+          remaining.removeAll { moving.contains($0) }
         }
-        if !removing.isEmpty {
-          _ = try await engine.delete(removing, true)
-          deselect(removing)
+        if !confirmation.inTrash.isEmpty {
+          _ = try await engine.delete(confirmation.inTrash, true)
+          deselect(confirmation.inTrash)
+          remaining.removeAll { confirmation.inTrash.contains($0) }
+        }
+        if !confirmation.withoutTrash.isEmpty {
+          _ = try await engine.removeForGood(confirmation.withoutTrash)
+          deselect(confirmation.withoutTrash)
         }
         return
       } catch is MessageDeletionError {
@@ -191,42 +214,70 @@ extension AppModel {
     actionFailure = "Deleting could not be done: the messages kept moving meanwhile. Try again."
   }
 
-  /// What a delete of `ids` does, from the store as it is now.
-  private enum DeletePlan {
-    /// An account has no Trash.
-    case chooseTrash(TrashChoice)
-    /// Some messages are in their account's Trash.
-    case confirm(RemovalConfirmation)
-    /// Every message moves to its account's Trash.
-    case moveToTrash
+  /// What a delete of `ids` does, from the store as it is now: either a Trash to ask for, or
+  /// what it removes for good (empty when every message moves to its account's Trash).
+  private struct DeletePlan {
+    /// The first account in the order of the messages that has no Trash and whose removal for
+    /// good the user did not choose.
+    var choice: TrashChoice?
+    /// The messages it removes for good, in the Trash and without one.
+    var confirmation: RemovalConfirmation
   }
 
-  private func deletePlan(_ ids: [MessageID], engine: ActionEngine) async throws -> DeletePlan {
-    var trashes: [AccountID: MailboxID] = [:]
+  /// Plans a delete of `ids`; the messages of accounts without a Trash in `removingForGood`
+  /// are removed for good.
+  private func deletePlan(
+    _ ids: [MessageID], removingForGood: Set<AccountID>, engine: ActionEngine
+  ) async throws -> DeletePlan {
+    // The account's Trash, `nil` for an account without one.
+    var trashes: [AccountID: MailboxID?] = [:]
+    var accountOf: [MessageID: AccountID] = [:]
     var inTrash: [MessageID] = []
+    var withoutTrash: [MessageID] = []
+    var firstWithoutTrash: AccountID?
     for id in ids {
       guard let message = try await engine.message(id) else {
         throw MailStoreError.messageNotFound(id)
       }
       let account = message.accountID
+      accountOf[id] = account
       if trashes[account] == nil {
         // The mailbox the server marks as Trash wins over the one the user chose (0020).
         var trash = try await engine.mailboxes(account).first { $0.mailbox.role == .trash }?
           .mailbox.id
         if trash == nil { trash = try await engine.chosenTrash(account) }
-        guard let trash else {
-          let name = accounts.first { $0.id == account }?.displayName ?? "this account"
-          return .chooseTrash(
-            TrashChoice(
-              account: account, accountName: name, mailboxes: mailboxes[account] ?? [],
-              messages: ids))
-        }
-        trashes[account] = trash
+        trashes[account] = .some(trash)
       }
-      if message.mailboxID == trashes[account] { inTrash.append(id) }
+      guard let trash = trashes[account] ?? nil else {
+        if removingForGood.contains(account) {
+          withoutTrash.append(id)
+        } else if firstWithoutTrash == nil {
+          firstWithoutTrash = account
+        }
+        continue
+      }
+      if message.mailboxID == trash { inTrash.append(id) }
     }
-    return inTrash.isEmpty
-      ? .moveToTrash : .confirm(RemovalConfirmation(messages: ids, inTrash: inTrash))
+    let choice = firstWithoutTrash.map { account in
+      TrashChoice(
+        account: account, accountName: name(of: account), mailboxes: mailboxes[account] ?? [],
+        messages: ids, accountMessages: ids.filter { accountOf[$0] == account }.count,
+        removingForGood: removingForGood)
+    }
+    let accountsWithoutTrash = accounts.map(\.id).filter { account in
+      withoutTrash.contains { accountOf[$0] == account }
+    }
+    return DeletePlan(
+      choice: choice,
+      confirmation: RemovalConfirmation(
+        messages: ids, inTrash: inTrash, withoutTrash: withoutTrash,
+        accountsWithoutTrash: accountsWithoutTrash.map(name(of:)),
+        removingForGood: removingForGood))
+  }
+
+  /// An account's name, as the sidebar shows it.
+  private func name(of account: AccountID) -> String {
+    accounts.first { $0.id == account }?.displayName ?? "this account"
   }
 
   // MARK: Reports
@@ -343,6 +394,8 @@ struct ActionEngine: Sendable {
   var move: @Sendable ([MessageID], [AccountID: MailboxID]) async throws -> ActionResult
   /// ``MailEngine/MailEngine/delete(_:confirmingRemoval:)``.
   var delete: @Sendable ([MessageID], Bool) async throws -> ActionResult
+  /// ``MailEngine/MailEngine/removeForGood(_:)``.
+  var removeForGood: @Sendable ([MessageID]) async throws -> ActionResult
   /// ``MailEngine/MailEngine/chosenTrash(of:)``.
   var chosenTrash: @Sendable (AccountID) async throws -> MailboxID?
   /// ``MailEngine/MailEngine/setChosenTrash(_:for:)``.
@@ -362,6 +415,7 @@ extension ActionEngine {
     setFlagged = { try await engine.setFlagged($0, on: $1) }
     move = { try await engine.move($0, to: $1) }
     delete = { try await engine.delete($0, confirmingRemoval: $1) }
+    removeForGood = { try await engine.removeForGood($0) }
     chosenTrash = { try await engine.chosenTrash(of: $0) }
     setChosenTrash = { try await engine.setChosenTrash($0, for: $1) }
     dismissUndoneActions = { try await engine.dismissUndoneActions($0) }

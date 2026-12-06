@@ -74,7 +74,7 @@ public final class AppModel {
   /// Where sync stands for each account, as the engine last reported it.
   private(set) var syncStatus = SyncStatus()
   /// The question a delete waits for, if any (``confirmRemoval(_:)``, ``chooseTrash(_:for:)``,
-  /// ``cancelPrompt()``).
+  /// ``chooseRemovalForGood(for:)``, ``cancelPrompt()``).
   public internal(set) var prompt: ActionPrompt?
   /// Why the last action could not be recorded, until ``dismissActionFailure()``.
   public internal(set) var actionFailure: String?
