@@ -668,15 +668,15 @@ import Testing
     }
   }
 
-  /// A difference between writer and reader, documented rather than fixed in the reader: a
-  /// quoted local part is written as given, but the reader drops its quotes and the white
-  /// space inside them, so `"john doe"@example.com` reads back as `johndoe@example.com`.
+  /// A difference between writer and reader: a quoted local part is written as given, but the
+  /// reader drops its quotes (keeping the white space inside them), so `"john doe"@example.com`
+  /// reads back as `john doe@example.com` (``MessageResponses/writable(_:)`` quotes it again).
   @Test func quotedLocalPartReadsBackWithoutItsQuotes() throws {
     let message = T.message(
       to: [EmailAddress(name: "John", address: "\"john doe\"@example.com")])
     let read = try T.write(message)
     #expect(read.fieldLines("To") == ["To: John <\"john doe\"@example.com>"])
-    #expect(read.parsed.to == [EmailAddress(name: "John", address: "johndoe@example.com")])
+    #expect(read.parsed.to == [EmailAddress(name: "John", address: "john doe@example.com")])
   }
 
   /// What the parser gives for a text written: the writer's normalisation of quote marks and
