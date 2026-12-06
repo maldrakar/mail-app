@@ -15,6 +15,9 @@ enum SMTPChannelError: Error, Hashable {
   case unsolicitedReply(SMTPReply)
   /// The client asked for a reply while it was already waiting for one (a bug of this module).
   case busy
+  /// The client waited for a STARTTLS handshake that was never started (the reply to STARTTLS
+  /// was not 220; a bug of this module, as the session checks that first).
+  case noUpgrade
 }
 
 /// Counters for tests and diagnostics.
@@ -65,6 +68,8 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
   private var waiting: EventLoopPromise<SMTPReply>?
   private var upgrade: Upgrade?
   private var handshakeWaiter: EventLoopPromise<Void>?
+  /// TLS was put on the connection after STARTTLS and its handshake is not done yet.
+  private var upgrading = false
   private var handshakeDone = false
   private var writableWaiter: EventLoopPromise<Void>?
   private var failure: (any Error)?
@@ -138,7 +143,10 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
   }
 
   func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-    if let event = event as? TLSUserEvent, case .handshakeCompleted = event {
+    // Only the STARTTLS handshake ends its watch. The implicit-TLS handshake is under the
+    // connect watch, which also covers the greeting and ends when the greeting arrives.
+    if upgrading, let event = event as? TLSUserEvent, case .handshakeCompleted = event {
+      upgrading = false
       handshakeDone = true
       timeouts.end()
       if let waiter = handshakeWaiter {
@@ -187,10 +195,12 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
   }
 
   /// Succeeds once the TLS handshake after STARTTLS is done (watched by the upgrade's watch).
+  /// Fails at once when no upgrade was put on the connection, so it never waits unwatched.
   func handshake() -> EventLoopFuture<Void> {
     if let failure { return failed(failure) }
     guard let context else { return failed(SMTPChannelError.closed) }
     if handshakeDone { return context.eventLoop.makeSucceededVoidFuture() }
+    guard upgrading else { return failed(SMTPChannelError.noUpgrade) }
     let promise = context.eventLoop.makePromise(of: Void.self)
     handshakeWaiter = promise
     return promise.futureResult
@@ -214,6 +224,9 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
   func checkTimeout() {
     timeouts.check()
   }
+
+  /// Whether the session has failed (for tests: a watch expired, the connection ended, ...).
+  var hasFailed: Bool { failure != nil }
 
   // MARK: Internals
 
@@ -259,6 +272,7 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
         return true
       }
       timeouts.begin(upgrade.watch)
+      upgrading = true
       upgraded = true
     }
     promise.succeed(reply)
@@ -318,5 +332,10 @@ struct SMTPChannelControl: Sendable {
   /// Checks the running watch against the clock now (for tests with a hand-advanced clock).
   func checkTimeout() async {
     try? await channel.eventLoop.submit { handler.value.checkTimeout() }.get()
+  }
+
+  /// Whether the handler has failed the session (for tests).
+  func hasFailed() async -> Bool {
+    (try? await channel.eventLoop.submit { handler.value.hasFailed }.get()) ?? true
   }
 }

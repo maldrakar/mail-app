@@ -167,7 +167,7 @@ public struct SMTPClient: Sendable {
         try Self.checkRecipient(reply, address: address, accepted: index)
       }
       let data = try await session.command("DATA", at: .data)
-      try session.expect(data, code: 354, at: .data)
+      try session.expect(data, exactly: 354, at: .data)
     } catch {
       throw .notSent(error)
     }
@@ -184,9 +184,15 @@ public struct SMTPClient: Sendable {
         step: .recipient,
         reason: .protocolViolation("expected a 2xx reply to RCPT, got \(reply.code)"))
     }
-    let enhanced = reply.enhancedCode
-    let tooMany =
-      reply.code == 552 || (enhanced?.subject == 5 && enhanced?.detail == 3)
+    // The limit: an enhanced x.5.3 with any 4xx or 5xx code, or a 552 without an enhanced code
+    // (RFC 5321 4.5.3.1.10). A 552 whose enhanced code says something else (5.2.2, mailbox
+    // full) refuses that recipient.
+    let tooMany: Bool
+    if let enhanced = reply.enhancedCode {
+      tooMany = enhanced.subject == 5 && enhanced.detail == 3
+    } else {
+      tooMany = reply.code == 552
+    }
     if tooMany, accepted > 0 {
       throw SMTPFailure(
         step: .recipient,

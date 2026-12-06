@@ -97,7 +97,9 @@ public struct SMTPFailure: Error, Sendable, Hashable, CustomStringConvertible {
     /// sent to anyone. `acceptedBefore` recipients had been accepted before it.
     case recipientRefused(address: String, reply: SMTPReply, acceptedBefore: Int)
     /// The server's recipient limit: after at least one accepted recipient, a RCPT was answered
-    /// with 552, or with enhanced code 5.5.3 or 4.5.3 (RFC 5321 4.5.3.1.10, RFC 3463). Temporary,
+    /// with enhanced code 5.5.3 or 4.5.3 (any 4xx or 5xx code), or with 552 and no enhanced code
+    /// (RFC 5321 4.5.3.1.10, RFC 3463); a 552 with another enhanced code (5.2.2, mailbox full)
+    /// is ``recipientRefused(address:reply:acceptedBefore:)``, for good. Temporary,
     /// like 452: the message is fine but has more recipients than one transaction takes. The
     /// transaction was abandoned (QUIT, no DATA). `accepted` recipients had been accepted;
     /// `limit` is the first number in the reply's text after the enhanced code, when there is
@@ -147,6 +149,12 @@ public struct SMTPFailure: Error, Sendable, Hashable, CustomStringConvertible {
   /// for a recipient), the recipient limit, and every failure without an answer
   /// (``Reason/noAnswer(_:)``, ``Reason/protocolViolation(_:)``). `false` for a 5xx reply,
   /// rejected credentials, a message too large, an extension not offered and an invalid request.
+  ///
+  /// For the outbox (0026): failures without an answer (``Reason/noAnswer(_:)``) and protocol
+  /// violations are temporary and are not answers (``serverAnswered`` is `false`), so they never
+  /// count toward 0026's bound on answered refusals. A server that always answers wrongly
+  /// therefore keeps a message waiting for ever; the caller decides what to show the user (the
+  /// failure's step and description say what went wrong each time).
   public var isTemporary: Bool {
     switch reason {
     case .refused(let reply), .recipientRefused(_, let reply, _): reply.isTemporaryFailure

@@ -5,12 +5,18 @@ import Testing
 
 @testable import MailSMTP
 
-/// About 8 MB of text: more than the socket buffers of a loopback connection hold, so a server
-/// that stops reading holds the client back.
+/// About 1 MB of text: far more than the small socket buffers and water marks below hold, so a
+/// server that stops reading holds the client back on every platform.
 private let bigText = String(
   repeating: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-.0123456789-\r\n",
-  count: 100_000)
+  count: 13_000)
 private let bigMail = "MAIL FROM:<alice@example.test> SIZE=\(bigText.utf8.count)"
+
+/// The socket buffers of both ends and the client channel's water marks in the back-pressure
+/// tests: set explicitly, so the point where the client must stop does not depend on the
+/// platform's defaults (Linux and macOS size and grow them differently).
+private let smallBuffer = 8 * 1024
+private let waterMark = ChannelOptions.Types.WriteBufferWaterMark(low: 8 * 1024, high: 16 * 1024)
 
 extension SMTPProbe {
   /// Returns once the client's channel is connected.
@@ -18,13 +24,16 @@ extension SMTPProbe {
     while !(await isActive()) { await Task.yield() }
   }
 
-  /// Returns once the client's channel stops taking writes (back-pressure).
-  fileprivate func untilUnwritable() async {
+  /// Returns `true` once the client's channel stops taking writes (back-pressure), `false` if the
+  /// client handed over at least `total` bytes without ever being held back.
+  fileprivate func untilUnwritable(total: Int) async -> Bool {
     while true {
-      if let channel = control?.channel,
-        (try? await channel.eventLoop.submit { !channel.isWritable }.get()) == true
-      {
-        return
+      if let control {
+        let channel = control.channel
+        if (try? await channel.eventLoop.submit { !channel.isWritable }.get()) == true {
+          return true
+        }
+        if control.statistics.bytesWritten.load(ordering: .relaxed) >= total { return false }
       }
       await Task.yield()
     }
@@ -49,12 +58,19 @@ extension SMTPServerSession {
 /// A send running in its own task, with the clock and the probe the test drives it by.
 private struct RunningSend {
   let clock = ManualClock()
-  let probe = SMTPProbe()
+  let probe: SMTPProbe
   let task: Task<SMTPSendReport, Never>
   let file: MessageFile
 
-  init(_ server: SMTPScriptedServer, file: MessageFile) {
-    let client = server.client(clock: clock, probe: probe)
+  init(
+    _ server: SMTPScriptedServer, file: MessageFile,
+    security: SMTPConfiguration.Security = .plaintextLoopbackOnlyForTesting,
+    smallBuffers: Bool = false
+  ) {
+    probe =
+      smallBuffers
+      ? SMTPProbe(sendBufferSize: smallBuffer, writeBufferWaterMark: waterMark) : SMTPProbe()
+    let client = server.client(clock: clock, probe: probe, security: security)
     self.file = file
     task = Task { [file] in
       await client.send(file.message(), envelope: sampleEnvelope, credentials: alice)
@@ -66,6 +82,28 @@ private struct RunningSend {
     clock.advance(by: duration)
     await probe.checkTimeout()
   }
+
+  /// Advances the clock by `duration`, expects that to end the session (a watch expired), and
+  /// returns the outcome. When nothing expired, records an issue and closes the connection, so
+  /// the test fails at once instead of waiting for the hang limit.
+  func outcome(
+    afterExpiryIn duration: Duration, sourceLocation: SourceLocation = #_sourceLocation
+  ) async -> SMTPSendReport {
+    await advance(by: duration)
+    if !(await probe.hasFailed()) {
+      Issue.record("no watch expired after \(duration)", sourceLocation: sourceLocation)
+      try? await probe.control?.channel.close()
+    }
+    return await task.value
+  }
+
+  /// Advances the clock by `duration` and expects the session to go on.
+  func stillWaiting(
+    after duration: Duration, sourceLocation: SourceLocation = #_sourceLocation
+  ) async {
+    await advance(by: duration)
+    #expect(!(await probe.hasFailed()), sourceLocation: sourceLocation)
+  }
 }
 
 @Suite("Timeouts", .hangTimeLimit)
@@ -73,16 +111,32 @@ struct SMTPTimeoutTests {
   @Test("no greeting before the connect deadline: timed out at the greeting, no QUIT")
   func greetingTimeout() async throws {
     let server = try await SMTPScriptedServer.start { session in
-      let rest = try await session.readToEnd()
-      #expect(rest.isEmpty)
+      try await session.expectEnd("no QUIT after a timeout")
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile())
     await running.probe.untilActive()
-    await running.advance(by: .seconds(59))
-    #expect(await running.probe.isActive())
-    await running.advance(by: .seconds(2))
-    let report = await running.task.value
+    await running.stillWaiting(after: .seconds(59))
+    let report = await running.outcome(afterExpiryIn: .seconds(2))
+    try await server.result()
+    #expect(
+      report.outcome
+        == .notSent(SMTPFailure(step: .greeting, reason: .noAnswer(.timedOut))))
+  }
+
+  @Test("implicit TLS, silent after the handshake: the connect deadline still covers the greeting")
+  func implicitTLSGreetingTimeout() async throws {
+    let handshook = Gate()
+    let server = try await SMTPScriptedServer.start(tls: try serverTLS()) { session in
+      await session.handshakeCompleted()
+      handshook.open()
+      try await session.expectEnd("no QUIT after a timeout")
+    }
+    defer { server.stop() }
+    let running = RunningSend(server, file: try MessageFile(), security: .tls(testTLS))
+    await handshook.wait()
+    await running.stillWaiting(after: .seconds(59))
+    let report = await running.outcome(afterExpiryIn: .seconds(2))
     try await server.result()
     #expect(
       report.outcome
@@ -96,16 +150,13 @@ struct SMTPTimeoutTests {
       try await session.open()
       _ = try await session.line()
       read.open()
-      let rest = try await session.readToEnd()
-      #expect(!rest.contains(ascii: "QUIT"))
+      try await session.expectEnd("no QUIT after a timeout")
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile())
     await read.wait()
-    await running.advance(by: .seconds(119))
-    #expect(await running.probe.isActive())
-    await running.advance(by: .seconds(2))
-    let report = await running.task.value
+    await running.stillWaiting(after: .seconds(119))
+    let report = await running.outcome(afterExpiryIn: .seconds(2))
     try await server.result()
     #expect(
       report.outcome
@@ -120,15 +171,13 @@ struct SMTPTimeoutTests {
       try await session.upToData()
       _ = try await session.readData()
       read.open()
-      _ = try await session.readToEnd()
+      try await session.expectEnd("no QUIT after a timeout")
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile())
     await read.wait()
-    await running.advance(by: .seconds(150))
-    #expect(await running.probe.isActive())
-    await running.advance(by: .seconds(500))
-    let report = await running.task.value
+    await running.stillWaiting(after: .seconds(150))
+    let report = await running.outcome(afterExpiryIn: .seconds(500))
     try await server.result()
     #expect(
       report.outcome
@@ -137,16 +186,16 @@ struct SMTPTimeoutTests {
 
   @Test("a server that stops reading during the data times out the data block: not sent")
   func dataBlockTimeout() async throws {
-    let server = try await SMTPScriptedServer.start { session in
+    let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
       try await session.upToData(mail: bigMail)
       try await session.pauseReading()
       _ = try? await session.readToEnd()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText))
-    await running.probe.untilUnwritable()
-    await running.advance(by: .seconds(181))
-    let report = await running.task.value
+    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
+    #expect(await running.probe.untilUnwritable(total: bigText.utf8.count))
+    await running.stillWaiting(after: .seconds(179))
+    let report = await running.outcome(afterExpiryIn: .seconds(2))
     server.stop()
     #expect(
       report.outcome
@@ -166,8 +215,8 @@ struct SMTPTimeoutTests {
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile())
     await read.wait()
-    await running.advance(by: .seconds(11))
-    let report = await running.task.value
+    await running.stillWaiting(after: .seconds(9))
+    let report = await running.outcome(afterExpiryIn: .seconds(2))
     try await server.result()
     #expect(report.outcome == .sent(reply("250 2.0.0 Ok: queued as 12345")))
   }
@@ -178,7 +227,7 @@ struct SMTPStreamingTests {
   @Test("back-pressure: the client stops at the channel's limit and memory stays bounded")
   func backPressure() async throws {
     let resume = Gate()
-    let server = try await SMTPScriptedServer.start { session in
+    let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
       try await session.upToData(mail: bigMail)
       try await session.pauseReading()
       await resume.wait()
@@ -189,30 +238,32 @@ struct SMTPStreamingTests {
       try await session.quit()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText))
-    await running.probe.untilUnwritable()
+    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
+    let heldBack = await running.probe.untilUnwritable(total: bigText.utf8.count)
+    #expect(heldBack, "the client wrote the whole message without being held back")
     let written = running.probe.control?.statistics.bytesWritten.load(ordering: .relaxed) ?? 0
     #expect(written < bigText.utf8.count)
     resume.open()
     let report = await running.task.value
     try await server.result()
     #expect(report.outcome == .sent(reply("250 2.0.0 Ok")))
-    // One chunk (64 KiB, a little more after stuffing) beyond the channel's high-water mark.
-    #expect(running.probe.maximumBufferedBytes < 256 * 1024)
+    // At most the channel's high-water mark plus one chunk (64 KiB, a little more after
+    // stuffing) was ever waiting in the client.
+    #expect(running.probe.maximumBufferedBytes <= Int(waterMark.high) + 64 * 1024 + 8 * 1024)
   }
 
   @Test("the connection closing during the data: not sent, no answer")
   func closedDuringData() async throws {
     let close = Gate()
-    let server = try await SMTPScriptedServer.start { session in
+    let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
       try await session.upToData(mail: bigMail)
       try await session.pauseReading()
       await close.wait()
       await session.close()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText))
-    await running.probe.untilUnwritable()
+    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
+    #expect(await running.probe.untilUnwritable(total: bigText.utf8.count))
     close.open()
     let report = await running.task.value
     try await server.result()
@@ -246,6 +297,34 @@ struct SMTPStreamingTests {
     #expect(failure.step == .endOfData)
     #expect(!failure.serverAnswered)
   }
+
+  @Test("a failure recorded before the terminator is handed over: nothing written, not sent")
+  func failureBeforeTerminator() async throws {
+    let server = try await SMTPScriptedServer.start { session in
+      try await session.open()
+      try await session.expect("MAIL FROM:<alice@example.test> SIZE=0")
+      try await session.send(lines: "250 2.1.0 Ok")
+      try await session.expect("RCPT TO:<bob@example.test>")
+      try await session.send(lines: "250 2.1.5 Ok")
+      try await session.expect("DATA")
+      // The 354 and, in the same write, a reply nothing asked for: the client records the
+      // protocol violation before its task goes on. The message is empty, so the next thing the
+      // client would write is the terminator.
+      try await session.send(lines: "354 Go ahead", "250 unasked")
+      try await session.expectEnd("no terminator after a recorded failure")
+    }
+    defer { server.stop() }
+    let file = try MessageFile("")
+    let report = await server.client().send(
+      file.message(), envelope: sampleEnvelope, credentials: alice)
+    try await server.result()
+    guard case .notSent(let failure) = report.outcome, case .protocolViolation = failure.reason
+    else {
+      Issue.record("expected notSent with a protocol violation, got \(report.outcome)")
+      return
+    }
+    #expect(failure.step == .messageContent)
+  }
 }
 
 @Suite("Cancellation", .hangTimeLimit)
@@ -276,8 +355,7 @@ struct SMTPCancellationTests {
       try await session.open()
       _ = try await session.line()
       read.open()
-      let rest = try await session.readToEnd()
-      #expect(!rest.contains(ascii: "QUIT"))
+      try await session.expectEnd("no QUIT after cancellation")
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile())
@@ -291,14 +369,14 @@ struct SMTPCancellationTests {
 
   @Test("cancelled while the data waits for the channel: not sent")
   func duringData() async throws {
-    let server = try await SMTPScriptedServer.start { session in
+    let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
       try await session.upToData(mail: bigMail)
       try await session.pauseReading()
       _ = try? await session.readToEnd()
     }
     defer { server.stop() }
-    let running = RunningSend(server, file: try MessageFile(bigText))
-    await running.probe.untilUnwritable()
+    let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
+    #expect(await running.probe.untilUnwritable(total: bigText.utf8.count))
     running.task.cancel()
     let report = await running.task.value
     server.stop()
@@ -314,7 +392,7 @@ struct SMTPCancellationTests {
       try await session.upToData()
       _ = try await session.readData()
       read.open()
-      _ = try await session.readToEnd()
+      try await session.expectEnd("no QUIT after cancellation")
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile())
@@ -335,7 +413,7 @@ struct SMTPCancellationTests {
       try await session.ehlo()
       _ = try await session.line()
       read.open()
-      _ = try await session.readToEnd()
+      try await session.expectEnd("no QUIT after cancellation")
     }
     defer { server.stop() }
     let client = server.client()

@@ -122,8 +122,8 @@ struct SMTPTLSTests {
     let server = try await SMTPScriptedServer.start { session in
       try await session.greet()
       try await session.ehlo()
-      let rest = try await session.readToEnd()
-      #expect(rest.isEmpty, "\(String(decoding: rest, as: UTF8.self))")
+      // A client that sent AUTH or QUIT in clear here fails the test at once.
+      try await session.expectEnd("nothing in clear without STARTTLS")
     }
     defer { server.stop() }
     let file = try MessageFile()
@@ -145,8 +145,7 @@ struct SMTPTLSTests {
       try await session.ehlo(["STARTTLS", "AUTH PLAIN"])
       try await session.expect("STARTTLS")
       try await session.send(lines: "454 4.7.0 TLS not available")
-      let rest = try await session.readToEnd()
-      #expect(rest.isEmpty)
+      try await session.expectEnd("nothing in clear after STARTTLS was refused")
     }
     defer { server.stop() }
     do {
@@ -155,6 +154,29 @@ struct SMTPTLSTests {
     } catch {
       #expect(error.step == .startTLS)
       #expect(error.reason == .refused(reply("454 4.7.0 TLS not available")))
+    }
+    try await server.result()
+  }
+
+  @Test("STARTTLS answered with 250 instead of 220: a protocol violation, nothing more in clear")
+  func startTLSAnswered250() async throws {
+    let server = try await SMTPScriptedServer.start { session in
+      try await session.greet()
+      try await session.ehlo(["STARTTLS", "AUTH PLAIN"])
+      try await session.expect("STARTTLS")
+      try await session.send(lines: "250 2.0.0 sure")
+      try await session.expectEnd("nothing in clear after a wrong reply to STARTTLS")
+    }
+    defer { server.stop() }
+    do {
+      _ = try await server.client(security: .startTLS(testTLS)).check(credentials: alice)
+      Issue.record("expected a failure")
+    } catch {
+      #expect(error.step == .startTLS)
+      guard case .protocolViolation = error.reason else {
+        Issue.record("expected protocolViolation, got \(error)")
+        return
+      }
     }
     try await server.result()
   }

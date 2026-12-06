@@ -83,6 +83,15 @@ struct ReplyParserTests {
     }
   }
 
+  @Test("a line of exactly the bound passes; one byte more fails, with a bare LF or CRLF")
+  func lineBoundEdges() throws {
+    let atBound = "250 " + String(repeating: "x", count: 508)  // 512 bytes
+    #expect(try parse(atBound + "\n", lineLength: 512).count == 1)
+    #expect(try parse(atBound + "\r\n", lineLength: 512).count == 1)
+    #expect(throws: ReplyParser.Failure.self) { try parse(atBound + "x\n", lineLength: 512) }
+    #expect(throws: ReplyParser.Failure.self) { try parse(atBound + "x\r\n", lineLength: 512) }
+  }
+
   @Test("a reply with more lines than the bound fails")
   func tooManyLines() {
     let text = String(repeating: "250-x\r\n", count: 20) + "250 end\r\n"
@@ -244,6 +253,18 @@ struct RequestValidationTests {
       failure("552 5.5.3 too many", accepted: 0)
         == .recipientRefused(
           address: "x@y", reply: reply("552 5.5.3 too many"), acceptedBefore: 0))
+    // 552 with another enhanced code after an accepted one: that recipient, for good.
+    #expect(
+      failure("552 5.2.2 Mailbox full", accepted: 1)
+        == .recipientRefused(
+          address: "x@y", reply: reply("552 5.2.2 Mailbox full"), acceptedBefore: 1))
+    // An enhanced x.5.3 with any 4xx or 5xx code after an accepted one: the limit.
+    #expect(
+      failure("550 5.5.3 too many", accepted: 2)
+        == .recipientLimit(accepted: 2, limit: nil, reply: reply("550 5.5.3 too many")))
+    #expect(
+      failure("451 4.5.3 too many", accepted: 1)
+        == .recipientLimit(accepted: 1, limit: nil, reply: reply("451 4.5.3 too many")))
   }
 
   @Test("temporary and permanent failures, and whether the server answered")

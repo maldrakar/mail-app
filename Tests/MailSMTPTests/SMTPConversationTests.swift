@@ -1,5 +1,7 @@
 import Foundation
+import MailTransportTestSupport
 import NIOCore
+import NIOPosix
 import Testing
 
 @testable import MailSMTP
@@ -376,6 +378,59 @@ struct SMTPRefusalTests {
     #expect(failure.isTemporary)
   }
 
+  @Test(
+    "the recipient limit at the third RCPT, after two accepted",
+    arguments: ["552 Too many recipients", "552 5.5.3 Too many recipients"])
+  func recipientLimitAtThird(text: String) async throws {
+    let recipients = ["a@example.test", "b@example.test", "c@example.test"]
+    let server = try await SMTPScriptedServer.start { session in
+      try await session.open()
+      try await session.expect("MAIL FROM:<alice@example.test> SIZE=\(sampleSize)")
+      try await session.send(lines: "250 2.1.0 Ok")
+      for recipient in recipients.prefix(2) {
+        try await session.expect("RCPT TO:<\(recipient)>")
+        try await session.send(lines: "250 2.1.5 Ok")
+      }
+      try await session.expect("RCPT TO:<c@example.test>")
+      try await session.send(lines: text)
+      try await session.quit()
+    }
+    defer { server.stop() }
+    let failure = try #require(
+      notSent(
+        try await send(
+          server, MessageFile(),
+          envelope: SMTPEnvelope(sender: "alice@example.test", recipients: recipients))))
+    #expect(failure.reason == .recipientLimit(accepted: 2, limit: nil, reply: reply(text)))
+    #expect(failure.isTemporary)
+  }
+
+  @Test("552 5.2.2 (mailbox full) after an accepted recipient refuses that recipient for good")
+  func mailboxFullAfterAccepted() async throws {
+    let recipients = ["a@example.test", "b@example.test"]
+    let server = try await SMTPScriptedServer.start { session in
+      try await session.open()
+      try await session.expect("MAIL FROM:<alice@example.test> SIZE=\(sampleSize)")
+      try await session.send(lines: "250 2.1.0 Ok")
+      try await session.expect("RCPT TO:<a@example.test>")
+      try await session.send(lines: "250 2.1.5 Ok")
+      try await session.expect("RCPT TO:<b@example.test>")
+      try await session.send(lines: "552 5.2.2 Mailbox full")
+      try await session.quit()
+    }
+    defer { server.stop() }
+    let failure = try #require(
+      notSent(
+        try await send(
+          server, MessageFile(),
+          envelope: SMTPEnvelope(sender: "alice@example.test", recipients: recipients))))
+    #expect(
+      failure.reason
+        == .recipientRefused(
+          address: "b@example.test", reply: reply("552 5.2.2 Mailbox full"), acceptedBefore: 1))
+    #expect(!failure.isTemporary)
+  }
+
   @Test("552 at the first recipient is refused for good")
   func firstRecipient552() async throws {
     let server = try await SMTPScriptedServer.start { session in
@@ -481,9 +536,8 @@ struct SMTPMalformedTests {
   func malformed(greeting: String) async throws {
     let server = try await SMTPScriptedServer.start { session in
       try await session.send(greeting)
-      // No QUIT after a protocol violation: the client just closes.
-      let rest = try await session.readToEnd()
-      #expect(!rest.contains(ascii: "QUIT"))
+      // No QUIT (and nothing else) after a protocol violation: the client just closes.
+      try await session.expectEnd("no QUIT after a protocol violation")
     }
     defer { server.stop() }
     let failure = try #require(notSent(try await send(server, MessageFile())))
@@ -492,6 +546,67 @@ struct SMTPMalformedTests {
       return
     }
     #expect(failure.isTemporary)
+  }
+
+  @Test("a 2xx greeting other than 220 is a protocol violation; the client closes, no QUIT")
+  func greeting250() async throws {
+    let server = try await SMTPScriptedServer.start { session in
+      try await session.send(lines: "250 scripted.test hello")
+      try await session.expectEnd("no EHLO or QUIT after a wrong greeting")
+    }
+    defer { server.stop() }
+    let failure = try #require(notSent(try await send(server, MessageFile())))
+    #expect(failure.step == .greeting)
+    guard case .protocolViolation = failure.reason else {
+      Issue.record("expected protocolViolation, got \(failure.reason)")
+      return
+    }
+  }
+
+  @Test("334 in answer to DATA is a protocol violation: no data, no QUIT")
+  func data334() async throws {
+    let server = try await SMTPScriptedServer.start { session in
+      try await session.open()
+      try await session.expect("MAIL FROM:<alice@example.test> SIZE=\(sampleSize)")
+      try await session.send(lines: "250 2.1.0 Ok")
+      try await session.expect("RCPT TO:<bob@example.test>")
+      try await session.send(lines: "250 2.1.5 Ok")
+      try await session.expect("DATA")
+      try await session.send(lines: "334 what?")
+      try await session.expectEnd("no data after a wrong reply to DATA")
+    }
+    defer { server.stop() }
+    let failure = try #require(notSent(try await send(server, MessageFile())))
+    #expect(failure.step == .data)
+    guard case .protocolViolation = failure.reason else {
+      Issue.record("expected protocolViolation, got \(failure.reason)")
+      return
+    }
+  }
+
+  @Test("a refused TCP connection: connect failed, the server did not answer")
+  func connectionRefused() async throws {
+    // A port that was listening a moment ago and is closed now.
+    let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+      .bind(host: "127.0.0.1", port: 0).get()
+    let port = try #require(listener.localAddress?.port)
+    try await listener.close()
+    let file = try MessageFile()
+    let client = SMTPClient(
+      configuration: SMTPConfiguration(
+        host: "127.0.0.1", port: port, security: .plaintextLoopbackOnlyForTesting),
+      clock: ManualClock().timeoutClock)
+    let report = await client.send(file.message(), envelope: sampleEnvelope, credentials: alice)
+    guard case .notSent(let failure) = report.outcome,
+      case .noAnswer(.connectFailed) = failure.reason
+    else {
+      Issue.record("expected connectFailed, got \(report.outcome)")
+      return
+    }
+    #expect(failure.step == .connect)
+    #expect(!failure.serverAnswered)
+    #expect(failure.isTemporary)
+    #expect(report.server == nil)
   }
 
   @Test("a reply during the data, before its end, is a protocol violation and not sent")

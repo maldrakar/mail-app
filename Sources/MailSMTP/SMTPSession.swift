@@ -73,7 +73,7 @@ final class SMTPSession {
       if case .noAnswer(.tlsFailed) = found.reason { found.step = .connect }
       throw found
     }
-    try expect(greeting, code: 220, at: .greeting)
+    try expect(greeting, exactly: 220, at: .greeting)
     try await ehlo()
     if case .startTLS = configuration.security, let setup {
       guard capabilities.startTLS else {
@@ -85,7 +85,7 @@ final class SMTPSession {
           deadline: clock.deadline(after: configuration.connectTimeout),
           error: SMTPChannelError.timedOut))
       let reply = try await command("STARTTLS", at: .startTLS, upgrade: upgrade)
-      try expect(reply, code: 220, at: .startTLS)
+      try expect(reply, exactly: 220, at: .startTLS)
       do {
         try await wait(control.handshake())
       } catch {
@@ -192,12 +192,25 @@ final class SMTPSession {
   /// anything else a protocol violation.
   func expect(_ reply: SMTPReply, code: Int, at step: SMTPStep) throws(SMTPFailure) {
     if reply.code / 100 == code / 100 { return }
+    try refuse(reply, expected: "a \(code / 100)xx reply", at: step)
+  }
+
+  /// Throws unless `reply` is exactly `code`, for the replies the protocol names (220 to greet
+  /// and to STARTTLS, 354 to DATA): a 4xx or 5xx reply is ``SMTPFailure/Reason/refused(_:)``,
+  /// anything else (also another code of the same class) a protocol violation.
+  func expect(_ reply: SMTPReply, exactly code: Int, at step: SMTPStep) throws(SMTPFailure) {
+    if reply.code == code { return }
+    try refuse(reply, expected: "\(code)", at: step)
+  }
+
+  private func refuse(_ reply: SMTPReply, expected: String, at step: SMTPStep)
+    throws(SMTPFailure)
+  {
     if reply.isTemporaryFailure || reply.isPermanentFailure {
       throw SMTPFailure(step: step, reason: .refused(reply))
     }
     throw SMTPFailure(
-      step: step,
-      reason: .protocolViolation("expected a \(code / 100)xx reply, got \(reply.code)"))
+      step: step, reason: .protocolViolation("expected \(expected), got \(reply.code)"))
   }
 
   /// Waits for `future`; cancelling the task closes the channel, which fails the future.
@@ -263,6 +276,7 @@ final class SMTPSession {
       case .unsolicitedReply(let reply):
         return .protocolViolation("a reply the client did not wait for: \(reply)")
       case .busy: return .protocolViolation("two requests at once (a client bug)")
+      case .noUpgrade: return .protocolViolation("no TLS handshake was started (a client bug)")
       }
     case let error as NIOSSLError:
       if case .uncleanShutdown = error {
@@ -336,6 +350,7 @@ final class SMTPSession {
         eventLoop: channel.eventLoop, tracker: tracker,
         connectWatch: .init(deadline: deadline, error: SMTPChannelError.timedOut),
         clock: clock, parser: parser, statistics: statistics)
+      try probe?.tune(channel)
       let operations = channel.pipeline.syncOperations
       try operations.addHandler(tracker)
       try operations.addHandler(handler)
@@ -396,11 +411,33 @@ final class SMTPSession {
   }
 }
 
-/// A window into a session for tests: the channel control once the pipeline is installed.
+/// A window into a session for tests: the channel control once the pipeline is installed, and
+/// socket settings that make back-pressure independent of the platform's buffer sizes.
 final class SMTPProbe: Sendable {
   private let state = Mutex<SMTPChannelControl?>(nil)
+  /// SO_SNDBUF for the client's socket; `nil` keeps the system's.
+  let sendBufferSize: Int?
+  /// The channel's write-buffer water marks; `nil` keeps SwiftNIO's.
+  let writeBufferWaterMark: ChannelOptions.Types.WriteBufferWaterMark?
 
-  init() {}
+  init(
+    sendBufferSize: Int? = nil,
+    writeBufferWaterMark: ChannelOptions.Types.WriteBufferWaterMark? = nil
+  ) {
+    self.sendBufferSize = sendBufferSize
+    self.writeBufferWaterMark = writeBufferWaterMark
+  }
+
+  /// Applies the settings to the client's channel, before its handlers are added.
+  func tune(_ channel: any Channel) throws {
+    guard let options = channel.syncOptions else { return }
+    if let sendBufferSize {
+      try options.setOption(ChannelOptions.socketOption(.so_sndbuf), value: .init(sendBufferSize))
+    }
+    if let writeBufferWaterMark {
+      try options.setOption(ChannelOptions.writeBufferWaterMark, value: writeBufferWaterMark)
+    }
+  }
 
   func attach(_ control: SMTPChannelControl) {
     state.withLock { $0 = control }
@@ -411,6 +448,12 @@ final class SMTPProbe: Sendable {
   /// Checks the running watch now (tests advance their clock, then call this).
   func checkTimeout() async {
     await control?.checkTimeout()
+  }
+
+  /// Whether the session has failed: a watch expired, the connection ended, a reply was
+  /// malformed (`false` before the pipeline is installed).
+  func hasFailed() async -> Bool {
+    await control?.hasFailed() ?? false
   }
 
   /// The client's buffer high-water mark (see ``SMTPStatistics``).

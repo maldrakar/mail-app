@@ -35,17 +35,33 @@ final class SMTPScriptedServer: Sendable {
 
   /// Starts listening and runs `script` for the first connection, over implicit TLS when `tls`
   /// is given.
+  ///
+  /// `receiveBufferSize` sets SO_RCVBUF on the listening and the accepted socket, so a script
+  /// that stops reading holds the client back after a known, small number of bytes on every
+  /// platform.
   static func start(
-    tls: NIOSSLContext? = nil,
+    tls: NIOSSLContext? = nil, receiveBufferSize: Int? = nil,
     _ script: @escaping @Sendable (SMTPServerSession) async throws -> Void
   ) async throws -> SMTPScriptedServer {
     let (connections, continuation) = AsyncStream.makeStream(of: AcceptedConnection.self)
-    let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+    var bootstrap = ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+    if let receiveBufferSize {
+      // Set before listening, so the window the accepted socket announces is small from the
+      // start.
+      bootstrap = bootstrap.serverChannelOption(
+        ChannelOptions.socketOption(.so_rcvbuf), value: .init(receiveBufferSize))
+    }
+    let listener =
+      try await bootstrap
       .childChannelInitializer { channel in
         channel.eventLoop.makeCompletedFuture {
           let recorder = RawRecorder()
           let handler = ServerConnectionHandler()
+          if let receiveBufferSize {
+            try channel.syncOptions?.setOption(
+              ChannelOptions.socketOption(.so_rcvbuf), value: .init(receiveBufferSize))
+          }
           let operations = channel.pipeline.syncOperations
           try operations.addHandler(recorder)
           if let tls {
@@ -58,7 +74,7 @@ final class SMTPScriptedServer: Sendable {
               channel: channel,
               recorder: NIOLoopBound(recorder, eventLoop: channel.eventLoop),
               handler: NIOLoopBound(handler, eventLoop: channel.eventLoop),
-              inbound: handler.inbound))
+              inbound: handler.inbound, handshake: handler.handshake))
         }
       }
       .bind(host: "127.0.0.1", port: 0).get()
@@ -120,6 +136,7 @@ struct AcceptedConnection: Sendable {
   var recorder: NIOLoopBound<RawRecorder>
   var handler: NIOLoopBound<ServerConnectionHandler>
   var inbound: AsyncThrowingStream<ByteBuffer, any Error>
+  var handshake: Gate
 }
 
 struct ScriptError: Error, CustomStringConvertible {
@@ -151,6 +168,9 @@ final class ServerConnectionHandler: ChannelDuplexHandler {
   private var paused = false
   private var heldRead = false
   private var context: ChannelHandlerContext?
+  /// Opened when a TLS handshake completes on the server's side (with TLS 1.3, after the
+  /// client's side completed).
+  let handshake = Gate()
 
   init() {
     (inbound, continuation) = AsyncThrowingStream.makeStream(of: ByteBuffer.self)
@@ -169,6 +189,11 @@ final class ServerConnectionHandler: ChannelDuplexHandler {
   func channelInactive(context: ChannelHandlerContext) {
     continuation.finish()
     context.fireChannelInactive()
+  }
+
+  func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+    if let event = event as? TLSUserEvent, case .handshakeCompleted = event { handshake.open() }
+    context.fireUserInboundEventTriggered(event)
   }
 
   func errorCaught(context: ChannelHandlerContext, error: any Error) {
@@ -221,6 +246,7 @@ final class SMTPServerSession {
   private let recorder: NIOLoopBound<RawRecorder>
   private let handler: NIOLoopBound<ServerConnectionHandler>
   private var inbound: AsyncThrowingStream<ByteBuffer, any Error>.AsyncIterator
+  private let handshake: Gate
   private var buffer: [UInt8] = []
   private var ended = false
 
@@ -229,6 +255,7 @@ final class SMTPServerSession {
     recorder = connection.recorder
     handler = connection.handler
     inbound = connection.inbound.makeAsyncIterator()
+    handshake = connection.handshake
   }
 
   // MARK: Writing
@@ -376,6 +403,20 @@ final class SMTPServerSession {
     while try await fill() {}
     defer { buffer.removeAll() }
     return buffer
+  }
+
+  /// Returns once the TLS handshake is complete.
+  func handshakeCompleted() async {
+    await handshake.wait()
+  }
+
+  /// Expects the client to close without sending another line. When it sends one, records it,
+  /// closes the connection (so a client that then waits for an answer is not left hanging) and
+  /// throws.
+  func expectEnd(_ what: String = "the client to close") async throws {
+    guard let line = try await readLine() else { return }
+    await close()
+    throw ScriptError(description: "expected \(what), got \(line)")
   }
 
   // MARK: Conversations
