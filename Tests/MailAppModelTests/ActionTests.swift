@@ -39,30 +39,33 @@ struct ActionTests {
 
     func record(_ command: Command) { recorded.withLock { $0.append(command) } }
 
-    /// `engine`, recording every command that changes something.
+    /// `engine`, recording every command that changes something. Each command is recorded on
+    /// the main actor, where the model makes its calls, before the call leaves it: so in the
+    /// order the model made them, even when two of its tasks call one after the other and the
+    /// engine's work then runs elsewhere in either order.
     func wrap(_ engine: ActionEngine) -> ActionEngine {
       var wrapped = engine
-      wrapped.setRead = { [self] read, ids in
+      wrapped.setRead = { @MainActor [self] read, ids in
         record(.setRead(read, ids))
         return try await engine.setRead(read, ids)
       }
-      wrapped.setFlagged = { [self] flagged, ids in
+      wrapped.setFlagged = { @MainActor [self] flagged, ids in
         record(.setFlagged(flagged, ids))
         return try await engine.setFlagged(flagged, ids)
       }
-      wrapped.move = { [self] ids, targets in
+      wrapped.move = { @MainActor [self] ids, targets in
         record(.move(ids, targets))
         return try await engine.move(ids, targets)
       }
-      wrapped.delete = { [self] ids, confirming in
+      wrapped.delete = { @MainActor [self] ids, confirming in
         record(.delete(ids, confirmingRemoval: confirming))
         return try await engine.delete(ids, confirming)
       }
-      wrapped.setChosenTrash = { [self] mailbox, account in
+      wrapped.setChosenTrash = { @MainActor [self] mailbox, account in
         record(.setChosenTrash(mailbox, account))
         try await engine.setChosenTrash(mailbox, account)
       }
-      wrapped.dismissUndoneActions = { [self] ids in
+      wrapped.dismissUndoneActions = { @MainActor [self] ids in
         record(.dismiss(ids))
         try await engine.dismissUndoneActions(ids)
       }
@@ -178,7 +181,8 @@ struct ActionTests {
     await model.setRead(true, on: both)
     #expect(fixture.recorder.commands == [.setRead(true, both)])
     await until { both.allSatisfy { flags(list, $0)?.contains(.seen) == true } }
-    #expect(model.mailboxes[fixture.accounts[0].id]?.first?.unreadCount == 1)
+    // The mailbox's counts follow the store apart from the list, a moment later or sooner.
+    await until { model.mailboxes[fixture.accounts[0].id]?.first?.unreadCount == 1 }
     #expect(!model.readActionMarksRead(Set(both)))
     #expect(server.header(uid: 3, in: "INBOX")?.flags.contains(.seen) == false)
     servers.signIns.open()

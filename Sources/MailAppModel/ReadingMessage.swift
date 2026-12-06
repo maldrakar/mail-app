@@ -110,8 +110,10 @@ public struct ReadingMessage: Sendable, Identifiable {
   /// Whether the view offers to stop loading this sender's images: the sender is opted in.
   public var offersSenderOptOut: Bool { sender != nil && senderAllowsRemoteImages }
 
-  /// The inline part a `cid:` address names (without the scheme), for the web view; `nil` when
-  /// the message has none by that name.
+  /// The inline part a `cid:` address names, for the web view, which passes the address as
+  /// written: the lookup (``MailContent/ReadableMessage/part(contentID:)``) takes the scheme off
+  /// and percent-decodes once, as it does when it tells the inline images from the
+  /// attachments. `nil` when the message has none by that name.
   public func inlinePart(contentID: String) -> MessagePart? {
     opened.content.part(contentID: contentID)
   }
