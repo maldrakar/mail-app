@@ -349,6 +349,34 @@ struct ActionCommandTests {
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
   }
 
+  /// SIGINT during a one-pass `sync`'s last look stops the send, leaves the action queued, and
+  /// ends the sync as interrupted (130).
+  @Test func anInterruptDuringTheLastLookEndsTheSyncAsInterrupted() async throws {
+    let alice = server()
+    let harness = try await synced(["alice@example.test": alice])
+    let id = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    alice.holdCloses()
+    let sync = Task { await harness.run(["sync", "--json"]) }
+    await alice.waitForHeldCloses(1)
+    let mark = Task { await harness.run(["mark", "--read", id]) }
+    await harness.clock.waitForSleepers(1)
+    harness.clock.advance(by: .seconds(3))
+    #expect(await mark.value.status == 0)
+
+    // The last look's send hangs on the server.
+    alice.hangNext(.changeFlags)
+    alice.releaseCloses()
+    await alice.waitForHangingCalls(1)
+    harness.interrupt()
+    let result = await sync.value
+    #expect(result.status == 130, "\(result.errors)")
+    let summary = try #require(try jsonLines(result.output).last)
+    #expect(summary["result"] as? String == "interrupted")
+    #expect(summary["exitCode"] as? Int == 130)
+    #expect(alice.header(uid: 1, in: "INBOX")?.flags.contains(.seen) != true)
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
+  }
+
   // MARK: Failures
 
   @Test func anUnknownMessageIDRecordsNothing() async throws {

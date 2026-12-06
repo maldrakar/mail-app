@@ -127,9 +127,17 @@ struct SyncCommand: RunnableCommand {
     }
     // Returns once every account has stopped; every batch already written is consistent. After
     // one pass, each account first sends the actions another process recorded during it and
-    // left to this one (it holds the data directory's lock); SIGINT or SIGTERM cuts that short.
+    // left to this one (it holds the data directory's lock); SIGINT or SIGTERM cuts that short,
+    // and the sync then ends as interrupted (what was not sent stays queued).
+    var lastLookInterrupted = false
     if case .finished = outcome {
-      _ = try? await Cancellable.run(context) { await engine.stop(sendingLeftActions: true) }
+      do {
+        lastLookInterrupted = try await Cancellable.run(context) {
+          await engine.stop(sendingLeftActions: true)
+        }.interrupted
+      } catch {
+        lastLookInterrupted = true
+      }
     } else {
       await engine.stop()
     }
@@ -140,7 +148,9 @@ struct SyncCommand: RunnableCommand {
     }
     switch outcome {
     case .finished(let status):
-      return await reporter.finish(status, interrupted: false, bodies: bodyCounts)
+      // Interrupted in the last look: every account finished its pass, so each keeps its
+      // result, and the sync as a whole is interrupted (130).
+      return await reporter.finish(status, interrupted: lastLookInterrupted, bodies: bodyCounts)
     case .interrupted:
       return await reporter.finish(engine.status, interrupted: true, bodies: bodyCounts)
     }
