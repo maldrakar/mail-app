@@ -96,19 +96,20 @@ extension MailDatabase {
         db,
         sql: """
           SELECT message.mailboxId AS mailboxId, mailbox.accountId AS accountId,
-            account.trashMailboxId AS chosenTrash,
+            chosen.id AS chosenTrash, chosen.role AS chosenRole, chosen.path AS chosenPath,
             (SELECT id FROM mailbox AS trash
               WHERE trash.accountId = mailbox.accountId AND trash.role = 'trash'
               ORDER BY trash.path LIMIT 1) AS markedTrash
           FROM message
           JOIN mailbox ON mailbox.id = message.mailboxId
           JOIN account ON account.id = mailbox.accountId
+          LEFT JOIN mailbox AS chosen ON chosen.id = account.trashMailboxId
           WHERE message.id = ? AND message.isRemoved = 0
           """,
         arguments: [message.rawValue]),
       let account = UUID(uuidString: row["accountId"])
     else { throw MailStoreError.messageNotFound(message) }
-    let trash = (row["markedTrash"] as Int64?) ?? (row["chosenTrash"] as Int64?)
+    let trash = (row["markedTrash"] as Int64?) ?? Self.chosenTrash(row)
     return MessagePlace(
       message: message, accountID: AccountID(rawValue: account),
       mailboxID: MailboxID(rawValue: row["mailboxId"]),
@@ -396,32 +397,53 @@ extension MailDatabase {
 
   /// The mailbox the user chose as an account's Trash (0020), or `nil`. The chosen Trash
   /// stands in only for a server that marks no mailbox as Trash; it is forgotten when its
-  /// mailbox is deleted from the store.
+  /// mailbox is deleted from the store. The inbox, which cannot be chosen
+  /// (``MailModel/Mailbox/mayBeChosenAsTrash``) but an earlier version let through, counts as
+  /// no choice, so that the user is asked again.
   ///
   /// - Throws: ``MailStoreError/accountNotFound(_:)`` for an account that is not stored.
   public func chosenTrash(of account: AccountID) async throws -> MailboxID? {
     try await writer.read { db in
       guard
         let row = try Row.fetchOne(
-          db, sql: "SELECT trashMailboxId FROM account WHERE id = ?",
+          db,
+          sql: """
+            SELECT chosen.id AS chosenTrash, chosen.role AS chosenRole, chosen.path AS chosenPath
+            FROM account LEFT JOIN mailbox AS chosen ON chosen.id = account.trashMailboxId
+            WHERE account.id = ?
+            """,
           arguments: [account.rawValue.uuidString])
       else { throw MailStoreError.accountNotFound(account) }
-      return (row["trashMailboxId"] as Int64?).map(MailboxID.init(rawValue:))
+      return Self.chosenTrash(row).map(MailboxID.init(rawValue:))
     }
   }
 
-  /// Chooses one of an account's mailboxes as its Trash, or clears the choice (`nil`).
+  /// The chosen Trash of a row with `chosenTrash`, `chosenRole` and `chosenPath` (the chosen
+  /// mailbox's columns), unless it is a mailbox that cannot be chosen (the inbox).
+  private static func chosenTrash(_ row: Row) -> Int64? {
+    guard let id = row["chosenTrash"] as Int64?, let path = row["chosenPath"] as String? else {
+      return nil
+    }
+    let role = (row["chosenRole"] as String?).flatMap(MailboxRole.init(rawValue:)) ?? .none
+    return Mailbox.mayBeChosenAsTrash(path: path, role: role) ? id : nil
+  }
+
+  /// Chooses one of an account's mailboxes as its Trash, or clears the choice (`nil`): any
+  /// mailbox of the account but its inbox (``MailModel/Mailbox/mayBeChosenAsTrash``).
   ///
   /// - Throws: ``MailStoreError/accountNotFound(_:)`` for an account that is not stored;
   ///   ``MailStoreError/mailboxNotFound(_:)`` for an unknown mailbox;
-  ///   ``MailStoreError/invalidAction(_:)`` for another account's mailbox.
+  ///   ``MailStoreError/invalidAction(_:)`` for another account's mailbox, or for the inbox
+  ///   (with ``MailModel/Mailbox/inboxAsTrashRefusal``).
   public func setChosenTrash(_ mailbox: MailboxID?, for account: AccountID) async throws {
     try await writer.write { db in
       if let mailbox {
         guard
-          let owner = try String.fetchOne(
-            db, sql: "SELECT accountId FROM mailbox WHERE id = ?", arguments: [mailbox.rawValue])
+          let row = try Row.fetchOne(
+            db, sql: "SELECT accountId, path, role FROM mailbox WHERE id = ?",
+            arguments: [mailbox.rawValue])
         else { throw MailStoreError.mailboxNotFound(mailbox) }
+        let owner: String = row["accountId"]
         guard owner == account.rawValue.uuidString else {
           guard
             try Bool.fetchOne(
@@ -429,6 +451,10 @@ extension MailDatabase {
               arguments: [account.rawValue.uuidString]) != nil
           else { throw MailStoreError.accountNotFound(account) }
           throw MailStoreError.invalidAction("an account's Trash is one of its own mailboxes")
+        }
+        let role = MailboxRole(rawValue: row["role"]) ?? .none
+        guard Mailbox.mayBeChosenAsTrash(path: row["path"], role: role) else {
+          throw MailStoreError.invalidAction(Mailbox.inboxAsTrashRefusal)
         }
       }
       try db.execute(
@@ -952,4 +978,23 @@ extension MailDatabase {
         arguments: [row["value"] as Bool, row["messageId"] as Int64])
     }
   }
+}
+
+extension Mailbox {
+  /// Whether the user may choose this mailbox as its account's Trash (0020): any mailbox but
+  /// the inbox, where deleted messages would stay among the new ones and deleting there again
+  /// would remove them for good. The one rule for every client: the store refuses the inbox
+  /// (``MailStore/MailDatabase/setChosenTrash(_:for:)``), and a client may check it first.
+  public var mayBeChosenAsTrash: Bool { Self.mayBeChosenAsTrash(path: path, role: role) }
+
+  /// Whether a mailbox at `path` with `role` may be chosen as a Trash; see
+  /// ``mayBeChosenAsTrash``. The inbox has the inbox role, and its path is `INBOX` whatever the
+  /// server's case (the IMAP client names it so).
+  static func mayBeChosenAsTrash(path: String, role: MailboxRole) -> Bool {
+    role != .inbox && path != "INBOX"
+  }
+
+  /// The reason of the store's refusal of the inbox as a chosen Trash
+  /// (``MailStore/MailStoreError/invalidAction(_:)``).
+  public static let inboxAsTrashRefusal = "the inbox cannot be an account's Trash"
 }

@@ -350,6 +350,13 @@ struct DeletePlan: Sendable {
             "\(account.emailAddress) has no mailbox \"\(trashPath)\"; list them with "
               + "`\(AppIdentity.name) mailboxes`.")
         }
+        // The store refuses it too; refused here, before anything is recorded.
+        guard found.mailbox.mayBeChosenAsTrash else {
+          throw CLIError.usage(
+            "\(trashPath) is the inbox of \(account.emailAddress), which cannot be its Trash. "
+              + "Nothing was changed. Choose another mailbox with --trash PATH (list them with "
+              + "`\(AppIdentity.name) mailboxes`).")
+        }
         trashes[account.id] = found.id
         choices.append((account, found.id))
       } else if let chosen = try await action.database.chosenTrash(of: account.id),

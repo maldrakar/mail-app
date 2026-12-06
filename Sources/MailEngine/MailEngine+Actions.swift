@@ -230,11 +230,14 @@ extension MailEngine {
   /// (0020), or clears the choice (`nil`). ``delete(_:confirmingRemoval:)`` then moves
   /// messages there, and removes those already there for good once confirmed. While the server
   /// marks a mailbox as Trash, the choice is kept but not used. It is forgotten when its mailbox
-  /// is gone from the server (deleted from the store).
+  /// is gone from the server (deleted from the store). The inbox cannot be chosen
+  /// (``MailModel/Mailbox/mayBeChosenAsTrash``); an inbox an earlier version stored counts as
+  /// no choice.
   ///
   /// - Throws: ``MailStore/MailStoreError/accountNotFound(_:)`` for an account that is not
   ///   stored; ``MailStore/MailStoreError/mailboxNotFound(_:)`` for an unknown mailbox;
-  ///   ``MailStore/MailStoreError/invalidAction(_:)`` for another account's mailbox.
+  ///   ``MailStore/MailStoreError/invalidAction(_:)`` for another account's mailbox, or for
+  ///   the inbox (with ``MailModel/Mailbox/inboxAsTrashRefusal``).
   public func setChosenTrash(_ mailbox: MailboxID?, for account: AccountID) async throws {
     try await database.setChosenTrash(mailbox, for: account)
   }

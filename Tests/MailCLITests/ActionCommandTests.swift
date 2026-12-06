@@ -522,6 +522,29 @@ struct ActionCommandTests {
     #expect(alice.uids(in: "INBOX").count == 1)
   }
 
+  @Test func theInboxCannotBeChosenAsTheTrash() async throws {
+    let alice = server(messages: 1, mailboxes: withoutTrash)
+    let harness = try await synced(["alice@example.test": alice])
+    let first = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+
+    for confirm in [[], ["--for-good"]] {
+      let refused = await harness.run(["delete", first, "--trash", "INBOX"] + confirm)
+      #expect(refused.status == 64)
+      #expect(
+        refused.errors.contains(
+          "INBOX is the inbox of alice@example.test, which cannot be its Trash. Nothing was "
+            + "changed."), "\(refused.errors)")
+      let json = await harness.run(["delete", first, "--trash", "INBOX", "--json"] + confirm)
+      #expect(json.status == 64)
+      #expect(try errorCode(json) == "usage")
+    }
+    #expect(!wrote(alice))
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 0)
+    // No Trash was chosen.
+    #expect(try errorCode(await harness.run(["delete", first, "--json"])) == "noTrash")
+    #expect(alice.uids(in: "INBOX").count == 1)
+  }
+
   @Test func forGoodRemovesOnlyWhatTheTrashCannotTake() async throws {
     // The probe: one message in the inbox, one already in the Trash.
     let alice = server(messages: 2)
