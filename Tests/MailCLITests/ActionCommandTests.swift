@@ -1,8 +1,10 @@
 import Foundation
+import MailEngine
 import MailModel
 import MailProvider
 import MailProviderTestSupport
 import MailStore
+import MailSync
 import Testing
 
 @testable import MailCLI
@@ -736,7 +738,9 @@ struct ActionCommandTests {
   }
 
   /// When the second part of a delete fails, the first stays recorded; the line naming the
-  /// messages not changed is an error, on standard error.
+  /// second part's messages is an error, on standard error. A busy store does not prove that
+  /// the engine recorded nothing (it may come after the engine recorded), so the line says they
+  /// may or may not have been recorded, though here they were not.
   @Test func aFailedSecondPartIsReportedOnStandardError() async throws {
     let alice = server()
     let bob = server(mailboxes: withoutTrash)
@@ -746,8 +750,12 @@ struct ActionCommandTests {
 
     let result = try await deleteFailingInItsSecondPart(harness, ["delete", "--for-good", a, b])
     #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")
-    #expect(result.errors.contains("Not recorded: message \(b)."), "\(result.errors)")
+    #expect(
+      result.errors.contains("May or may not have been recorded: message \(b). The local store"),
+      "\(result.errors)")
+    #expect(!result.errors.contains("Not recorded"), "\(result.errors)")
     #expect(!result.output.contains("Not recorded"), "\(result.output)")
+    #expect(!result.output.contains("May or may not"), "\(result.output)")
     #expect(result.output.contains("Moved 1 message to the Trash."), "\(result.output)")
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
     #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 0)
@@ -756,7 +764,8 @@ struct ActionCommandTests {
   }
 
   /// When the second part of a delete fails, the first stays recorded and the second part's
-  /// messages are unchanged; the command exits 1 and names them (`error`, `notRecorded`).
+  /// messages are unchanged; the command exits 1 and names them (`error`, and `mayBeRecorded`
+  /// rather than `notRecorded`: a busy store does not prove that the engine recorded nothing).
   @Test func aFailedSecondPartLeavesTheFirstRecorded() async throws {
     let alice = server()
     let bob = server(mailboxes: withoutTrash)
@@ -769,7 +778,8 @@ struct ActionCommandTests {
     #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")
     let document = try json(result.output)
     #expect((document["error"] as? [String: Any])?["code"] as? String == "busy", "\(document)")
-    #expect(document["notRecorded"] as? [String] == [b])
+    #expect(document["notRecorded"] == nil, "\(document)")
+    #expect(document["mayBeRecorded"] as? [String] == [b], "\(document)")
     #expect(document["interrupted"] as? Bool == false)
     let delivered = try deliveries(result.output)
     #expect(delivered["alice@example.test"]?["movedToTrash"] as? Int == 1)
@@ -807,6 +817,39 @@ struct ActionCommandTests {
     #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 0)
     #expect(try await ids(harness, "bob@example.test")["Message 1"] == b)
     #expect(!wrote(alice) && !wrote(bob))
+  }
+
+  /// The second part of a delete failed: its messages are "not recorded" only for an error the
+  /// engine throws before it records or in the transaction that records; for any other, which
+  /// may come after the engine recorded, they may or may not have been recorded.
+  @Test func aFailedSecondPartIsNotRecordedOnlyWhenTheErrorProvesIt() {
+    let part = [MessageID(rawValue: 7)]
+    let proving: [any Error] = [
+      MailStoreError.messageNotFound(part[0]),
+      MailStoreError.mailboxNotFound(MailboxID(rawValue: 1)),
+      MailStoreError.invalidAction("no"), MessageDeletionError(.noTrash, account: AccountID()),
+    ]
+    let notProving: [any Error] = [
+      DataDirectoryLockError.unusable(directory: URL(fileURLWithPath: "/nowhere"), code: 13),
+      MailStoreError.corruptValue(column: "flags", value: "?"), CancellationError(),
+    ]
+    for error in proving { #expect(ActionRun.recordedNothing(error), "\(error)") }
+    for error in notProving { #expect(!ActionRun.recordedNothing(error), "\(error)") }
+
+    let failure = CLIError(.store, "The local store failed: x.")
+    var outcome = ActionRun.Outcome(
+      result: ActionResult(operations: [], delivery: [:]), interrupted: false, failure: failure,
+      failedPart: part)
+    #expect(outcome.failureNote?.raw == "Not recorded: message 7. The local store failed: x.")
+    #expect(outcome.notRecorded == part)
+    #expect(outcome.mayBeRecorded == nil)
+
+    outcome.failedPartMayBeRecorded = true
+    #expect(
+      outcome.failureNote?.raw
+        == "May or may not have been recorded: message 7. The local store failed: x.")
+    #expect(outcome.notRecorded == nil)
+    #expect(outcome.mayBeRecorded == part)
   }
 
   @Test func aMarkedTrashWinsOverTrashOption() async throws {
