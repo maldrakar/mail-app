@@ -147,6 +147,7 @@ package final class BodyStore: Sendable {
   private let hook = Mutex<Hook?>(nil)
   private let cleanupHook = Mutex<(@Sendable (MessageID) async -> Void)?>(nil)
   private let lockHook = Mutex<(@Sendable (URL) -> Void)?>(nil)
+  let outgoingCollectionHook = Mutex<(@Sendable (String) async -> Void)?>(nil)
 
   /// A store of bodies in `directory`, recorded in `database`. Nothing is created until the
   /// first body is written.
@@ -173,6 +174,13 @@ package final class BodyStore: Sendable {
   /// store locks it (on Apple platforms it is locked already). For tests.
   package func setLockHook(_ hook: (@Sendable (URL) -> Void)?) {
     lockHook.withLock { $0 = hook }
+  }
+
+  /// Sets a hook that ``collectOutgoingFiles(account:)`` runs for each file it found no row
+  /// naming, after opening it and before locking it, with the file's name: tests write rows
+  /// there to check what the collector reads again under the lock. `nil` removes it.
+  package func setOutgoingCollectionHook(_ hook: (@Sendable (String) async -> Void)?) {
+    outgoingCollectionHook.withLock { $0 = hook }
   }
 
   // MARK: Paths

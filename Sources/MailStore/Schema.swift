@@ -38,9 +38,16 @@ enum Schema {
   /// - `draft`, `draftAttachment`: local drafts with their attachments' files; a draft returned
   ///   from the outbox keeps the reason (`returnReason`) and the message as it was written
   ///   (`returnedFileName`).
-  /// - `sentCopy`: the file of a message stored in a Sent mailbox by this device (its row has
-  ///   no UID until the server holds it), which serves as its body until then; `keptOnDevice` is
-  ///   1 when the server refused it for good, with why (`refusal`) and when (`refusedAt`).
+  /// - `sentCopy`: a Sent copy this device stored, from when the server accepted the message
+  ///   until the server holds the copy: its file (which serves as its local message's body), what
+  ///   its list and a new local message need, and its local message (`messageId`, in a Sent
+  ///   mailbox, without a UID until the append names one). It does not depend on that message:
+  ///   when the message's row is deleted (its mailbox gone), the copy stays. `keptReason` is set
+  ///   when it is kept on this device only (`refused`, `failed`, `sentMailboxGone`), with the
+  ///   server's answer and when, if known; the trigger `sentCopy_messageGone` keeps a copy whose
+  ///   message's row is deleted as `sentMailboxGone` (an answer it had stays), so that no path
+  ///   that deletes messages loses one. Deleted with its account, or when the server holds it, or
+  ///   when the user discards it.
   ///
   /// File names are the store's own (32 hexadecimal digits) and never reused; a file is the
   /// store's while a row names it, and deleted when none does.
@@ -180,14 +187,32 @@ enum Schema {
         CREATE INDEX draftAttachment_draft ON draftAttachment(draftId);
 
         CREATE TABLE sentCopy (
-          messageId INTEGER PRIMARY KEY NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          messageId INTEGER UNIQUE REFERENCES message(id) ON DELETE SET NULL,
           fileName TEXT NOT NULL UNIQUE,
           fileSize INTEGER NOT NULL CHECK (fileSize >= 0),
-          keptOnDevice BOOLEAN NOT NULL DEFAULT 0,
-          refusal TEXT,
-          refusedAt INTEGER,
-          CHECK (keptOnDevice = (refusal IS NOT NULL))
+          messageIdHeader TEXT NOT NULL,
+          inReplyTo TEXT,
+          referencesHeader TEXT,
+          subject TEXT,
+          fromAddresses TEXT,
+          toAddresses TEXT,
+          ccAddresses TEXT,
+          bccAddresses TEXT,
+          sentDate INTEGER NOT NULL,
+          sentAt INTEGER NOT NULL,
+          keptReason TEXT CHECK (keptReason IN ('refused', 'failed', 'sentMailboxGone')),
+          serverAnswer TEXT,
+          keptAt INTEGER,
+          CHECK (keptReason IS NOT NULL OR (serverAnswer IS NULL AND keptAt IS NULL))
         );
+        CREATE INDEX sentCopy_account ON sentCopy(accountId);
+        CREATE TRIGGER sentCopy_messageGone AFTER UPDATE OF messageId ON sentCopy
+        WHEN NEW.messageId IS NULL AND OLD.messageId IS NOT NULL
+        BEGIN
+          UPDATE sentCopy SET keptReason = 'sentMailboxGone' WHERE id = NEW.id;
+        END;
         """)
     if let sequence {
       try db.execute(

@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import MailModel
+import Synchronization
 import Testing
 
 @testable import MailStore
@@ -88,6 +89,104 @@ import Testing
     #expect(FileManager.default.fileExists(atPath: stranger.path))
     #expect(FileManager.default.fileExists(atPath: target.path))
     #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == nil)
+  }
+
+  /// The collector reads the rows again once it holds a file's lock: a write that names the
+  /// file after the collector's first read of the rows, before its lock, keeps the file.
+  @Test func aFileNamedBeforeTheCollectorLocksItIsKept() async throws {
+    let world = try await SendingWorld.make()
+    defer { world.remove() }
+    let store = world.store
+    let bodies = world.bodies
+    let other = try await world.queue(world.second, "Other", bcc: true)
+    // An unnamed file in each account, left by a write that died before recording.
+    let left = Mutex<[AccountID: OutgoingFile]>([:])
+    for account in [world.first.id, world.second.id] {
+      await #expect(throws: SimulatedCrash.self) {
+        try await bodies.storeOutgoingFiles([.data(SendingWorld.bytes("Late"))], of: account) {
+          files in
+          left.withLock { $0[account] = files[0] }
+          throw SimulatedCrash()
+        }
+      }
+    }
+    let file = try #require(left.withLock { $0[world.first.id] })
+    let message = SendingWorld.message(from: world.first, subject: "Late")
+    let queued = Mutex<OutboxEntryID?>(nil)
+    let reached = Mutex<[String]>([])
+    let start = start
+    bodies.setOutgoingCollectionHook { name in
+      reached.withLock { $0.append(name) }
+      guard name == file.name else { return }
+      let id = try? await store.queueOutgoing(message, file: file, of: file.account, at: start)
+      queued.withLock { $0 = id }
+    }
+    try await bodies.collectOutgoingFiles(account: world.first.id)
+    try await bodies.collectOutgoingFiles(account: world.second.id)
+    bodies.setOutgoingCollectionHook(nil)
+
+    let entry = try #require(queued.withLock { $0 })
+    let theirs = try #require(left.withLock { $0[world.second.id] })
+    #expect(reached.withLock { $0 } == [file.name, theirs.name])
+    #expect(try await store.outboxEntry(entry)?.file == file)
+    #expect(try world.contents(file, of: world.first) == SendingWorld.bytes("Late"))
+    // The other account's unnamed file is collected; its entry's files stay.
+    #expect(!world.filesOnDisk(world.second).contains(theirs.name))
+    #expect(world.filesOnDisk(world.second).count == 2)
+    #expect(try await store.outboxEntry(other) != nil)
+    try await world.expectNoOrphans()
+  }
+
+  /// An outgoing file is used only in the account it was written for: queued or attached in
+  /// another account, it is refused, nothing changes, and the write deletes it at once.
+  @Test func anOutgoingFileIsUsedOnlyInItsOwnAccount() async throws {
+    let world = try await SendingWorld.make()
+    defer { world.remove() }
+    let store = world.store
+    let bodies = world.bodies
+    let first = world.first.id
+    let second = world.second.id
+    let theirs = try #require(
+      await store.outboxEntry(world.queue(world.second, "Theirs", bcc: true)))
+    #expect(theirs.file.account == second && theirs.sentCopyFile?.account == second)
+    let draft = try await store.createDraft(DraftContent(subject: "Mine"), for: first, at: start)
+    let message = SendingWorld.message(from: world.first, subject: "Mixed up")
+    let theirFiles = world.filesOnDisk(world.second)
+    let before = try await world.snapshot()
+    let start = start
+
+    let refused = Mutex<[String]>([])
+    func expectRefused(
+      _ use: @escaping @Sendable (_ mine: OutgoingFile, _ other: OutgoingFile) async throws -> Void
+    ) async {
+      let error = await #expect(throws: OutgoingMailError.self) {
+        try await bodies.storeOutgoingFiles([.data(Data("mine".utf8))], of: first) { mine in
+          try await bodies.storeOutgoingFiles([.data(Data("other".utf8))], of: second) { other in
+            refused.withLock { $0.append(other[0].name) }
+            try await use(mine[0], other[0])
+          }
+        }
+      }
+      let name = refused.withLock { $0.last }
+      #expect(error == .outgoingFileOfAnotherAccount(name: name ?? ""))
+    }
+    // Another account's file as the message, as its Sent copy, as a draft's attachment.
+    await expectRefused { _, other in
+      _ = try await store.queueOutgoing(message, file: other, of: first, at: start)
+    }
+    await expectRefused { mine, other in
+      _ = try await store.queueOutgoing(
+        message, file: mine, sentCopyFile: other, of: first, at: start)
+    }
+    await expectRefused { _, other in
+      _ = try await store.addDraftAttachment(
+        other, name: "x", mediaType: "text/plain", to: draft, at: start)
+    }
+    #expect(refused.withLock { $0 }.count == 3)
+    #expect(try await world.snapshot() == before)
+    #expect(world.filesOnDisk(world.first).isEmpty)
+    #expect(world.filesOnDisk(world.second) == theirFiles)
+    try await world.expectNoOrphans()
   }
 
   /// A draft's attachment is a copy of the user's file in the store; removing it, or the
@@ -322,7 +421,7 @@ import Testing
     #expect(append.kind == .append)
 
     let undone = try await store.keepSentCopyOnDevice(
-      append.id, refusal: "554 Mailbox full", at: at(2))
+      append.id, serverAnswer: "554 Mailbox full", at: at(2))
     #expect(undone.count == 2)
     #expect(try await store.pendingOperations(of: world.first.id).isEmpty)
     let message = try #require(await store.message(copy))
@@ -331,9 +430,12 @@ import Testing
     let undoneActions = try await store.undoneActions(of: world.first.id)
     #expect(undoneActions.count == 2 && undoneActions.allSatisfy { $0.reason == .refused })
     var kept = try await store.sentCopiesKeptOnDevice(of: world.first.id)
-    #expect(kept.map(\.messageID) == [copy])
-    #expect(kept.first?.reason == "554 Mailbox full" && kept.first?.refusedAt == at(2))
+    let keptCopy = try await world.sentCopyID(of: copy)
+    #expect(kept.map(\.id) == [keptCopy] && kept.map(\.messageID) == [copy])
+    #expect(kept.first?.reason == .refused && kept.first?.serverAnswer == "554 Mailbox full")
+    #expect(kept.first?.keptAt == at(2) && kept.first?.sentAt == at(1))
     #expect(kept.first?.subject == "Refused copy" && kept.first?.mailboxID == sent)
+    #expect(kept.first?.file.account == world.first.id && kept.first?.accountID == world.first.id)
     #expect(try await store.sentCopiesKeptOnDevice(of: world.second.id).isEmpty)
     // Its body is still the file on this device.
     #expect(try await world.bodies.storedBody(copy, openedAt: nil) != nil)
@@ -343,42 +445,32 @@ import Testing
     }
 
     // Retried: a new append; refused again by the queue's own drop: kept again.
-    let retry = try await store.retrySentCopy(copy)
+    let otherKept = try await world.sentCopyID(of: otherCopy)
+    await #expect(throws: OutgoingMailError.sentCopyNotKept(otherKept)) {
+      try await store.retrySentCopy(otherKept)
+    }
+    let retry = try await store.retrySentCopy(keptCopy)
     #expect(try await store.sentCopiesKeptOnDevice(of: world.first.id).isEmpty)
     #expect(try await store.pendingOperations(of: world.first.id).map(\.id) == [retry])
     #expect(try await store.dropOperation(retry, reason: .refused).isEmpty)
     kept = try await store.sentCopiesKeptOnDevice(of: world.first.id)
-    #expect(kept.map(\.messageID) == [copy] && kept.first?.reason == "refused")
+    #expect(kept.map(\.messageID) == [copy] && kept.first?.reason == .refused)
+    #expect(kept.first?.serverAnswer == nil && kept.first?.keptAt == nil)
     #expect(try await store.undoneActions(of: world.first.id).count == 2)
 
     // Discarded by the user: gone, with its file.
-    try await store.discardKeptSentCopy(copy)
+    try await store.discardKeptSentCopy(keptCopy)
     #expect(try await store.message(copy) == nil)
-    await #expect(throws: OutgoingMailError.sentCopyNotKept(otherCopy)) {
-      try await store.discardKeptSentCopy(otherCopy)
+    await #expect(throws: OutgoingMailError.sentCopyNotKept(keptCopy)) {
+      try await store.discardKeptSentCopy(keptCopy)
+    }
+    await #expect(throws: OutgoingMailError.sentCopyNotKept(otherKept)) {
+      try await store.discardKeptSentCopy(otherKept)
     }
     try await world.expectNoOrphans()
     #expect(world.filesOnDisk(world.first).isEmpty)
     #expect(world.filesOnDisk(world.second).count == 1)
     #expect(try await store.message(otherCopy)?.uid == nil)
-  }
-
-  /// A Sent mailbox gone from the server while its copy's append waits takes the copy with it,
-  /// as any message of the mailbox; nothing is reported as undone for the append.
-  @Test func aSentCopyGoesWithItsMailbox() async throws {
-    let world = try await SendingWorld.make()
-    defer { world.remove() }
-    let store = world.store
-    let id = try await world.entry(in: .awaitingAnswer, of: world.first, "Gone")
-    let copy = try #require(
-      await store.recordSent(id, at: at(1), copy: .append(to: world.sent(world.first))))
-    try await store.upsertMailboxes(
-      [MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox)], for: world.first.id)
-    #expect(try await store.message(copy) == nil)
-    #expect(try await store.pendingOperations(of: world.first.id).isEmpty)
-    #expect(try await store.undoneActions(of: world.first.id).isEmpty)
-    try await world.expectNoOrphans()
-    #expect(world.filesOnDisk(world.first).isEmpty)
   }
 
   // MARK: Removing an account

@@ -92,7 +92,9 @@ extension MailDatabase {
   ///   - sentCopyFile: The message for the Sent copy, when it differs (a Bcc header).
   /// - Throws: ``MailStoreError/accountNotFound(_:)``; ``MailStoreError/invalidAction(_:)`` for
   ///   a message without recipients, or a draft or original message of another account;
-  ///   ``MailModel/OutgoingMailError/draftNotFound(_:)``.
+  ///   ``MailModel/OutgoingMailError/draftNotFound(_:)``;
+  ///   ``MailModel/OutgoingMailError/outgoingFileOfAnotherAccount(name:)`` for a file written
+  ///   for another account.
   @discardableResult
   package func queueOutgoing(
     _ message: OutgoingMessage, file: OutgoingFile, sentCopyFile: OutgoingFile? = nil,
@@ -102,6 +104,9 @@ extension MailDatabase {
     return try await writer.write { db in
       let key = account.rawValue.uuidString
       try Self.checkAccount(account, db)
+      for file in [file, sentCopyFile].compactMap(\.self) {
+        try Self.checkFile(file, of: account)
+      }
       guard !message.recipients.isEmpty else {
         throw MailStoreError.invalidAction("a message is sent to one recipient or more")
       }
@@ -170,7 +175,8 @@ extension MailDatabase {
   /// Records an attempt that failed and proved the message unsent:
   /// ``MailModel/OutboxState/waiting``, due again from `retryAfter` on (`nil`: at once), shown
   /// with `failure`. From ``MailModel/OutboxState/awaitingAnswer`` only when the server's answer
-  /// to the end of data refused the message.
+  /// to the end of data refused the message (``MailModel/SendFailure/refusesEndOfData``); any
+  /// other failure there means the message may have been sent (``markMayHaveBeenSent(_:_:at:)``).
   ///
   /// A failure that counts towards the bound (``MailModel/SendFailure/countsTowardsBound``)
   /// adds one to ``MailModel/OutboxEntry/failureCount`` and sets
@@ -178,10 +184,15 @@ extension MailDatabase {
   /// unchanged. A rejected password (``MailModel/SendFailure/Reason/authenticationRejected``)
   /// also holds the account's sending (``SentSettings/hold``), in the same transaction, unless it
   /// is held already.
+  ///
+  /// - Throws: ``MailModel/OutgoingMailError/endOfDataNotRefused(_:_:)`` from
+  ///   ``MailModel/OutboxState/awaitingAnswer`` with a failure that is no refusal of the end of
+  ///   data.
   package func recordSendFailure(
     _ id: OutboxEntryID, _ failure: SendFailure, at date: Date, retryAfter: Date? = nil
   ) async throws {
     try await transition(id, .recordFailure, from: [.sending, .awaitingAnswer]) { db, row in
+      try Self.checkEndOfDataRefused(id, row, failure)
       var count: Int = row["failureCount"]
       var first: Int64? = row["firstFailureAt"]
       if failure.countsTowardsBound {
@@ -333,10 +344,14 @@ extension MailDatabase {
   /// the Bcc header, else the sent one) as ``MailModel/ReturnedMessage/file``; the entry leaves
   /// the outbox. The draft's text is empty and it has no attachments until the caller reads them
   /// from that file. From ``MailModel/OutboxState/awaitingAnswer`` only when the server's answer
-  /// to the end of data refused the message; from ``MailModel/OutboxState/sending``, the attempt
-  /// in flight then fails at ``markEndOfData(_:)`` and is abandoned.
+  /// to the end of data refused the message (``MailModel/SendFailure/refusesEndOfData``); from
+  /// ``MailModel/OutboxState/sending``, the attempt in flight then fails at
+  /// ``markEndOfData(_:)`` and is abandoned.
   ///
   /// - Returns: The new draft.
+  /// - Throws: ``MailModel/OutgoingMailError/endOfDataNotRefused(_:_:)`` from
+  ///   ``MailModel/OutboxState/awaitingAnswer`` with a reason that is no refusal of the end of
+  ///   data.
   @discardableResult
   public func returnToDrafts(_ id: OutboxEntryID, reason: SendFailure, at date: Date)
     async throws -> DraftID
@@ -344,6 +359,7 @@ extension MailDatabase {
     try await transition(
       id, .returnToDrafts, from: [.queued, .waiting, .sending, .awaitingAnswer]
     ) { db, row in
+      try Self.checkEndOfDataRefused(id, row, reason)
       let fileName: String = row["sentCopyFileName"] ?? row["fileName"]
       let fileSize: Int64 = row["sentCopyFileSize"] ?? row["fileSize"]
       try db.execute(
@@ -418,9 +434,7 @@ extension MailDatabase {
               WHERE accountId = :account AND returnedFileName IS NOT NULL
             UNION SELECT draftAttachment.fileName FROM draftAttachment
               JOIN draft ON draft.id = draftAttachment.draftId WHERE draft.accountId = :account
-            UNION SELECT sentCopy.fileName FROM sentCopy
-              JOIN message ON message.id = sentCopy.messageId
-              JOIN mailbox ON mailbox.id = message.mailboxId WHERE mailbox.accountId = :account
+            UNION SELECT fileName FROM sentCopy WHERE accountId = :account
             """,
           arguments: ["account": account.rawValue.uuidString]))
     }
@@ -447,6 +461,22 @@ extension MailDatabase {
       let result = try change(db, row)
       try hook?(transition)
       return result
+    }
+  }
+
+  /// From ``MailModel/OutboxState/awaitingAnswer``, only a refusal of the end of data proves
+  /// the message unsent.
+  private static func checkEndOfDataRefused(
+    _ id: OutboxEntryID, _ row: Row, _ failure: SendFailure
+  ) throws {
+    guard row["state"] as String != OutboxState.awaitingAnswer.rawValue || failure.refusesEndOfData
+    else { throw OutgoingMailError.endOfDataNotRefused(id, failure.reason) }
+  }
+
+  /// Checks that a file was written for `account`.
+  static func checkFile(_ file: OutgoingFile, of account: AccountID) throws {
+    guard file.account == account else {
+      throw OutgoingMailError.outgoingFileOfAnotherAccount(name: file.name)
     }
   }
 
@@ -486,28 +516,20 @@ extension MailDatabase {
       let fileSize: Int64 = row["sentCopyFileSize"] ?? row["fileSize"]
       try db.execute(
         sql: """
-          INSERT INTO message (mailboxId, messageIdHeader, inReplyTo, referencesHeader, subject,
-            fromAddresses, toAddresses, ccAddresses, bccAddresses, sentDate, receivedDate, size,
-            isSeen)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+          INSERT INTO sentCopy (accountId, fileName, fileSize, messageIdHeader, inReplyTo,
+            referencesHeader, subject, fromAddresses, toAddresses, ccAddresses, bccAddresses,
+            sentDate, sentAt)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           """,
         arguments: [
-          mailbox.rawValue, row["messageIdHeader"] as String, row["inReplyTo"] as String?,
-          row["referencesHeader"] as String?, row["subject"] as String?,
-          row["fromAddresses"] as String?, row["toAddresses"] as String?,
-          row["ccAddresses"] as String?, row["bccAddresses"] as String?,
-          row["sentDate"] as Int64, Rows.millis(date), fileSize,
+          account, fileName, fileSize, row["messageIdHeader"] as String,
+          row["inReplyTo"] as String?, row["referencesHeader"] as String?,
+          row["subject"] as String?, row["fromAddresses"] as String?,
+          row["toAddresses"] as String?, row["ccAddresses"] as String?,
+          row["bccAddresses"] as String?, row["sentDate"] as Int64, Rows.millis(date),
         ])
-      let message = db.lastInsertedRowID
-      try db.execute(
-        sql: "INSERT INTO sentCopy (messageId, fileName, fileSize) VALUES (?, ?, ?)",
-        arguments: [message, fileName, fileSize])
-      try db.execute(
-        sql: """
-          INSERT INTO pendingOperation (accountId, messageId, mailboxId, kind)
-          VALUES (?, ?, ?, 'append')
-          """,
-        arguments: [account, message, mailbox.rawValue])
+      let (message, _) = try storeCopyMessage(
+        db.lastInsertedRowID, in: mailbox.rawValue, account, db)
       stored = MessageID(rawValue: message)
     }
     try db.execute(sql: "DELETE FROM outboxEntry WHERE id = ?", arguments: [entry])
@@ -585,8 +607,11 @@ extension MailDatabase {
       return OutboxEntry(
         id: OutboxEntryID(rawValue: row["id"]), accountID: try Rows.accountID(row["accountId"]),
         state: try outboxState(row["state"]), message: message,
-        file: OutgoingFile(name: row["fileName"], size: row["fileSize"]),
-        sentCopyFile: sentCopyName.map { OutgoingFile(name: $0, size: row["sentCopyFileSize"]) },
+        file: try Rows.outgoingFile(row),
+        sentCopyFile: try sentCopyName.map {
+          OutgoingFile(
+            name: $0, size: row["sentCopyFileSize"], account: try Rows.accountID(row["accountId"]))
+        },
         queuedAt: Rows.date(millis: row["queuedAt"]), attemptCount: row["attemptCount"],
         attemptStartedAt: Rows.optionalDate(row["attemptStartedAt"]),
         failureCount: row["failureCount"],

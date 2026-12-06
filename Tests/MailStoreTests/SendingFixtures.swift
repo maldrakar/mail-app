@@ -155,8 +155,34 @@ struct SendingWorld: Sendable {
     }
   }
 
-  /// The contents of an outgoing file.
+  /// The contents of an outgoing file, which must be `account`'s.
   func contents(_ file: OutgoingFile, of account: Account) throws -> Data {
-    try Data(contentsOf: bodies.outgoingFileURL(file, of: account.id))
+    try #require(file.account == account.id)
+    return try Data(contentsOf: bodies.outgoingFileURL(file))
+  }
+
+  /// A message of `account` accepted by the server, its Sent copy stored in Sent with its
+  /// append queued.
+  func sentCopy(of account: Account, _ subject: String) async throws -> MessageID {
+    let id = try await entry(in: .awaitingAnswer, of: account, subject)
+    return try #require(
+      await store.recordSent(id, at: Self.start, copy: .append(to: sent(account))))
+  }
+
+  /// The Sent copy whose local message is `message`.
+  func sentCopyID(of message: MessageID) async throws -> SentCopyID {
+    let id = try await store.writer.read { db in
+      try Int64.fetchOne(
+        db, sql: "SELECT id FROM sentCopy WHERE messageId = ?", arguments: [message.rawValue])
+    }
+    return SentCopyID(rawValue: try #require(id))
+  }
+
+  /// The append queued for a message.
+  func append(of message: MessageID, in account: Account) async throws -> PendingOperation {
+    try #require(
+      await store.pendingOperations(of: account.id).first {
+        $0.kind == .append && $0.messageID == message
+      })
   }
 }

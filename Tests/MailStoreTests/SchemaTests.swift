@@ -296,6 +296,8 @@ import Testing
         "index draftAttachment_draft", "table sentCopy", "index sqlite_autoindex_outboxEntry_1",
         "index sqlite_autoindex_outboxEntry_2", "index sqlite_autoindex_draft_1",
         "index sqlite_autoindex_draftAttachment_1", "index sqlite_autoindex_sentCopy_1",
+        "index sqlite_autoindex_sentCopy_2", "index sentCopy_account",
+        "trigger sentCopy_messageGone",
       ])
     #expect(columns.contains("uid 0") && columns.contains("uidValidity 0"))
     #expect(columns.contains("isRemoved 1") && columns.contains("id 0"))

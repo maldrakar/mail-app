@@ -118,7 +118,7 @@ extension MailDatabase {
       arguments: StatementArguments(values + [key]))
   }
 
-  private static func sentSettings(of account: AccountID, _ db: Database) throws -> SentSettings {
+  static func sentSettings(of account: AccountID, _ db: Database) throws -> SentSettings {
     guard
       let row = try Row.fetchOne(
         db,

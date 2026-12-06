@@ -55,9 +55,9 @@ extension BodyStore {
       && name.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
   }
 
-  /// Where an account's outgoing file is. Read it, never change, move or delete it.
-  package func outgoingFileURL(_ file: OutgoingFile, of account: AccountID) -> URL {
-    outgoingFileURL(named: file.name, of: account)
+  /// Where an outgoing file is. Read it, never change, move or delete it.
+  package func outgoingFileURL(_ file: OutgoingFile) -> URL {
+    outgoingFileURL(named: file.name, of: file.account)
   }
 
   func outgoingFileURL(named name: String, of account: AccountID) -> URL {
@@ -88,8 +88,9 @@ extension BodyStore {
     do {
       for content in contents {
         let (url, descriptor, name) = try createLockedOutgoing(in: folder)
-        written.append((url, descriptor, OutgoingFile(name: name, size: 0)))
-        written[written.count - 1].file.size = try Self.writeContent(content, to: descriptor)
+        written.append((url, descriptor, OutgoingFile(name: name, size: 0, account: account)))
+        let size = try Self.writeContent(content, to: descriptor)
+        written[written.count - 1].file = OutgoingFile(name: name, size: size, account: account)
       }
       if !written.isEmpty { Self.flushDirectory(folder) }
     } catch {
@@ -223,11 +224,11 @@ extension BodyStore {
   /// The local Sent copy of a message as its body (``MailDatabase`` records one while the
   /// server does not hold the copy yet), when its file is complete; `nil` otherwise.
   func storedSentCopy(_ message: MessageID) async throws -> MessageBody? {
-    guard let (account, file) = try await database.sentCopyFile(of: message),
+    guard let file = try await database.sentCopyFile(of: message),
       try checkedRoot(create: false) != nil,
-      try checkedAccountDirectory(account, create: false) != nil
+      try checkedAccountDirectory(file.account, create: false) != nil
     else { return nil }
-    let url = outgoingFileURL(file, of: account)
+    let url = outgoingFileURL(file)
     guard Self.regularFileSize(url) == file.size else { return nil }
     return MessageBody(messageID: message, fileURL: url, size: file.size)
   }
@@ -265,6 +266,7 @@ extension BodyStore {
       return
     }
     defer { _ = close(descriptor) }
+    if let hook = outgoingCollectionHook.withLock({ $0 }) { await hook(name) }
     var info = stat()
     guard fstat(descriptor, &info) == 0, Self.isRegular(info),
       flock(descriptor, LOCK_EX | LOCK_NB) == 0

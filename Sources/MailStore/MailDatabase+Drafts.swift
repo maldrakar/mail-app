@@ -76,13 +76,15 @@ extension MailDatabase {
   /// ``BodyStore/storeOutgoingFiles(_:of:record:)``, which made the file in the draft's
   /// account.
   ///
-  /// - Throws: ``MailModel/OutgoingMailError/draftNotFound(_:)``.
+  /// - Throws: ``MailModel/OutgoingMailError/draftNotFound(_:)``;
+  ///   ``MailModel/OutgoingMailError/outgoingFileOfAnotherAccount(name:)`` for a file written for
+  ///   another account than the draft's.
   @discardableResult
   package func addDraftAttachment(
     _ file: OutgoingFile, name: String, mediaType: String, to draft: DraftID, at date: Date
   ) async throws -> DraftAttachmentID {
     try await writer.write { db in
-      _ = try Self.draftAccount(draft, db)
+      try Self.checkFile(file, of: try Self.draftAccount(draft, db))
       try db.execute(
         sql: """
           INSERT INTO draftAttachment (draftId, name, mediaType, fileName, fileSize)
@@ -176,8 +178,10 @@ extension MailDatabase {
     for row in try Row.fetchAll(
       db,
       sql: """
-        SELECT * FROM draftAttachment WHERE draftId IN (SELECT id FROM draft WHERE \(filter))
-        ORDER BY id
+        SELECT draftAttachment.*, draft.accountId FROM draftAttachment
+        JOIN draft ON draft.id = draftAttachment.draftId
+        WHERE draftId IN (SELECT id FROM draft WHERE \(filter))
+        ORDER BY draftAttachment.id
         """,
       arguments: arguments)
     {
@@ -185,7 +189,7 @@ extension MailDatabase {
         DraftAttachment(
           id: DraftAttachmentID(rawValue: row["id"]), name: row["name"],
           mediaType: row["mediaType"],
-          file: OutgoingFile(name: row["fileName"], size: row["fileSize"])))
+          file: try Rows.outgoingFile(row)))
     }
     return try rows.map { row in
       let kindText: String = row["kind"]
@@ -208,12 +212,17 @@ extension MailDatabase {
         let fileName: String? = row["returnedFileName"]
         returned = ReturnedMessage(
           reason: reason, returnedAt: Rows.date(millis: returnedAt),
-          file: fileName.map { OutgoingFile(name: $0, size: row["returnedFileSize"]) },
+          file: try fileName.map {
+            OutgoingFile(
+              name: $0, size: row["returnedFileSize"], account: try Rows.accountID(row["accountId"])
+            )
+          },
           messageIDHeader: row["returnedMessageIdHeader"])
       }
       let id: Int64 = row["id"]
+      let account = try Rows.accountID(row["accountId"])
       return Draft(
-        id: DraftID(rawValue: id), accountID: try Rows.accountID(row["accountId"]),
+        id: DraftID(rawValue: id), accountID: account,
         content: content, attachments: attachments[id] ?? [],
         createdAt: Rows.date(millis: row["createdAt"]),
         updatedAt: Rows.date(millis: row["updatedAt"]), returned: returned)

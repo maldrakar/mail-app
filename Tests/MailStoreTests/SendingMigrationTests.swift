@@ -117,7 +117,8 @@ import Testing
     // every identifier given before.
     let message = SendingWorld.message(from: first, subject: "After the upgrade")
     let id = try await store.queueOutgoing(
-      message, file: OutgoingFile(name: String(repeating: "b", count: 32), size: 10),
+      message,
+      file: OutgoingFile(name: String(repeating: "b", count: 32), size: 10, account: first.id),
       of: first.id, at: Fixtures.baseDate)
     try await store.beginAttempt(id, at: Fixtures.baseDate)
     try await store.markEndOfData(id)

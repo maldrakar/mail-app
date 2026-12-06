@@ -22,16 +22,22 @@ public struct OutboxEntryID: RawRepresentable, Hashable, Comparable, Sendable, C
 /// attachment of a draft. It lives beside the message bodies, in its account's directory; the
 /// store creates it and deletes it together with the rows that name it. Read it, never change,
 /// move or delete it.
+///
+/// Only the store makes one (the initializer is the package's): it names the account whose
+/// directory holds the file, and the store refuses it in a row of any other account.
 public struct OutgoingFile: Hashable, Sendable {
   /// The store's own name for the file (32 lower-case hexadecimal digits). Never reused.
-  public var name: String
+  public let name: String
   /// Its size in bytes.
-  public var size: Int64
+  public let size: Int64
+  /// The account whose directory holds it.
+  public let account: AccountID
 
   /// Creates a value.
-  public init(name: String, size: Int64) {
+  package init(name: String, size: Int64, account: AccountID) {
     self.name = name
     self.size = size
+    self.account = account
   }
 }
 
@@ -122,15 +128,21 @@ public struct OutgoingMessage: Hashable, Sendable {
 /// | (none) | ``queued`` | ``OutboxTransition/queue``: the message and its file, in one transaction with deleting the draft it came from |
 /// | ``queued``, ``waiting`` | ``sending`` | ``OutboxTransition/beginAttempt`` |
 /// | ``sending`` | ``awaitingAnswer`` | ``OutboxTransition/markEndOfData``: before the end of data is written |
-/// | ``sending``, ``awaitingAnswer`` | ``waiting`` | ``OutboxTransition/recordFailure``: proven unsent (from ``awaitingAnswer`` only when the server's answer to the end of data refused the message) |
+/// | ``sending``, ``awaitingAnswer`` | ``waiting`` | ``OutboxTransition/recordFailure``: proven unsent (from ``awaitingAnswer`` only with the server's refusal of the end of data, ``SendFailure/refusesEndOfData``) |
 /// | ``awaitingAnswer`` | ``mayHaveBeenSent`` | ``OutboxTransition/markMayHaveBeenSent`` |
 /// | ``sending``, ``awaitingAnswer`` | ``queued``, ``waiting``, ``mayHaveBeenSent`` | ``OutboxTransition/settleInterrupted``: after a crash, ``sending`` goes back to ``queued`` (or ``waiting`` when it has a last error), ``awaitingAnswer`` to ``mayHaveBeenSent`` |
 /// | ``mayHaveBeenSent`` | ``queued`` | ``OutboxTransition/sendAgain``: the user's choice; failures are forgotten |
 /// | ``waiting`` | ``waiting`` | ``OutboxTransition/sendAgain``: due at once, failures kept |
 /// | ``awaitingAnswer``, ``mayHaveBeenSent`` | (gone) or ``sentCopyWaiting`` | ``OutboxTransition/recordSent``: accepted, or marked as sent by the user |
 /// | ``sentCopyWaiting`` | (gone) | ``OutboxTransition/fileSentCopy`` |
-/// | ``queued``, ``waiting``, ``sending``, ``awaitingAnswer`` | (a draft) | ``OutboxTransition/returnToDrafts`` |
+/// | ``queued``, ``waiting``, ``sending``, ``awaitingAnswer`` | (a draft) | ``OutboxTransition/returnToDrafts`` (from ``awaitingAnswer`` only with the server's refusal of the end of data) |
 /// | ``queued``, ``waiting``, ``mayHaveBeenSent``, ``sentCopyWaiting`` | (gone) | ``OutboxTransition/discard`` |
+///
+/// From ``awaitingAnswer``, a failure without the server's answer to the end of data (no answer,
+/// an answer lost) goes through ``OutboxTransition/markMayHaveBeenSent`` only: the message may
+/// have been sent, and is never sent again or returned by itself. ``OutboxTransition/recordFailure``
+/// and ``OutboxTransition/returnToDrafts`` with such a failure throw
+/// ``OutgoingMailError/endOfDataNotRefused(_:_:)`` and change nothing.
 ///
 /// A rejected password is not a state of the entry: it holds the whole account
 /// (``OutboxEntry/accountHold``) until released.
@@ -223,6 +235,18 @@ public struct SendFailure: Hashable, Sendable, Codable {
     case .temporary, .recipientRefusedForNow, .recipientLimit: true
     case .noAnswer, .authenticationRejected, .recipientRefused, .tooLarge, .permanent,
       .answerLost, .fileMissing:
+      false
+    }
+  }
+
+  /// Whether the failure can be the server's answer to the end of data refusing the message (a
+  /// 4xx or 5xx reply to it, too large included): the only failures that prove a message unsent
+  /// once its end of data may have gone out.
+  public var refusesEndOfData: Bool {
+    switch reason {
+    case .temporary, .tooLarge, .permanent: true
+    case .noAnswer, .recipientRefusedForNow, .recipientLimit, .authenticationRejected,
+      .recipientRefused, .answerLost, .fileMissing:
       false
     }
   }
@@ -357,39 +381,83 @@ public struct SentSettings: Hashable, Sendable {
   }
 }
 
-/// A Sent copy the server refused for good, kept in Sent on this device only (0026): never
-/// removed locally; the user can retry it or let it be.
-public struct KeptSentCopy: Hashable, Sendable {
-  /// The local message in Sent.
-  public var messageID: MessageID
+/// The identifier of a Sent copy this device stored (0026), from when the server accepted the
+/// message until the server holds the copy, or for as long as it is kept on this device only.
+public struct SentCopyID: RawRepresentable, Hashable, Comparable, Sendable, Codable,
+  CustomStringConvertible
+{
+  /// The underlying integer value.
+  public let rawValue: Int64
+
+  /// Wraps an integer value.
+  public init(rawValue: Int64) {
+    self.rawValue = rawValue
+  }
+
+  public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+
+  public var description: String { String(rawValue) }
+}
+
+/// Why a Sent copy is kept on this device only.
+public enum KeptSentCopyReason: String, Hashable, Sendable, Codable, CaseIterable {
+  /// The server refused the copy for good (its answer in ``KeptSentCopy/serverAnswer``).
+  case refused
+  /// Another failure that trying again by itself will not fix.
+  case failed
+  /// The mailbox the copy was to be appended to, or kept in, is gone (or its local message went
+  /// otherwise): the copy is no message of any mailbox any more, only kept here. What the server
+  /// answered before, if it refused it, stays in ``KeptSentCopy/serverAnswer``.
+  case sentMailboxGone
+}
+
+/// A Sent copy the server does not hold and will not get by itself, kept on this device only
+/// (0026): never removed locally but by the user (or with its account); the user can retry it,
+/// into the account's current Sent mailbox, or discard it.
+public struct KeptSentCopy: Identifiable, Hashable, Sendable {
+  /// Its identifier.
+  public var id: SentCopyID
   /// Its account.
   public var accountID: AccountID
-  /// The mailbox it is in.
-  public var mailboxID: MailboxID
+  /// Its local message, while it has one (in a mailbox that still exists): shown there.
+  public var messageID: MessageID?
+  /// The mailbox of that message.
+  public var mailboxID: MailboxID?
   /// Its subject.
   public var subject: String?
   /// Its `To` addresses.
   public var to: [EmailAddress]
   /// Its `Date` header.
-  public var date: Date?
-  /// Why the server refused it.
-  public var reason: String
-  /// When it was refused, if known.
-  public var refusedAt: Date?
+  public var date: Date
+  /// When the server accepted the message.
+  public var sentAt: Date
+  /// Why it is kept.
+  public var reason: KeptSentCopyReason
+  /// What the server answered when it refused the copy, when known.
+  public var serverAnswer: String?
+  /// When it was kept, when known.
+  public var keptAt: Date?
+  /// Its file: the message as it was sent, with its Bcc header.
+  public var file: OutgoingFile
 
   /// Creates a value.
   public init(
-    messageID: MessageID, accountID: AccountID, mailboxID: MailboxID, subject: String?,
-    to: [EmailAddress], date: Date?, reason: String, refusedAt: Date?
+    id: SentCopyID, accountID: AccountID, messageID: MessageID?, mailboxID: MailboxID?,
+    subject: String?, to: [EmailAddress], date: Date, sentAt: Date, reason: KeptSentCopyReason,
+    serverAnswer: String?, keptAt: Date?, file: OutgoingFile
   ) {
-    self.messageID = messageID
+    self.id = id
     self.accountID = accountID
+    self.messageID = messageID
     self.mailboxID = mailboxID
     self.subject = subject
     self.to = to
     self.date = date
+    self.sentAt = sentAt
     self.reason = reason
-    self.refusedAt = refusedAt
+    self.serverAnswer = serverAnswer
+    self.keptAt = keptAt
+    self.file = file
   }
 }
 
@@ -406,6 +474,16 @@ public enum OutgoingMailError: Error, Hashable, Sendable {
   case draftNotFound(DraftID)
   /// No draft attachment with this identifier is stored.
   case draftAttachmentNotFound(DraftAttachmentID)
-  /// The message is not a Sent copy kept on this device only.
-  case sentCopyNotKept(MessageID)
+  /// The Sent copy is not one kept on this device only (or is not stored).
+  case sentCopyNotKept(SentCopyID)
+  /// The account has no Sent mailbox (none marked by the server, none chosen) to file a Sent
+  /// copy in.
+  case noSentMailbox(AccountID)
+  /// From ``OutboxState/awaitingAnswer``, only the server's refusal of the end of data proves a
+  /// message unsent (``SendFailure/refusesEndOfData``); a failure of this kind means it may
+  /// have been sent. Nothing changed.
+  case endOfDataNotRefused(OutboxEntryID, SendFailure.Reason)
+  /// The outgoing file was written for another account than the one it is used in. Nothing
+  /// changed.
+  case outgoingFileOfAnotherAccount(name: String)
 }
