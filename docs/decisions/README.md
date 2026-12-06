@@ -46,3 +46,6 @@ This folder holds the project's architectural and key product decisions, one per
 | [0022](0022-local-store-encryption.md) | Encryption of the local store | Accepted |
 | [0023](0023-xcode-27.md) | Xcode 27 and the JSON project format | Accepted |
 | [0024](0024-body-download-defaults-core-lock.md) | Body download defaults, with one syncing process enforced by the core (supersedes 0018) | Accepted |
+| [0025](0025-smtp-client.md) | SMTP client | Proposed |
+| [0026](0026-sending-mail.md) | Sending mail: outbox, outcome, Sent copy, identity | Proposed |
+| [0027](0027-composing-and-drafts.md) | Composing: format, replies, attachments, drafts | Proposed |
