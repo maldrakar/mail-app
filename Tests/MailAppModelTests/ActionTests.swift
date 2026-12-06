@@ -378,6 +378,33 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// A selection that holds only a message that left the list (as one that a partly failed
+  /// delete leaves): deleting it is refused for that message, and nothing is changed.
+  @Test func anActionOnASelectionThatLeftTheListIsRefused() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let list = try await select(model, fixture.accounts[0], "Inbox")
+    let gone = try #require(list.messages.first { $0.header.subject == "Message 1" }).id
+    model.selectMessages([gone])
+    server.remove(MessageUIDSet(uids: [1]), from: "INBOX")
+    nextPeriodicSync()
+    await until { list.messages.count == 2 }
+    await settled(model)
+    #expect(list.selectedIDs == [gone])
+    fixture.recorder.clear()
+
+    await model.delete(Array(list.selectedIDs))
+    #expect(
+      model.actionFailure
+        == "Deleting could not be done: the message is no longer here (it was deleted or moved "
+        + "meanwhile). Nothing was changed.")
+    #expect(model.prompt == nil)
+    #expect(fixture.recorder.commands.isEmpty)
+    #expect(list.messages.count == 2)
+    await model.stopSync()
+  }
+
   @Test func deletingInTheTrashRemovesForGoodOnlyOnceConfirmed() async throws {
     let fixture = try await synced { $0.appendMessages(2, to: "Trash") }
     let model = fixture.model
@@ -769,6 +796,55 @@ struct ActionTests {
         && serverTwo.header(uid: 1, in: "Trash") == nil
     }
     #expect(model.undoneActions.isEmpty)
+    await model.stopSync()
+  }
+
+  /// As above, the last part failing after it was recorded (the lock file became unusable while
+  /// the engine waited for it): the failure says what the earlier parts did, and does not claim
+  /// that the rest was not changed.
+  @Test func aDeleteThatFailsAfterALaterPartWasRecordedDoesNotClaimItUnchanged() async throws {
+    var index = 0
+    let fixture = try await synced(["imap.one.test", "imap.two.test"]) { server in
+      if index == 0 { server.deleteMailbox("Trash") }
+      index += 1
+    }
+    let model = fixture.model
+    let (one, two) = (fixture.accounts[0], fixture.accounts[1])
+    let outside = try #require(try await select(model, two, "Inbox").messages.first?.id)
+    let list = try await select(model, one, "Inbox")
+    let withoutTrash = try #require(list.messages.first?.id)
+    var engine = try #require(model.actionEngine)
+    let removeForGood = engine.removeForGood
+    engine.removeForGood = { ids in
+      _ = try await removeForGood(ids)
+      throw DataDirectoryLockError.unusable(
+        directory: URL(fileURLWithPath: "/data", isDirectory: true), code: 13)
+    }
+    model.actionEngine = engine
+    fixture.recorder.clear()
+
+    await model.delete([withoutTrash, outside])
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseRemovalForGood(for: choice)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    await model.confirmRemoval(confirmation)
+    #expect(
+      fixture.recorder.commands == [
+        .delete([outside], confirmingRemoval: false), .removeForGood([withoutTrash]),
+      ])
+    #expect(
+      model.actionFailure
+        == "Deleting could not be done. The local mail store could not be used: the lock file "
+        + "in /data/ cannot be used (error 13). Of these 2 messages, 1 was moved to the Trash "
+        + "and 1 may or may not have been changed.")
+    // The removal was recorded.
+    await until { !list.messages.contains { $0.id == withoutTrash } }
     await model.stopSync()
   }
 
