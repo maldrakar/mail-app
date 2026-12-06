@@ -485,8 +485,8 @@ public enum MessageResponses {
     case (false, true): template = wording.attributionWithoutSender
     case (false, false): template = wording.attributionWithoutSenderOrDate
     }
-    let dateText = date.map { dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? ""
-    return singleLine(wording.filled(template, date: dateText, sender: who ?? ""))
+    let shownDate = date.map { dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? ""
+    return singleLine(wording.filled(template, date: shownDate, sender: who ?? ""))
   }
 
   /// `Sat, 5 Dec 2026 at 14:03 UTC` (or `+0100` for another zone): English, the same on every
