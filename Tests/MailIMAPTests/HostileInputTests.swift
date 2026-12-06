@@ -1,6 +1,6 @@
 import Foundation
 import MailModel
-import NIOSSL
+import MailTransportTestSupport
 import Testing
 
 @testable import MailIMAP
@@ -69,21 +69,6 @@ struct HostileInputTests {
 
 // MARK: Deterministic fuzzing
 
-/// SplitMix64: a small, seeded generator, so every run feeds the same inputs.
-struct SeededGenerator: RandomNumberGenerator {
-  private var state: UInt64
-
-  init(seed: UInt64) { state = seed }
-
-  mutating func next() -> UInt64 {
-    state &+= 0x9E37_79B9_7F4A_7C15
-    var z = state
-    z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-    z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-    return z ^ (z >> 31)
-  }
-}
-
 /// Random and mutated inputs: random bytes from an alphabet that matters to the parser, and
 /// valid inputs with bytes replaced, inserted or deleted, chunks repeated and long digit runs
 /// spliced in.
@@ -151,42 +136,6 @@ struct FuzzTests {
       }
       _ = ModifiedUTF7.decodeLeniently(bytes)
     }
-  }
-
-  /// A hostile certificate's DER (mutated test certificates, truncated, random bytes): read or
-  /// refused with an error, never a crash.
-  @Test func certificateNameParsing() throws {
-    let valid = try [
-      TestCertificates.dnsAndIP, TestCertificates.wildcard, TestCertificates.caPEM,
-    ].map { try NIOSSLCertificate(bytes: Array($0.utf8), format: .pem).toDERBytes() }
-    var generator = SeededGenerator(seed: 0xCE27_1F1C)
-    for index in 0..<Self.cases {
-      var der = valid[index % valid.count]
-      switch index % 4 {
-      case 0:
-        for _ in 0..<Int.random(in: 1...8, using: &generator) {
-          der[Int.random(in: 0..<der.count, using: &generator)] = UInt8.random(
-            in: 0...255, using: &generator)
-        }
-      case 1:
-        der = Array(der.prefix(Int.random(in: 0..<der.count, using: &generator)))
-      case 2:
-        let position = Int.random(in: 0..<der.count, using: &generator)
-        der.insert(contentsOf: [0x30, 0x84, 0xFF, 0xFF, 0xFF, 0xFF], at: position)
-      default:
-        der = (0..<Int.random(in: 0...300, using: &generator)).map { _ in
-          UInt8.random(in: 0...255, using: &generator)
-        }
-      }
-      if let names = try? CertificateNames(der: der) {
-        for name in names.dnsNames {
-          _ = CertificateNames.matches(pattern: name, name: "mail.example.test")
-        }
-      }
-    }
-    // Deeply nested sequences.
-    let nested = Array(repeating: [UInt8]([0x30, 0x80]), count: 10_000).flatMap { $0 }
-    #expect(throws: (any Error).self) { try CertificateNames(der: nested) }
   }
 }
 

@@ -2,8 +2,8 @@
 // One CA signs the server certificates (all share one key); `untrusted` is signed by
 // another CA that the tests never trust.
 
-enum TestCertificates {
-  static let caPEM = """
+public enum TestCertificates {
+  public static let caPEM = """
     -----BEGIN CERTIFICATE-----
     MIIBnDCCAUOgAwIBAgIUB/w7yV8N7KFXT3AZNGanLQ1ocyQwCgYIKoZIzj0EAwIw
     GzEZMBcGA1UEAwwQTWFpbElNQVAgVGVzdCBDQTAgFw0yNjEyMDExNTQxNTJaGA8y
@@ -17,7 +17,7 @@ enum TestCertificates {
     -----END CERTIFICATE-----
     """
 
-  static let serverKeyPEM = """
+  public static let serverKeyPEM = """
     -----BEGIN PRIVATE KEY-----
     MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKslxYhi32QmKKRN7
     czpkeK+23dsmCcbu9+HmJZR4v3uhRANCAATwkePIVVpYQfUayvcPlBtW521Jf9Kr
@@ -25,7 +25,7 @@ enum TestCertificates {
     -----END PRIVATE KEY-----
     """
 
-  static let dnsOnly = """
+  public static let dnsOnly = """
     -----BEGIN CERTIFICATE-----
     MIIBwDCCAWWgAwIBAgIURykBdCoWFPAPPQS8mPNdSP0d7MowCgYIKoZIzj0EAwIw
     GzEZMBcGA1UEAwwQTWFpbElNQVAgVGVzdCBDQTAgFw0yNjEyMDExNTQxNTJaGA8y
@@ -40,7 +40,7 @@ enum TestCertificates {
     -----END CERTIFICATE-----
     """
 
-  static let ipOnly = """
+  public static let ipOnly = """
     -----BEGIN CERTIFICATE-----
     MIIBsjCCAVegAwIBAgIURykBdCoWFPAPPQS8mPNdSP0d7MswCgYIKoZIzj0EAwIw
     GzEZMBcGA1UEAwwQTWFpbElNQVAgVGVzdCBDQTAgFw0yNjEyMDExNTQxNTJaGA8y
@@ -55,7 +55,7 @@ enum TestCertificates {
     -----END CERTIFICATE-----
     """
 
-  static let dnsAndIP = """
+  public static let dnsAndIP = """
     -----BEGIN CERTIFICATE-----
     MIIBxjCCAWygAwIBAgIURykBdCoWFPAPPQS8mPNdSP0d7MwwCgYIKoZIzj0EAwIw
     GzEZMBcGA1UEAwwQTWFpbElNQVAgVGVzdCBDQTAgFw0yNjEyMDExNTQxNTJaGA8y
@@ -70,7 +70,7 @@ enum TestCertificates {
     -----END CERTIFICATE-----
     """
 
-  static let wrongDNSAndIP = """
+  public static let wrongDNSAndIP = """
     -----BEGIN CERTIFICATE-----
     MIIBxzCCAW2gAwIBAgIURykBdCoWFPAPPQS8mPNdSP0d7M0wCgYIKoZIzj0EAwIw
     GzEZMBcGA1UEAwwQTWFpbElNQVAgVGVzdCBDQTAgFw0yNjEyMDExNTQxNTJaGA8y
@@ -85,7 +85,7 @@ enum TestCertificates {
     -----END CERTIFICATE-----
     """
 
-  static let wildcard = """
+  public static let wildcard = """
     -----BEGIN CERTIFICATE-----
     MIIBuzCCAWGgAwIBAgIURykBdCoWFPAPPQS8mPNdSP0d7M4wCgYIKoZIzj0EAwIw
     GzEZMBcGA1UEAwwQTWFpbElNQVAgVGVzdCBDQTAgFw0yNjEyMDExNTQxNTJaGA8y
@@ -100,7 +100,7 @@ enum TestCertificates {
     -----END CERTIFICATE-----
     """
 
-  static let untrusted = """
+  public static let untrusted = """
     -----BEGIN CERTIFICATE-----
     MIIBxjCCAW2gAwIBAgIUVNfeO9NnrIw5uTp1kT5QPNcM/NIwCgYIKoZIzj0EAwIw
     HDEaMBgGA1UEAwwRVW50cnVzdGVkIFRlc3QgQ0EwIBcNMjYxMjAxMTU0MTUyWhgP

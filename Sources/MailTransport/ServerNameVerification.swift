@@ -3,25 +3,25 @@ import NIOSSL
 import NIOTLS
 import SwiftASN1
 
-/// Checks, after the TLS handshake and before any IMAP byte is passed on, that the server's
-/// certificate carries the DNS name the client asked for.
+/// Checks, after the TLS handshake and before any application byte is passed on, that the
+/// server's certificate carries the DNS name the client asked for.
 ///
 /// swift-nio-ssl already validates the chain and the name, but its name check also accepts a
 /// certificate whose IP-address entry equals the peer's address, whatever name was asked for. A
-/// client connecting to `imap.example.com` would then accept a publicly trusted certificate issued
+/// client connecting to `mail.example.com` would then accept a publicly trusted certificate issued
 /// for the IP address of whoever answered (DNS spoofing). This handler closes that gap: when the
 /// name to verify is a DNS name, a matching DNS entry in the certificate's subjectAltName is
 /// required and IP entries do not count. It runs in addition to swift-nio-ssl's checks, never
 /// instead of them. (When the client connects by IP address, swift-nio-ssl's IP check is the right
 /// one and this handler is not installed.)
-final class ServerNameVerifier: ChannelInboundHandler {
-  typealias InboundIn = ByteBuffer
-  typealias InboundOut = ByteBuffer
+public final class ServerNameVerifier: ChannelInboundHandler {
+  public typealias InboundIn = ByteBuffer
+  public typealias InboundOut = ByteBuffer
 
-  /// Thrown into the pipeline when the certificate does not carry the name; mapped to
-  /// ``IMAPError/tlsHandshakeFailed(_:)``.
-  struct Mismatch: Error, CustomStringConvertible {
-    var description: String
+  /// Thrown into the pipeline when the certificate does not carry the name; protocol clients
+  /// report it as a failed TLS handshake.
+  public struct Mismatch: Error, CustomStringConvertible {
+    public var description: String
   }
 
   private let serverName: String
@@ -31,7 +31,7 @@ final class ServerNameVerifier: ChannelInboundHandler {
     self.serverName = serverName
   }
 
-  func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+  public func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
     if let event = event as? TLSUserEvent, case .handshakeCompleted = event {
       do {
         try verify(context)
@@ -45,7 +45,7 @@ final class ServerNameVerifier: ChannelInboundHandler {
     context.fireUserInboundEventTriggered(event)
   }
 
-  func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+  public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
     // swift-nio-ssl reports the completed handshake before it passes on any application data;
     // anything earlier is refused rather than trusted.
     guard verified else {
