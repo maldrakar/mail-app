@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Entry point for checks that need a real IMAP server. Not part of scripts/check.sh.
+# Entry point for checks that need a real mail server (IMAP and SMTP submission). Not part of
+# scripts/check.sh.
 #
 # Starts a throwaway Dovecot with scripts/mail-test-server.sh (needs `brew install dovecot`), runs the
 # checks below against it, stops it, and fails if any check fails or if a process of this run's server
@@ -37,7 +38,8 @@ fail() {
 leftover_processes() {
   local name
   name=$(basename "$1")
-  # Dovecot's master and the TLS proxy name the run directory; Dovecot's children carry the
+  # Dovecot's master and the Python helpers (TLS proxies, STARTTLS front, SMTP relay) name the run
+  # directory in their command lines; Dovecot's children carry the
   # instance name (dovecot-mailtest-<dir name>/<service>) in their process title.
   pgrep -fl "$name/" || true
 }
@@ -214,6 +216,169 @@ grep -q 'InsecureTestCredentialStoreTests' "$WORK/swift-cli.log" ||
 if grep -q 'skipped' "$WORK/swift-cli.log"; then
   fail "MailCLIIntegrationTests were skipped although the server is running"
 fi
+
+# Submission, last: it delivers messages to bob's INBOX, which the Swift suites above must not see.
+# Python's smtplib and imaplib only (standard library); see the top of mail-test-server.sh for the
+# behaviour checked here.
+log "Submission: send to bob over the plaintext, implicit-TLS and STARTTLS ports and with BDAT;" \
+  "a wrong password, an unknown recipient and an oversized message are refused"
+python3 -I - "submission-$$-$RANDOM" >"$WORK/submission.log" 2>&1 <<'PY' ||
+import imaplib
+import os
+import smtplib
+import ssl
+import sys
+
+env = os.environ
+HOST = env["MAIL_TEST_SMTP_HOST"]
+MAX_SIZE = int(env["MAIL_TEST_SMTP_MAX_SIZE"])
+USER, PASSWORD, SENDER = env["MAIL_TEST_USER1"], env["MAIL_TEST_PASSWORD1"], env["MAIL_TEST_ADDRESS1"]
+RECIPIENT = env["MAIL_TEST_ADDRESS2"]
+PORTS = {
+    "plain": int(env["MAIL_TEST_SMTP_PORT"]),
+    "smtps": int(env["MAIL_TEST_SMTPS_PORT"]),
+    "starttls": int(env["MAIL_TEST_SMTP_STARTTLS_PORT"]),
+}
+TLS = ssl.create_default_context(cafile=env["MAIL_TEST_TLS_CERT"])  # verifies 127.0.0.1 too
+MARKER = sys.argv[1]
+# A line starting with a dot, one that is only a dot, and 8-bit (UTF-8) text.
+BODY = (
+    b"First line.\r\n.A line starting with a dot\r\n..Two dots\r\n.\r\n"
+    b"K\xc3\xa4se, \xe2\x82\xac and \xe6\x97\xa5\xe6\x9c\xac: an 8-bit line\r\nLast line.\r\n"
+)
+
+
+def check(condition, what):
+    if not condition:
+        sys.exit("FAIL: " + what)
+
+
+def connect(form):
+    """A session on the port FORM, after EHLO (and STARTTLS), not yet authenticated."""
+    if form == "smtps":
+        session = smtplib.SMTP_SSL(HOST, PORTS[form], timeout=30, context=TLS)
+    else:
+        session = smtplib.SMTP(HOST, PORTS[form], timeout=30)
+    code, reply = session.ehlo("[127.0.0.1]")
+    check(code == 250, "%s: EHLO [127.0.0.1] refused: %r" % (form, reply))
+    if form == "starttls":
+        check(session.has_extn("starttls") and not session.has_extn("auth"),
+              "starttls: EHLO before TLS must offer STARTTLS and not AUTH: %r" % reply)
+        code, reply = session.starttls(context=TLS)
+        check(code == 220, "starttls: STARTTLS refused: %r" % reply)
+        code, reply = session.ehlo("[127.0.0.1]")
+        check(code == 250 and not session.has_extn("starttls"),
+              "starttls: EHLO after TLS: %r" % reply)
+    for extension in ("auth", "8bitmime", "enhancedstatuscodes", "chunking"):
+        check(session.has_extn(extension), "%s: %s not offered: %r" % (form, extension, reply))
+    check(session.esmtp_features.get("size") == str(MAX_SIZE),
+          "%s: SIZE is not %d: %r" % (form, MAX_SIZE, reply))
+    return session
+
+
+def message(subject, body):
+    return (
+        "From: Alice <%s>\r\nTo: Bob <%s>\r\nSubject: %s\r\nMessage-ID: <%s@example.test>\r\n"
+        "Date: Mon, 30 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+        % (SENDER, RECIPIENT, subject, subject)
+    ).encode("ascii") + body
+
+
+sent = []
+for form in ("plain", "smtps", "starttls"):
+    subject = "%s-%s" % (MARKER, form)
+    session = connect(form)
+    session.login(USER, PASSWORD)
+    refused = session.sendmail(SENDER, [RECIPIENT], message(subject, BODY), ["BODY=8BITMIME"])
+    check(not refused, "%s: recipient refused: %r" % (form, refused))
+    session.quit()
+    sent.append(subject)
+    print("ok: sent over %s" % form)
+
+# BDAT in two chunks (neither dot-stuffed nor ended by a dot line).
+subject = "%s-bdat" % MARKER
+data = message(subject, BODY)
+session = connect("plain")
+session.login(USER, PASSWORD)
+check(session.mail(SENDER, ["BODY=8BITMIME"])[0] == 250, "bdat: MAIL refused")
+check(session.rcpt(RECIPIENT)[0] == 250, "bdat: RCPT refused")
+half = len(data) // 2
+session.send(b"BDAT %d\r\n" % half + data[:half])
+code, reply = session.getreply()
+check(code == 250, "bdat: first chunk refused: %d %r" % (code, reply))
+session.send(b"BDAT %d LAST\r\n" % (len(data) - half) + data[half:])
+code, reply = session.getreply()
+check(code == 250, "bdat: last chunk refused: %d %r" % (code, reply))
+session.quit()
+sent.append(subject)
+print("ok: sent with BDAT")
+
+# Refusals.
+session = connect("plain")
+session.user, session.password = USER, PASSWORD + "-wrong"
+try:
+    session.auth("PLAIN", session.auth_plain)
+    check(False, "a wrong password was accepted")
+except smtplib.SMTPAuthenticationError as error:
+    check(error.smtp_code == 535,
+          "wrong password: expected 535, got %d %r" % (error.smtp_code, error.smtp_error))
+print("ok: wrong password refused at AUTH")
+session.close()
+
+session = connect("plain")
+session.login(USER, PASSWORD)
+check(session.mail(SENDER)[0] == 250, "MAIL refused")
+code, reply = session.rcpt("nobody@example.test")
+check(code == 550, "unknown recipient: expected 550 at RCPT, got %d %r" % (code, reply))
+print("ok: unknown recipient refused at RCPT")
+session.rset()
+
+
+def sized(subject, size):
+    head = message(subject, b"")
+    return head + b"x" * (size - len(head) - 2) + b"\r\n"
+
+
+code, reply = session.mail(SENDER, ["SIZE=%d" % (MAX_SIZE + 1)])
+check(code == 552, "oversized with SIZE=: expected 552 at MAIL, got %d %r" % (code, reply))
+session.rset()
+check(session.mail(SENDER)[0] == 250 and session.rcpt(RECIPIENT)[0] == 250, "MAIL or RCPT refused")
+code, reply = session.data(sized("%s-oversized" % MARKER, MAX_SIZE + 1))
+check(code == 552, "oversized without SIZE=: expected 552 after DATA, got %d %r" % (code, reply))
+session.rset()
+subject = "%s-largest" % MARKER
+check(session.mail(SENDER)[0] == 250 and session.rcpt(RECIPIENT)[0] == 250, "MAIL or RCPT refused")
+code, reply = session.data(sized(subject, MAX_SIZE))
+check(code == 250, "a message of exactly the size limit was refused: %d %r" % (code, reply))
+session.quit()
+print("ok: oversized message refused at MAIL (SIZE=) and after DATA; the largest allowed accepted")
+
+# Every message arrived in bob's INBOX once, its body byte for byte; the oversized one did not.
+imap = imaplib.IMAP4(env["MAIL_TEST_IMAP_HOST"], int(env["MAIL_TEST_IMAP_PORT"]), timeout=30)
+imap.login(env["MAIL_TEST_USER2"], env["MAIL_TEST_PASSWORD2"])
+imap.select("INBOX", readonly=True)
+
+
+def find(subject):
+    status, data = imap.uid("SEARCH", None, "HEADER", "Subject", '"%s"' % subject)
+    check(status == "OK", "SEARCH failed: %r" % data)
+    return data[0].split()
+
+
+for subject in sent:
+    uids = find(subject)
+    check(len(uids) == 1, "%s: expected one message in bob's INBOX, found %d" % (subject, len(uids)))
+    status, data = imap.uid("FETCH", uids[0], "(BODY.PEEK[TEXT])")
+    check(status == "OK", "FETCH failed: %r" % data)
+    check(data[0][1] == BODY, "%s: body differs: %r" % (subject, data[0][1]))
+check(len(find("%s-largest" % MARKER)) == 1, "the largest allowed message did not arrive")
+check(not find("%s-oversized" % MARKER), "the oversized message arrived")
+imap.logout()
+print("ok: %d messages arrived in bob's INBOX with their bodies intact" % len(sent))
+PY
+  fail "submission checks failed: $(cat "$WORK/submission.log")"
+cat "$WORK/submission.log"
 
 log "All server-backed checks ran"
 COMPLETED=1
