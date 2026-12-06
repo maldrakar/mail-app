@@ -25,6 +25,9 @@ import Synchronization
 ///     <account UUID, lower case>/       0700
 ///       <message id>.eml                0600  a stored body: the raw message as the server sent it
 ///       <message id>.<32 hex>.tmp       0600  a body being written
+///       <32 hex>.outgoing               0600  an outgoing file: a message written for sending,
+///                                             a Sent copy, a draft's attachment (see
+///                                             `BodyStore+Outgoing.swift`)
 /// ```
 /// Every name is made of the store's own identifiers (the account's UUID and the message's
 /// database identifier, which is never reused), never of anything a server sent, so no server
@@ -138,9 +141,9 @@ package final class BodyStore: Sendable {
   package let directory: URL
   /// The store's own directory (``storeDirectoryName``).
   package let root: URL
-  private let database: MailDatabase
+  let database: MailDatabase
   /// Serialises renames into place with deletions in this process.
-  private let fileOperations = Mutex(())
+  let fileOperations = Mutex(())
   private let hook = Mutex<Hook?>(nil)
   private let cleanupHook = Mutex<(@Sendable (MessageID) async -> Void)?>(nil)
   private let lockHook = Mutex<(@Sendable (URL) -> Void)?>(nil)
@@ -185,16 +188,21 @@ package final class BodyStore: Sendable {
       "\(message.rawValue).eml", isDirectory: false)
   }
 
-  private enum Entry: Equatable {
+  enum Entry: Equatable {
     case body(MessageID)
     case temporary(MessageID)
+    /// An outgoing file (see `BodyStore+Outgoing.swift`), by its name without the extension.
+    case outgoing(String)
     case unknown
   }
 
   /// What an entry of an account's directory is, by its name; only names exactly as the store
   /// makes them count.
-  private static func entry(_ name: String) -> Entry {
+  static func entry(_ name: String) -> Entry {
     let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+    if parts.count == 2, parts[1] == Self.outgoingExtension, isOutgoingName(String(parts[0])) {
+      return .outgoing(String(parts[0]))
+    }
     guard parts.count == 2 || parts.count == 3, let id = Int64(parts[0]), id > 0,
       String(id) == parts[0]
     else { return .unknown }
@@ -223,7 +231,7 @@ package final class BodyStore: Sendable {
   /// - Returns: `nil` when it does not exist and `create` is false.
   /// - Throws: ``BodyFileError``: the directory is not the store's (no marker), is not a
   ///   directory, or cannot be made or renamed from its former name.
-  private func checkedRoot(create: Bool) throws -> URL? {
+  func checkedRoot(create: Bool) throws -> URL? {
     try checkedDirectory(create: create)
     if case .failure(ENOENT) = Self.status(root) { try moveLegacyRoot() }
     switch Self.status(root) {
@@ -408,7 +416,7 @@ package final class BodyStore: Sendable {
   /// An account's directory inside the store's: a real directory (a symbolic link is refused).
   ///
   /// - Returns: `nil` when it does not exist and `create` is false.
-  private func checkedAccountDirectory(_ account: AccountID, create: Bool) throws -> URL? {
+  func checkedAccountDirectory(_ account: AccountID, create: Bool) throws -> URL? {
     let folder = accountDirectory(account)
     switch Self.status(folder) {
     case .success(let info):
@@ -589,7 +597,7 @@ package final class BodyStore: Sendable {
   package func storedBody(_ message: MessageID, openedAt: Date?) async throws -> MessageBody? {
     guard let record = try await database.bodyRecord(of: message), record.state == .downloaded,
       let size = record.size
-    else { return nil }
+    else { return try await storedSentCopy(message) }
     guard try checkedRoot(create: false) != nil,
       try checkedAccountDirectory(record.target.accountID, create: false) != nil
     else { return nil }
@@ -632,6 +640,7 @@ package final class BodyStore: Sendable {
   ///   recorded one, are deleted;
   /// - bodies recorded as stored whose file is missing or damaged are recorded as not stored
   ///   (to be downloaded again);
+  /// - outgoing files no row names any more are deleted (``collectOutgoingFiles(account:)``);
   /// - entries not named as the store names them are left alone.
   package func reconcile(account: AccountID) async throws {
     let folder = try checkedRoot(create: false).flatMap { _ in
@@ -647,7 +656,7 @@ package final class BodyStore: Sendable {
           files[message] = Self.regularFileSize(url)
         case .temporary(let message):
           _ = try await deleteUnlessInUse(url, message, keepingRecorded: false)
-        case .unknown:
+        case .outgoing, .unknown:
           continue
         }
       }
@@ -670,6 +679,7 @@ package final class BodyStore: Sendable {
     }
     if !missing.isEmpty { try await database.forgetStoredBodies(missing) }
     try await collectGarbage(account: account)
+    try await collectOutgoingFiles(account: account)
   }
 
   /// Deletes an account's body files and directory (the account was deleted from the store).
@@ -745,29 +755,29 @@ package final class BodyStore: Sendable {
 
   // MARK: File system
 
-  private enum Status {
+  enum Status {
     case success(stat)
     case failure(Int32)
   }
 
   /// The status of a path, not following a final symbolic link unless `following`.
-  private static func status(_ url: URL, following: Bool = false) -> Status {
+  static func status(_ url: URL, following: Bool = false) -> Status {
     var info = stat()
     let code = call(url) { path in following ? stat(path, &info) : lstat(path, &info) }
     return code == 0 ? .success(info) : .failure(code)
   }
 
-  private static func isDirectory(_ info: stat) -> Bool {
+  static func isDirectory(_ info: stat) -> Bool {
     info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
   }
 
-  private static func isRegular(_ info: stat) -> Bool {
+  static func isRegular(_ info: stat) -> Bool {
     info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
   }
 
   /// Runs a system call on a path; returns its result, or `EINVAL` for a path that cannot be
   /// represented.
-  private static func call(_ url: URL, _ body: (UnsafePointer<CChar>) -> Int32) -> Int32 {
+  static func call(_ url: URL, _ body: (UnsafePointer<CChar>) -> Int32) -> Int32 {
     url.withUnsafeFileSystemRepresentation { path in
       guard let path else { return EINVAL }
       return body(path) == 0 ? 0 : errno
@@ -776,7 +786,7 @@ package final class BodyStore: Sendable {
 
   /// Runs a system call on a path and returns its result as is (`fallback` for a path that
   /// cannot be represented).
-  private static func call(
+  static func call(
     _ url: URL, returning fallback: Int32, _ body: (UnsafePointer<CChar>) -> Int32
   ) -> Int32 {
     url.withUnsafeFileSystemRepresentation { path in
@@ -786,17 +796,17 @@ package final class BodyStore: Sendable {
   }
 
   /// The size of a regular file (not following a symbolic link), or `nil`.
-  private static func regularFileSize(_ url: URL) -> Int64? {
+  static func regularFileSize(_ url: URL) -> Int64? {
     guard case .success(let info) = status(url), isRegular(info) else { return nil }
     return Int64(info.st_size)
   }
 
-  private static func unlinkFile(_ url: URL) {
+  static func unlinkFile(_ url: URL) {
     _ = call(url) { unlink($0) }
   }
 
   /// Deletes `url` only if it still names the file `info` describes.
-  private static func unlinkIfSame(_ url: URL, as info: stat) {
+  static func unlinkIfSame(_ url: URL, as info: stat) {
     guard case .success(let current) = status(url), current.st_dev == info.st_dev,
       current.st_ino == info.st_ino
     else { return }
@@ -804,14 +814,14 @@ package final class BodyStore: Sendable {
   }
 
   /// Flushes a directory's entries to disk, so a rename survives a power loss. Best effort.
-  private static func flushDirectory(_ url: URL) {
+  static func flushDirectory(_ url: URL) {
     let descriptor = call(url, returning: -1) { open($0, O_RDONLY | O_CLOEXEC) }
     guard descriptor >= 0 else { return }
     _ = fsync(descriptor)
     _ = close(descriptor)
   }
 
-  private static func randomName() -> String {
+  static func randomName() -> String {
     UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
   }
 }

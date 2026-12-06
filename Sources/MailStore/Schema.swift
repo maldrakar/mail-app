@@ -13,7 +13,192 @@ enum Schema {
     migrator.registerMigration("v4", migrate: v4)
     migrator.registerMigration("v5", migrate: v5)
     migrator.registerMigration("v6", migrate: v6)
+    migrator.registerMigration("v7", migrate: v7)
     return migrator
+  }
+
+  /// Sending (0026) and local drafts (0027).
+  ///
+  /// New tables (dates are integer milliseconds since 1970; address lists and references JSON
+  /// arrays, `NULL` for empty; a failure (`SendFailure`) is a JSON object):
+  /// - `accountSending`: an account's settings and state for sending, one row at most per
+  ///   account (none: every default). `sentMailboxId` is the Sent the user chose (forgotten
+  ///   when its mailbox's row is deleted); `sentCopyMode` the user's choice of who files sent
+  ///   mail (`providerFiles`, `append`, `none`; `NULL`: the default by provider kind, decided
+  ///   outside the store); `outgoingSizeLimit` the last size the outgoing server announced;
+  ///   `holdReason` and `holdSince` the hold a rejected password put on the account's sending.
+  /// - `outboxEntry`: the outbox, per account in `id` order (oldest first). Each row names its
+  ///   message's files (`fileName`, as sent; `sentCopyFileName`, with its Bcc header, when it
+  ///   differs) beside the bodies, its envelope and a summary of its header, and the state of
+  ///   its sending: `state` (see `OutboxState`), the attempts begun, the failures the server
+  ///   answered that count towards the bound with the time of the first, the last failure, when
+  ///   it is due again, and for a Sent copy waiting for a mailbox when it was accepted. Its
+  ///   account cannot be deleted while it exists (`RESTRICT`): removing an account settles its
+  ///   outbox first.
+  /// - `draft`, `draftAttachment`: local drafts with their attachments' files; a draft returned
+  ///   from the outbox keeps the reason (`returnReason`) and the message as it was written
+  ///   (`returnedFileName`).
+  /// - `sentCopy`: the file of a message stored in a Sent mailbox by this device (its row has
+  ///   no UID until the server holds it), which serves as its body until then; `keptOnDevice` is
+  ///   1 when the server refused it for good, with why (`refusal`) and when (`refusedAt`).
+  ///
+  /// File names are the store's own (32 hexadecimal digits) and never reused; a file is the
+  /// store's while a row names it, and deleted when none does.
+  ///
+  /// `pendingOperation` is rebuilt (SQLite cannot change a `CHECK` in place) to take a fourth
+  /// kind, `append`: a Sent copy to append to `mailboxId`, always without a UID (its row gets
+  /// the one the server names). Its rows, indexes and `AUTOINCREMENT` high-water mark are kept,
+  /// so an operation identifier is still never reused.
+  private static func v7(_ db: Database) throws {
+    let sequence = try Int64.fetchOne(
+      db, sql: "SELECT seq FROM sqlite_sequence WHERE name = 'pendingOperation'")
+    try db.execute(
+      sql: """
+        CREATE TABLE pendingOperation_v7 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          messageId INTEGER NOT NULL REFERENCES message(id) ON DELETE RESTRICT,
+          kind TEXT NOT NULL CHECK (kind IN ('flag', 'move', 'remove', 'append')),
+          mailboxId INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE RESTRICT,
+          uid INTEGER CHECK (uid BETWEEN 1 AND 4294967295),
+          uidValidity INTEGER CHECK (uidValidity BETWEEN 0 AND 4294967295),
+          flag TEXT CHECK (flag IN ('isSeen', 'isAnswered', 'isFlagged', 'isDraft')),
+          value BOOLEAN,
+          previousValue BOOLEAN,
+          targetMailboxId INTEGER REFERENCES mailbox(id) ON DELETE RESTRICT,
+          revision INTEGER NOT NULL DEFAULT 0,
+          progress TEXT,
+          heldUid INTEGER CHECK (heldUid BETWEEN 1 AND 4294967295),
+          heldUidValidity INTEGER
+            CHECK ((heldUid IS NULL) = (heldUidValidity IS NULL)
+              AND (heldUidValidity IS NULL OR heldUidValidity BETWEEN 0 AND 4294967295)),
+          CHECK ((uid IS NULL) = (uidValidity IS NULL)),
+          CHECK ((kind = 'flag')
+            = (flag IS NOT NULL AND value IS NOT NULL AND previousValue IS NOT NULL)),
+          CHECK ((kind = 'move') = (targetMailboxId IS NOT NULL)),
+          CHECK (kind <> 'append' OR uid IS NULL)
+        );
+        INSERT INTO pendingOperation_v7 (id, accountId, messageId, kind, mailboxId, uid,
+          uidValidity, flag, value, previousValue, targetMailboxId, revision, progress, heldUid,
+          heldUidValidity)
+        SELECT id, accountId, messageId, kind, mailboxId, uid, uidValidity, flag, value,
+          previousValue, targetMailboxId, revision, progress, heldUid, heldUidValidity
+        FROM pendingOperation;
+        DROP TABLE pendingOperation;
+        ALTER TABLE pendingOperation_v7 RENAME TO pendingOperation;
+        CREATE INDEX pendingOperation_account ON pendingOperation(accountId);
+        CREATE INDEX pendingOperation_message ON pendingOperation(messageId);
+        CREATE INDEX pendingOperation_mailbox ON pendingOperation(mailboxId, uid);
+        CREATE INDEX pendingOperation_target ON pendingOperation(targetMailboxId);
+        CREATE UNIQUE INDEX pendingOperation_flag ON pendingOperation(messageId, flag)
+          WHERE kind = 'flag';
+
+        CREATE TABLE accountSending (
+          accountId TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          sentMailboxId INTEGER REFERENCES mailbox(id) ON DELETE SET NULL,
+          sentCopyMode TEXT CHECK (sentCopyMode IN ('providerFiles', 'append', 'none')),
+          outgoingSizeLimit INTEGER CHECK (outgoingSizeLimit > 0),
+          holdReason TEXT,
+          holdSince INTEGER,
+          CHECK ((holdReason IS NULL) = (holdSince IS NULL))
+        ) WITHOUT ROWID;
+
+        CREATE TABLE outboxEntry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL REFERENCES account(id) ON DELETE RESTRICT,
+          state TEXT NOT NULL CHECK (state IN ('queued', 'waiting', 'sending', 'awaitingAnswer',
+            'mayHaveBeenSent', 'sentCopyWaiting')),
+          fileName TEXT NOT NULL UNIQUE,
+          fileSize INTEGER NOT NULL CHECK (fileSize >= 0),
+          sentCopyFileName TEXT UNIQUE,
+          sentCopyFileSize INTEGER CHECK (sentCopyFileSize >= 0),
+          kind TEXT NOT NULL CHECK (kind IN ('new', 'reply', 'replyAll', 'forward')),
+          sender TEXT NOT NULL,
+          recipients TEXT NOT NULL,
+          requiresUtf8 BOOLEAN NOT NULL DEFAULT 0,
+          messageIdHeader TEXT NOT NULL,
+          inReplyTo TEXT,
+          referencesHeader TEXT,
+          subject TEXT,
+          fromAddresses TEXT,
+          toAddresses TEXT,
+          ccAddresses TEXT,
+          bccAddresses TEXT,
+          sentDate INTEGER NOT NULL,
+          originalMessageId INTEGER REFERENCES message(id) ON DELETE SET NULL,
+          queuedAt INTEGER NOT NULL,
+          attemptCount INTEGER NOT NULL DEFAULT 0,
+          attemptStartedAt INTEGER,
+          failureCount INTEGER NOT NULL DEFAULT 0 CHECK (failureCount >= 0),
+          firstFailureAt INTEGER,
+          lastError TEXT,
+          lastErrorAt INTEGER,
+          retryAfter INTEGER,
+          sentAt INTEGER,
+          CHECK ((sentCopyFileName IS NULL) = (sentCopyFileSize IS NULL)),
+          CHECK ((failureCount = 0) = (firstFailureAt IS NULL)),
+          CHECK ((lastError IS NULL) = (lastErrorAt IS NULL)),
+          CHECK ((state = 'sentCopyWaiting') = (sentAt IS NOT NULL))
+        );
+        CREATE INDEX outboxEntry_account ON outboxEntry(accountId, id);
+        CREATE INDEX outboxEntry_original ON outboxEntry(originalMessageId);
+
+        CREATE TABLE draft (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          accountId TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('new', 'reply', 'replyAll', 'forward')),
+          originalMessageId INTEGER REFERENCES message(id) ON DELETE SET NULL,
+          inReplyTo TEXT,
+          referencesHeader TEXT,
+          toAddresses TEXT,
+          ccAddresses TEXT,
+          bccAddresses TEXT,
+          subject TEXT,
+          body TEXT NOT NULL DEFAULT '',
+          createdAt INTEGER NOT NULL,
+          updatedAt INTEGER NOT NULL,
+          returnReason TEXT,
+          returnedAt INTEGER,
+          returnedFileName TEXT UNIQUE,
+          returnedFileSize INTEGER CHECK (returnedFileSize >= 0),
+          returnedMessageIdHeader TEXT,
+          CHECK ((returnReason IS NULL) = (returnedAt IS NULL)),
+          CHECK ((returnedFileName IS NULL) = (returnedFileSize IS NULL)),
+          CHECK (returnedFileName IS NULL OR returnReason IS NOT NULL)
+        );
+        CREATE INDEX draft_account ON draft(accountId, updatedAt);
+        CREATE INDEX draft_original ON draft(originalMessageId);
+
+        CREATE TABLE draftAttachment (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          draftId INTEGER NOT NULL REFERENCES draft(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          mediaType TEXT NOT NULL,
+          fileName TEXT NOT NULL UNIQUE,
+          fileSize INTEGER NOT NULL CHECK (fileSize >= 0)
+        );
+        CREATE INDEX draftAttachment_draft ON draftAttachment(draftId);
+
+        CREATE TABLE sentCopy (
+          messageId INTEGER PRIMARY KEY NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+          fileName TEXT NOT NULL UNIQUE,
+          fileSize INTEGER NOT NULL CHECK (fileSize >= 0),
+          keptOnDevice BOOLEAN NOT NULL DEFAULT 0,
+          refusal TEXT,
+          refusedAt INTEGER,
+          CHECK (keptOnDevice = (refusal IS NOT NULL))
+        );
+        """)
+    if let sequence {
+      try db.execute(
+        sql: """
+          INSERT INTO sqlite_sequence (name, seq) SELECT 'pendingOperation', 0
+          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'pendingOperation')
+          """)
+      try db.execute(
+        sql: "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'pendingOperation'",
+        arguments: [sequence])
+    }
   }
 
   /// The Trash the user chose for an account whose server marks no mailbox as Trash (0020):
