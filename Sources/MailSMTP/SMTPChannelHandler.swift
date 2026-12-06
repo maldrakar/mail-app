@@ -22,8 +22,11 @@ enum SMTPChannelError: Error, Hashable {
 
 /// Counters for tests and diagnostics.
 final class SMTPStatistics: Sendable {
-  /// The most bytes the client had handed to the channel and the channel had not yet written to
-  /// the socket, at any moment: the client's own buffer high-water mark while it streams.
+  /// The most bytes the channel held unwritten to the socket at any moment, as the channel itself
+  /// counts them right after each write was handed to it: the client's buffer high-water mark
+  /// while it streams. (Not the bytes whose write promise is pending: the channel completes a
+  /// write's promise only once all of it is on the socket, but becomes writable again as soon as
+  /// what it holds falls under the low water mark, possibly in the middle of a write.)
   let maximumBufferedBytes = Atomic<Int>(0)
   /// Bytes handed to the channel in total.
   let bytesWritten = Atomic<Int>(0)
@@ -73,7 +76,6 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
   private var handshakeDone = false
   private var writableWaiter: EventLoopPromise<Void>?
   private var failure: (any Error)?
-  private var buffered = 0
 
   /// The reply that greets the client, waited for from the start.
   let greeting: EventLoopFuture<SMTPReply>
@@ -228,7 +230,35 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
   /// Whether the session has failed (for tests: a watch expired, the connection ended, ...).
   var hasFailed: Bool { failure != nil }
 
+  /// What a test sees of the message's flow at one moment on the event loop.
+  struct DataFlow: Sendable {
+    /// A chunk of the message waits for the channel to take more (``writeData(_:watch:)``).
+    var waitingForChannel: Bool
+    /// Whether the channel takes writes.
+    var channelWritable: Bool
+    /// The bytes the channel holds unwritten to the socket.
+    var channelBuffered: Int
+    /// Bytes handed to the channel in total.
+    var written: Int
+    /// Whether the session has failed.
+    var failed: Bool
+  }
+
+  /// The message's flow now (for tests).
+  var dataFlow: DataFlow {
+    DataFlow(
+      waitingForChannel: writableWaiter != nil,
+      channelWritable: context?.channel.isWritable ?? false,
+      channelBuffered: context.map(channelBufferedBytes) ?? 0,
+      written: statistics.bytesWritten.load(ordering: .relaxed), failed: failure != nil)
+  }
+
   // MARK: Internals
+
+  /// The bytes the channel holds unwritten to the socket (0 for a channel that does not say).
+  private func channelBufferedBytes(_ context: ChannelHandlerContext) -> Int {
+    (try? context.channel.syncOptions?.getOption(.bufferedWritableBytes)) ?? 0
+  }
 
   private func failed<T>(_ error: any Error) -> EventLoopFuture<T> {
     eventLoop.makeFailedFuture(error)
@@ -236,12 +266,10 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
 
   private func write(_ bytes: ByteBuffer, context: ChannelHandlerContext) {
     let count = bytes.readableBytes
-    buffered += count
     statistics.bytesWritten.add(count, ordering: .relaxed)
-    statistics.maximumBufferedBytes.raise(to: buffered)
+    statistics.maximumBufferedBytes.raise(to: channelBufferedBytes(context) + count)
     let promise = context.eventLoop.makePromise(of: Void.self)
     promise.futureResult.assumeIsolated().whenComplete { result in
-      self.buffered -= count
       if case .failure(let error) = result { self.fail(error) }
     }
     context.writeAndFlush(wrapOutboundOut(bytes), promise: promise)
@@ -337,5 +365,10 @@ struct SMTPChannelControl: Sendable {
   /// Whether the handler has failed the session (for tests).
   func hasFailed() async -> Bool {
     (try? await channel.eventLoop.submit { handler.value.hasFailed }.get()) ?? true
+  }
+
+  /// The message's flow now, `nil` once the event loop is gone (for tests).
+  func dataFlow() async -> SMTPChannelHandler.DataFlow? {
+    try? await channel.eventLoop.submit { handler.value.dataFlow }.get()
   }
 }

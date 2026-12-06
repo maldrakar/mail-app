@@ -17,6 +17,10 @@ private let bigMail = "MAIL FROM:<alice@example.test> SIZE=\(bigText.utf8.count)
 /// platform's defaults (Linux and macOS size and grow them differently).
 private let smallBuffer = 8 * 1024
 private let waterMark = ChannelOptions.Types.WriteBufferWaterMark(low: 8 * 1024, high: 16 * 1024)
+/// The most the client's channel may hold at any moment: the client writes a chunk only while the
+/// channel is writable, that is while it holds at most the high water mark, so at most that plus
+/// one chunk (64 KiB, a little more after dot-stuffing).
+private let channelLimit = Int(waterMark.high) + 64 * 1024 + 8 * 1024
 
 extension SMTPProbe {
   /// Returns once the client's channel is connected.
@@ -24,16 +28,16 @@ extension SMTPProbe {
     while !(await isActive()) { await Task.yield() }
   }
 
-  /// Returns `true` once the client's channel stops taking writes (back-pressure), `false` if the
-  /// client handed over at least `total` bytes without ever being held back.
-  fileprivate func untilUnwritable(total: Int) async -> Bool {
+  /// Returns once the client has stopped writing the message because the channel takes no more:
+  /// a chunk waits for the channel, which is not writable, so nothing more is written until the
+  /// channel drains. Decided on the event loop, without waiting for time. Returns the flow at that
+  /// moment, or `nil` when the client handed over at least `total` bytes without being held back,
+  /// or the session failed first.
+  fileprivate func untilHeldBack(total: Int) async -> SMTPChannelHandler.DataFlow? {
     while true {
-      if let control {
-        let channel = control.channel
-        if (try? await channel.eventLoop.submit { !channel.isWritable }.get()) == true {
-          return true
-        }
-        if control.statistics.bytesWritten.load(ordering: .relaxed) >= total { return false }
+      if let flow = await control?.dataFlow() {
+        if flow.waitingForChannel, !flow.channelWritable { return flow }
+        if flow.failed || flow.written >= total { return nil }
       }
       await Task.yield()
     }
@@ -41,16 +45,19 @@ extension SMTPProbe {
 }
 
 extension SMTPServerSession {
-  /// Greeting, EHLO, AUTH, MAIL, RCPT and DATA up to the 354.
-  fileprivate func upToData(mail: String = "MAIL FROM:<alice@example.test> SIZE=\(sampleSize)")
-    async throws
-  {
+  /// Greeting, EHLO, AUTH, MAIL, RCPT and DATA up to the 354. With `pausingReads`, stops reading
+  /// before the 354, so none of the data is read until ``resumeReading()``, however late the
+  /// script runs again.
+  fileprivate func upToData(
+    mail: String = "MAIL FROM:<alice@example.test> SIZE=\(sampleSize)", pausingReads: Bool = false
+  ) async throws {
     try await open()
     try await expect(mail)
     try await send(lines: "250 2.1.0 Ok")
     try await expect("RCPT TO:<bob@example.test>")
     try await send(lines: "250 2.1.5 Ok")
     try await expect("DATA")
+    if pausingReads { try await pauseReading() }
     try await send(lines: "354 Go ahead")
   }
 }
@@ -187,13 +194,12 @@ struct SMTPTimeoutTests {
   @Test("a server that stops reading during the data times out the data block: not sent")
   func dataBlockTimeout() async throws {
     let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail)
-      try await session.pauseReading()
+      try await session.upToData(mail: bigMail, pausingReads: true)
       _ = try? await session.readToEnd()
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    #expect(await running.probe.untilUnwritable(total: bigText.utf8.count))
+    #expect(await running.probe.untilHeldBack(total: bigText.utf8.count) != nil)
     await running.stillWaiting(after: .seconds(179))
     let report = await running.outcome(afterExpiryIn: .seconds(2))
     server.stop()
@@ -227,43 +233,50 @@ struct SMTPStreamingTests {
   @Test("back-pressure: the client stops at the channel's limit and memory stays bounded")
   func backPressure() async throws {
     let resume = Gate()
-    let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail)
-      try await session.pauseReading()
+    // Small reads once the server reads: the client's channel drains in pieces, so the client
+    // often hands over a chunk while the channel still holds the end of the previous one.
+    let server = try await SMTPScriptedServer.start(
+      receiveBufferSize: smallBuffer, readSize: 256
+    ) { session in
+      try await session.upToData(mail: bigMail, pausingReads: true)
       await resume.wait()
       try await session.resumeReading()
       let data = try await session.readData()
-      #expect(data?.count == bigText.utf8.count)
+      #expect(data == Array(bigText.utf8))
       try await session.send(lines: "250 2.0.0 Ok")
       try await session.quit()
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    let heldBack = await running.probe.untilUnwritable(total: bigText.utf8.count)
-    #expect(heldBack, "the client wrote the whole message without being held back")
-    let written = running.probe.control?.statistics.bytesWritten.load(ordering: .relaxed) ?? 0
-    #expect(written < bigText.utf8.count)
+    // The server reads none of the data until the client has stopped.
+    let stopped = await running.probe.untilHeldBack(total: bigText.utf8.count)
     resume.open()
+    if let stopped {
+      // Well short of the message (the kernel's buffers take more than SO_SNDBUF and SO_RCVBUF
+      // say: about 230 KB on macOS), and the channel holds no more than its limit.
+      #expect(stopped.written <= bigText.utf8.count / 2)
+      #expect(stopped.channelBuffered <= channelLimit)
+    } else {
+      Issue.record("the client handed over the whole message without being held back")
+    }
     let report = await running.task.value
     try await server.result()
     #expect(report.outcome == .sent(reply("250 2.0.0 Ok")))
-    // At most the channel's high-water mark plus one chunk (64 KiB, a little more after
-    // stuffing) was ever waiting in the client.
-    #expect(running.probe.maximumBufferedBytes <= Int(waterMark.high) + 64 * 1024 + 8 * 1024)
+    // The channel never held more than its limit, also while the server read.
+    #expect(running.probe.maximumBufferedBytes <= channelLimit)
   }
 
   @Test("the connection closing during the data: not sent, no answer")
   func closedDuringData() async throws {
     let close = Gate()
     let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail)
-      try await session.pauseReading()
+      try await session.upToData(mail: bigMail, pausingReads: true)
       await close.wait()
       await session.close()
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    #expect(await running.probe.untilUnwritable(total: bigText.utf8.count))
+    #expect(await running.probe.untilHeldBack(total: bigText.utf8.count) != nil)
     close.open()
     let report = await running.task.value
     try await server.result()
@@ -370,13 +383,12 @@ struct SMTPCancellationTests {
   @Test("cancelled while the data waits for the channel: not sent")
   func duringData() async throws {
     let server = try await SMTPScriptedServer.start(receiveBufferSize: smallBuffer) { session in
-      try await session.upToData(mail: bigMail)
-      try await session.pauseReading()
+      try await session.upToData(mail: bigMail, pausingReads: true)
       _ = try? await session.readToEnd()
     }
     defer { server.stop() }
     let running = RunningSend(server, file: try MessageFile(bigText), smallBuffers: true)
-    #expect(await running.probe.untilUnwritable(total: bigText.utf8.count))
+    #expect(await running.probe.untilHeldBack(total: bigText.utf8.count) != nil)
     running.task.cancel()
     let report = await running.task.value
     server.stop()

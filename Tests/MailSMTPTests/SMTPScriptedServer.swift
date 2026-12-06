@@ -39,13 +39,21 @@ final class SMTPScriptedServer: Sendable {
   /// `receiveBufferSize` sets SO_RCVBUF on the listening and the accepted socket, so a script
   /// that stops reading holds the client back after a known, small number of bytes on every
   /// platform.
+  ///
+  /// `readSize` makes the server read at most that many bytes from the socket per read event, so
+  /// the client's channel drains in small pieces while the script reads.
   static func start(
-    tls: NIOSSLContext? = nil, receiveBufferSize: Int? = nil,
+    tls: NIOSSLContext? = nil, receiveBufferSize: Int? = nil, readSize: Int? = nil,
     _ script: @escaping @Sendable (SMTPServerSession) async throws -> Void
   ) async throws -> SMTPScriptedServer {
     let (connections, continuation) = AsyncStream.makeStream(of: AcceptedConnection.self)
     var bootstrap = ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+    if let readSize {
+      bootstrap = bootstrap.childChannelOption(
+        ChannelOptions.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: readSize)
+      ).childChannelOption(ChannelOptions.maxMessagesPerRead, value: 1)
+    }
     if let receiveBufferSize {
       // Set before listening, so the window the accepted socket announces is small from the
       // start.
