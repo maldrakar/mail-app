@@ -180,6 +180,8 @@ public enum MessageWriterError: Error, Sendable, Hashable {
   case invalidMessageID(field: String, id: String)
   /// An attachment's media type is not `type/subtype`.
   case invalidMediaType(String)
+  /// A text attachment's charset is not a charset name (an RFC 2045 token of at most 64 bytes).
+  case invalidCharset(String)
   /// An attachment's media type cannot be sent in Base64 (a multipart, `message/rfc822`).
   case unsupportedAttachmentType(String)
   /// The date is not within the years 1 to 9999.
@@ -358,21 +360,32 @@ struct PreparedMessage {
     return String(repeating: "0", count: 16 - digits.count) + digits
   }
 
-  /// An attachment's Content-Type, Content-Disposition and Content-Transfer-Encoding, and the
-  /// blank line after them.
+  /// An attachment's Content-Type (with the charset of a text attachment), Content-Disposition
+  /// and Content-Transfer-Encoding, and the blank line after them.
   static func attachmentHeader(_ attachment: OutgoingAttachment) throws -> [UInt8] {
     let type = try MediaParameters.checkedMediaType(attachment.mediaType)
+    var charset: String?
+    if type.hasPrefix("text/"), let given = attachment.charset {
+      guard let checked = MediaParameters.charsetName(given) else {
+        throw MessageWriterError.invalidCharset(given)
+      }
+      charset = checked
+    }
     if HeaderValue.hasLineBreak(attachment.fileName) {
       throw MessageWriterError.lineBreakInHeader(field: "Content-Disposition")
     }
     let name = HeaderValue.trimmed(attachment.fileName)
     var contentType = HeaderFieldWriter("Content-Type")
     var disposition = HeaderFieldWriter("Content-Disposition")
+    var typeWords = [Array(type.utf8)]
+    if let charset { typeWords.append(Array("charset=\(charset)".utf8)) }
+    for (index, word) in typeWords.enumerated() {
+      let last = index == typeWords.count - 1 && name.isEmpty
+      contentType.append(last ? word : word + [ASCII.semicolon])
+    }
     if name.isEmpty {
-      contentType.append(Array(type.utf8))
       disposition.append(Array("attachment".utf8))
     } else {
-      contentType.append(Array(type.utf8) + [ASCII.semicolon])
       MediaParameters.appendName(name, to: &contentType)
       disposition.append(Array("attachment;".utf8))
       try MediaParameters.appendFileName(name, to: &disposition)

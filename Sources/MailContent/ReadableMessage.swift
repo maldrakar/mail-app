@@ -91,6 +91,12 @@ public struct ReadableMessage: Sendable {
     field.text(additionalCharsets: additional)
   }
 
+  /// The addresses of an address-list field, read as ``from`` is (names decoded with the
+  /// parser's additional charset decoder).
+  func addresses(in field: HeaderField) -> [EmailAddress] {
+    AddressList.parse(field.rawValue, additional: additional)
+  }
+
   /// The header fields named `name` (in any case), in order.
   public func headerFields(named name: String) -> [HeaderField] {
     let key = name.lowercased()

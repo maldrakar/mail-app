@@ -13,13 +13,14 @@ import MailModel
 ///   (``replySubject(_:)``, ``forwardSubject(_:)``).
 /// - A reply's In-Reply-To and References follow RFC 5322 3.6.4; a forward has neither.
 /// - A reply quotes the original's text one level deeper below an attribution line
-///   (``attribution(sender:date:zoneOffsetMinutes:wording:)``); a forward puts a header block of
+///   (``attribution(sender:date:zoneOffsetMinutes:wording:formattedDate:)``); a forward puts a header block of
 ///   the original above its text, unquoted, and attaches its attachments again.
 ///
 /// The text the user writes goes above the quote or the forwarded message, after one empty line.
 /// The attribution line and the forward's header block are worded by a ``Wording`` (English by
-/// default); dates in them are written in English, in the zone given (UTC by default, so that
-/// the text does not tell where the user is), the same on every platform.
+/// default); dates in them are the caller's text (`formattedDate`) or, by default, written in
+/// English, in the zone given (UTC by default, so that the text does not tell where the user
+/// is), the same on every platform (``dateText(_:zoneOffsetMinutes:)``).
 ///
 /// Text copied from the original's header into the reply (the subject, display names, the
 /// attribution line, the header block) has each run of line breaks and other control
@@ -34,13 +35,18 @@ public enum MessageResponses {
   ///   - zoneOffsetMinutes: The zone of the date in the attribution line, in minutes east of
   ///     UTC (-1439 to 1439; anything else is UTC).
   ///   - wording: The words of the attribution line.
-  ///   - htmlText: The text of sanitised HTML, as the message is shown as text (`show`). Called
-  ///     only for an original without a plain-text body, with its HTML sanitised by
-  ///     ``HTMLSanitizer`` (remote images blocked).
+  ///   - formattedDate: The original's date as the attribution line shows it, written by the
+  ///     caller (in the user's language and zone, say); `nil` for
+  ///     ``dateText(_:zoneOffsetMinutes:)`` in `zoneOffsetMinutes`. Not used when the original
+  ///     has no date.
+  ///   - htmlText: The text of sanitised HTML, as the message is shown as text; by default
+  ///     ``HTMLText/text(from:)``, as the command-line client's `show` writes it. Called only for
+  ///     an original without a plain-text body, with its HTML sanitised by ``HTMLSanitizer``
+  ///     (remote images blocked).
   public static func reply(
     to original: ReadableMessage, all: Bool = false, from identity: EmailAddress, date: Date,
     text: String = "", zoneOffsetMinutes: Int = 0, wording: Wording = .english,
-    htmlText: (String) -> String
+    formattedDate: String? = nil, htmlText: (String) -> String = HTMLText.text(from:)
   ) -> OutgoingMessage {
     let (to, cc) = replyRecipients(
       from: original.from, replyTo: replyTo(of: original), to: original.to, cc: original.cc,
@@ -51,7 +57,7 @@ public enum MessageResponses {
     let quote =
       attribution(
         sender: original.from.first, date: original.date, zoneOffsetMinutes: zoneOffsetMinutes,
-        wording: wording)
+        wording: wording, formattedDate: formattedDate)
       + "\n" + quoted(originalText(original, htmlText: htmlText))
     return OutgoingMessage(
       from: identity, to: to, cc: cc, subject: replySubject(original.subject ?? ""), date: date,
@@ -60,7 +66,7 @@ public enum MessageResponses {
   }
 
   /// A forward as
-  /// ``forward(_:from:date:text:zoneOffsetMinutes:wording:htmlText:attachmentSource:)``, with
+  /// ``forward(_:from:date:text:zoneOffsetMinutes:wording:formattedDate:htmlText:attachmentSource:)``, with
   /// every attachment decoded into memory, all of them at once.
   ///
   /// For tests and small messages only: callers handling real mail use the `attachmentSource`
@@ -68,11 +74,13 @@ public enum MessageResponses {
   /// whole (0027).
   public static func forward(
     _ original: ReadableMessage, from identity: EmailAddress, date: Date, text: String = "",
-    zoneOffsetMinutes: Int = 0, wording: Wording = .english, htmlText: (String) -> String
+    zoneOffsetMinutes: Int = 0, wording: Wording = .english, formattedDate: String? = nil,
+    htmlText: (String) -> String = HTMLText.text(from:)
   ) -> OutgoingMessage {
     forward(
       original, from: identity, date: date, text: text, zoneOffsetMinutes: zoneOffsetMinutes,
-      wording: wording, htmlText: htmlText, attachmentSource: { .data($0.decodedData()) })
+      wording: wording, formattedDate: formattedDate, htmlText: htmlText,
+      attachmentSource: { .data($0.decodedData()) })
   }
 
   /// A forward of `original` from `identity`, dated `date`, with `text` above the forwarded
@@ -87,14 +95,17 @@ public enum MessageResponses {
   ///
   /// - Parameters:
   ///   - zoneOffsetMinutes: The zone of the date in the header block, as for
-  ///     ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:htmlText:)``.
+  ///     ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:formattedDate:htmlText:)``.
   ///   - wording: The words of the header block.
-  ///   - htmlText: As for ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:htmlText:)``.
+  ///   - formattedDate: The original's date as the header block shows it, as for
+  ///     ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:formattedDate:htmlText:)``.
+  ///   - htmlText: As for ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:formattedDate:htmlText:)``.
   ///   - attachmentSource: Where each part's bytes come from: the caller can copy a part to a
   ///     file and give the file, so that its bytes are never all in memory.
   public static func forward(
     _ original: ReadableMessage, from identity: EmailAddress, date: Date, text: String = "",
-    zoneOffsetMinutes: Int = 0, wording: Wording = .english, htmlText: (String) -> String,
+    zoneOffsetMinutes: Int = 0, wording: Wording = .english, formattedDate: String? = nil,
+    htmlText: (String) -> String = HTMLText.text(from:),
     attachmentSource: (MessagePart) throws -> OutgoingAttachment.Source
   ) rethrows -> OutgoingMessage {
     var block = [singleLine(wording.forwardHeading)]
@@ -105,7 +116,8 @@ public enum MessageResponses {
     row(wording.from, original.from.map(displayed).joined(separator: ", "))
     row(
       wording.date,
-      original.date.map { dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? "")
+      original.date.map { formattedDate ?? dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) }
+        ?? "")
     row(wording.subject, original.subject ?? "")
     row(wording.to, original.to.map(displayed).joined(separator: ", "))
     row(wording.cc, original.cc.map(displayed).joined(separator: ", "))
@@ -114,8 +126,12 @@ public enum MessageResponses {
     var attachments: [OutgoingAttachment] = []
     for (index, part) in original.attachments.enumerated() {
       let (name, type) = forwardedName(part, index: index + 1)
+      // A text part keeps its charset, so that it reads as it did (Base64 keeps its bytes).
+      let charset =
+        type.hasPrefix("text/") ? part.charset.flatMap(MediaParameters.charsetName) : nil
       attachments.append(
-        OutgoingAttachment(source: try attachmentSource(part), fileName: name, mediaType: type))
+        OutgoingAttachment(
+          source: try attachmentSource(part), fileName: name, mediaType: type, charset: charset))
     }
     return OutgoingMessage(
       from: identity, subject: forwardSubject(original.subject ?? ""), date: date,
@@ -124,7 +140,7 @@ public enum MessageResponses {
 
   /// The words of the attribution line and of a forward's header block, so that a client can
   /// give them in its own language. Templates name the sender `{sender}` and the date `{date}`
-  /// (as ``dateText(_:zoneOffsetMinutes:)`` writes it).
+  /// (as ``dateText(_:zoneOffsetMinutes:)`` writes it, or as the caller gives it).
   public struct Wording: Sendable, Hashable {
     /// The attribution line with a sender and a date.
     public var attribution: String
@@ -199,7 +215,8 @@ public enum MessageResponses {
   // MARK: - Recipients
 
   /// The To and Cc of a reply, as
-  /// ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:htmlText:)`` derives them.
+  /// ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:formattedDate:htmlText:)``
+  /// derives them.
   ///
   /// - A reply goes to `replyTo` when it is not empty, else to `from`; a reply to all adds `to`
   ///   to the To and keeps `cc` as the Cc.
@@ -212,10 +229,21 @@ public enum MessageResponses {
   ///   itself for a note it sent to itself).
   /// - An address whose local part needs quotes (the parser gives it without them) gets them
   ///   back (``writable(_:)``); a display name is made one line (``singleLine(_:)``).
+  /// - An address that cannot be written even so (no domain, as a malformed header gives:
+  ///   `To: recipients`, `Reply-To: <nobody>`) is left out, as if the original did not list
+  ///   it, so that a reply is never held up by another message's malformed header.
   public static func replyRecipients(
-    from: [EmailAddress], replyTo: [EmailAddress], to: [EmailAddress], cc: [EmailAddress],
-    all: Bool, identity: EmailAddress
+    from originalFrom: [EmailAddress], replyTo originalReplyTo: [EmailAddress],
+    to originalTo: [EmailAddress], cc originalCc: [EmailAddress], all: Bool,
+    identity: EmailAddress
   ) -> (to: [EmailAddress], cc: [EmailAddress]) {
+    func writableOnly(_ list: [EmailAddress]) -> [EmailAddress] {
+      list.filter { AddressSyntax.domain(ofAddrSpec: writable($0).address) != nil }
+    }
+    let from = writableOnly(originalFrom)
+    let replyTo = writableOnly(originalReplyTo)
+    let to = writableOnly(originalTo)
+    let cc = writableOnly(originalCc)
     let own = !from.isEmpty && from.allSatisfy { sameAddress($0, identity) }
     let primary = own ? to : (replyTo.isEmpty ? from : replyTo)
     var seen: Set<String> = [addressKey(identity.address)]
@@ -241,9 +269,10 @@ public enum MessageResponses {
     return (newTo, newCc)
   }
 
-  /// Whether two addresses are the same mailbox: compared without regard to case (in the
-  /// domain, as DNS does, and in the local part, as the providers this client serves do), and
-  /// with a quoted local part the same as the text inside its quotes.
+  /// Whether two addresses are the same mailbox: the domain compared without regard to case,
+  /// as DNS does; a local part that is a dot-atom (quoted or not: `"me"` is `me`) without
+  /// regard to case, as the providers this client serves do; any other local part (one that
+  /// needs quotes, `"john doe"` or `" me"`) exactly, white space and case included.
   public static func sameAddress(_ first: EmailAddress, _ second: EmailAddress) -> Bool {
     addressKey(first.address) == addressKey(second.address)
   }
@@ -300,9 +329,17 @@ public enum MessageResponses {
     return String(result)
   }
 
-  /// An address for comparing: lower case, a quoted local part without its quotes.
+  /// An address for comparing (``sameAddress(_:_:)``): a quoted local part without its
+  /// quotes, in lower case only when it is a dot-atom; the domain in lower case.
+  ///
+  /// White space is removed only outside the address: after it, and before a quoted local
+  /// part's opening quote. The parser gives `" me"@example.org` as ` me@example.org`, whose
+  /// leading space is the local part's.
   static func addressKey(_ address: String) -> String {
-    let text = address.trimmingASCIIWhitespace()
+    var text = Substring(address)
+    while let last = text.last, last.isASCII, last.isWhitespace { text.removeLast() }
+    let start = text.drop { $0.isASCII && $0.isWhitespace }
+    if start.first == "\"" { text = start }
     guard let at = text.lastIndex(of: "@") else { return text.lowercased() }
     var local = String(text[..<at])
     if local.count >= 2, local.hasPrefix("\""), local.hasSuffix("\"") {
@@ -318,13 +355,15 @@ public enum MessageResponses {
       }
       local = unquoted
     }
-    return (local + text[at...]).lowercased()
+    let dotAtom = AddressSyntax.isDotAtom(Array(local.unicodeScalars)[...])
+    return (dotAtom ? local.lowercased() : local) + text[at...].lowercased()
   }
 
-  /// The Reply-To addresses of a message.
+  /// The Reply-To addresses of a message, their names decoded as From's are (with the
+  /// parser's additional charsets).
   static func replyTo(of message: ReadableMessage) -> [EmailAddress] {
     guard let field = message.headerFields(named: "reply-to").first else { return [] }
-    return AddressList.parse(field.rawValue, additional: nil)
+    return message.addresses(in: field)
   }
 
   // MARK: - Subjects
@@ -432,12 +471,20 @@ public enum MessageResponses {
   /// ends; white space inside one is kept, so that ``usable(_:)`` leaves it out rather than
   /// joining its pieces. Comments outside the brackets (`(...)`, nested, with `\` escapes) are
   /// skipped, with any ids inside them.
+  ///
+  /// A `(` that is never closed opens no comment: it is read as text, so that a stray one
+  /// cannot hide the ids after it (`<a@x> (sent from <b@x>` gives both). Whether it closes is
+  /// decided as a comment reads (nested parentheses, `\` escapes), in one pass before the ids
+  /// are read, so the whole stays linear in the length of `text`. Outside a comment, a `(`
+  /// after an odd run of backslashes is text too.
   static func messageIDs(in text: String) -> [String] {
+    let characters = Array(text)
+    let opensComment = closedOpenings(characters)
     var ids: [String] = []
     var current: String?
     var commentDepth = 0
     var escaped = false
-    for character in text {
+    for (index, character) in characters.enumerated() {
       if var id = current {
         if character == ">" {
           id = id.trimmingASCIIWhitespace()
@@ -457,7 +504,7 @@ public enum MessageResponses {
         } else if character == ")" {
           commentDepth -= 1
         }
-      } else if character == "(" {
+      } else if character == "(", opensComment[index] {
         commentDepth = 1
       } else if character == "<" {
         current = ""
@@ -466,12 +513,37 @@ public enum MessageResponses {
     return ids
   }
 
+  /// For each character, whether it is a `(` that a comment starting there would close: read
+  /// as a comment reads, a `\` escapes the next character and parentheses nest. Where a
+  /// comment closes depends only on what follows its `(`, so one pass with a stack finds it
+  /// for every `(` at once.
+  private static func closedOpenings(_ characters: [Character]) -> [Bool] {
+    var closed = [Bool](repeating: false, count: characters.count)
+    var open: [Int] = []
+    var escaped = false
+    for (index, character) in characters.enumerated() {
+      if escaped {
+        escaped = false
+      } else if character == "\\" {
+        escaped = true
+      } else if character == "(" {
+        open.append(index)
+      } else if character == ")", let opening = open.popLast() {
+        closed[opening] = true
+      }
+    }
+    return closed
+  }
+
   // MARK: - Text
 
   /// The attribution line above a quote, in `wording` (English: `On <date>, <sender> wrote:`),
-  /// the sender by name, else by address, on one line (``singleLine(_:)``).
+  /// the sender by name, else by address, on one line (``singleLine(_:)``). The date is
+  /// `formattedDate` when given, else ``dateText(_:zoneOffsetMinutes:)``; without `date`, the
+  /// line names none.
   public static func attribution(
-    sender: EmailAddress?, date: Date?, zoneOffsetMinutes: Int, wording: Wording = .english
+    sender: EmailAddress?, date: Date?, zoneOffsetMinutes: Int, wording: Wording = .english,
+    formattedDate: String? = nil
   ) -> String {
     let who = sender.flatMap { address -> String? in
       let name = singleLine(address.name ?? "").trimmingASCIIWhitespace()
@@ -485,7 +557,8 @@ public enum MessageResponses {
     case (false, true): template = wording.attributionWithoutSender
     case (false, false): template = wording.attributionWithoutSenderOrDate
     }
-    let shownDate = date.map { dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? ""
+    let shownDate =
+      date.map { formattedDate ?? dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? ""
     return singleLine(wording.filled(template, date: shownDate, sender: who ?? ""))
   }
 
