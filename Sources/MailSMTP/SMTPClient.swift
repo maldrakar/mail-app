@@ -18,7 +18,8 @@ import NIOCore
 /// 5. preparation: the message checked against SIZE, SMTPUTF8 and 8BITMIME, nothing sent;
 /// 6. `MAIL FROM:<sender>` with `SIZE=`, `BODY=8BITMIME` and `SMTPUTF8` as needed;
 /// 7. `RCPT TO:<address>` per recipient, stopping at the first refusal;
-/// 8. DATA (354), the message streamed from its file, and the terminator with its reply;
+/// 8. DATA (354), the message streamed from its file, the caller's `beforeEndOfData` moment,
+///    and the terminator with its reply;
 /// 9. QUIT, waited for at most ``SMTPConfiguration/quitTimeout``.
 ///
 /// After a refusal by the server, or by the client itself at preparation or for a missing
@@ -73,19 +74,42 @@ public struct SMTPClient: Sendable {
 
   /// Sends `message` to `envelope`'s recipients, signing in with `credentials` (none: no AUTH).
   ///
+  /// `beforeEndOfData` is the caller's last chance to act while the message is provably unsent,
+  /// for example to save that the end of data is about to be written (0026). The client awaits
+  /// it exactly once per send, after the whole message content has been handed to the channel
+  /// (all but the line end that the terminator carries) and before the terminator CRLF "." CRLF
+  /// is written; it is not called when the send failed before that point, also when the failure
+  /// had happened but was only recorded by the connection. Everything that happens before it
+  /// returns ends in ``SMTPSendOutcome/notSent(_:)``; from the moment it returns, the boundary
+  /// of ``SMTPSendOutcome`` applies and a failure may be
+  /// ``SMTPSendOutcome/mayHaveBeenAccepted(_:)``. When it throws, the terminator is not
+  /// written, the connection is closed (no QUIT: the server is reading message content), and the
+  /// outcome is ``SMTPSendOutcome/notSent(_:)`` with ``SMTPFailure/Reason/stoppedByCaller(_:)``
+  /// at ``SMTPStep/messageContent``.
+  ///
+  /// No timeout of the client runs while `beforeEndOfData` is awaited (no reply is awaited and
+  /// the message's chunks were all taken): the caller bounds its own work. The server may drop
+  /// the idle connection meanwhile; that is a failure before the end of data, found when the
+  /// client goes on, and ``SMTPSendOutcome/notSent(_:)``. Cancelling the task while it is
+  /// awaited is seen when it returns: ``SMTPSendOutcome/notSent(_:)`` with
+  /// ``SMTPConnectionProblem/cancelled``.
+  ///
   /// Never throws: every outcome, cancellation included, is a value (see ``SMTPSendOutcome`` for
   /// the exact boundary of "may have been accepted").
   public func send(
-    _ message: SMTPMessage, envelope: SMTPEnvelope, credentials: SMTPCredentials?
+    _ message: SMTPMessage, envelope: SMTPEnvelope, credentials: SMTPCredentials?,
+    beforeEndOfData: @Sendable () async throws -> Void = {}
   ) async -> SMTPSendReport {
     var info: SMTPServerInfo?
-    let outcome = await send(message, envelope: envelope, credentials: credentials, info: &info)
+    let outcome = await send(
+      message, envelope: envelope, credentials: credentials, beforeEndOfData: beforeEndOfData,
+      info: &info)
     return SMTPSendReport(outcome: outcome, server: info)
   }
 
   private func send(
     _ message: SMTPMessage, envelope: SMTPEnvelope, credentials: SMTPCredentials?,
-    info: inout SMTPServerInfo?
+    beforeEndOfData: @Sendable () async throws -> Void, info: inout SMTPServerInfo?
   ) async -> SMTPSendOutcome {
     if let problem = Self.problem(message, envelope) {
       return .notSent(SMTPFailure(step: .connect, reason: .invalidRequest(problem)))
@@ -111,7 +135,8 @@ public struct SMTPClient: Sendable {
     let capabilities = session.capabilities
     info = capabilities.info
     do {
-      let reply = try await transaction(message, envelope, file: file, session: session)
+      let reply = try await transaction(
+        message, envelope, file: file, session: session, beforeEndOfData: beforeEndOfData)
       await session.quit()
       return .sent(reply)
     } catch {
@@ -134,7 +159,8 @@ public struct SMTPClient: Sendable {
 
   /// Preparation, MAIL, RCPT, DATA and the message; returns the reply to the end of data.
   private func transaction(
-    _ message: SMTPMessage, _ envelope: SMTPEnvelope, file: FileHandle, session: SMTPSession
+    _ message: SMTPMessage, _ envelope: SMTPEnvelope, file: FileHandle, session: SMTPSession,
+    beforeEndOfData: @Sendable () async throws -> Void
   ) async throws(TransactionEnd) -> SMTPReply {
     let capabilities = session.capabilities
     let server = capabilities.info
@@ -171,7 +197,7 @@ public struct SMTPClient: Sendable {
     } catch {
       throw .notSent(error)
     }
-    return try await stream(file, session: session)
+    return try await stream(file, session: session, beforeEndOfData: beforeEndOfData)
   }
 
   /// Classifies the reply to RCPT for the recipient after `accepted` accepted ones.
@@ -213,10 +239,12 @@ public struct SMTPClient: Sendable {
     return Int(text[start...].prefix(while: \.isWholeNumber).prefix(9))
   }
 
-  /// Streams the file as DATA content and returns the reply to the terminator.
-  private func stream(_ file: FileHandle, session: SMTPSession) async throws(TransactionEnd)
-    -> SMTPReply
-  {
+  /// Streams the file as DATA content, awaits `beforeEndOfData`, and returns the reply to the
+  /// terminator.
+  private func stream(
+    _ file: FileHandle, session: SMTPSession,
+    beforeEndOfData: @Sendable () async throws -> Void
+  ) async throws(TransactionEnd) -> SMTPReply {
     let control = session.control
     let allocator = ByteBufferAllocator()
     var stuffer = DotStuffer()
@@ -248,6 +276,24 @@ public struct SMTPClient: Sendable {
     }
     var terminator = allocator.buffer(capacity: 5)
     stuffer.finish(into: &terminator)
+    if Task.isCancelled {
+      throw .notSent(SMTPFailure(step: .messageContent, reason: .noAnswer(.cancelled)))
+    }
+    // The caller's moment comes only while the session has not failed: a failure the connection
+    // recorded (a reply during the data, the connection lost) ends the send here, not sent.
+    do {
+      try await session.wait(control.ready())
+    } catch {
+      throw .notSent(session.failure(error, at: .messageContent))
+    }
+    do {
+      try await beforeEndOfData()
+    } catch {
+      throw .notSent(
+        SMTPFailure(step: .messageContent, reason: .stoppedByCaller(String(describing: error))))
+    }
+    // Everything up to here is not sent: a cancellation or a failure recorded while the caller's
+    // moment ran included (the handler then writes nothing and reports Unsent).
     if Task.isCancelled {
       throw .notSent(SMTPFailure(step: .messageContent, reason: .noAnswer(.cancelled)))
     }

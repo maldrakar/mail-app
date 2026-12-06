@@ -79,9 +79,10 @@ final class Servers: Sendable {
 struct CheckingProvider: MailProvider {
   var filesSentMessagesItself: Bool { false }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
     let failure = OutgoingFailure(
       .notConfigured, detail: "this test provider has no outgoing server")
     return SubmissionResult(outcome: .notSent(failure), server: nil)

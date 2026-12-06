@@ -53,7 +53,7 @@ public struct SubmissionEnvelope: Hashable, Sendable {
   }
 }
 
-/// What ``MailProvider/submit(_:envelope:)`` did.
+/// What ``MailProvider/submit(_:envelope:beforeCommitting:)`` did.
 public struct SubmissionResult: Hashable, Sendable {
   /// What happened to the message.
   public var outcome: SubmissionOutcome
@@ -75,8 +75,9 @@ public enum SubmissionOutcome: Hashable, Sendable {
   /// with a line feed; it may be empty).
   case accepted(serverText: String)
   /// The message was sent to no one: the failure came before the message's end was handed to
-  /// the network, or the server refused the whole message. Every ``OutgoingFailure/Reason``
-  /// can come here; ``OutgoingFailure/category`` says what to do next.
+  /// the network (also everything before the submission's `beforeCommitting` moment returned),
+  /// or the server refused the whole message. Every ``OutgoingFailure/Reason`` can come here;
+  /// ``OutgoingFailure/category`` says what to do next.
   case notSent(OutgoingFailure)
   /// Unknown: the message's end may have reached the server, and then no valid answer came (the
   /// connection was lost, a wait timed out, the call was cancelled, an answer was malformed).
@@ -104,20 +105,34 @@ public struct OutgoingServerInfo: Hashable, Sendable {
 
 /// Why a submission or a check of the outgoing server did not succeed.
 ///
+/// What the caller does next (0026): first the outcome — a failure in
+/// ``SubmissionOutcome/mayHaveBeenAccepted(_:)`` means "may have been sent", whatever its
+/// category, and is never retried without asking the user — then, for
+/// ``SubmissionOutcome/notSent(_:)``, the ``category``; ``countsTowardBound`` alone says
+/// whether the failure counts toward 0026's bound on answered temporary refusals.
+///
 /// Nothing in it ever holds a credential.
 public struct OutgoingFailure: Error, Hashable, Sendable, CustomStringConvertible {
   /// What went wrong; ``category`` groups the reasons by what the caller does next.
-  public var reason: Reason
-  /// The server's answer that is the failure, as it gave it (lines joined with a line feed);
-  /// `nil` when the server gave none. Present exactly when ``serverAnswered`` is `true`.
-  public var serverText: String?
+  public let reason: Reason
+  /// The server's answer that is the failure, as it gave it (lines joined with a line feed;
+  /// it may be empty); `nil` when the server gave none. Present exactly when
+  /// ``serverAnswered`` is `true`, and always present for the reasons that are only ever an
+  /// answer (``Reason/refused(temporary:)``,
+  /// ``Reason/recipientRefused(address:temporary:)``,
+  /// ``Reason/recipientLimit(accepted:limit:)``, ``Reason/authenticationRejected``).
+  public let serverText: String?
   /// What happened, for people and logs: the step and the cause. Never holds a credential.
   public var detail: String
 
-  /// Creates a value.
+  /// Creates a value. For a reason that is only ever the server's answer
+  /// (``Reason/refused(temporary:)``, ``Reason/recipientRefused(address:temporary:)``,
+  /// ``Reason/recipientLimit(accepted:limit:)``, ``Reason/authenticationRejected``), a missing
+  /// `serverText` is taken as an answer without text (empty): such a failure is always
+  /// answered, so a refusal for now always counts toward the bound.
   public init(_ reason: Reason, serverText: String? = nil, detail: String) {
     self.reason = reason
-    self.serverText = serverText
+    self.serverText = serverText ?? (reason.isOnlyAnAnswer ? "" : nil)
     self.detail = detail
   }
 
@@ -128,7 +143,7 @@ public struct OutgoingFailure: Error, Hashable, Sendable, CustomStringConvertibl
     /// or the call was cancelled. Category ``Category/waits``.
     case noAnswer(NoAnswer)
     /// The account's credential cannot be read right now (the device is locked, the Keychain is
-    /// busy). Nothing was sent. Category ``Category/waits``.
+    /// busy) but may be later. Nothing was sent. Category ``Category/waits``.
     case credentialUnavailable
     /// The server refused the message, or a step before it, with an answer. `temporary`: it said
     /// "not now" (an SMTP 4xx), category ``Category/refusedForNow``; otherwise it refused for
@@ -154,8 +169,9 @@ public struct OutgoingFailure: Error, Hashable, Sendable, CustomStringConvertibl
     /// The server rejected the credentials. Nothing can be sent from the account until the user
     /// acts (0026 holds the whole account). Category ``Category/needsUser``.
     case authenticationRejected
-    /// No credential is stored for the account, or the stored one cannot be read any more.
-    /// Category ``Category/needsUser``.
+    /// No credential is stored for the account, the stored one cannot be read any more, or the
+    /// credential store failed in a way that retrying will not help (for example a missing
+    /// entitlement). Nothing was sent. Category ``Category/needsUser``.
     case credentialsMissing
     /// The account's outgoing server cannot be used as configured: no outgoing server (no host,
     /// no port), plaintext to a host that is not this machine, or a sign-in this build cannot
@@ -170,6 +186,22 @@ public struct OutgoingFailure: Error, Hashable, Sendable, CustomStringConvertibl
     /// The request cannot be submitted as given: an envelope without recipients or with an
     /// invalid address, a message file that cannot be read. Category ``Category/permanent``.
     case invalidRequest
+    /// The caller stopped the submission: its `beforeCommitting` closure threw (see
+    /// ``MailProvider/submit(_:envelope:beforeCommitting:)``). The whole message had been
+    /// handed over and its end was not; the connection was closed, so the server cannot have
+    /// accepted it. The caller's own failure (for example to save its progress), not the
+    /// server's: category ``Category/waits``, never counted toward the bound, and the message is
+    /// not returned to the user for it.
+    case stoppedBeforeCommitting
+
+    /// Whether the reason is only ever the server's answer, so ``OutgoingFailure/serverText``
+    /// is always present.
+    var isOnlyAnAnswer: Bool {
+      switch self {
+      case .refused, .recipientRefused, .recipientLimit, .authenticationRejected: true
+      default: false
+      }
+    }
   }
 
   /// Why there was no answer.
@@ -204,25 +236,38 @@ public struct OutgoingFailure: Error, Hashable, Sendable, CustomStringConvertibl
     case eightBitContent
   }
 
-  /// What a failure means for the outbox (0026).
+  /// What a failure means for the outbox (0026). Look at the outcome first: a failure in
+  /// ``SubmissionOutcome/mayHaveBeenAccepted(_:)`` is "may have been sent" whatever its
+  /// category.
   public enum Category: Hashable, Sendable {
-    /// Temporary, without an answer from the server: being offline. Wait and try again, for as
-    /// long as it takes; it never counts toward the bound on answered refusals.
+    /// Temporary, without an answer from the server: being offline (no connection, no secure
+    /// connection, a timeout, a lost connection, an invalid answer, cancellation), a credential
+    /// store that cannot be read right now, or the caller's own stop
+    /// (``Reason/stoppedBeforeCommitting``). Wait and try again, for as long as it takes; it
+    /// never counts toward the bound on answered refusals.
     case waits
-    /// Temporary, answered by the server ("not now"): try again, and count it toward 0026's
-    /// bound on answered refusals.
+    /// Temporary, answered by the server ("not now" at any step, a recipient refused for now,
+    /// the recipient limit): try again. Every failure of this category, and
+    /// only these, counts toward 0026's bound on answered refusals (``countsTowardBound``); it
+    /// always carries the server's answer (``serverText``).
     case refusedForNow
     /// Nothing can be sent from the account until the user acts (credentials, settings, or the
-    /// server's support for them): hold the account.
+    /// server's support for them): hold the whole account. A missing secure-connection upgrade
+    /// or sign-in method (``Capability/secureConnectionUpgrade``,
+    /// ``Capability/signInMethod(offered:)``) is here: no message can be sent without it.
     case needsUser
-    /// Refused for good: return the message to the user with the reason.
+    /// Refused for good: return the message to the user with the reason. A missing extension
+    /// that only this message needs (``Capability/nonASCIIAddresses``,
+    /// ``Capability/eightBitContent``) is here, for this message only. So is a 5xx answer to
+    /// signing in other than a rejected credential (``Reason/refused(temporary:)``, `false`):
+    /// it refuses this message, it does not hold the account.
     case permanent
   }
 
   /// What the failure means for the outbox.
   public var category: Category {
     switch reason {
-    case .noAnswer, .credentialUnavailable: .waits
+    case .noAnswer, .credentialUnavailable, .stoppedBeforeCommitting: .waits
     case .refused(let temporary), .recipientRefused(_, let temporary):
       temporary ? .refusedForNow : .permanent
     case .recipientLimit: .refusedForNow
@@ -233,8 +278,14 @@ public struct OutgoingFailure: Error, Hashable, Sendable, CustomStringConvertibl
     }
   }
 
-  /// Whether the failure is the server's answer (``serverText`` is set): only these count
-  /// toward 0026's bound on refusals.
+  /// Whether the failure counts toward 0026's bound on answered temporary refusals: exactly
+  /// when ``category`` is ``Category/refusedForNow``. The one rule for the bound; such a failure
+  /// is always ``serverAnswered`` (the initialiser makes sure), while an answered failure of
+  /// another category (a permanent refusal, a rejected credential) does not count.
+  public var countsTowardBound: Bool { category == .refusedForNow }
+
+  /// Whether the failure is the server's answer (``serverText`` is set). For showing the
+  /// server's words; the bound follows ``countsTowardBound``, not this.
   public var serverAnswered: Bool { serverText != nil }
 
   public var description: String { detail }

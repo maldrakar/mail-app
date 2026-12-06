@@ -114,7 +114,9 @@ extension IMAPConnection {
   /// sets the time of the append. Needs no selected mailbox.
   ///
   /// The message is read from the file in chunks of ``appendChunkSize`` bytes while it is sent,
-  /// never held whole: its size is taken when the call starts, and that many bytes are sent.
+  /// never held whole: its size is taken when the call starts, and that many bytes are sent; a
+  /// file that is then shorter or longer is an error, before the command is finished, so the
+  /// server stores nothing (a longer file is never stored cut).
   /// The server's silence while it reads the message does not count against
   /// ``IMAPConfiguration/commandInactivityTimeout`` as long as it keeps taking the bytes; a
   /// chunk the network does not take within that time fails the command.
@@ -129,7 +131,7 @@ extension IMAPConnection {
   ///   them with `APPENDUID` (UIDPLUS, RFC 4315) naming exactly one message; `nil` otherwise.
   /// - Throws: ``IMAPError/invalidArgument(_:)`` (nothing sent) for a file that cannot be read,
   ///   an empty one, or a date IMAP cannot carry; ``IMAPError/invalidArgument(_:)`` with the
-  ///   connection closed when the file fails or shrinks while it is sent;
+  ///   connection closed when the file fails, shrinks or grows while it is sent;
   ///   ``IMAPError/commandFailed(command:response:)``; `CancellationError`; or a connection
   ///   error, after which the message may or may not have been added.
   public func append(
@@ -178,6 +180,17 @@ extension IMAPConnection {
         try await writeAndWait(.append(.messageBytes(ByteBuffer(bytes: chunk))))
         // The server took the bytes: that is progress, though nothing arrived.
         restartWatch()
+      }
+      // The file must end where the announced size ends: one that grew would be stored cut.
+      // Found before the command's final line end, so the server stores nothing.
+      let beyond: Data
+      do {
+        beyond = try handle.read(upToCount: 1) ?? Data()
+      } catch {
+        throw IMAPError.invalidArgument("the message file cannot be read: \(error)")
+      }
+      guard beyond.isEmpty else {
+        throw IMAPError.invalidArgument("the message file became longer while it was sent")
       }
       write(.append(.endMessage))
       write(.append(.finish))

@@ -7,20 +7,22 @@ import MailTransport
 /// How ``IMAPProvider`` reaches the outgoing server: `MailSMTP`'s client, or a stand-in in
 /// tests (an `SMTPSendReport` cannot be made outside `MailSMTP`, so the seam passes its parts).
 struct OutgoingTransport: Sendable {
-  /// Sends a message; returns the outcome and what the server offered, if learned.
+  /// Sends a message, awaiting the closure before the end of data; returns the outcome and what
+  /// the server offered, if learned.
   var send:
-    @Sendable (SMTPConfiguration, SMTPMessage, SMTPEnvelope, SMTPCredentials) async -> (
-      SMTPSendOutcome, SMTPServerInfo?
-    )
+    @Sendable (
+      SMTPConfiguration, SMTPMessage, SMTPEnvelope, SMTPCredentials,
+      @Sendable () async throws -> Void
+    ) async -> (SMTPSendOutcome, SMTPServerInfo?)
   /// Checks the server without sending.
   var check:
     @Sendable (SMTPConfiguration, SMTPCredentials) async -> Result<SMTPServerInfo, SMTPFailure>
 
   /// `MailSMTP`'s client.
   static let smtp = OutgoingTransport(
-    send: { configuration, message, envelope, credentials in
+    send: { configuration, message, envelope, credentials, beforeEndOfData in
       let report = await SMTPClient(configuration: configuration).send(
-        message, envelope: envelope, credentials: credentials)
+        message, envelope: envelope, credentials: credentials, beforeEndOfData: beforeEndOfData)
       return (report.outcome, report.server)
     },
     check: { configuration, credentials in
@@ -95,17 +97,23 @@ enum OutgoingMapping {
     }
   }
 
-  /// The failure for an error of the credential store: a store that cannot be read right now
-  /// waits (``MailProvider/OutgoingFailure/Reason/credentialUnavailable``), an item that cannot
-  /// be read any more needs the user (``MailProvider/OutgoingFailure/Reason/credentialsMissing``).
+  /// The failure for an error of the credential store: only a store that cannot be read right
+  /// now but may be later waits (``MailProvider/OutgoingFailure/Reason/credentialUnavailable``);
+  /// an item that cannot be read any more, a store that failed for good (retrying will not
+  /// help) and any other error of the store need the user
+  /// (``MailProvider/OutgoingFailure/Reason/credentialsMissing``), as on the incoming side. A
+  /// cancelled read is the call's cancellation.
   static func credentialFailure(_ error: any Error) -> OutgoingFailure {
     switch error {
-    case CredentialStoreError.unreadableItem:
+    case is CancellationError:
       OutgoingFailure(
-        .credentialsMissing, detail: "the outgoing credential: \(error)")
-    default:
+        .noAnswer(.cancelled), detail: "cancelled while reading the outgoing credential")
+    case CredentialStoreError.temporarilyUnavailable:
       OutgoingFailure(
         .credentialUnavailable, detail: "the outgoing credential: \(error)")
+    default:
+      OutgoingFailure(
+        .credentialsMissing, detail: "the outgoing credential: \(error)")
     }
   }
 
@@ -160,6 +168,8 @@ enum OutgoingMapping {
       reason = .noAnswer(.invalidAnswer)
     case .invalidRequest:
       reason = .invalidRequest
+    case .stoppedByCaller:
+      reason = .stoppedBeforeCommitting
     }
     return OutgoingFailure(
       reason, serverText: failure.reply.map { Redaction.remove(secrets, from: $0.text) },

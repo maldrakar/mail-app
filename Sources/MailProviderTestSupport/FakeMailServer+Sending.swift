@@ -5,7 +5,8 @@ import MailProvider
 // MARK: - Sending and adding messages
 
 extension FakeMailServer {
-  /// A message given to ``FakeMailProvider/submit(_:envelope:)``, with what the submission
+  /// A message given to ``FakeMailProvider/submit(_:envelope:beforeCommitting:)``, with what
+  /// the submission
   /// answered.
   public struct Submission: Hashable, Sendable {
     /// The envelope it was submitted with.
@@ -32,14 +33,34 @@ extension FakeMailServer {
   /// ``MailProvider/SubmissionOutcome/mayHaveBeenAccepted(_:)`` reached anyone is for the test to
   /// decide.
   ///
+  /// `handedOver` says whether the submission got as far as handing over the whole message, so
+  /// that it calls its `beforeCommitting` moment (and a throw there replaces `outcome`). `nil`
+  /// decides by the outcome: an acceptance, a may-have-been-accepted, and a not-sent
+  /// ``MailProvider/OutgoingFailure/Reason/refused(temporary:)`` (a refusal at the final
+  /// answer) do; every other not-sent outcome does not. Pass `false` for a refusal at an earlier
+  /// step, `true` for any other failure at the final answer.
+  ///
   /// The scripted events of ``Operation/submit`` (``hangNext(_:afterElements:skippingCalls:)``
   /// and ``performDuring(_:afterElements:skippingCalls:_:)``) apply before the outcome: a hung
   /// submission whose task is cancelled answers
   /// ``MailProvider/OutgoingFailure/NoAnswer/cancelled``, not sent.
   public func scriptSubmissionNext(
-    _ outcome: SubmissionOutcome, server: OutgoingServerInfo? = FakeMailServer.defaultOutgoingInfo
+    _ outcome: SubmissionOutcome, server: OutgoingServerInfo? = FakeMailServer.defaultOutgoingInfo,
+    handedOver: Bool? = nil
   ) {
-    state.withLock { $0.sending.submissionScript.append((outcome, server)) }
+    let scripted = ScriptedSubmission(
+      outcome: outcome, server: server,
+      handedOver: handedOver ?? Self.handsOver(outcome))
+    state.withLock { $0.sending.submissionScript.append(scripted) }
+  }
+
+  /// Whether a scripted `outcome` hands over the whole message, by default.
+  static func handsOver(_ outcome: SubmissionOutcome) -> Bool {
+    switch outcome {
+    case .accepted, .mayHaveBeenAccepted: true
+    case .notSent(let failure):
+      if case .refused = failure.reason { true } else { false }
+    }
   }
 
   /// Makes the next ``FakeMailProvider/checkOutgoingServer()`` throw `failure`. Scripted
@@ -70,26 +91,44 @@ extension FakeMailServer {
   var filesSentMessagesItself: Bool { state.withLock { $0.sending.filesSentMessagesItself } }
 
   /// Answers a submission: the next scripted outcome, else acceptance (a file that cannot be
-  /// read is refused as an invalid request). Records it.
-  func submit(_ file: URL, envelope: SubmissionEnvelope) -> SubmissionResult {
+  /// read is refused as an invalid request), calling `beforeCommitting` when the outcome hands
+  /// over the whole message (see ``FakeMailProvider/submit(_:envelope:beforeCommitting:)``).
+  /// Records it.
+  func submit(
+    _ file: URL, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
     let content = try? Data(contentsOf: file)
-    return state.withLock { state in
-      let result: SubmissionResult
+    let planned = state.withLock { state -> ScriptedSubmission in
       if !state.sending.submissionScript.isEmpty {
-        let (outcome, info) = state.sending.submissionScript.removeFirst()
-        result = SubmissionResult(outcome: outcome, server: info)
-      } else if content == nil || envelope.recipients.isEmpty {
+        return state.sending.submissionScript.removeFirst()
+      }
+      if content == nil || envelope.recipients.isEmpty {
         let failure = OutgoingFailure(
           .invalidRequest,
           detail: content == nil ? "the message file cannot be read" : "no recipient")
-        result = SubmissionResult(outcome: .notSent(failure), server: state.sending.info)
-      } else {
-        result = SubmissionResult(outcome: Self.defaultAcceptance, server: state.sending.info)
+        return ScriptedSubmission(
+          outcome: .notSent(failure), server: state.sending.info, handedOver: false)
       }
+      return ScriptedSubmission(
+        outcome: Self.defaultAcceptance, server: state.sending.info, handedOver: true)
+    }
+    var result = SubmissionResult(outcome: planned.outcome, server: planned.server)
+    if planned.handedOver {
+      do {
+        try await beforeCommitting()
+      } catch {
+        result.outcome = .notSent(
+          OutgoingFailure(
+            .stoppedBeforeCommitting,
+            detail: "the caller stopped the submission before its end: \(error)"))
+      }
+    }
+    state.withLock { state in
       state.sending.submissions.append(
         Submission(envelope: envelope, content: content, outcome: result.outcome))
-      return result
     }
+    return result
   }
 
   /// Answers a check: the next scripted failure, else what the server offers.
@@ -154,9 +193,17 @@ extension FakeMailServer {
 
 /// The fake server's outgoing side.
 struct SendingState: Sendable {
-  var submissionScript: [(SubmissionOutcome, OutgoingServerInfo?)] = []
+  var submissionScript: [ScriptedSubmission] = []
   var checkScript: [OutgoingFailure] = []
   var submissions: [FakeMailServer.Submission] = []
   var filesSentMessagesItself = false
   var info = FakeMailServer.defaultOutgoingInfo
+}
+
+/// A scripted answer to a submission.
+struct ScriptedSubmission: Sendable {
+  var outcome: SubmissionOutcome
+  var server: OutgoingServerInfo?
+  /// Whether the submission hands over the whole message, calling its `beforeCommitting`.
+  var handedOver: Bool
 }

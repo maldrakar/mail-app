@@ -226,6 +226,68 @@ extension ServerSession {
     try await server.result()
   }
 
+  /// The file changes after its size was announced (the server changes it before it asks for
+  /// the message, while the client has read at most its first chunk): the APPEND fails, the
+  /// connection is closed, and the command never ends, so nothing can be stored.
+  private func appendOfAChangingFile(_ change: @escaping @Sendable (URL) throws -> Void)
+    async throws
+  {
+    let (file, bytes) = try messageFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    #expect(bytes.count > 2 * IMAPConnection.appendChunkSize)
+    let received = ReceivedBytes()
+    let server = try await ScriptedServer.start { session in
+      try await session.greet(appendCapabilities)
+      try await session.acceptLogin(capabilities: appendCapabilities)
+      let (tag, command) = try await session.readAppend()
+      guard command == "APPEND \"Sent\" {\(bytes.count)}" else {
+        throw ScriptError(description: "unexpected APPEND: \(command)")
+      }
+      try change(file)
+      try await session.send(lines: "+ go ahead")
+      var all: [UInt8] = []
+      while let line = try? await session.readLine() {
+        all += Array(line.utf8) + [13, 10]
+        // A finished command is answered as a server would, so a client that finishes it
+        // fails the test by its expectations rather than by waiting.
+        if all.count == bytes.count + 2, line.isEmpty {
+          try await session.send(lines: "\(tag) OK [APPENDUID 77 12] Append completed")
+        }
+      }
+      received.set(all)
+    }
+    let connection = try await connect(server)
+    do {
+      _ = try await connection.append(messageAt: file, to: "Sent")
+      Issue.record("the APPEND succeeded")
+    } catch IMAPError.invalidArgument {
+    }
+    #expect(await connection.isClosed)
+    await connection.close()
+    try await server.result()
+    // At most the announced bytes of the file as it was, and never the line end that would
+    // finish the command.
+    #expect(received.value.count <= bytes.count)
+    #expect(received.value == Array(bytes.prefix(received.value.count)))
+  }
+
+  @Test func aFileThatShrinksWhileItIsSentIsAnErrorAndNothingIsStored() async throws {
+    try await appendOfAChangingFile { file in
+      let handle = try FileHandle(forWritingTo: file)
+      try handle.truncate(atOffset: UInt64(IMAPConnection.appendChunkSize + 1_000))
+      try handle.close()
+    }
+  }
+
+  @Test func aFileThatGrowsWhileItIsSentIsAnErrorAndNothingIsStored() async throws {
+    try await appendOfAChangingFile { file in
+      let handle = try FileHandle(forWritingTo: file)
+      try handle.seekToEnd()
+      try handle.write(contentsOf: Data("An extra line.\r\n".utf8))
+      try handle.close()
+    }
+  }
+
   @Test func aFileThatCannotBeSentSendsNothing() async throws {
     let empty = FileManager.default.temporaryDirectory
       .appendingPathComponent("append-test-\(UUID().uuidString).eml")

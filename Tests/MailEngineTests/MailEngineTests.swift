@@ -27,10 +27,12 @@ import Testing
 struct SigningInProvider: MailProvider {
   var filesSentMessagesItself: Bool { FakeMailProvider(server: server).filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await FakeMailProvider(server: server).submit(
+      message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {

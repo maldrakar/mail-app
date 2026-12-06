@@ -191,10 +191,11 @@ func expectBodiesConsistent(
 final class GatedBodyProvider: MailProvider {
   var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await base.submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
@@ -300,10 +301,11 @@ private struct GatedSession: MailProviderSession {
 final class GatedSignInProvider: MailProvider {
   var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await base.submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
@@ -347,10 +349,11 @@ final class GatedSignInProvider: MailProvider {
 final class FailingBodyProvider: MailProvider {
   var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await base.submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {

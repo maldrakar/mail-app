@@ -83,10 +83,11 @@ final class ProviderObserver: Sendable {
 struct ObservedProvider: MailProvider {
   var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await base.submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {

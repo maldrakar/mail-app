@@ -52,8 +52,8 @@ public final class FakeMailServer: Sendable {
     /// ``MailProvider/MailProviderSession/appendMessage(from:to:flags:receivedDate:)``: one
     /// step, adding the message (see ``loseAnswerNext(_:with:skippingCalls:)``).
     case appendMessage
-    /// ``FakeMailProvider/submit(_:envelope:)``: only hangs and actions apply (outcomes are
-    /// scripted with ``scriptSubmissionNext(_:server:)``).
+    /// ``FakeMailProvider/submit(_:envelope:beforeCommitting:)``: only hangs and actions apply
+    /// (outcomes are scripted with ``scriptSubmissionNext(_:server:handedOver:)``).
     case submit
     /// ``FakeMailProvider/checkOutgoingServer()``: only hangs and actions apply (failures are
     /// scripted with ``failOutgoingCheckNext(_:)``).

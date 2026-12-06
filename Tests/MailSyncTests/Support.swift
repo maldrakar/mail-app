@@ -124,10 +124,12 @@ final class Gate: Sendable {
 final class FirstSignInRejected: MailProvider {
   var filesSentMessagesItself: Bool { FakeMailProvider(server: server).filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await FakeMailProvider(server: server).submit(
+      message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
@@ -158,10 +160,12 @@ final class FirstSignInRejected: MailProvider {
 final class CredentialCheckingProvider: MailProvider {
   var filesSentMessagesItself: Bool { FakeMailProvider(server: server).filesSentMessagesItself }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
-    await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await FakeMailProvider(server: server).submit(
+      message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {

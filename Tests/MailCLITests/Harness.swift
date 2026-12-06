@@ -108,14 +108,16 @@ struct FakeSigningInProvider: MailProvider {
     server.map { FakeMailProvider(server: $0).filesSentMessagesItself } ?? false
   }
 
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
     guard let server else {
       let failure = OutgoingFailure(.noAnswer(.connectFailed), detail: "connection refused")
       return SubmissionResult(outcome: .notSent(failure), server: nil)
     }
-    return await FakeMailProvider(server: server).submit(message, envelope: envelope)
+    return await FakeMailProvider(server: server).submit(
+      message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {

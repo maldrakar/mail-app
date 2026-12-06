@@ -2,6 +2,7 @@ import Foundation
 import MailCredentials
 import MailModel
 import MailProvider
+import Synchronization
 import Testing
 
 @testable import MailProviderIMAP
@@ -116,14 +117,26 @@ extension IMAPProviderServerTests {
     }
     #expect(failure.serverText != nil)
 
+    // Stopped at the moment before the message's end: the server drops it, nothing arrives.
+    struct SaveFailed: Error {}
     let alice = try await sendingProvider(testServer.alice)
-    let result = await alice.submit(
-      message.file,
-      envelope: SubmissionEnvelope(sender: submission.alice, recipients: [submission.bob]))
+    let aliceEnvelope = SubmissionEnvelope(sender: submission.alice, recipients: [submission.bob])
+    let stopped = await alice.submit(message.file, envelope: aliceEnvelope) { throw SaveFailed() }
+    guard case .notSent(let stop) = stopped.outcome else {
+      Issue.record("not stopped: \(stopped.outcome)")
+      return
+    }
+    #expect(stop.reason == .stoppedBeforeCommitting)
+
+    let moments = Mutex(0)
+    let result = await alice.submit(message.file, envelope: aliceEnvelope) {
+      moments.withLock { $0 += 1 }
+    }
     guard case .accepted(let serverText) = result.outcome else {
       Issue.record("not accepted: \(result.outcome)")
       return
     }
+    #expect(moments.withLock { $0 } == 1)
     #expect(!serverText.isEmpty)
     #expect(result.server?.sizeLimit != nil)
 

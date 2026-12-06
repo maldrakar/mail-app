@@ -149,6 +149,44 @@ struct OutgoingMappingTests {
     }
   }
 
+  @Test func theCallersStopWaitsAndNeverCounts() {
+    let failure = mapped(.messageContent, .stoppedByCaller("the store is full"))
+    #expect(failure.reason == .stoppedBeforeCommitting)
+    #expect(failure.category == .waits)
+    #expect(!failure.countsTowardBound)
+    #expect(failure.serverText == nil)
+    #expect(failure.detail.contains("the store is full"))
+  }
+
+  @Test func onlyRefusalsForNowCountTowardTheBound() {
+    let counted = [
+      mapped(.mailFrom, .refused(reply(451, (4, 3, 0)))),
+      mapped(.greeting, .refused(reply(421, nil))),
+      mapped(
+        .recipient,
+        .recipientRefused(address: "b@example.test", reply: reply(452), acceptedBefore: 0)),
+      mapped(.recipient, .recipientLimit(accepted: 2, limit: nil, reply: reply(552))),
+    ]
+    for failure in counted {
+      #expect(failure.countsTowardBound, "\(failure)")
+      #expect(failure.serverAnswered)
+    }
+    let notCounted = [
+      mapped(.endOfData, .refused(reply(554))),
+      mapped(.authentication, .authenticationRejected(reply(535))),
+      mapped(.authentication, .refused(reply(504, (5, 5, 4)))),
+      mapped(.connect, .noAnswer(.timedOut)),
+      mapped(.endOfData, .protocolViolation("garbage")),
+      mapped(.preparation, .messageTooLarge(size: 2, limit: 1)),
+      mapped(.messageContent, .stoppedByCaller("stop")),
+    ]
+    for failure in notCounted {
+      #expect(!failure.countsTowardBound, "\(failure)")
+    }
+    // A 5xx answer to signing in other than a rejected credential refuses this message.
+    #expect(mapped(.authentication, .refused(reply(504, (5, 5, 4)))).category == .permanent)
+  }
+
   @Test func invalidRequestsArePermanent() {
     for step in [SMTPStep.connect, .messageContent] {
       let failure = mapped(step, .invalidRequest("the file cannot be read"))
@@ -256,7 +294,7 @@ private final class TransportLog: Sendable {
         authenticationMechanisms: ["PLAIN"]))
   ) -> OutgoingTransport {
     OutgoingTransport(
-      send: { configuration, _, _, credentials in
+      send: { configuration, _, _, credentials, _ in
         self.record(configuration, credentials)
         return (outcome, try? check.get())
       },
@@ -375,9 +413,10 @@ struct IMAPProviderSendingTests {
         FailingCredentialStore(base: base, failing: damaged, error: .unreadableItem("damaged")),
         .credentialsMissing
       ),
+      // A store that failed for good (retrying will not help) holds the account.
       (
         broken, FailingCredentialStore(base: base, failing: broken, error: .failed("broken")),
-        .credentialUnavailable
+        .credentialsMissing
       ),
     ]
     for (account, store, expected) in cases {
@@ -388,6 +427,7 @@ struct IMAPProviderSendingTests {
         continue
       }
       #expect(failure.reason == expected)
+      #expect(failure.category == (expected == .credentialUnavailable ? .waits : .needsUser))
       await #expect(throws: OutgoingFailure.self) { try await failing.checkOutgoingServer() }
       // The other account, on the same store, still sends.
       let other = provider(good, outgoing: smtpServer("good"), store: store, transport: transport)
@@ -471,6 +511,73 @@ struct IMAPProviderSendingTests {
       #expect(error.reason == .authenticationRejected)
       #expect(error.serverText == "no <redacted>")
     }
+  }
+}
+
+/// A stand-in for the SMTP client's moment: awaits it, and reports what the client reports
+/// (acceptance, or not sent with the caller's stop when it throws).
+private let momentTransport = OutgoingTransport(
+  send: { _, _, _, _, beforeEndOfData in
+    do {
+      try await beforeEndOfData()
+    } catch {
+      return (
+        .notSent(
+          SMTPFailure(step: .messageContent, reason: .stoppedByCaller(String(describing: error)))),
+        nil
+      )
+    }
+    return (.sent(reply(250, (2, 0, 0), "queued")), nil)
+  },
+  check: { _, _ in .failure(SMTPFailure(step: .connect, reason: .noAnswer(.timedOut))) })
+
+private struct SaveFailed: Error {}
+
+/// Counts calls of a moment.
+private final class Calls: Sendable {
+  private let count = Mutex(0)
+  func add() { count.withLock { $0 += 1 } }
+  var value: Int { count.withLock { $0 } }
+}
+
+@Suite(.timeLimit(.minutes(1)))
+struct IMAPProviderCommitMomentTests {
+  @Test func theMomentPassesThroughAndItsStopIsNotSentAndWaits() async throws {
+    let alice = AccountID()
+    let bob = AccountID()
+    let carol = AccountID()
+    let store = InMemoryCredentialStore([alice: .password("a"), bob: .password("b")])
+    let aliceCalls = Calls()
+    let stopped = await provider(
+      alice, outgoing: smtpServer("alice"), store: store, transport: momentTransport
+    ).submit(message, envelope: envelope) {
+      aliceCalls.add()
+      throw SaveFailed()
+    }
+    #expect(aliceCalls.value == 1)
+    guard case .notSent(let failure) = stopped.outcome else {
+      Issue.record("not \"not sent\": \(stopped.outcome)")
+      return
+    }
+    #expect(failure.reason == .stoppedBeforeCommitting)
+    #expect(failure.category == .waits)
+    #expect(!failure.countsTowardBound)
+
+    // The other account's moment passes through and its message is sent.
+    let bobCalls = Calls()
+    let sent = await provider(
+      bob, outgoing: smtpServer("bob"), store: store, transport: momentTransport
+    ).submit(message, envelope: envelope) { bobCalls.add() }
+    #expect(sent.outcome == .accepted(serverText: "queued"))
+    #expect(bobCalls.value == 1)
+
+    // A failure before connecting (no credential) never reaches the moment.
+    let carolCalls = Calls()
+    let early = await provider(
+      carol, outgoing: smtpServer("carol"), store: store, transport: momentTransport
+    ).submit(message, envelope: envelope) { carolCalls.add() }
+    #expect(early.outcome.failure?.reason == .credentialsMissing)
+    #expect(carolCalls.value == 0)
   }
 }
 

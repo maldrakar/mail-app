@@ -16,7 +16,8 @@ import MailTransport
 /// TLS is always verified: the certificate chain against ``Options/trustRoots`` and the server's
 /// name as `IMAPConfiguration.TLSOptions` describes. There is no way to turn this off.
 ///
-/// Sending goes through the account's outgoing server with `MailSMTP` (``submit(_:envelope:)``,
+/// Sending goes through the account's outgoing server with `MailSMTP`
+/// (``submit(_:envelope:beforeCommitting:)``,
 /// ``checkOutgoingServer()``), signing in with the outgoing secret (the separate one when set,
 /// else the account's), verified as for IMAP; each call makes its own connection.
 ///
@@ -168,9 +169,11 @@ public struct IMAPProvider: MailProvider {
 extension IMAPProvider {
   public var filesSentMessagesItself: Bool { providerKind?.filesSentMessagesItself ?? false }
 
-  public func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
+  /// `beforeCommitting` is SMTP's moment before the end-of-data terminator.
+  public func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
     let prepared: PreparedOutgoing
     do {
       prepared = try await prepareOutgoing()
@@ -184,7 +187,7 @@ extension IMAPProvider {
         needsSMTPUTF8: message.hasNonASCIIAddresses,
         contains8BitBytes: message.contains8BitBytes),
       SMTPEnvelope(sender: envelope.sender, recipients: envelope.recipients),
-      prepared.credentials)
+      prepared.credentials, beforeCommitting)
     return SubmissionResult(
       outcome: OutgoingMapping.outcome(
         outcome, sizeLimit: info?.sizeLimit, removing: prepared.secrets),

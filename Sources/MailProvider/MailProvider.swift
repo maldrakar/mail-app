@@ -29,13 +29,28 @@ public protocol MailProvider: Sendable {
   /// is set, else the account's secret). Each call makes its own connection and ends it; it
   /// needs no session, and calls for different accounts run side by side.
   ///
+  /// `beforeCommitting` is called once, when the whole message has been handed over and only
+  /// the final confirmation remains (0026: the moment to save progress before the end of the
+  /// message is sent). Every failure before it returns is ``SubmissionOutcome/notSent(_:)``;
+  /// after it returns, a failure may mean the message was accepted
+  /// (``SubmissionOutcome/mayHaveBeenAccepted(_:)``). It is not called when the submission
+  /// fails before that point (no connection, credentials, a refused recipient, a message too
+  /// large, ...). When it throws, the submission stops without the message's end: the outcome
+  /// is ``SubmissionOutcome/notSent(_:)`` with
+  /// ``OutgoingFailure/Reason/stoppedBeforeCommitting`` (category
+  /// ``OutgoingFailure/Category/waits``). No timeout runs while it is awaited; the server may
+  /// drop the connection meanwhile, which is then a failure before the end, not sent.
+  ///
   /// Never throws: every outcome, cancellation included, is in the result (see
   /// ``SubmissionOutcome`` for the line between "not sent" and "may have been accepted").
-  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult
 
   /// Checks the account's outgoing server without sending anything: connects, secures the
-  /// connection, signs in with the outgoing credential as ``submit(_:envelope:)`` does, and
+  /// connection, signs in with the outgoing credential as
+  /// ``submit(_:envelope:beforeCommitting:)`` does, and
   /// leaves.
   ///
   /// - Returns: What the server offers.
@@ -49,6 +64,18 @@ public protocol MailProvider: Sendable {
   /// itself, so the caller must not add one (0026). A default from the account's provider kind,
   /// not detected: Gmail, Microsoft and Fastmail file their own; every other kind does not.
   var filesSentMessagesItself: Bool { get }
+}
+
+extension MailProvider {
+  /// Submits `message` without acting at the moment before the final confirmation: the same as
+  /// ``submit(_:envelope:beforeCommitting:)`` with a `beforeCommitting` that does nothing (a
+  /// protocol requirement cannot have a default argument). For callers that save no progress
+  /// during a submission; the outbox (0026) uses the requirement.
+  public func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    await submit(message, envelope: envelope, beforeCommitting: {})
+  }
 }
 
 /// One signed-in session with an account's server.

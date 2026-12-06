@@ -2,7 +2,15 @@ import Foundation
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import Synchronization
 import Testing
+
+/// Counts calls.
+private final class Counter: Sendable {
+  private let count = Mutex(0)
+  func add() { count.withLock { $0 += 1 } }
+  var value: Int { count.withLock { $0 } }
+}
 
 /// A message written to a new temporary file.
 private func messageFile(subject: String) throws -> OutgoingMessageFile {
@@ -73,6 +81,126 @@ struct FakeMailServerSendingTests {
     #expect(bob.submissions.allSatisfy { $0.envelope == envelope })
     #expect(bob.submissions.first?.content == (try Data(contentsOf: message.file)))
     #expect(alice.calls.filter { $0 == .submit(envelope) }.count == outcomes.count)
+  }
+
+  @Test func theMomentBeforeCommittingFollowsTheScriptedOutcome() async throws {
+    let alice = FakeMailServer()
+    let bob = FakeMailServer()
+    let message = try messageFile(subject: "moment")
+    defer { try? FileManager.default.removeItem(at: message.file) }
+    let refusedAtTheEnd = OutgoingFailure(
+      .refused(temporary: false), serverText: "5.7.1 spam", detail: "554")
+    let reaching: [SubmissionOutcome] = [
+      .accepted(serverText: "250 queued"),
+      .mayHaveBeenAccepted(OutgoingFailure(.noAnswer(.connectionLost), detail: "after DATA")),
+      .notSent(refusedAtTheEnd),
+      .notSent(OutgoingFailure(.refused(temporary: true), serverText: "later", detail: "451")),
+    ]
+    let notReaching: [SubmissionOutcome] = [
+      .notSent(OutgoingFailure(.noAnswer(.connectFailed), detail: "refused")),
+      .notSent(OutgoingFailure(.authenticationRejected, serverText: "bad", detail: "535")),
+      .notSent(
+        OutgoingFailure(
+          .recipientRefused(address: "bob@example.test", temporary: false), serverText: "no",
+          detail: "550")),
+      .notSent(OutgoingFailure(.tooLarge(limit: 10), detail: "over the announced limit")),
+      .notSent(OutgoingFailure(.credentialsMissing, detail: "none stored")),
+    ]
+    for (outcomes, expected) in [(reaching, 1), (notReaching, 0)] {
+      for outcome in outcomes {
+        let calls = Counter()
+        alice.scriptSubmissionNext(outcome)
+        let result = await FakeMailProvider(server: alice).submit(message, envelope: envelope) {
+          calls.add()
+        }
+        #expect(result.outcome == outcome)
+        #expect(calls.value == expected, "\(outcome)")
+      }
+    }
+    // The script can say otherwise: a refusal at an earlier step does not reach the moment.
+    let calls = Counter()
+    alice.scriptSubmissionNext(.notSent(refusedAtTheEnd), handedOver: false)
+    _ = await FakeMailProvider(server: alice).submit(message, envelope: envelope) { calls.add() }
+    #expect(calls.value == 0)
+    // Neither does a file that cannot be read; an unscripted acceptance does.
+    let unreadable = OutgoingMessageFile(
+      file: message.file.appendingPathExtension("missing"), byteCount: 1,
+      hasNonASCIIAddresses: false, contains8BitBytes: false)
+    _ = await FakeMailProvider(server: alice).submit(unreadable, envelope: envelope) { calls.add() }
+    #expect(calls.value == 0)
+    #expect(
+      await FakeMailProvider(server: bob).submit(message, envelope: envelope) { calls.add() }
+        .outcome == FakeMailServer.defaultAcceptance)
+    #expect(calls.value == 1)
+  }
+
+  @Test func aMomentThatThrowsStopsTheSubmissionForOneAccount() async throws {
+    struct SaveFailed: Error {}
+    let alice = FakeMailServer()
+    let bob = FakeMailServer()
+    let message = try messageFile(subject: "stopped")
+    defer { try? FileManager.default.removeItem(at: message.file) }
+    alice.scriptSubmissionNext(.accepted(serverText: "250 queued"))
+    let stopped = await FakeMailProvider(server: alice).submit(message, envelope: envelope) {
+      throw SaveFailed()
+    }
+    guard case .notSent(let failure) = stopped.outcome else {
+      Issue.record("not stopped: \(stopped.outcome)")
+      return
+    }
+    #expect(failure.reason == .stoppedBeforeCommitting)
+    #expect(failure.category == .waits)
+    #expect(!failure.countsTowardBound)
+    #expect(alice.acceptedSubmissions.isEmpty)
+    #expect(alice.submissions.map(\.outcome) == [stopped.outcome])
+    // The scripted acceptance was used up: the next submission is the default.
+    #expect(
+      await FakeMailProvider(server: alice).submit(message, envelope: envelope).outcome
+        == FakeMailServer.defaultAcceptance)
+    #expect(
+      await FakeMailProvider(server: bob).submit(message, envelope: envelope) {}.outcome
+        == FakeMailServer.defaultAcceptance)
+  }
+
+  @Test func aRefusalForNowIsAlwaysAnsweredAndCountsTowardTheBound() async throws {
+    // Built without the server's text, a reason that is only ever an answer is still answered.
+    let failures = [
+      OutgoingFailure(.refused(temporary: true), detail: "451"),
+      OutgoingFailure(.recipientRefused(address: "b@example.test", temporary: true), detail: "450"),
+      OutgoingFailure(.recipientLimit(accepted: 2, limit: nil), detail: "452"),
+    ]
+    let alice = FakeMailServer()
+    let message = try messageFile(subject: "bound")
+    defer { try? FileManager.default.removeItem(at: message.file) }
+    for failure in failures {
+      #expect(failure.category == .refusedForNow)
+      #expect(failure.countsTowardBound)
+      #expect(failure.serverAnswered)
+      #expect(failure.serverText == "")
+      alice.scriptSubmissionNext(.notSent(failure))
+      guard
+        case .notSent(let scripted) = await FakeMailProvider(server: alice).submit(
+          message, envelope: envelope
+        ).outcome
+      else {
+        Issue.record("not a refusal")
+        continue
+      }
+      #expect(scripted.countsTowardBound && scripted.serverAnswered)
+    }
+    let rejected = OutgoingFailure(.authenticationRejected, detail: "535")
+    #expect(rejected.serverAnswered)
+    #expect(!rejected.countsTowardBound)
+    // Failures without an answer, and answered failures of other categories, never count.
+    for failure in [
+      OutgoingFailure(.noAnswer(.timedOut), detail: "timed out"),
+      OutgoingFailure(.stoppedBeforeCommitting, detail: "stopped"),
+      OutgoingFailure(.refused(temporary: false), serverText: "no", detail: "554"),
+      OutgoingFailure(.tooLarge(limit: 1), detail: "too large"),
+    ] {
+      #expect(!failure.countsTowardBound, "\(failure)")
+    }
+    #expect(!OutgoingFailure(.tooLarge(limit: 1), detail: "too large").serverAnswered)
   }
 
   @Test func unreadableFilesAndMissingRecipientsAreRefused() async throws {

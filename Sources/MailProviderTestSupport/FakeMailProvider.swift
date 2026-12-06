@@ -30,11 +30,25 @@ public struct FakeMailProvider: MailProvider {
 
   public var filesSentMessagesItself: Bool { server.filesSentMessagesItself }
 
-  /// Answers from the server's script (``FakeMailServer/scriptSubmissionNext(_:server:)``), or
-  /// accepts the message; records it in ``FakeMailServer/submissions`` either way.
-  public func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
-    -> SubmissionResult
-  {
+  /// Answers from the server's script
+  /// (``FakeMailServer/scriptSubmissionNext(_:server:handedOver:)``), or accepts the message;
+  /// records it in ``FakeMailServer/submissions`` either way.
+  ///
+  /// `beforeCommitting` is called once for the outcomes that get as far as handing over the
+  /// whole message: an acceptance (scripted or not), a scripted
+  /// ``MailProvider/SubmissionOutcome/mayHaveBeenAccepted(_:)``, and a scripted refusal of the
+  /// whole message (``MailProvider/OutgoingFailure/Reason/refused(temporary:)``, the final
+  /// answer), unless the script says otherwise. It is not called for any other scripted failure
+  /// (no answer, a credential, a rejected sign-in, a refused recipient, the recipient limit, a
+  /// message too large, a missing capability, ...), nor for a file that cannot be read or an
+  /// envelope without recipients. When it throws, the submission answers
+  /// ``MailProvider/SubmissionOutcome/notSent(_:)`` with
+  /// ``MailProvider/OutgoingFailure/Reason/stoppedBeforeCommitting`` instead of the scripted
+  /// outcome (which is used up), and is recorded so.
+  public func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
     if let event = server.record(.submit(envelope), .submit) {
       switch event.action {
       case .fail(let error):
@@ -52,7 +66,8 @@ public struct FakeMailProvider: MailProvider {
         action()
       }
     }
-    return server.submit(message.file, envelope: envelope)
+    return await server.submit(
+      message.file, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
   /// Answers from the server's script (``FakeMailServer/failOutgoingCheckNext(_:)``), or
