@@ -868,6 +868,261 @@ import Testing
       MessageResponses.attribution(sender: odd, date: nil, zoneOffsetMinutes: 0)
         == "{date} {sender} {x wrote:")
   }
+
+  // MARK: - Second review fixes
+
+  /// A forwarded text attachment keeps its charset, so that the recipient reads it as the
+  /// original's recipient did.
+  @Test func forwardedTextAttachmentKeepsItsCharset() throws {
+    // "Привет" in Windows-1251.
+    let cyrillic = Data([0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, 0x0D, 0x0A])
+    let fixture = """
+      From: Alice Example <alice@example.com>
+      To: me@example.com
+      Subject: Notes
+      Date: \(Self.sent)
+      MIME-Version: 1.0
+      Content-Type: multipart/mixed; boundary="outer"
+
+      --outer
+      Content-Type: text/plain; charset=utf-8
+
+      Attached.
+      --outer
+      Content-Type: text/plain; charset=windows-1251; name="notes.txt"
+      Content-Disposition: attachment; filename="notes.txt"
+      Content-Transfer-Encoding: base64
+
+      \(cyrillic.base64EncodedString())
+      --outer--
+      """
+    let original = parse(message(fixture))
+    let originalPart = try #require(original.attachments.first)
+    #expect(originalPart.charset == "windows-1251")
+    let forward = MessageResponses.forward(
+      original, from: Self.me, date: Self.now, htmlText: Self.noHTML)
+    #expect(forward.attachments.map(\.charset) == ["windows-1251"])
+    let read = try WriterTest.write(forward.withRecipient(WriterTest.bob))
+    #expect(
+      read.string.contains(
+        "Content-Type: text/plain; charset=windows-1251; name=\"notes.txt\"\r\n"))
+    let part = try #require(read.parsed.attachments.first)
+    #expect(part.mediaType == "text/plain")
+    #expect(part.fileName == "notes.txt")
+    #expect(part.charset == originalPart.charset)
+    #expect(part.decodedData() == cyrillic)
+  }
+
+  /// The writer writes a text attachment's charset, and only a text attachment's.
+  @Test func attachmentCharsetIsWrittenForTextOnly() throws {
+    let bytes = Data("Grüße".utf8)
+    let attachments = [
+      OutgoingAttachment(
+        source: .data(bytes), fileName: "", mediaType: "text/plain", charset: "UTF-8"),
+      OutgoingAttachment(
+        source: .data(bytes), fileName: "a.pdf", mediaType: "application/pdf", charset: "utf-8"),
+      OutgoingAttachment(source: .data(bytes), fileName: "b.txt", mediaType: "text/plain"),
+    ]
+    let read = try WriterTest.write(WriterTest.message(attachments: attachments))
+    #expect(read.string.contains("Content-Type: text/plain; charset=UTF-8\r\n"))
+    #expect(read.string.contains("Content-Type: application/pdf; name=\"a.pdf\"\r\n"))
+    #expect(read.string.contains("Content-Type: text/plain; name=\"b.txt\"\r\n"))
+    #expect(read.parsed.attachments.map(\.charset) == ["UTF-8", nil, nil])
+    #expect(read.parsed.attachments.allSatisfy { $0.decodedData() == bytes })
+    for bad in ["", "utf 8", "utf-8\r\nBcc: x@y", "\"utf-8\"", String(repeating: "a", count: 65)] {
+      let attachment = OutgoingAttachment(
+        source: .data(bytes), fileName: "c.txt", mediaType: "text/plain", charset: bad)
+      #expect(throws: MessageWriterError.invalidCharset(bad)) {
+        try WriterTest.write(WriterTest.message(attachments: [attachment]))
+      }
+    }
+  }
+
+  /// A forward does not carry a charset that cannot be written, nor one of a part that is not
+  /// text.
+  @Test func forwardLeavesOutUnwritableCharsets() throws {
+    let fixture = """
+      From: Alice Example <alice@example.com>
+      Subject: Odd
+      Content-Type: multipart/mixed; boundary="b"
+
+      --b
+      Content-Type: text/plain
+
+      Text.
+      --b
+      Content-Type: text/plain; charset="utf 8"; name="a.txt"
+      Content-Disposition: attachment
+
+      a
+      --b
+      Content-Type: application/octet-stream; charset=utf-8; name="b.bin"
+      Content-Disposition: attachment
+
+      b
+      --b--
+      """
+    let forward = MessageResponses.forward(
+      parse(message(fixture)), from: Self.me, date: Self.now, htmlText: Self.noHTML)
+    #expect(forward.attachments.map(\.charset) == [nil, nil])
+    _ = try WriterTest.write(forward.withRecipient(WriterTest.bob))
+  }
+
+  /// The date of the attribution line and of the header block can be the caller's text.
+  @Test func dateTextCanBeTheCallers() throws {
+    let original = parse(message(Self.plainFixture))
+    let shown = "29 mai 2026 à 14:00"
+    let reply = MessageResponses.reply(
+      to: original, from: Self.me, date: Self.now, formattedDate: shown, htmlText: Self.noHTML)
+    #expect(reply.text == "\n\nOn \(shown), Alice Example wrote:\n> Shall we meet?")
+    let forward = MessageResponses.forward(
+      original, from: Self.me, date: Self.now, formattedDate: shown, htmlText: Self.noHTML)
+    #expect(forward.text.contains("\nDate: \(shown)\n"))
+    #expect(
+      MessageResponses.attribution(
+        sender: Self.me, date: nil, zoneOffsetMinutes: 0, formattedDate: shown)
+        == "Me Myself wrote:")
+    // Without it, the English date as before.
+    let english = MessageResponses.reply(
+      to: original, from: Self.me, date: Self.now, htmlText: Self.noHTML)
+    #expect(english.text.hasPrefix("\n\n\(Self.attribution)\n"))
+  }
+
+  /// Without a renderer given, an HTML-only original is quoted from ``HTMLText``'s text, as the
+  /// command-line client shows it.
+  @Test func htmlOnlyOriginalIsQuotedWithHTMLTextByDefault() throws {
+    let fixture = """
+      From: Alice Example <alice@example.com>
+      Subject: News
+      Date: \(Self.sent)
+      Content-Type: text/html; charset=utf-8
+
+      <html><body><p>Hello <b>there</b>.</p><script>alert(1)</script>\
+      <p>Second &amp; last.</p></body></html>
+      """
+    let original = parse(message(fixture))
+    let reply = MessageResponses.reply(to: original, from: Self.me, date: Self.now)
+    #expect(reply.text == "\n\n\(Self.attribution)\n> Hello there.\n>\n> Second & last.")
+    let forward = MessageResponses.forward(original, from: Self.me, date: Self.now)
+    #expect(forward.text.hasSuffix("\nSubject: News\n\nHello there.\n\nSecond & last."))
+    let streamed = MessageResponses.forward(original, from: Self.me, date: Self.now) {
+      .data($0.decodedData())
+    }
+    #expect(streamed.text == forward.text)
+  }
+
+  /// Reply-To names are decoded with the parser's additional charsets, as From's are.
+  @Test func replyToNamesUseTheAdditionalCharsets() throws {
+    struct Reversed: CharsetDecoder {
+      func decode(_ bytes: [UInt8], charset: String) -> String? {
+        guard charset.lowercased() == "x-reversed" else { return nil }
+        return String(decoding: bytes.reversed(), as: UTF8.self)
+      }
+    }
+    let original = MessageParser(additionalCharsets: Reversed()).parse(
+      message(
+        """
+        From: =?x-reversed?Q?ecilA?= <alice@example.com>
+        Reply-To: =?x-reversed?Q?tsiL?= <list@example.org>
+        To: me@example.com
+        Subject: Names
+        Date: \(Self.sent)
+
+        Hi.
+        """))
+    #expect(original.from.first?.name == "Alice")
+    let reply = MessageResponses.reply(
+      to: original, from: Self.me, date: Self.now, htmlText: Self.noHTML)
+    #expect(reply.to == [EmailAddress(name: "List", address: "list@example.org")])
+    #expect(reply.text.contains("Alice wrote:"))
+  }
+
+  /// A quoted local part is compared as it is: `" me"` is not `me`, and `"John Doe"` is not
+  /// `"john doe"`; an unquoted one (or one quoted needlessly) and the domain in any case.
+  @Test func quotedLocalPartsAreComparedExactly() throws {
+    let all = Self.reply(
+      """
+      From: Alice Example <alice@example.com>
+      To: " me"@example.com, "me "@example.com, bob@example.org
+      Cc: "John Doe"@example.net, "john doe"@example.net, "ME"@EXAMPLE.com
+      Subject: Spaces
+      Date: \(Self.sent)
+
+      Hi.
+      """, all: true)
+    #expect(
+      Self.addresses(all.to) == [
+        "alice@example.com", "\" me\"@example.com", "\"me \"@example.com", "bob@example.org",
+      ])
+    #expect(Self.addresses(all.cc) == ["\"John Doe\"@example.net", "\"john doe\"@example.net"])
+    let read = try WriterTest.write(all)
+    #expect(
+      Self.addresses(read.parsed.to) == [
+        "alice@example.com", " me@example.com", "me @example.com", "bob@example.org",
+      ])
+    let me = Self.me
+    #expect(!MessageResponses.sameAddress(me, EmailAddress(address: "\" me\"@example.com")))
+    #expect(!MessageResponses.sameAddress(me, EmailAddress(address: " me@example.com")))
+    #expect(MessageResponses.sameAddress(me, EmailAddress(address: "\"ME\"@example.COM")))
+    #expect(MessageResponses.sameAddress(me, EmailAddress(address: "me@example.com  ")))
+    #expect(
+      MessageResponses.sameAddress(
+        EmailAddress(address: "\"John Doe\"@EXAMPLE.net"),
+        EmailAddress(address: "John Doe@example.net")))
+  }
+
+  /// A comment that is never closed hides nothing: its `(` is read as text.
+  @Test func unclosedCommentHidesNoLaterIDs() throws {
+    #expect(
+      MessageResponses.messageIDs(in: "<a@x> (unclosed <b@x> <c@x>") == ["a@x", "b@x", "c@x"])
+    #expect(MessageResponses.messageIDs(in: "(a (closed <in@x>) <c@x>") == ["c@x"])
+    #expect(MessageResponses.messageIDs(in: "((( <a@x> ((<b@x>") == ["a@x", "b@x"])
+    #expect(MessageResponses.messageIDs(in: "<a(b@x> (c <d@x>) <e@x>") == ["a(b@x", "e@x"])
+    #expect(MessageResponses.messageIDs(in: "(x \\) <a@x>") == ["a@x"])
+    #expect(MessageResponses.messageIDs(in: "(x \\\\) <a@x>") == ["a@x"])
+    let reply = Self.reply(
+      """
+      From: alice@example.com
+      To: me@example.com
+      Subject: Thread
+      Message-ID: <c@example.com>
+      References: <a@example.com> (sent from my
+       phone <b@example.com>
+
+      Text.
+      """)
+    #expect(reply.references == ["a@example.com", "b@example.com", "c@example.com"])
+  }
+
+  /// An address that cannot be written (no domain, or broken by a malformed header) is not
+  /// made a recipient: the reply can still be written.
+  @Test func malformedAddressesAreNotRecipients() throws {
+    let all = Self.reply(
+      """
+      From: Alice Example <alice@example.com>
+      Reply-To: nobody
+      To: recipients, Bob <bob@example.org>, <carol>
+      Cc: dan@example.org, "unterminated
+      Subject: Junk
+      Date: \(Self.sent)
+
+      Hi.
+      """, all: true)
+    #expect(Self.addresses(all.to) == ["alice@example.com", "bob@example.org"])
+    #expect(Self.addresses(all.cc) == ["dan@example.org"])
+    _ = try WriterTest.write(all)
+    let reply = Self.reply(
+      """
+      From: Alice Example <alice@example.com>
+      Reply-To: nobody
+      To: me@example.com
+      Subject: Junk
+      Date: \(Self.sent)
+
+      Hi.
+      """)
+    #expect(Self.addresses(reply.to) == ["alice@example.com"])
+  }
 }
 
 extension OutgoingMessage {

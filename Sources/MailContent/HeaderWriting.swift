@@ -559,6 +559,18 @@ enum MediaParameters {
     return type
   }
 
+  /// `name` when it can be written as a `charset` parameter: an RFC 2045 token of at most
+  /// ``maximumCharsetBytes`` (as every charset name IANA registers is); else `nil`.
+  static func charsetName(_ name: String) -> String? {
+    let bytes = name.utf8
+    guard !bytes.isEmpty, bytes.count <= maximumCharsetBytes, bytes.allSatisfy(isTokenByte)
+    else { return nil }
+    return name
+  }
+
+  /// The longest charset name written, in bytes: IANA's names have at most 40 characters.
+  static let maximumCharsetBytes = 64
+
   /// RFC 2045 token characters.
   private static func isTokenByte(_ byte: UInt8) -> Bool {
     byte > 0x20 && byte < 0x7F && !Array("()<>@,;:\\\"/[]?=".utf8).contains(byte)

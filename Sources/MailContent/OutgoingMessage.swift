@@ -76,21 +76,29 @@ public struct OutgoingAttachment: Sendable {
   public var fileName: String
   /// The media type, `type/subtype` (``MediaTypes`` gives one for a file name).
   public var mediaType: String
+  /// The charset of a text attachment (`text/*`), written as the `charset` parameter of its
+  /// Content-Type so that the recipient reads its bytes as they were meant (`windows-1251`,
+  /// say); `nil` for none. A charset name (an RFC 2045 token of at most 64 bytes, as every name
+  /// IANA registers is), or the writer refuses it; not written for any other media type.
+  public var charset: String?
 
   /// Creates an attachment.
-  public init(source: Source, fileName: String, mediaType: String) {
+  public init(source: Source, fileName: String, mediaType: String, charset: String? = nil) {
     self.source = source
     self.fileName = fileName
     self.mediaType = mediaType
+    self.charset = charset
   }
 
   /// An attachment of the file at `url`, named after the file unless `fileName` is given, its
   /// media type from the name's extension unless `mediaType` is given.
-  public init(file url: URL, fileName: String? = nil, mediaType: String? = nil) {
+  public init(
+    file url: URL, fileName: String? = nil, mediaType: String? = nil, charset: String? = nil
+  ) {
     let name = fileName ?? url.lastPathComponent
     self.init(
       source: .file(url), fileName: name,
-      mediaType: mediaType ?? MediaTypes.type(forFileName: name))
+      mediaType: mediaType ?? MediaTypes.type(forFileName: name), charset: charset)
   }
 }
 
