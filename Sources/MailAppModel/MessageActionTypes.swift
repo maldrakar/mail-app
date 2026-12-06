@@ -4,12 +4,15 @@ import MailStore
 
 /// A question the app asks the user before a delete goes on (0020).
 public enum ActionPrompt: Hashable, Sendable, Identifiable {
-  /// Some of the messages to delete are in their account's Trash, where deleting removes them
-  /// for good: nothing is deleted until the user confirms (``AppModel/confirmRemoval(_:)``).
+  /// Deleting would remove some of the messages for good: those in their account's Trash, and
+  /// those of an account without a Trash whose removal for good the user chose
+  /// (``AppModel/chooseRemovalForGood(for:)``). Nothing is deleted until the user confirms
+  /// (``AppModel/confirmRemoval(_:)``).
   case confirmRemoval(RemovalConfirmation)
   /// An account of the messages to delete has no Trash (its server marks none, and the user
   /// chose none): the user chooses one of its mailboxes (``AppModel/chooseTrash(_:for:)``), and
-  /// the delete goes on.
+  /// the delete goes on; or chooses to remove that account's messages of the delete for good
+  /// (``AppModel/chooseRemovalForGood(for:)``), which is then confirmed.
   case chooseTrash(TrashChoice)
 
   public var id: String {
@@ -20,49 +23,96 @@ public enum ActionPrompt: Hashable, Sendable, Identifiable {
   }
 }
 
-/// The confirmation a delete needs when messages of it are in their account's Trash.
+/// The confirmation a delete needs when it would remove messages for good: messages in their
+/// account's Trash, and messages of an account without a Trash that the user chose to remove
+/// for good instead of choosing a Trash.
 public struct RemovalConfirmation: Hashable, Sendable {
   /// Every message of the delete.
   public let messages: [MessageID]
   /// The messages in their account's Trash: removed for good once confirmed.
   public let inTrash: [MessageID]
+  /// The messages of accounts without a Trash: removed for good once confirmed.
+  public let withoutTrash: [MessageID]
+  /// The names of the accounts of ``withoutTrash``, as the sidebar shows them.
+  public let accountsWithoutTrash: [String]
+  /// The accounts without a Trash whose messages the user chose to remove for good in this
+  /// delete: carried along until the delete is carried out, never stored.
+  let removingForGood: Set<AccountID>
+
+  init(
+    messages: [MessageID], inTrash: [MessageID], withoutTrash: [MessageID] = [],
+    accountsWithoutTrash: [String] = [], removingForGood: Set<AccountID> = []
+  ) {
+    self.messages = messages
+    self.inTrash = inTrash
+    self.withoutTrash = withoutTrash
+    self.accountsWithoutTrash = accountsWithoutTrash
+    self.removingForGood = removingForGood
+  }
+
+  /// How many messages are removed for good.
+  public var removedForGood: Int { inTrash.count + withoutTrash.count }
 
   /// How many messages move to the Trash.
-  public var movingToTrash: Int { messages.count - inTrash.count }
+  public var movingToTrash: Int { messages.count - removedForGood }
 
   /// "Delete 2 Messages Permanently?"
   public var title: String {
-    inTrash.count == 1
-      ? "Delete 1 Message Permanently?" : "Delete \(inTrash.count) Messages Permanently?"
+    removedForGood == 1
+      ? "Delete 1 Message Permanently?" : "Delete \(removedForGood) Messages Permanently?"
   }
 
   /// What happens to which messages.
   public var message: String {
-    var text: String
-    if movingToTrash == 0 {
-      text =
-        inTrash.count == 1
-        ? "This message is in the Trash." : "These \(inTrash.count) messages are in the Trash."
-    } else {
-      text =
-        "\(inTrash.count) of the \(messages.count) selected messages "
-        + (inTrash.count == 1 ? "is" : "are") + " in the Trash."
+    var parts: [String] = []
+    if !inTrash.isEmpty {
+      let count = inTrash.count
+      parts.append(
+        count == messages.count
+          ? (count == 1
+            ? "This message is in the Trash." : "These \(count) messages are in the Trash.")
+          : "\(count) of the \(messages.count) selected messages " + (count == 1 ? "is" : "are")
+            + " in the Trash.")
+      parts.append(
+        count == 1
+          ? "Deleting it there removes it for good, on the server too."
+          : "Deleting them there removes them for good, on the server too.")
     }
-    text +=
-      inTrash.count == 1
-      ? " Deleting it there removes it for good, on the server too. This cannot be undone."
-      : " Deleting them there removes them for good, on the server too. This cannot be undone."
+    if !withoutTrash.isEmpty {
+      let count = withoutTrash.count
+      let accounts = Self.list(accountsWithoutTrash)
+      let which = accountsWithoutTrash.count == 1 ? "which has no Trash" : "which have no Trash"
+      parts.append(
+        count == messages.count
+          ? (count == 1
+            ? "This message belongs to \(accounts), \(which)."
+            : "These \(count) messages belong to \(accounts), \(which).")
+          : "\(count) of the \(messages.count) selected messages "
+            + (count == 1 ? "belongs" : "belong") + " to \(accounts), \(which).")
+      parts.append(
+        count == 1
+          ? "Deleting it removes it for good, on the server too."
+          : "Deleting them removes them for good, on the server too.")
+    }
+    parts.append("This cannot be undone.")
     if movingToTrash > 0 {
-      text +=
+      parts.append(
         movingToTrash == 1
-        ? " The other message moves to the Trash."
-        : " The other \(movingToTrash) move to the Trash."
+          ? "The other message moves to the Trash."
+          : "The other \(movingToTrash) move to the Trash.")
     }
-    return text
+    return parts.joined(separator: " ")
+  }
+
+  /// "a", "a and b", "a, b and c".
+  private static func list(_ names: [String]) -> String {
+    guard let last = names.last else { return "" }
+    return names.count == 1 ? last : names.dropLast().joined(separator: ", ") + " and " + last
   }
 }
 
-/// The choice of a Trash a delete needs for an account without one.
+/// The choice of a Trash a delete needs for an account without one; or, instead, the choice
+/// to remove that account's messages of the delete for good, which is then confirmed.
 public struct TrashChoice: Hashable, Sendable {
   /// The account without a Trash.
   public let account: AccountID
@@ -72,22 +122,36 @@ public struct TrashChoice: Hashable, Sendable {
   public let mailboxes: [MailboxItem]
   /// A mailbox whose name suggests a Trash ("Trash", "Deleted Items", "Bin"), if one has.
   public let suggested: MailboxID?
+  /// How many messages of the delete belong to the account: those that removing for good,
+  /// instead of choosing a Trash, removes.
+  public let accountMessages: Int
   /// Every message of the delete.
   let messages: [MessageID]
+  /// The other accounts without a Trash whose messages the user already chose to remove for
+  /// good in this delete.
+  let removingForGood: Set<AccountID>
 
   /// What the user is asked.
   public var message: String {
     "The server of \(accountName) marks no mailbox as its Trash. Choose the mailbox that "
       + "deleted messages of this account go to; it stays this account's Trash until that "
-      + "mailbox is gone from the server."
+      + "mailbox is gone from the server. Or delete "
+      + (accountMessages == 1
+        ? "the selected message" : "the \(accountMessages) selected messages")
+      + " of this account permanently, without a Trash; the next delete asks again."
   }
 
-  init(account: AccountID, accountName: String, mailboxes: [MailboxItem], messages: [MessageID]) {
+  init(
+    account: AccountID, accountName: String, mailboxes: [MailboxItem], messages: [MessageID],
+    accountMessages: Int, removingForGood: Set<AccountID> = []
+  ) {
     self.account = account
     self.accountName = accountName
     let candidates = mailboxes.filter { $0.role != .inbox }
     self.mailboxes = candidates
     self.messages = messages
+    self.accountMessages = accountMessages
+    self.removingForGood = removingForGood
     let names = ["trash", "deleted items", "deleted messages", "deleted", "bin"]
     suggested =
       names.lazy.compactMap { name in

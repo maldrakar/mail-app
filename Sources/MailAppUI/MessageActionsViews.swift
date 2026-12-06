@@ -209,7 +209,9 @@
     var id: AccountID { choice.account }
   }
 
-  /// Asks for the Trash of an account whose server marks none, for a delete to go on.
+  /// Asks for the Trash of an account whose server marks none, for a delete to go on; or,
+  /// instead, to delete that account's messages permanently, which the removal confirmation
+  /// then asks about.
   private struct TrashChoiceView: View {
     let model: AppModel
     let choice: TrashChoiceItem
@@ -232,6 +234,12 @@
           }
         }
         HStack {
+          // Not the default: it asks to confirm removing the account's messages for good.
+          Button("Delete Permanently…", role: .destructive) {
+            let choice = choice.choice
+            Task { await model.chooseRemovalForGood(for: choice) }
+            dismiss()
+          }
           Spacer()
           Button("Cancel", role: .cancel) {
             model.cancelPrompt()
