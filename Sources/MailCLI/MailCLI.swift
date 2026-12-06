@@ -187,6 +187,13 @@ struct CommandContext: Sendable {
       in: dataDirectory, busyTimeout: environment.databaseBusyTimeout)
   }
 
+  /// Takes the data directory's lock, for a command that opened the database with
+  /// ``openDatabase()``; fails at once when another process is changing it. Keep the lock until
+  /// the command ends.
+  func lockDataDirectory() throws -> DataDirectoryLock {
+    try DataDirectory.lock(dataDirectory)
+  }
+
   func credentialStore() throws -> ObservedCredentialStore {
     ObservedCredentialStore(
       try environment.credentialStore(dataDirectory), name: CredentialStores.displayName)

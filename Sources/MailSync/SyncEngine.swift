@@ -230,17 +230,22 @@ public actor SyncEngine {
   /// The queues of the user's actions of every stored account as they stand now, for
   /// ``sendWhileRunning(_:since:)``.
   package func queueSnapshot() async throws -> QueueSnapshot {
-    var signatures: [AccountID: [Int64]] = [:]
-    for account in try await context.database.accounts() {
-      signatures[account.id] = AccountSyncer.signature(
-        of: try await context.database.pendingOperations(of: account.id))
-    }
-    return QueueSnapshot(signatures: signatures)
+    try await QueueSnapshot(of: context.database)
   }
 
   /// The queues of the stored accounts at one moment (``queueSnapshot()``).
   package struct QueueSnapshot: Sendable {
     fileprivate var signatures: [AccountID: [Int64]]
+
+    /// The queues of every account stored in `database` as they stand now.
+    package init(of database: MailDatabase) async throws {
+      var signatures: [AccountID: [Int64]] = [:]
+      for account in try await database.accounts() {
+        signatures[account.id] = AccountSyncer.signature(
+          of: try await database.pendingOperations(of: account.id))
+      }
+      self.signatures = signatures
+    }
   }
 
   /// While the engine runs, sends the queues of `accounts` that it does not sync, without

@@ -374,9 +374,35 @@ extension MailEngine {
   /// - Throws: As ``start()``: the data directory's lock is taken the same way.
   @discardableResult
   public func start(only accounts: Set<AccountID>) async throws -> Set<AccountID> {
+    try await start(only: accounts, since: nil)
+  }
+
+  /// The queues of the user's actions of every account stored in `database`, as they stand
+  /// now: for ``start(only:since:)`` in a process that takes the data directory's lock before
+  /// its engine does.
+  package static func queueSnapshot(of database: MailDatabase) async throws
+    -> SyncEngine.QueueSnapshot
+  {
+    try await SyncEngine.QueueSnapshot(of: database)
+  }
+
+  /// ``start(only:)``, for a process that took the data directory's lock before this engine
+  /// (the command-line client's `sync`, which hands it over): the queues of the accounts not
+  /// synced are sent when they hold what `snapshot` did not, so `snapshot` must be read
+  /// (``queueSnapshot(of:)``) before the process first took the lock. With `nil`, it is read
+  /// here, before the engine takes the lock.
+  @discardableResult
+  package func start(
+    only accounts: Set<AccountID>, since snapshot: SyncEngine.QueueSnapshot?
+  ) async throws -> Set<AccountID> {
     try await lifecycle.run {
       // Read before the lock is taken: what another process records after it is left to this one.
-      let before = try await sync.queueSnapshot()
+      let before: SyncEngine.QueueSnapshot
+      if let snapshot {
+        before = snapshot
+      } else {
+        before = try await sync.queueSnapshot()
+      }
       return try await whileHoldingSyncLock {
         let stored = try await database.accounts()
         let known = Set(await sync.accountIDs)
