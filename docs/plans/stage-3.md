@@ -10,11 +10,10 @@ A proposed line for the roadmap's stage 3 row (the coordinator rewrites the road
 
 Not in this stage (0027): rich text, signatures, aliases, undo send, scheduled send, S/MIME and PGP, read receipts, forwarding as an attachment, drafts on the server, `send --raw` (a whole message from standard input), splitting a message over several transactions when the server limits recipients per transaction, address completion beyond addresses in the local store, OAuth sign-in (stage 5).
 
-## Binding and proposed records
+## Binding records
 
 - Binding: 0001, 0003, 0005, 0011, 0012, 0014, 0015, 0017, 0019, 0020, 0021, 0022, 0024 and the rest of the accepted records.
-- Proposed with this plan, not binding until the owner accepts them: [0025](../decisions/0025-smtp-client.md) SMTP client, [0026](../decisions/0026-sending-mail.md) sending mail, [0027](../decisions/0027-composing-and-drafts.md) composing and drafts. Evidence: [stage-3-smtp-evaluation.md](stage-3-smtp-evaluation.md).
-- Pieces marked "before acceptance" hold under any answer to the questions below; every other piece waits for the records it names.
+- Written with this plan and accepted by the owner on 2026-12-06, so binding too: [0025](../decisions/0025-smtp-client.md) SMTP client, [0026](../decisions/0026-sending-mail.md) sending mail, [0027](../decisions/0027-composing-and-drafts.md) composing and drafts. Evidence: [stage-3-smtp-evaluation.md](stage-3-smtp-evaluation.md).
 
 ## Rules for every piece
 
@@ -29,7 +28,7 @@ Not in this stage (0027): rich text, signatures, aliases, undo send, scheduled s
 
 Homebrew Dovecot (already needed by `scripts/integration.sh`) and the system's `python3`, `nc` and `openssl`. Nothing new to install: Dovecot's submission and LMTP services come with it, and the harness's relay is standard-library Python.
 
-## Proposed bound for temporary failures (0026)
+## Bound for temporary failures (0026)
 
 Only failures the server answered count: a 4xx reply at any step, a recipient refused for now (452, or the recipient limit of piece C). A message returns to the user as a draft with the last reason once it has had at least 6 such failures and the first of them is at least 24 hours old, both counted on the sync clock; the outbox entry stores that count, the first one's time and the last error. Failures before any answer from the server (no network, connection refused or timed out, TLS not established, a timeout or a dropped connection with no reply before the end of data) never count and never return a message: it waits, retried with sync's backoff (`SyncPolicy`'s `retryBaseDelay` and `retryMaximumDelay`) for as long as it takes, and `status` and the app show it as waiting with the last error. A message returned for the recipient limit names the limit when the server's answer does, and otherwise says how many recipients were accepted. A rejected password is not a temporary failure: it holds the account until the user acts. The numbers are a starting point for G2 and its tests.
 
@@ -65,7 +64,7 @@ Pieces that run at the same time (see Order) share none of these files.
 
 - Outcome: the core writes an RFC 5322 message to a file: header fields with RFC 2047 encoded words and folding, address lists, RFC 2231 file names, quoted-printable and base64 encoders that stream, format=flowed text (RFC 3676, quote depth as a run of ">"), multipart/mixed with attachments read and encoded in chunks, Message-ID (random, the sender's domain) and Date (UTC); no header naming the app. The writer takes a transfer encoding for each text part; the default is quoted-printable for text that is not 7-bit, and attachments are base64, so nothing it writes by default needs 8BITMIME (0027). Only a non-ASCII address (one whose local part is not ASCII) is written as UTF-8 in the headers (RFC 6532), and the writer says so, since such a message needs SMTPUTF8 (0025).
 - Touches: new files in `Sources/MailContent/` and `Tests/MailContentTests/` only (no new target, so `Package.swift` is untouched).
-- Depends on: nothing. Plain text only, the header rules and UTC dates follow the proposed 0026 and 0027; if the owner answers otherwise, they are small changes here.
+- Depends on: nothing. Plain text only, the header rules and UTC dates follow 0026 and 0027.
 - Done check: `scripts/check.sh` passes, and `swift test --filter MailContentTests` includes round trips: every message written is read back by the existing parser with the same headers, text and attachment bytes, including non-ASCII names and subjects, lines starting with a dot or "From ", the 998-byte line limit, every default-written message 7-bit except the UTF-8 headers of one with a non-ASCII address (reported as needing SMTPUTF8), and a 50 MB attachment written with bounded memory (checked by the writer's buffer high-water mark, not by timing). Pass or fail.
 
 ### B2. Replies and forwards (after 0027)
@@ -182,6 +181,8 @@ Pieces that run at the same time (see Order) share none of these files.
 - Submission servers add a `Received` header with the user's IP address; the client cannot prevent it (to be listed in docs/known-limitations.md).
 
 ## Questions for the owner
+
+The owner answered all ten yes, as recommended, on 2026-12-06.
 
 1. Build our own SMTP client on SwiftNIO rather than use a library? Recommended: yes ([0025](../decisions/0025-smtp-client.md)); no library passes the checklist.
 2. When the server refuses a recipient, send to nobody rather than to the others? Recommended: yes ([0026](../decisions/0026-sending-mail.md)): refused for good, the message returns as a draft naming the address, since a partial send followed by a corrected resend would give the others a duplicate. Refused for now, it is retried, but not for ever: after the bound above, which counts only failures the server answered, the message returns to the user. This includes a server that takes fewer recipients per transaction than the message has (452, or 552 after a recipient was accepted): such a message cannot be sent in this stage and comes back naming the limit, or how many recipients were accepted, because splitting it over several transactions is left out (0027). Being offline never counts: a message that cannot reach the server waits, shown with the last error, for as long as it takes.

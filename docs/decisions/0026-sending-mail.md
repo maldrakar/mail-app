@@ -1,6 +1,6 @@
 # 0026. Sending mail: outbox, outcome, Sent copy, identity
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-06
 
 ## Context
