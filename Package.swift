@@ -316,6 +316,13 @@ let package = Package(
       ],
       swiftSettings: strictSettings
     ),
+    // Run only by scripts/integration.sh, against the local test server's submission service
+    // (skipped without it).
+    .testTarget(
+      name: "MailSMTPIntegrationTests",
+      dependencies: ["MailSMTP"],
+      swiftSettings: strictSettings
+    ),
     .testTarget(
       name: "MailTransportTests",
       dependencies: [

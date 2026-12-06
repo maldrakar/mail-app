@@ -217,6 +217,66 @@ if grep -q 'skipped' "$WORK/swift-cli.log"; then
   fail "MailCLIIntegrationTests were skipped although the server is running"
 fi
 
+# The SMTP client, after every suite that reads bob's INBOX: it delivers messages there. Their
+# subjects start with MAIL_TEST_SMTP_MARKER; the Python check below finds which arrived.
+log "Swift: MailSMTPIntegrationTests (the SMTP client on the plaintext, implicit-TLS and STARTTLS" \
+  "ports), then which of its messages arrived in bob's INBOX"
+MAIL_TEST_SMTP_MARKER="swift-smtp-$$-$RANDOM"
+export MAIL_TEST_SMTP_MARKER
+swift test --filter MailSMTPIntegrationTests 2>&1 | tee "$WORK/swift-smtp.log" ||
+  fail "MailSMTPIntegrationTests failed (output above)"
+grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-smtp.log" | grep -q '^✔' ||
+  fail "MailSMTPIntegrationTests did not report a passing run"
+if grep -q 'skipped' "$WORK/swift-smtp.log"; then
+  fail "MailSMTPIntegrationTests were skipped although the server is running"
+fi
+python3 -I - >"$WORK/swift-smtp-arrival.log" 2>&1 <<'PY' ||
+import imaplib
+import os
+import sys
+
+env = os.environ
+MARKER = env["MAIL_TEST_SMTP_MARKER"]
+# The body the Swift tests send (integrationBody), as it must arrive.
+BODY = (
+    b"First line.\r\n.A line starting with a dot\r\n..Two dots\r\n.\r\n"
+    b"K\xc3\xa4se, \xe2\x82\xac and \xe6\x97\xa5\xe6\x9c\xac: an 8-bit line\r\nLast line.\r\n"
+)
+
+
+def check(condition, what):
+    if not condition:
+        sys.exit("FAIL: " + what)
+
+
+imap = imaplib.IMAP4(env["MAIL_TEST_IMAP_HOST"], int(env["MAIL_TEST_IMAP_PORT"]), timeout=30)
+imap.login(env["MAIL_TEST_USER2"], env["MAIL_TEST_PASSWORD2"])
+imap.select("INBOX", readonly=True)
+
+
+def find(subject):
+    status, data = imap.uid("SEARCH", None, "HEADER", "Subject", '"%s"' % subject)
+    check(status == "OK", "SEARCH failed: %r" % data)
+    return [uid for uid in data[0].split()]
+
+
+for port in ("plain", "tls", "startTLS"):
+    subject = "%s-%s" % (MARKER, port)
+    # SEARCH HEADER matches substrings: "...-tls" would also match "...-startTLS".
+    uids = [uid for uid in find(subject)
+            if imap.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")[1][0][1].strip()
+            == b"Subject: " + subject.encode()]
+    check(len(uids) == 1, "%s: expected one message in bob's INBOX, found %d" % (subject, len(uids)))
+    status, data = imap.uid("FETCH", uids[0], "(BODY.PEEK[TEXT])")
+    check(status == "OK" and data[0][1] == BODY, "%s: body differs: %r" % (subject, data))
+for suffix in ("unknown", "oversized", "oversized-declared-small"):
+    check(not find("%s-%s" % (MARKER, suffix)), "the %s message arrived" % suffix)
+imap.logout()
+print("ok: the SMTP client's messages arrived in bob's INBOX intact, the refused ones did not")
+PY
+  fail "the SMTP client's messages: $(cat "$WORK/swift-smtp-arrival.log")"
+cat "$WORK/swift-smtp-arrival.log"
+
 # Submission, last: it delivers messages to bob's INBOX, which the Swift suites above must not see.
 # Python's smtplib and imaplib only (standard library); see the top of mail-test-server.sh for the
 # behaviour checked here.
