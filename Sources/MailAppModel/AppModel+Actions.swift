@@ -97,7 +97,8 @@ extension AppModel {
   /// The user confirmed a removal that ``prompt`` asked about: removes for good its messages
   /// in the Trash and those of accounts without a Trash, and moves the others of the same
   /// delete to the Trash. Only this model makes a confirmation, so only one the user was asked
-  /// about can be confirmed. A message that reached the Trash since is asked about again.
+  /// about can be confirmed. A message that reached the Trash since is asked about again,
+  /// unless the confirmation named it.
   public func confirmRemoval(_ confirmation: RemovalConfirmation) async {
     if prompt == .confirmRemoval(confirmation) { prompt = nil }
     await delete(
@@ -144,8 +145,9 @@ extension AppModel {
   /// accounts whose messages the user chose to remove for good instead), or when the messages
   /// it would remove for good are not all confirmed. The messages that move to the Trash, the
   /// confirmed ones in the Trash and the confirmed ones without a Trash are recorded apart, in
-  /// that order, so that a message that reached the Trash after the user was asked is never
-  /// removed with them: the engine refuses it, and it is asked about.
+  /// that order, so that a message that reached the Trash after the user was asked is not
+  /// removed with them unless the confirmation named it: the engine refuses it, and it is
+  /// asked about.
   ///
   /// A message that a delete under way is carrying out is left to it (Delete chosen twice
   /// quickly): deleting it again would find it in the Trash already, and ask to remove it for
