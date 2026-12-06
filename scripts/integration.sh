@@ -223,6 +223,7 @@ fi
 log "Submission: send to bob over the plaintext, implicit-TLS and STARTTLS ports and with BDAT;" \
   "a wrong password, an unknown recipient and an oversized message are refused"
 python3 -I - "submission-$$-$RANDOM" >"$WORK/submission.log" 2>&1 <<'PY' ||
+import base64
 import imaplib
 import os
 import smtplib
@@ -314,6 +315,31 @@ session.quit()
 sent.append(subject)
 print("ok: sent with BDAT")
 
+# STARTTLS resets the session (RFC 3207 4.2): until EHLO comes again, AUTH, MAIL and a second
+# STARTTLS are refused; after it the same session works. Its message has a line of 65,536 bytes
+# followed by a dot, which the relay and the STARTTLS front read in pieces: the dot must not end
+# the data.
+# (SEARCH matches substrings: no subject may contain another.)
+subject = "%s-reset" % MARKER
+long_body = BODY + b"x" * 65536 + b".\r\n" + b"After the long line.\r\n"
+session = smtplib.SMTP(HOST, PORTS["starttls"], timeout=30)
+session.ehlo("[127.0.0.1]")
+check(session.starttls(context=TLS)[0] == 220, "starttls-reset: STARTTLS refused")
+plain = base64.b64encode(("\0%s\0%s" % (USER, PASSWORD)).encode("utf-8")).decode("ascii")
+for line in ("AUTH PLAIN " + plain, "MAIL FROM:<%s>" % SENDER, "STARTTLS"):
+    code, reply = session.docmd(line)
+    check(code == 503, "starttls-reset: %s before the new EHLO: expected 503, got %d %r"
+          % (line.split()[0], code, reply))
+code, reply = session.ehlo("[127.0.0.1]")
+check(code == 250 and session.has_extn("auth"), "starttls-reset: EHLO after TLS: %r" % reply)
+code, reply = session.docmd("STARTTLS")
+check(code == 503, "starttls-reset: second STARTTLS: expected 503, got %d %r" % (code, reply))
+session.login(USER, PASSWORD)
+refused = session.sendmail(SENDER, [RECIPIENT], message(subject, long_body), ["BODY=8BITMIME"])
+check(not refused, "starttls-reset: recipient refused: %r" % refused)
+session.quit()
+print("ok: after STARTTLS, AUTH, MAIL and STARTTLS are refused until EHLO; then the session works")
+
 # Refusals.
 session = connect("plain")
 session.user, session.password = USER, PASSWORD + "-wrong"
@@ -372,6 +398,10 @@ for subject in sent:
     status, data = imap.uid("FETCH", uids[0], "(BODY.PEEK[TEXT])")
     check(status == "OK", "FETCH failed: %r" % data)
     check(data[0][1] == BODY, "%s: body differs: %r" % (subject, data[0][1]))
+uids = find("%s-reset" % MARKER)
+check(len(uids) == 1, "the message with the long line: expected one, found %d" % len(uids))
+status, data = imap.uid("FETCH", uids[0], "(BODY.PEEK[TEXT])")
+check(status == "OK" and data[0][1] == long_body, "the message with the long line differs")
 check(len(find("%s-largest" % MARKER)) == 1, "the largest allowed message did not arrive")
 check(not find("%s-oversized" % MARKER), "the oversized message arrived")
 imap.logout()

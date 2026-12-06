@@ -18,7 +18,8 @@
 #     scripts/mail-test-tls-proxy.py, one instance each;
 #   - SMTP with STARTTLS (as on port 587) goes through the starttls mode of
 #     scripts/mail-test-smtp-relay.py, an SMTP-aware front that offers STARTTLS, refuses AUTH and
-#     everything but EHLO, HELO, NOOP, RSET and QUIT before TLS, and then forwards bytes.
+#     everything but EHLO, HELO, NOOP, RSET and QUIT before TLS, requires and checks a new EHLO
+#     (or HELO) after the handshake, refuses a second STARTTLS, and passes everything else on.
 # All three use the same per-run certificate. The harness does NOT exercise:
 #   - IMAP STARTTLS (nothing advertises it);
 #   - LOGINDISABLED, or anything else that depends on Dovecot knowing the session is TLS (Dovecot
@@ -29,14 +30,18 @@
 #
 # Submission: Dovecot's submission service needs a relay host; it forwards every message to the
 # relay mode of scripts/mail-test-smtp-relay.py, which hands it to Dovecot's LMTP service (Unix
-# socket run/lmtp), which stores it in the recipient's INBOX. Behaviour observed with Dovecot 2.4.3
-# (scripts/integration.sh checks the starred items):
+# socket run/lmtp), which stores it in the recipient's INBOX. Behaviour observed with Homebrew's
+# Dovecot 2.4.3 only; CI installs whatever version Homebrew ships, so details (reply texts, the
+# capability list) may differ there (scripts/integration.sh checks the starred items):
 #   - EHLO with any argument, including `EHLO [127.0.0.1]`*, is accepted. The plaintext and
 #     implicit-TLS ports offer 8BITMIME*, AUTH PLAIN LOGIN*, BURL imap, CHUNKING*,
 #     ENHANCEDSTATUSCODES*, PIPELINING and SIZE <MAIL_TEST_SMTP_MAX_SIZE>*. Not offered: SMTPUTF8
 #     (Homebrew's Dovecot is built without --enable-experimental-mail-utf8, which it needs), DSN,
 #     STARTTLS. The STARTTLS port offers the same plus STARTTLS and minus AUTH before TLS*, and the
-#     same as the others after TLS* (where the client sends EHLO again, as it must).
+#     same as the others after TLS*. Before TLS it answers everything but EHLO, HELO, NOOP, RSET,
+#     QUIT and STARTTLS with 530 5.7.0. After the handshake the client must send EHLO again:
+#     until it does, everything but EHLO, HELO, NOOP, RSET and QUIT is refused with 503 5.5.1*.
+#     A second STARTTLS is refused with 503 5.5.1*.
 #   - AUTH works without TLS on the plaintext port (localhost). A wrong password is refused at
 #     AUTH with 535 5.7.8*, after Dovecot's failure delay (about 2 s). MAIL before AUTH: 530 5.7.0.
 #   - The sender address is not checked against the logged-in user.
@@ -48,8 +53,12 @@
 #     header) is accepted*. A larger one is refused with 552 5.2.3: at MAIL when the client declares
 #     it with SIZE=*, otherwise after the data's final dot*.
 #   - DATA and BDAT (CHUNKING) both work*; the message body arrives byte for byte*, including
-#     8-bit lines and lines starting with a dot. Delivery adds Return-Path, Delivered-To and two
-#     Received headers at the top.
+#     8-bit lines, lines starting with a dot and lines longer than 64 KiB*. Delivery adds
+#     Return-Path, Delivered-To and two Received headers at the top.
+#   - Unlike a real server: when a message has several recipients and LMTP fails to store it for
+#     one of them after the data (a full or unwritable mailbox), the whole message is answered
+#     with that recipient's error although the others already have it, so a client that retries
+#     on a 4xx reply delivers duplicates to them. A real server answers per recipient or bounces.
 #
 # Usage:
 #   [MAIL_TEST_SMTP_MAX_SIZE=bytes] scripts/mail-test-server.sh start
