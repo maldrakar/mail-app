@@ -697,6 +697,81 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// A delete carried out in parts whose last part fails (sync dropped the message of the
+  /// account without a Trash just before it): the earlier parts stay done, and the failure says
+  /// what was done and what was not, instead of "Nothing was changed.".
+  @Test func aDeleteThatFailsAfterAnEarlierPartSaysWhatWasDone() async throws {
+    var index = 0
+    let fixture = try await synced(["imap.one.test", "imap.two.test"]) { server in
+      if index == 0 { server.deleteMailbox("Trash") } else { server.appendMessages(1, to: "Trash") }
+      index += 1
+    }
+    let model = fixture.model
+    let (one, two) = (fixture.accounts[0], fixture.accounts[1])
+    let (serverOne, serverTwo) = (fixture.servers[0], fixture.servers[1])
+    await until { (try? mailbox(model, two, "Trash").totalCount) == 1 }
+    let inTrash = try #require(try await select(model, two, "Trash").messages.first?.id)
+    let outside = try #require(try await select(model, two, "Inbox").messages.first?.id)
+    let list = try await select(model, one, "Inbox")
+    let withoutTrash = try #require(list.messages.first { $0.header.subject == "Message 1" }).id
+    model.selectMessages([withoutTrash])
+    await settled(model)
+    // The message without a Trash is deleted on its server, and sync drops it, after the moves
+    // and removals in the Trash were recorded and before its removal reaches the engine.
+    var engine = try #require(model.actionEngine)
+    let removeForGood = engine.removeForGood
+    let clock = servers.clock
+    engine.removeForGood = { @MainActor ids in
+      serverOne.remove(MessageUIDSet(uids: [1]), from: "INBOX")
+      clock.advance(by: SyncPolicy().periodicInterval)
+      await until { model.mailboxes[one.id]?.first { $0.name == "Inbox" }?.totalCount == 2 }
+      return try await removeForGood(ids)
+    }
+    model.actionEngine = engine
+    fixture.recorder.clear()
+
+    await model.delete([withoutTrash, outside, inTrash])
+    guard case .chooseTrash(let choice) = model.prompt else {
+      Issue.record("no choice asked: \(String(describing: model.prompt))")
+      return
+    }
+    await model.chooseRemovalForGood(for: choice)
+    guard case .confirmRemoval(let confirmation) = model.prompt else {
+      Issue.record("no confirmation: \(String(describing: model.prompt))")
+      return
+    }
+    await model.confirmRemoval(confirmation)
+    #expect(
+      fixture.recorder.commands == [
+        .delete([outside], confirmingRemoval: false), .delete([inTrash], confirmingRemoval: true),
+        .removeForGood([withoutTrash]),
+      ])
+    #expect(
+      model.actionFailure
+        == "Deleting could not be done: a message is no longer here (it was deleted or moved "
+        + "meanwhile). Of these 3 messages, 1 was moved to the Trash, 1 was removed for good and "
+        + "1 was not changed.")
+    #expect(model.prompt == nil)
+    #expect(model.actionsUnderWay == 0)
+    #expect(model.messagesBeingDeleted.isEmpty)
+    // The list no longer shows the message sync dropped; the selection keeps it, as it keeps
+    // any message that left the list.
+    #expect(list.messages.count == 2)
+    #expect(!list.messages.contains { $0.id == withoutTrash })
+    #expect(list.selectedIDs == [withoutTrash])
+    // The parts recorded stay done, and are sent.
+    await until {
+      (try? mailbox(model, two, "Inbox").totalCount) == 2
+        && (try? mailbox(model, two, "Trash").totalCount) == 1
+    }
+    await eventually {
+      serverTwo.uids(in: "INBOX").count == 2 && serverTwo.uids(in: "Trash").count == 1
+        && serverTwo.header(uid: 1, in: "Trash") == nil
+    }
+    #expect(model.undoneActions.isEmpty)
+    await model.stopSync()
+  }
+
   /// A Trash chosen while the server marks one (chosen before the server marked it, say) does
   /// not count: a message in the chosen mailbox is not in the Trash, so deleting it moves it to
   /// the marked Trash without asking to remove it for good.

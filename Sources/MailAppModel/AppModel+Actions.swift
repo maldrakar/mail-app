@@ -150,6 +150,9 @@ extension AppModel {
   /// A message that a delete under way is carrying out is left to it (Delete chosen twice
   /// quickly): deleting it again would find it in the Trash already, and ask to remove it for
   /// good.
+  ///
+  /// When a step fails after an earlier one was recorded, ``actionFailure`` says how many
+  /// messages were moved to the Trash, how many removed for good and how many not changed.
   private func delete(
     _ ids: [MessageID], confirmed: Set<MessageID>, removingForGood: Set<AccountID>
   ) async {
@@ -166,6 +169,8 @@ extension AppModel {
       messagesBeingDeleted.subtract(ids)
     }
     var remaining = ids
+    // The messages that steps already recorded moved to the Trash, and removed for good.
+    var (moved, removed) = (0, 0)
     // The engine checks again in the transaction that records; a message that moved to or
     // from the Trash, or a Trash that was forgotten, in between is planned again.
     for _ in 0..<3 {
@@ -173,7 +178,7 @@ extension AppModel {
       do {
         plan = try await deletePlan(remaining, removingForGood: removingForGood, engine: engine)
       } catch {
-        actionFailure = Self.failure("Deleting", remaining.count, error)
+        actionFailure = Self.deleteFailure(error, moved: moved, removed: removed, remaining.count)
         return
       }
       if let choice = plan.choice {
@@ -191,11 +196,13 @@ extension AppModel {
       do {
         if !moving.isEmpty {
           _ = try await engine.delete(moving, false)
+          moved += moving.count
           deselect(moving)
           remaining.removeAll { moving.contains($0) }
         }
         if !confirmation.inTrash.isEmpty {
           _ = try await engine.delete(confirmation.inTrash, true)
+          removed += confirmation.inTrash.count
           deselect(confirmation.inTrash)
           remaining.removeAll { confirmation.inTrash.contains($0) }
         }
@@ -207,11 +214,14 @@ extension AppModel {
       } catch is MessageDeletionError {
         continue
       } catch {
-        actionFailure = Self.failure("Deleting", remaining.count, error)
+        actionFailure = Self.deleteFailure(error, moved: moved, removed: removed, remaining.count)
         return
       }
     }
-    actionFailure = "Deleting could not be done: the messages kept moving meanwhile. Try again."
+    let done = Self.deleteOutcome(moved: moved, removed: removed, unchanged: remaining.count)
+    actionFailure =
+      "Deleting could not be done: the messages kept moving meanwhile. "
+      + (done.map { "\($0) " } ?? "") + "Try again."
   }
 
   /// What a delete of `ids` does, from the store as it is now: either a Trash to ask for, or
@@ -361,21 +371,53 @@ extension AppModel {
     return nil
   }
 
-  /// "Marking as read could not be done: the message is no longer here (...)."
-  static func failure(_ name: String, _ count: Int, _ error: any Error) -> String {
+  /// "Marking as read could not be done: the message is no longer here (...)." With `done`
+  /// (what an action recorded in part changed), that instead of "Nothing was changed.".
+  static func failure(
+    _ name: String, _ count: Int, _ error: any Error, done: String? = nil
+  ) -> String {
+    let changed = done ?? "Nothing was changed."
     switch error {
     case MailStoreError.messageNotFound:
       return
         "\(name) could not be done: "
         + (count == 1 ? "the message is" : "a message is")
-        + " no longer here (it was deleted or moved meanwhile). Nothing was changed."
+        + " no longer here (it was deleted or moved meanwhile). \(changed)"
     case MailStoreError.mailboxNotFound:
-      return "\(name) could not be done: the mailbox is no longer there. Nothing was changed."
+      return "\(name) could not be done: the mailbox is no longer there. \(changed)"
     case let error as MessageDeletionError where error.kind == .noTrash:
-      return "\(name) could not be done: the account has no Trash. Nothing was changed."
+      return "\(name) could not be done: the account has no Trash. \(changed)"
     default:
-      return "\(name) could not be done. \(failureDetail(error))"
+      return "\(name) could not be done. \(failureDetail(error))" + (done.map { " \($0)" } ?? "")
     }
+  }
+
+  /// Why a delete failed, after earlier steps of it moved `moved` messages to the Trash and
+  /// removed `removed` for good, with `unchanged` messages left as they were.
+  private static func deleteFailure(
+    _ error: any Error, moved: Int, removed: Int, _ unchanged: Int
+  ) -> String {
+    guard let done = deleteOutcome(moved: moved, removed: removed, unchanged: unchanged) else {
+      return failure("Deleting", unchanged, error)
+    }
+    return failure("Deleting", moved + removed + unchanged, error, done: done)
+  }
+
+  /// "Of these 3 messages, 1 was moved to the Trash, 1 was removed for good and 1 was not
+  /// changed."; `nil` when nothing was recorded.
+  private static func deleteOutcome(moved: Int, removed: Int, unchanged: Int) -> String? {
+    guard moved + removed > 0 else { return nil }
+    func count(_ count: Int, _ what: String) -> String {
+      "\(count) \(count == 1 ? "was" : "were") \(what)"
+    }
+    var parts: [String] = []
+    if moved > 0 { parts.append(count(moved, "moved to the Trash")) }
+    if removed > 0 { parts.append(count(removed, "removed for good")) }
+    if unchanged > 0 { parts.append(count(unchanged, "not changed")) }
+    let list =
+      parts.count == 1
+      ? parts[0] : parts.dropLast().joined(separator: ", ") + " and " + parts[parts.count - 1]
+    return "Of these \(moved + removed + unchanged) messages, \(list)."
   }
 
   private static func failureDetail(_ error: any Error) -> String {
