@@ -648,6 +648,37 @@ func parse(_ data: Data, limits: MessageParser.Limits = .init()) -> ReadableMess
     #expect(parsed.cc.isEmpty)
   }
 
+  @Test func quotedLocalPartsKeepTheirWhiteSpace() {
+    func addresses(_ field: String) -> [EmailAddress] {
+      AddressList.parse(Array(field.utf8), additional: nil)
+    }
+    // White space inside a quoted local part is part of the address.
+    #expect(
+      addresses(#"John <"john doe"@example.com>"#)
+        == [EmailAddress(name: "John", address: "john doe@example.com")])
+    #expect(
+      addresses(#""john  doe"@example.com"#) == [EmailAddress(address: "john  doe@example.com")])
+    // A quoted-pair inside it is the character itself; the quotes and backslashes go.
+    #expect(addresses(#"<"a\"b c"@example.com>"#) == [EmailAddress(address: #"a"b c@example.com"#)])
+    #expect(addresses(#""a\\b"@example.com"#) == [EmailAddress(address: #"a\b@example.com"#)])
+    // A comma inside it does not end the entry.
+    #expect(
+      addresses(#""doe, john"@example.com, Two <two@example.com>"#)
+        == [
+          EmailAddress(address: "doe, john@example.com"),
+          EmailAddress(name: "Two", address: "two@example.com"),
+        ])
+    // White space outside quotes is still removed, around the @ too.
+    #expect(addresses("<john @ example.com>") == [EmailAddress(address: "john@example.com")])
+    #expect(
+      addresses(#"Name < "john doe" @ example . com >"#)
+        == [EmailAddress(name: "Name", address: "john doe@example.com")])
+    #expect(addresses("john @ example.com") == [])
+    // Words without an address are still a name, not an address, quoted or not.
+    #expect(addresses(#""John Doe""#) == [])
+    #expect(addresses("John Doe") == [])
+  }
+
   @Test func digestPartsDefaultToMessages() throws {
     let parsed = parse(
       message(
