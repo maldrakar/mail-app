@@ -259,6 +259,16 @@ private struct NoCredentialStore: CredentialStore {
   func deleteSecret(for account: AccountID) async throws {
     throw CLIError(.failed, "This command does not delete passwords.")
   }
+
+  func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? { nil }
+
+  func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    throw CLIError(.failed, "This command does not store passwords.")
+  }
+
+  func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+    throw CLIError(.failed, "This command does not delete passwords.")
+  }
 }
 
 /// Finding the accounts a command is about.

@@ -23,14 +23,7 @@ final class ObservedCredentialStore: CredentialStore {
   }
 
   func secret(for account: AccountID) async throws -> AccountSecret? {
-    do {
-      let secret = try await base.secret(for: account)
-      failures.withLock { _ = $0.removeValue(forKey: account) }
-      return secret
-    } catch let error as CredentialStoreError {
-      failures.withLock { $0[account] = error }
-      throw error
-    }
+    try await observed(account) { try await base.secret(for: account) }
   }
 
   func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
@@ -41,7 +34,34 @@ final class ObservedCredentialStore: CredentialStore {
     try await base.deleteSecret(for: account)
   }
 
-  /// The last failure reading the secret of `account`, if the last read failed.
+  func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
+    try await observed(account) { try await base.separateOutgoingSecret(for: account) }
+  }
+
+  func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    try await base.setSeparateOutgoingSecret(secret, for: account)
+  }
+
+  func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+    try await base.deleteSeparateOutgoingSecret(for: account)
+  }
+
+  /// Reads one of the secrets of `account`, remembering whether the read failed.
+  private func observed(
+    _ account: AccountID, _ read: () async throws -> AccountSecret?
+  ) async throws -> AccountSecret? {
+    do {
+      let secret = try await read()
+      failures.withLock { _ = $0.removeValue(forKey: account) }
+      return secret
+    } catch let error as CredentialStoreError {
+      failures.withLock { $0[account] = error }
+      throw error
+    }
+  }
+
+  /// The last failure reading a secret of `account` (its secret or its separate outgoing
+  /// secret), if the last read failed.
   func failure(for account: AccountID) -> CredentialStoreError? {
     failures.withLock { $0[account] }
   }

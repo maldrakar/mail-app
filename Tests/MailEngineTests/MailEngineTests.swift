@@ -116,6 +116,22 @@ final class ScriptedCredentialStore: CredentialStore {
     }
     try await stored.deleteSecret(for: account)
   }
+
+  func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
+    try await stored.separateOutgoingSecret(for: account)
+  }
+
+  func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    if failures.withLock({ $0.set }) { throw CredentialStoreError.temporarilyUnavailable("locked") }
+    try await stored.setSeparateOutgoingSecret(secret, for: account)
+  }
+
+  func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+    if failures.withLock({ $0.delete }) {
+      throw CredentialStoreError.temporarilyUnavailable("locked")
+    }
+    try await stored.deleteSeparateOutgoingSecret(for: account)
+  }
 }
 
 final class Flag: Sendable {

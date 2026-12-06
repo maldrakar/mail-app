@@ -51,8 +51,40 @@
     }
 
     func secret(for account: AccountID) async throws -> AccountSecret? {
+      try secret(at: account.description)
+    }
+
+    func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+      try setSecret(secret, at: account.description)
+    }
+
+    func deleteSecret(for account: AccountID) async throws {
+      try deleteSecrets(at: [Self.outgoingKey(account), account.description])
+    }
+
+    func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
+      try secret(at: Self.outgoingKey(account))
+    }
+
+    func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID)
+      async throws
+    {
+      try setSecret(secret, at: Self.outgoingKey(account))
+    }
+
+    func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
+      try deleteSecrets(at: [Self.outgoingKey(account)])
+    }
+
+    /// The file's key for the account's separate outgoing secret, beside its secret under its
+    /// identifier (as the Keychain store keeps them).
+    private static func outgoingKey(_ account: AccountID) -> String {
+      account.description + "/outgoing"
+    }
+
+    private func secret(at key: String) throws -> AccountSecret? {
       try lock.withLock { _ in
-        guard let encoded = try read()[account.description] else { return nil }
+        guard let encoded = try read()[key] else { return nil }
         guard let data = Data(base64Encoded: encoded),
           let secret = AccountSecret(keychainData: data)
         else { throw CredentialStoreError.unreadableItem("not a stored secret") }
@@ -60,18 +92,19 @@
       }
     }
 
-    func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
+    private func setSecret(_ secret: AccountSecret, at key: String) throws {
       try lock.withLock { _ in
         var items = try read()
-        items[account.description] = secret.keychainData().base64EncodedString()
+        items[key] = secret.keychainData().base64EncodedString()
         try write(items)
       }
     }
 
-    func deleteSecret(for account: AccountID) async throws {
+    private func deleteSecrets(at keys: [String]) throws {
       try lock.withLock { _ in
         var items = try read()
-        guard items.removeValue(forKey: account.description) != nil else { return }
+        let removed = keys.filter { items.removeValue(forKey: $0) != nil }
+        guard !removed.isEmpty else { return }
         try write(items)
       }
     }
