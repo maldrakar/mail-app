@@ -314,8 +314,11 @@ extension AccountSyncer {
           }
           return true
         }
-        // Settings or a server that cannot work now: the next pass reports it.
+        // Settings or a server that cannot work now: the next pass reports it. Kept for the
+        // status meanwhile (an account that is only sent for has no pass to report it).
         operationsRequested = false
+        operationIssue = issue
+        await publishOperations()
       }
     } catch {
       // Cancelled: the loop ends.
@@ -336,15 +339,25 @@ extension AccountSyncer {
     // after the run would count an action recorded meanwhile by another process as seen, and
     // the check (``checkForNewOperations()``) would not find it.
     var left: [Int64]?
+    // The queue this attempt set out to send.
+    let attempted = try? await queueSignature()
     do {
       left = try await sendQueue()
       operationRetryAttempt = 0
       operationRetryAt = nil
       operationIssue = nil
     } catch {
-      if Task.isCancelled || error is CancellationError || error is SimulatedCrash
-        || error is AccountFailure
-      {
+      if Task.isCancelled || error is CancellationError || error is SimulatedCrash {
+        await publishOperations()
+        throw error
+      }
+      if error is AccountFailure {
+        // No session (the server cannot be reached, or refuses to sign in), or the server needs
+        // the user: the queue as this attempt found it counts as tried, so neither the check
+        // nor the last look (``sendWhatWasRecordedSinceLastRun()``) signs in again for it. A
+        // failure that may pass is tried again after its backoff; a queue that changes (a new
+        // action), an update of the account or the next pass tries it once more.
+        if let attempted { lastQueueSignature = attempted }
         await publishOperations()
         throw error
       }
@@ -398,9 +411,11 @@ extension AccountSyncer {
   /// The last look, once the account's task has stopped (see
   /// ``SyncEngine/stop(sendingLeftOperations:)``): sends the queue once, outside the loop, when
   /// it holds operations the last run did not leave in it (actions another process recorded
-  /// and left to this one since). A queue the last run left as it is (an operation waiting for
-  /// a server that does not answer, or for a move's turn) is not touched, and neither is an
-  /// account held for the user (a rejected password): no sign-in that would fail again.
+  /// and left to this one since). A queue the last attempt left as it is, whether it sent or
+  /// failed (an operation waiting for a server that does not answer or cannot be reached, or
+  /// for a move's turn), is not touched, and neither is an account held for the user (a
+  /// rejected password): no sign-in that would fail again. With nothing new, it costs one read
+  /// of the store.
   func sendWhatWasRecordedSinceLastRun() async {
     guard !isRunning, heldIssue == nil, !Task.isCancelled,
       let signature = try? await queueSignature(),

@@ -417,8 +417,11 @@ actor AccountSyncer {
   /// queue every ``SyncPolicy/pendingOperationCheckInterval`` and sends it when it holds
   /// operations the last look or send did not leave in it (actions another process recorded
   /// and left to this one), sends at once when asked to (``sendSoon()``), and tries again after
-  /// the usual backoff after a failure that may pass. A sign-in failure that needs the user
-  /// holds it, as in sync, until the account is updated. It holds no connection while it waits.
+  /// the usual backoff after a failure that may pass. A failure to sign in that a retry makes
+  /// worse (a rejected password) holds it, as in sync, until the account is updated; after any
+  /// other failure to open a session that cannot pass by itself (credentials missing, a server
+  /// that refuses), the queue is not tried again until it changes (a new action) or the account
+  /// is updated. It holds no connection while it waits.
   private func runSendingOnly(_ generation: UInt64) async {
     while !Task.isCancelled {
       if consumeTrigger() {

@@ -285,6 +285,70 @@ struct ActionCommandTests {
     #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 0)
   }
 
+  /// How many sessions `server` opened after its first `since` calls.
+  private func sessionsOpened(_ server: FakeMailServer, since: Int) -> Int {
+    server.calls.dropFirst(since).filter { $0 == .openSession }.count
+  }
+
+  /// A watch that sends another account's queue, whose server refuses the session for a reason
+  /// that does not pass by itself, tries it once: not again at each look at the queue.
+  @Test func aWatchTriesAnotherAccountsQueueOnceWhenItsServerRefuses() async throws {
+    let alice = server()
+    let bob = server()
+    let harness = try await synced(["alice@example.test": alice, "bob@example.test": bob])
+    let id = try #require(try await ids(harness, "bob@example.test")["Message 1"])
+    let output = CapturedOutput()
+    let watch = Task {
+      await harness.run(
+        ["sync", "--watch", "--account", "alice@example.test", "--json"], output: output)
+    }
+    await output.waitFor("\"type\":\"pass\"")
+    await harness.clock.waitForSleepers(2)
+    try #require(harness.clock.sleeperDeadlines.count == 2, "No task sends Bob's queue")
+    let mark = Task { await harness.run(["mark", "--flagged", id]) }
+    await harness.clock.waitForSleepers(3)
+    harness.clock.advance(by: .seconds(3))
+    #expect(await mark.value.status == 0)
+    for _ in 1...20 {
+      bob.failNext(
+        .openSession, with: MailProviderError(.permanent, "the server refuses", sessionEnded: true))
+    }
+    let callsBefore = bob.calls.count
+
+    // The next look tries Bob's queue; the six after it do not.
+    harness.clock.advance(by: .seconds(2))
+    await harness.clock.waitForSleepers(2)
+    for _ in 1...6 {
+      harness.clock.advance(by: .seconds(5))
+      await harness.clock.waitForSleepers(2)
+    }
+    #expect(sessionsOpened(bob, since: callsBefore) == 1, "\(bob.calls)")
+    harness.interrupt()
+    #expect(await watch.value.status == 0)
+    #expect(!wrote(bob))
+    #expect(try await operations(harness)["bob@example.test"]?["pending"] as? Int == 1)
+  }
+
+  /// A one-pass `sync` whose send before the pass cannot reach the server does not try again
+  /// in its last look: nothing was recorded since that attempt.
+  @Test func aOnePassSyncTriesAQueueOnceWhenTheServerCannotBeReached() async throws {
+    let alice = server()
+    let harness = try await synced(["alice@example.test": alice])
+    let id = try #require(try await ids(harness, "alice@example.test")["Message 1"])
+    #expect(try await runWhileLocked(harness, ["mark", "--read", id]).status == 0)
+    for _ in 1...3 {
+      alice.failNext(
+        .openSession,
+        with: MailProviderError(.transient, "could not connect", sessionEnded: true))
+    }
+    let callsBefore = alice.calls.count
+
+    let result = await harness.run(["sync"])
+    #expect(result.status == 1, "\(result.errors)")
+    #expect(sessionsOpened(alice, since: callsBefore) == 1, "\(alice.calls)")
+    #expect(try await operations(harness)["alice@example.test"]?["pending"] as? Int == 1)
+  }
+
   // MARK: Failures
 
   @Test func anUnknownMessageIDRecordsNothing() async throws {
