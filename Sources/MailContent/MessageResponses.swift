@@ -13,12 +13,18 @@ import MailModel
 ///   (``replySubject(_:)``, ``forwardSubject(_:)``).
 /// - A reply's In-Reply-To and References follow RFC 5322 3.6.4; a forward has neither.
 /// - A reply quotes the original's text one level deeper below an attribution line
-///   (``attribution(sender:date:zoneOffsetMinutes:)``); a forward puts a header block of the
-///   original above its text, unquoted, and attaches its attachments again.
+///   (``attribution(sender:date:zoneOffsetMinutes:wording:)``); a forward puts a header block of
+///   the original above its text, unquoted, and attaches its attachments again.
 ///
 /// The text the user writes goes above the quote or the forwarded message, after one empty line.
-/// Dates in the text are written in English, in the zone given (UTC by default, so that the
-/// text does not tell where the user is), the same on every platform.
+/// The attribution line and the forward's header block are worded by a ``Wording`` (English by
+/// default); dates in them are written in English, in the zone given (UTC by default, so that
+/// the text does not tell where the user is), the same on every platform.
+///
+/// Text copied from the original's header into the reply (the subject, display names, the
+/// attribution line, the header block) has each run of line breaks and other control
+/// characters replaced by one space (``singleLine(_:)``), so that a decoded header cannot make
+/// a reply that cannot be written.
 public enum MessageResponses {
   /// A reply to `original` from `identity` (the account's address and display name), dated
   /// `date`, with `text` above the quote.
@@ -27,12 +33,14 @@ public enum MessageResponses {
   ///   - all: Whether the reply goes to all of the original's recipients.
   ///   - zoneOffsetMinutes: The zone of the date in the attribution line, in minutes east of
   ///     UTC (-1439 to 1439; anything else is UTC).
+  ///   - wording: The words of the attribution line.
   ///   - htmlText: The text of sanitised HTML, as the message is shown as text (`show`). Called
   ///     only for an original without a plain-text body, with its HTML sanitised by
   ///     ``HTMLSanitizer`` (remote images blocked).
   public static func reply(
     to original: ReadableMessage, all: Bool = false, from identity: EmailAddress, date: Date,
-    text: String = "", zoneOffsetMinutes: Int = 0, htmlText: (String) -> String
+    text: String = "", zoneOffsetMinutes: Int = 0, wording: Wording = .english,
+    htmlText: (String) -> String
   ) -> OutgoingMessage {
     let (to, cc) = replyRecipients(
       from: original.from, replyTo: replyTo(of: original), to: original.to, cc: original.cc,
@@ -42,7 +50,8 @@ public enum MessageResponses {
       references: messageIDs(original, "references"))
     let quote =
       attribution(
-        sender: original.from.first, date: original.date, zoneOffsetMinutes: zoneOffsetMinutes)
+        sender: original.from.first, date: original.date, zoneOffsetMinutes: zoneOffsetMinutes,
+        wording: wording)
       + "\n" + quoted(originalText(original, htmlText: htmlText))
     return OutgoingMessage(
       from: identity, to: to, cc: cc, subject: replySubject(original.subject ?? ""), date: date,
@@ -50,15 +59,20 @@ public enum MessageResponses {
       text: above(text, quote))
   }
 
-  /// A forward as ``forward(_:from:date:text:zoneOffsetMinutes:htmlText:attachmentSource:)``,
-  /// each attachment's decoded bytes held in memory.
+  /// A forward as
+  /// ``forward(_:from:date:text:zoneOffsetMinutes:wording:htmlText:attachmentSource:)``, with
+  /// every attachment decoded into memory, all of them at once.
+  ///
+  /// For tests and small messages only: callers handling real mail use the `attachmentSource`
+  /// overload and give each attachment as a file, since a message is never held in memory
+  /// whole (0027).
   public static func forward(
     _ original: ReadableMessage, from identity: EmailAddress, date: Date, text: String = "",
-    zoneOffsetMinutes: Int = 0, htmlText: (String) -> String
+    zoneOffsetMinutes: Int = 0, wording: Wording = .english, htmlText: (String) -> String
   ) -> OutgoingMessage {
     forward(
       original, from: identity, date: date, text: text, zoneOffsetMinutes: zoneOffsetMinutes,
-      htmlText: htmlText, attachmentSource: { .data($0.decodedData()) })
+      wording: wording, htmlText: htmlText, attachmentSource: { .data($0.decodedData()) })
   }
 
   /// A forward of `original` from `identity`, dated `date`, with `text` above the forwarded
@@ -73,26 +87,28 @@ public enum MessageResponses {
   ///
   /// - Parameters:
   ///   - zoneOffsetMinutes: The zone of the date in the header block, as for
-  ///     ``reply(to:all:from:date:text:zoneOffsetMinutes:htmlText:)``.
-  ///   - htmlText: As for ``reply(to:all:from:date:text:zoneOffsetMinutes:htmlText:)``.
+  ///     ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:htmlText:)``.
+  ///   - wording: The words of the header block.
+  ///   - htmlText: As for ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:htmlText:)``.
   ///   - attachmentSource: Where each part's bytes come from: the caller can copy a part to a
   ///     file and give the file, so that its bytes are never all in memory.
   public static func forward(
     _ original: ReadableMessage, from identity: EmailAddress, date: Date, text: String = "",
-    zoneOffsetMinutes: Int = 0, htmlText: (String) -> String,
+    zoneOffsetMinutes: Int = 0, wording: Wording = .english, htmlText: (String) -> String,
     attachmentSource: (MessagePart) throws -> OutgoingAttachment.Source
   ) rethrows -> OutgoingMessage {
-    var block = [forwardHeading]
+    var block = [singleLine(wording.forwardHeading)]
     func row(_ label: String, _ value: String) {
-      if !value.isEmpty { block.append(label + ": " + value) }
+      let value = singleLine(value).trimmingASCIIWhitespace()
+      if !value.isEmpty { block.append(singleLine(label) + ": " + value) }
     }
-    row("From", original.from.map(displayed).joined(separator: ", "))
+    row(wording.from, original.from.map(displayed).joined(separator: ", "))
     row(
-      "Date",
+      wording.date,
       original.date.map { dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? "")
-    row("Subject", original.subject ?? "")
-    row("To", original.to.map(displayed).joined(separator: ", "))
-    row("Cc", original.cc.map(displayed).joined(separator: ", "))
+    row(wording.subject, original.subject ?? "")
+    row(wording.to, original.to.map(displayed).joined(separator: ", "))
+    row(wording.cc, original.cc.map(displayed).joined(separator: ", "))
     let body = quoted(originalText(original, htmlText: htmlText), levels: 0)
     let forwarded = block.joined(separator: "\n") + "\n" + (body.isEmpty ? "" : "\n" + body)
     var attachments: [OutgoingAttachment] = []
@@ -106,43 +122,113 @@ public enum MessageResponses {
       text: above(text, forwarded), attachments: attachments)
   }
 
-  /// The first line of a forward's header block.
-  public static let forwardHeading = "---------- Forwarded message ----------"
+  /// The words of the attribution line and of a forward's header block, so that a client can
+  /// give them in its own language. Templates name the sender `{sender}` and the date `{date}`
+  /// (as ``dateText(_:zoneOffsetMinutes:)`` writes it).
+  public struct Wording: Sendable, Hashable {
+    /// The attribution line with a sender and a date.
+    public var attribution: String
+    /// The attribution line when the original has no date.
+    public var attributionWithoutDate: String
+    /// The attribution line when the original names no sender.
+    public var attributionWithoutSender: String
+    /// The attribution line when the original has neither.
+    public var attributionWithoutSenderOrDate: String
+    /// The first line of a forward's header block.
+    public var forwardHeading: String
+    /// The label of the header block's From row.
+    public var from: String
+    /// The label of the header block's Date row.
+    public var date: String
+    /// The label of the header block's Subject row.
+    public var subject: String
+    /// The label of the header block's To row.
+    public var to: String
+    /// The label of the header block's Cc row.
+    public var cc: String
+
+    /// Creates a wording.
+    public init(
+      attribution: String, attributionWithoutDate: String, attributionWithoutSender: String,
+      attributionWithoutSenderOrDate: String, forwardHeading: String, from: String,
+      date: String, subject: String, to: String, cc: String
+    ) {
+      self.attribution = attribution
+      self.attributionWithoutDate = attributionWithoutDate
+      self.attributionWithoutSender = attributionWithoutSender
+      self.attributionWithoutSenderOrDate = attributionWithoutSenderOrDate
+      self.forwardHeading = forwardHeading
+      self.from = from
+      self.date = date
+      self.subject = subject
+      self.to = to
+      self.cc = cc
+    }
+
+    /// English: `On {date}, {sender} wrote:` and `---------- Forwarded message ----------`.
+    public static let english = Wording(
+      attribution: "On {date}, {sender} wrote:", attributionWithoutDate: "{sender} wrote:",
+      attributionWithoutSender: "On {date}, the sender wrote:",
+      attributionWithoutSenderOrDate: "The sender wrote:",
+      forwardHeading: "---------- Forwarded message ----------", from: "From", date: "Date",
+      subject: "Subject", to: "To", cc: "Cc")
+
+    /// `template` with `{date}` and `{sender}` replaced in one pass, so that a sender's name
+    /// holding `{date}` stays as it is.
+    func filled(_ template: String, date: String, sender: String) -> String {
+      var result = ""
+      var rest = Substring(template)
+      while let open = rest.firstIndex(of: "{") {
+        result += rest[..<open]
+        let tail = rest[open...]
+        if tail.hasPrefix("{date}") {
+          result += date
+          rest = tail.dropFirst("{date}".count)
+        } else if tail.hasPrefix("{sender}") {
+          result += sender
+          rest = tail.dropFirst("{sender}".count)
+        } else {
+          result += "{"
+          rest = tail.dropFirst()
+        }
+      }
+      return result + rest
+    }
+  }
 
   // MARK: - Recipients
 
-  /// The To and Cc of a reply, as ``reply(to:all:from:date:text:zoneOffsetMinutes:htmlText:)``
-  /// derives them.
+  /// The To and Cc of a reply, as
+  /// ``reply(to:all:from:date:text:zoneOffsetMinutes:wording:htmlText:)`` derives them.
   ///
   /// - A reply goes to `replyTo` when it is not empty, else to `from`; a reply to all adds `to`
   ///   to the To and keeps `cc` as the Cc.
   /// - A message from `identity` (every From address is the account's own) is answered as the
-  ///   account's sent mail is: the reply goes to its To, a reply to all to its To and Cc.
+  ///   account's sent mail is: the reply goes to its To (to its Cc when it has no other To), a
+  ///   reply to all to its To and Cc.
   /// - The account's own address is removed, and an address listed before is not listed again
   ///   (the first one, with its name, stays). When that leaves no To, the Cc moves to the To;
   ///   when it leaves no recipient at all, the reply goes to the original's sender (the account
   ///   itself for a note it sent to itself).
   /// - An address whose local part needs quotes (the parser gives it without them) gets them
-  ///   back (``writable(_:)``).
+  ///   back (``writable(_:)``); a display name is made one line (``singleLine(_:)``).
   public static func replyRecipients(
     from: [EmailAddress], replyTo: [EmailAddress], to: [EmailAddress], cc: [EmailAddress],
     all: Bool, identity: EmailAddress
   ) -> (to: [EmailAddress], cc: [EmailAddress]) {
     let own = !from.isEmpty && from.allSatisfy { sameAddress($0, identity) }
     let primary = own ? to : (replyTo.isEmpty ? from : replyTo)
-    var seen: [String] = [addressKey(identity.address)]
+    var seen: Set<String> = [addressKey(identity.address)]
     func kept(_ list: [EmailAddress]) -> [EmailAddress] {
       var result: [EmailAddress] = []
-      for address in list {
-        let key = addressKey(address.address)
-        guard !seen.contains(key) else { continue }
-        seen.append(key)
-        result.append(writable(address))
+      for address in list where seen.insert(addressKey(address.address)).inserted {
+        result.append(recipient(address))
       }
       return result
     }
     var newTo = kept(primary + (all && !own ? to : []))
-    var newCc = all ? kept(cc) : []
+    // One's own message without another To: its Cc are its recipients, for a reply too.
+    var newCc = all || (own && newTo.isEmpty) ? kept(cc) : []
     if newTo.isEmpty {
       newTo = newCc
       newCc = []
@@ -150,7 +236,7 @@ public enum MessageResponses {
     if newTo.isEmpty {
       // Nobody else: the sender, as the original names it.
       let fallback = replyTo.isEmpty || own ? from : replyTo
-      newTo = fallback.prefix(1).map(writable)
+      newTo = fallback.prefix(1).map(recipient)
     }
     return (newTo, newCc)
   }
@@ -163,8 +249,8 @@ public enum MessageResponses {
   }
 
   /// The address with its local part in quotes when it needs them to be an addr-spec: the
-  /// parser removes the quotes of `"john,doe"@example.com`, and the writer refuses
-  /// `john,doe@example.com`. An address that is an addr-spec, or that quotes cannot make one,
+  /// parser removes the quotes of `"john doe"@example.com`, and the writer refuses
+  /// `john doe@example.com`. An address that is an addr-spec, or that quotes cannot make one,
   /// is returned as it is (the writer reports the latter).
   public static func writable(_ address: EmailAddress) -> EmailAddress {
     let text = address.address
@@ -185,6 +271,33 @@ public enum MessageResponses {
     }
     quotedLocal += "\"@" + domain
     return EmailAddress(name: address.name, address: quotedLocal)
+  }
+
+  /// `address` as a reply's recipient: ``writable(_:)``, its name on one line.
+  private static func recipient(_ address: EmailAddress) -> EmailAddress {
+    var result = writable(address)
+    let name = address.name.map { singleLine($0).trimmingASCIIWhitespace() }
+    result.name = name?.isEmpty == false ? name : nil
+    return result
+  }
+
+  /// `text` with each run of line breaks and other control characters (and the line and
+  /// paragraph separators) replaced by one space: header text that came decoded from another
+  /// message, made fit for one line of a header or of the text.
+  public static func singleLine(_ text: String) -> String {
+    var result = String.UnicodeScalarView()
+    var inRun = false
+    for scalar in text.unicodeScalars {
+      switch scalar.properties.generalCategory {
+      case .control, .lineSeparator, .paragraphSeparator:
+        if !inRun { result.append(" ") }
+        inRun = true
+      default:
+        result.append(scalar)
+        inRun = false
+      }
+    }
+    return String(result)
   }
 
   /// An address for comparing: lower case, a quoted local part without its quotes.
@@ -216,17 +329,19 @@ public enum MessageResponses {
 
   // MARK: - Subjects
 
-  /// The subject of a reply: `subject` with "Re: " before it, unless it already starts with a
-  /// reply prefix (``hasPrefix(_:in:)`` with ``replyPrefixes``).
+  /// The subject of a reply, on one line (``singleLine(_:)``): `subject` with "Re: " before it,
+  /// unless it already starts with a reply prefix (``hasPrefix(_:in:)`` with
+  /// ``replyPrefixes``).
   public static func replySubject(_ subject: String) -> String {
-    let trimmed = subject.trimmingASCIIWhitespace()
+    let trimmed = singleLine(subject).trimmingASCIIWhitespace()
     return hasPrefix(trimmed, in: replyPrefixes) ? trimmed : "Re: " + trimmed
   }
 
-  /// The subject of a forward: `subject` with "Fwd: " before it, unless it already starts with
-  /// a forward prefix (``hasPrefix(_:in:)`` with ``forwardPrefixes``).
+  /// The subject of a forward, on one line (``singleLine(_:)``): `subject` with "Fwd: " before
+  /// it, unless it already starts with a forward prefix (``hasPrefix(_:in:)`` with
+  /// ``forwardPrefixes``).
   public static func forwardSubject(_ subject: String) -> String {
-    let trimmed = subject.trimmingASCIIWhitespace()
+    let trimmed = singleLine(subject).trimmingASCIIWhitespace()
     return hasPrefix(trimmed, in: forwardPrefixes) ? trimmed : "Fwd: " + trimmed
   }
 
@@ -275,17 +390,19 @@ public enum MessageResponses {
   /// 3.6.4), as bare message ids (`left@right`, without angle brackets).
   ///
   /// In-Reply-To is the parent's Message-ID, and none without one. References is the parent's
-  /// References followed by its Message-ID; without References, its In-Reply-To when that
-  /// holds a single id, followed by its Message-ID; nothing when it has none of the three. All
-  /// of a long References field is kept (the writer folds it). An id that the writer could not
-  /// write (with white space or angle brackets inside, or too long for a header line) is left
-  /// out: a reply is never held up by a malformed id of another message.
+  /// References followed by its Message-ID (unless they already end with it); without
+  /// References, its In-Reply-To when that holds a single id, followed by its Message-ID;
+  /// nothing when it has none of the three. All of a long References field is kept (the writer
+  /// folds it). An id that the writer could not write (with white space, control characters or
+  /// angle brackets inside, or too long for a header line) is left out, the parent's Message-ID
+  /// too: a reply is never held up by a malformed id of another message.
   public static func threadIDs(messageID: String?, inReplyTo: [String], references: [String])
     -> (inReplyTo: [String], references: [String])
   {
-    let parent = messageID.flatMap { messageIDs(in: $0).first ?? usable($0) }
+    let parent = messageID.flatMap { usable(messageIDs(in: $0).first ?? $0) }
     let earlier = references.isEmpty ? (inReplyTo.count == 1 ? inReplyTo : []) : references
-    let thread = earlier.compactMap(usable) + (parent.map { [$0] } ?? [])
+    var thread = earlier.compactMap(usable)
+    if let parent, thread.last != parent { thread.append(parent) }
     return (parent.map { [$0] } ?? [], thread)
   }
 
@@ -311,18 +428,39 @@ public enum MessageResponses {
     return messageIDs(in: HeaderText.plainText(HeaderText.unfold(field.rawValue)))
   }
 
-  /// The `<...>` message ids in `text`, without their brackets and white space.
+  /// The `<...>` message ids in `text`, without their brackets and the white space at their
+  /// ends; white space inside one is kept, so that ``usable(_:)`` leaves it out rather than
+  /// joining its pieces. Comments outside the brackets (`(...)`, nested, with `\` escapes) are
+  /// skipped, with any ids inside them.
   static func messageIDs(in text: String) -> [String] {
     var ids: [String] = []
     var current: String?
+    var commentDepth = 0
+    var escaped = false
     for character in text {
-      if character == "<" {
+      if var id = current {
+        if character == ">" {
+          id = id.trimmingASCIIWhitespace()
+          if !id.isEmpty { ids.append(id) }
+          current = nil
+        } else {
+          id.append(character)
+          current = id
+        }
+      } else if commentDepth > 0 {
+        if escaped {
+          escaped = false
+        } else if character == "\\" {
+          escaped = true
+        } else if character == "(" {
+          commentDepth += 1
+        } else if character == ")" {
+          commentDepth -= 1
+        }
+      } else if character == "(" {
+        commentDepth = 1
+      } else if character == "<" {
         current = ""
-      } else if character == ">", let id = current {
-        if !id.isEmpty { ids.append(id) }
-        current = nil
-      } else if !character.isWhitespace {
-        current?.append(character)
       }
     }
     return ids
@@ -330,19 +468,25 @@ public enum MessageResponses {
 
   // MARK: - Text
 
-  /// The attribution line above a quote: `On <date>, <sender> wrote:`, the sender by name,
-  /// else by address; without the date when it is unknown.
-  public static func attribution(sender: EmailAddress?, date: Date?, zoneOffsetMinutes: Int)
-    -> String
-  {
-    let name = sender.map { address -> String in
-      let name = address.name?.trimmingASCIIWhitespace() ?? ""
-      return name.isEmpty ? address.address : name
+  /// The attribution line above a quote, in `wording` (English: `On <date>, <sender> wrote:`),
+  /// the sender by name, else by address, on one line (``singleLine(_:)``).
+  public static func attribution(
+    sender: EmailAddress?, date: Date?, zoneOffsetMinutes: Int, wording: Wording = .english
+  ) -> String {
+    let who = sender.flatMap { address -> String? in
+      let name = singleLine(address.name ?? "").trimmingASCIIWhitespace()
+      let text = name.isEmpty ? singleLine(address.address).trimmingASCIIWhitespace() : name
+      return text.isEmpty ? nil : text
     }
-    let who = name.flatMap { $0.isEmpty ? nil : $0 }
-    guard let date else { return (who ?? "The sender") + " wrote:" }
-    return "On " + dateText(date, zoneOffsetMinutes: zoneOffsetMinutes) + ", "
-      + (who ?? "the sender") + " wrote:"
+    let template: String
+    switch (who != nil, date != nil) {
+    case (true, true): template = wording.attribution
+    case (true, false): template = wording.attributionWithoutDate
+    case (false, true): template = wording.attributionWithoutSender
+    case (false, false): template = wording.attributionWithoutSenderOrDate
+    }
+    let dateText = date.map { dateText($0, zoneOffsetMinutes: zoneOffsetMinutes) } ?? ""
+    return singleLine(wording.filled(template, date: dateText, sender: who ?? ""))
   }
 
   /// `Sat, 5 Dec 2026 at 14:03 UTC` (or `+0100` for another zone): English, the same on every
@@ -435,10 +579,11 @@ public enum MessageResponses {
     trailingSpaceRemoved(text) + "\n\n" + rest
   }
 
-  /// `Name <address>`, or the address alone.
+  /// `Name <address>`, or the address alone, on one line.
   private static func displayed(_ address: EmailAddress) -> String {
-    let name = address.name?.trimmingASCIIWhitespace() ?? ""
-    return name.isEmpty ? address.address : name + " <" + address.address + ">"
+    let name = singleLine(address.name ?? "").trimmingASCIIWhitespace()
+    let mail = singleLine(address.address)
+    return name.isEmpty ? mail : name + " <" + mail + ">"
   }
 
   // MARK: - Attachments

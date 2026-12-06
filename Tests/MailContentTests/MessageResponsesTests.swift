@@ -150,6 +150,25 @@ import Testing
     _ = try WriterTest.write(note)
   }
 
+  @Test func replyToOwnMessageWithOnlyCcGoesToTheCc() throws {
+    let fixture = """
+      From: Me Myself <me@example.com>
+      Cc: Carol <carol@example.net>, me@example.com
+      Subject: Only Cc
+      Date: \(Self.sent)
+
+      Text.
+      """
+    for all in [false, true] {
+      let reply = Self.reply(fixture, all: all)
+      #expect(Self.addresses(reply.to) == ["carol@example.net"])
+      #expect(reply.cc.isEmpty)
+      let read = try WriterTest.write(reply)
+      #expect(Self.addresses(read.parsed.to) == ["carol@example.net"])
+      #expect(read.parsed.cc.isEmpty)
+    }
+  }
+
   @Test func quotedLocalPartIsQuotedAgain() throws {
     let fixture = """
       From: "Odd" <"john,doe"@example.com>
@@ -665,6 +684,189 @@ import Testing
         + "Subject: Fwd: Old news\n\nOne\nTwo")
     let read = try WriterTest.write(forward.withRecipient(WriterTest.bob))
     #expect(read.parsed.plainText == WriterTest.readBack(forward.text))
+  }
+
+  // MARK: - Review fixes
+
+  /// A Message-ID that the writer cannot write gives no In-Reply-To; the earlier ids stay.
+  @Test func malformedMessageIDIsLeftOut() throws {
+    let long = "<" + String(repeating: "a", count: 1_200) + "@x>"
+    for id in ["<ab\u{01}c@x>", long] {
+      let reply = Self.reply(
+        """
+        From: Alice Example <alice@example.com>
+        To: me@example.com
+        Subject: Bad id
+        Date: \(Self.sent)
+        Message-ID: \(id)
+        References: <a@example.com> <b@example.com>
+
+        Text.
+        """)
+      #expect(reply.inReplyTo.isEmpty)
+      #expect(reply.references == ["a@example.com", "b@example.com"])
+      let read = try WriterTest.write(reply)
+      #expect(read.parsed.headerFields(named: "in-reply-to").isEmpty)
+      #expect(read.parsed.header("references") == "<a@example.com> <b@example.com>")
+    }
+  }
+
+  /// White space inside a quoted local part is kept, so the reply goes to the same mailbox.
+  @Test func quotedLocalPartWithSpaceIsTheSameMailbox() throws {
+    let reply = Self.reply(
+      """
+      From: John <"john doe"@example.com>
+      To: me@example.com
+      Subject: Space
+      Date: \(Self.sent)
+
+      Hi.
+      """, all: true)
+    #expect(Self.addresses(reply.to) == ["\"john doe\"@example.com"])
+    let read = try WriterTest.write(reply)
+    #expect(read.fieldLines("To").joined().contains("<\"john doe\"@example.com>"))
+    #expect(read.parsed.to == [EmailAddress(name: "John", address: "john doe@example.com")])
+    #expect(read.parsed.to.map(MessageResponses.writable) == reply.to)
+
+    // An identity with such a local part is removed as itself, and is not `me@example.com`.
+    let identity = EmailAddress(name: "M E", address: "\"m e\"@example.com")
+    let all = MessageResponses.reply(
+      to: parse(
+        message(
+          """
+          From: Alice Example <alice@example.com>
+          To: "m e"@example.com, bob@example.org
+          Cc: me@example.com
+          Subject: Space
+          Date: \(Self.sent)
+
+          Hi.
+          """)), all: true, from: identity, date: Self.now, htmlText: Self.noHTML)
+    #expect(Self.addresses(all.to) == ["alice@example.com", "bob@example.org"])
+    #expect(Self.addresses(all.cc) == ["me@example.com"])
+    let readAll = try WriterTest.write(all)
+    #expect(Self.addresses(readAll.parsed.to) == ["alice@example.com", "bob@example.org"])
+    #expect(Self.addresses(readAll.parsed.cc) == ["me@example.com"])
+    #expect(readAll.parsed.from == [EmailAddress(name: "M E", address: "m e@example.com")])
+  }
+
+  /// Many addresses, many of them listed again: each once, in order, the own address left out.
+  @Test func manyRecipientsAreEachKeptOnce() {
+    let to = (0..<5_000).map { index in
+      EmailAddress(address: (index % 2 == 0 ? "User" : "user") + "\(index % 2_500)@example.com")
+    }
+    let cc = (2_000..<3_000).map { EmailAddress(address: "user\($0)@Example.com") } + [Self.me]
+    let result = MessageResponses.replyRecipients(
+      from: [WriterTest.alice], replyTo: [], to: to, cc: cc, all: true, identity: Self.me)
+    #expect(
+      Self.addresses(result.to)
+        == ["alice@example.com"]
+        + (0..<2_500).map { ($0 % 2 == 0 ? "User" : "user") + "\($0)@example.com" })
+    #expect(Self.addresses(result.cc) == (2_500..<3_000).map { "user\($0)@Example.com" })
+  }
+
+  /// Line breaks and control characters in decoded header text become single spaces.
+  @Test func controlCharactersInHeaderTextBecomeSpaces() throws {
+    func encoded(_ text: String) -> String {
+      "=?utf-8?B?" + Data(text.utf8).base64EncodedString() + "?="
+    }
+    let fixture = """
+      From: \(encoded("Alice\r\n\u{01}Bcc: evil@x")) <alice@example.com>
+      To: \(encoded("Bob\nBcc: evil@x")) <bob@example.org>, me@example.com
+      Subject: \(encoded("Hi\r\nBcc: evil@x"))
+      Date: \(Self.sent)
+      Message-ID: <hi@example.com>
+
+      Text.
+      """
+    let parsed = parse(message(fixture))
+    #expect(parsed.subject == "Hi\r\nBcc: evil@x")
+    #expect(parsed.from.first?.name == "Alice\r\n\u{01}Bcc: evil@x")
+
+    let reply = Self.reply(fixture, all: true)
+    #expect(reply.subject == "Re: Hi Bcc: evil@x")
+    #expect(reply.to.map(\.name) == ["Alice Bcc: evil@x", "Bob Bcc: evil@x"])
+    #expect(
+      reply.text.hasPrefix("\n\nOn Fri, 29 May 2026 at 12:00 UTC, Alice Bcc: evil@x wrote:\n"))
+    let read = try WriterTest.write(reply)
+    #expect(read.parsed.headerFields(named: "bcc").isEmpty)
+    #expect(read.parsed.subject == "Re: Hi Bcc: evil@x")
+    #expect(Self.addresses(read.parsed.to) == ["alice@example.com", "bob@example.org"])
+
+    let forward = MessageResponses.forward(
+      parsed, from: Self.me, date: Self.now, htmlText: Self.noHTML)
+    #expect(forward.subject == "Fwd: Hi Bcc: evil@x")
+    #expect(forward.text.contains("\nFrom: Alice Bcc: evil@x <alice@example.com>\n"))
+    #expect(forward.text.contains("\nSubject: Hi Bcc: evil@x\n"))
+    let readForward = try WriterTest.write(forward.withRecipient(WriterTest.bob))
+    #expect(readForward.parsed.headerFields(named: "bcc").isEmpty)
+    #expect(readForward.parsed.plainText == WriterTest.readBack(forward.text))
+
+    #expect(MessageResponses.singleLine("a\r\n\r\n\u{7F}b\u{2028}c\td") == "a b c d")
+  }
+
+  @Test func referencesSkipCommentsDuplicatesAndSpaces() throws {
+    #expect(
+      MessageResponses.messageIDs(in: "<a@x> (comment <evil@x> (nested \\) <evil2@x>)) <b@x>")
+        == ["a@x", "b@x"])
+    #expect(MessageResponses.messageIDs(in: "< a b@x >") == ["a b@x"])
+    let ids = MessageResponses.threadIDs(
+      messageID: "<b@x>", inReplyTo: ["a@x"], references: ["a@x", "a b@x", "b@x"])
+    #expect(ids.inReplyTo == ["b@x"])
+    #expect(ids.references == ["a@x", "b@x"])
+
+    let reply = Self.reply(
+      """
+      From: alice@example.com
+      To: me@example.com
+      Subject: Thread
+      Message-ID: <b@example.com>
+      In-Reply-To: <a@example.com>
+      References: <a@example.com> (comment <evil@example.com>) <a b@example.com>
+       <b@example.com>
+
+      Text.
+      """)
+    #expect(reply.inReplyTo == ["b@example.com"])
+    #expect(reply.references == ["a@example.com", "b@example.com"])
+    let read = try WriterTest.write(reply)
+    #expect(read.parsed.header("references") == "<a@example.com> <b@example.com>")
+  }
+
+  @Test func wordingIsTheCallers() throws {
+    let wording = MessageResponses.Wording(
+      attribution: "Le {date}, {sender} a écrit :", attributionWithoutDate: "{sender} a écrit :",
+      attributionWithoutSender: "Le {date}, l’expéditeur a écrit :",
+      attributionWithoutSenderOrDate: "L’expéditeur a écrit :",
+      forwardHeading: "---- Message transféré ----", from: "De", date: "Date",
+      subject: "Objet", to: "À", cc: "Cc")
+    let original = parse(message(Self.plainFixture))
+    let reply = MessageResponses.reply(
+      to: original, from: Self.me, date: Self.now, wording: wording, htmlText: Self.noHTML)
+    #expect(
+      reply.text
+        == "\n\nLe Fri, 29 May 2026 at 12:00 UTC, Alice Example a écrit :\n> Shall we meet?")
+    let forward = MessageResponses.forward(
+      original, from: Self.me, date: Self.now, wording: wording, htmlText: Self.noHTML)
+    #expect(
+      forward.text
+        == "\n\n---- Message transféré ----\nDe: Alice Example <alice@example.com>\n"
+        + "Date: Fri, 29 May 2026 at 12:00 UTC\nObjet: Lunch\n"
+        + "À: Me Myself <me@example.com>, bob@example.org\nCc: Carol <carol@example.net>\n\n"
+        + "Shall we meet?")
+    _ = try WriterTest.write(reply)
+
+    // Placeholders are filled once: a name holding one stays as it is.
+    let odd = EmailAddress(name: "{date} {sender} {x", address: "odd@example.com")
+    #expect(
+      MessageResponses.attribution(sender: odd, date: nil, zoneOffsetMinutes: 0, wording: wording)
+        == "{date} {sender} {x a écrit :")
+    #expect(
+      MessageResponses.attribution(sender: nil, date: nil, zoneOffsetMinutes: 0, wording: wording)
+        == "L’expéditeur a écrit :")
+    #expect(
+      MessageResponses.attribution(sender: odd, date: nil, zoneOffsetMinutes: 0)
+        == "{date} {sender} {x wrote:")
   }
 }
 
