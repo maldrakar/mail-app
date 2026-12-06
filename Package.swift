@@ -30,6 +30,7 @@ let package = Package(
     .library(name: "MailModel", targets: ["MailModel"]),
     .library(name: "MailProvider", targets: ["MailProvider"]),
     .library(name: "MailProviderIMAP", targets: ["MailProviderIMAP"]),
+    .library(name: "MailSMTP", targets: ["MailSMTP"]),
     .library(name: "MailStore", targets: ["MailStore"]),
     .library(name: "MailSync", targets: ["MailSync"]),
     .library(name: "MailTransport", targets: ["MailTransport"]),
@@ -134,6 +135,18 @@ let package = Package(
         .product(name: "NIOIMAP", package: "swift-nio-imap"),
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "NIOSSL", package: "swift-nio-ssl"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    // The SMTP submission client (0025): STARTTLS and implicit TLS, AUTH, the message streamed
+    // from a file, results classified for the outbox (0026). Portable.
+    .target(
+      name: "MailSMTP",
+      dependencies: [
+        "MailTransport",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOSSL", package: "swift-nio-ssl"),
+        .product(name: "NIOTLS", package: "swift-nio"),
       ],
       swiftSettings: strictSettings
     ),
@@ -287,6 +300,19 @@ let package = Package(
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "NIOPosix", package: "swift-nio"),
         .product(name: "NIOSSL", package: "swift-nio-ssl"),
+      ],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailSMTPTests",
+      dependencies: [
+        "MailSMTP",
+        "MailTransport",
+        "MailTransportTestSupport",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
+        .product(name: "NIOSSL", package: "swift-nio-ssl"),
+        .product(name: "NIOTLS", package: "swift-nio"),
       ],
       swiftSettings: strictSettings
     ),
