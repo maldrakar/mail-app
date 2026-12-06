@@ -55,9 +55,14 @@ struct SyncCommand: RunnableCommand {
   private static let bodiesPassInterval: Duration = .seconds(365 * 86_400)
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    // Taken first, so a second sync fails at once with `busy`, before anything else; handed
+    let database = try await context.openDatabase()
+    // The queues of the user's actions before this process takes the lock: an action another
+    // process records after it is left to this one, which sends it (also for an account it
+    // does not sync, see `MailEngine.start(only:since:)`).
+    let before = try await MailEngine.queueSnapshot(of: database)
+    // Taken before anything else is done, so a second sync fails at once with `busy`; handed
     // over to the engine below, whose start takes it for as long as it syncs.
-    let (database, lock) = try await context.openDatabaseForWriting()
+    let lock = try context.lockDataDirectory()
     defer { lock.release() }
     let listed = try AccountSelection.select(account, from: try await database.accounts())
     guard !listed.isEmpty else { return Self.noAccounts(context) }
@@ -87,7 +92,7 @@ struct SyncCommand: RunnableCommand {
     lock.release()
     let ids: Set<AccountID>
     do {
-      ids = try await engine.start(only: Set(listed.map(\.id)))
+      ids = try await engine.start(only: Set(listed.map(\.id)), since: before)
     } catch let error as DataDirectoryLockError {
       throw CLIError(error)
     }
@@ -125,8 +130,22 @@ struct SyncCommand: RunnableCommand {
       group.cancelAll()
       return result
     }
-    // Returns once every account has stopped; every batch already written is consistent.
-    await engine.stop()
+    // Returns once every account has stopped; every batch already written is consistent. After
+    // one pass, each account first sends the actions another process recorded during it and
+    // left to this one (it holds the data directory's lock); SIGINT or SIGTERM cuts that short,
+    // and the sync then ends as interrupted (what was not sent stays queued).
+    var lastLookInterrupted = false
+    if case .finished = outcome {
+      do {
+        lastLookInterrupted = try await Cancellable.run(context) {
+          await engine.stop(sendingLeftActions: true)
+        }.interrupted
+      } catch {
+        lastLookInterrupted = true
+      }
+    } else {
+      await engine.stop()
+    }
     // What the store holds now; the status's counts may be older.
     var bodyCounts: [AccountID: BodyDownloadStatus] = [:]
     for account in targets {
@@ -134,7 +153,9 @@ struct SyncCommand: RunnableCommand {
     }
     switch outcome {
     case .finished(let status):
-      return await reporter.finish(status, interrupted: false, bodies: bodyCounts)
+      // Interrupted in the last look: every account finished its pass, so each keeps its
+      // result, and the sync as a whole is interrupted (130).
+      return await reporter.finish(status, interrupted: lastLookInterrupted, bodies: bodyCounts)
     case .interrupted:
       return await reporter.finish(engine.status, interrupted: true, bodies: bodyCounts)
     }

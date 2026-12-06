@@ -19,8 +19,8 @@ struct StatusCommand: RunnableCommand {
       dismissed with --dismiss.
 
       Why actions wait in the queue is known only to the process that sends them: --send sends \
-      them now and says why when that fails (while another process syncs the data directory, \
-      they are left to it).
+      them now and says why when that fails (while another process holds the data directory, \
+      they are not sent: run it again once that process has ended).
       """)
 
   @OptionGroup var global: GlobalOptions

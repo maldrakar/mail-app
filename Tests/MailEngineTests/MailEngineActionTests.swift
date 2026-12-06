@@ -725,6 +725,33 @@ struct MailEngineActionTests {
     await engine.stop()
   }
 
+  /// A process that takes the data directory's lock before its engine starts (the command-line
+  /// `sync`) reads the queues before it: an action another process records on an account that
+  /// is not synced after that, but before the engine starts, is left to this process, and that
+  /// account's task sends it.
+  @Test func anActionRecordedAfterTheSnapshotAndBeforeTheStartIsSent() async throws {
+    let facade = try Facade()
+    let synced = try await Self.synced(["alice", "bob"], facade)
+    let (alice, bob) = (synced[0], synced[1])
+    let engine = MailEngine(
+      database: facade.database, credentialStore: facade.credentials,
+      providerFactory: facade.accounts.factory(facade.credentials), clock: facade.clock,
+      random: { 0 }, policy: SyncPolicy(batchSize: 10), reportBug: { Issue.record("bug: \($0)") })
+    let before = try await MailEngine.queueSnapshot(of: facade.database)
+    let bobs = try await Self.message(facade.database, bob.account, "INBOX", uid: 1)
+    try await facade.database.record(.setFlag(.flagged, true), on: [bobs])
+
+    let started = try await engine.start(only: [alice.account.id], since: before)
+    #expect(started == [alice.account.id])
+    // Alice's task after her pass, and Bob's, wait for their next look at their queue.
+    await facade.clock.waitForSleepers(2)
+    facade.clock.advance(by: .seconds(5))
+    await facade.clock.waitForSleepers(2)
+    #expect(Self.flags(bob.server, uid: 1, in: "INBOX")?.contains(.flagged) == true)
+    #expect(try await facade.database.pendingOperations(of: bob.account.id).isEmpty)
+    await engine.stop()
+  }
+
   /// With both a mailbox the server marks as Trash and one the user chose, delete uses the
   /// marked one (0020).
   @Test func theMarkedTrashWinsOverTheChosenOne() async throws {

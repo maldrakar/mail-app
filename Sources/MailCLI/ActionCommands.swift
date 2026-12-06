@@ -6,8 +6,9 @@ import MailStore
 import MailSync
 
 // The user's actions on messages (0020): `mark`, `move` and `delete`. Each records the action
-// in the store at once and sends it to the server when no other process syncs the data
-// directory; while one does, it is left queued for that process.
+// in the store at once and sends it to the server when no other process holds the data
+// directory; while one does, it is left queued: a sync that runs sends it, otherwise the next
+// sync, action or `status --send` does.
 
 /// The help shared by the commands' message ids.
 private let messageIDsHelp = ArgumentHelp(
@@ -18,8 +19,9 @@ private let messageIDsHelp = ArgumentHelp(
 /// How the actions run, the same for every action command.
 private let actionDiscussion = """
   The change is made on this device at once and sent to the server now, unless another \
-  \(AppIdentity.name) process syncs the data directory (for example a sync with --watch): the \
-  change is then left queued for that process, which sends it. When the server cannot be \
+  \(AppIdentity.name) process holds the data directory (for example a sync with --watch, or \
+  `account add`): the change is then left queued. A sync that is running sends it; otherwise \
+  the next sync, action on the account or `status --send` does. When the server cannot be \
   reached, the change stays queued and the next sync (or action on the account) sends it. An \
   action the server refuses is undone here and listed in `status` until dismissed.
   """
@@ -347,6 +349,13 @@ struct DeletePlan: Sendable {
             .notFound,
             "\(account.emailAddress) has no mailbox \"\(trashPath)\"; list them with "
               + "`\(AppIdentity.name) mailboxes`.")
+        }
+        // The store refuses it too; refused here, before anything is recorded.
+        guard found.mailbox.mayBeChosenAsTrash else {
+          throw CLIError.usage(
+            "\(trashPath) is the inbox of \(account.emailAddress), which cannot be its Trash. "
+              + "Nothing was changed. Choose another mailbox with --trash PATH (list them with "
+              + "`\(AppIdentity.name) mailboxes`).")
         }
         trashes[account.id] = found.id
         choices.append((account, found.id))
@@ -722,13 +731,16 @@ struct Delivery: Sendable {
           + "account). \(error?.message ?? "")", style: .yellow)
     case (.leftForSyncingProcess, .action):
       context.printLine(
-        who + ": recorded and queued for the syncing process: another \(AppIdentity.name) "
-          + "process is syncing this data directory (for example a sync with --watch), and sends "
-          + "it.")
+        who + ": recorded, not sent yet: another \(AppIdentity.name) process holds this data "
+          + "directory now. A sync that is running (for example with --watch) sends it; if none "
+          + "is, the next \(sync), action on this account or `\(AppIdentity.name) status --send` "
+          + "does.")
     case (.leftForSyncingProcess, .send):
       context.printLine(
-        who + ": the queue is left to the syncing process: another \(AppIdentity.name) process "
-          + "is syncing this data directory (for example a sync with --watch), and sends it.")
+        who + ": the queue was not sent: another \(AppIdentity.name) process holds this data "
+          + "directory now. A sync of this account that is running sends it; if none is, the "
+          + "next \(sync) does, or `\(AppIdentity.name) status --send` once that process has "
+          + "ended.")
     }
   }
 }

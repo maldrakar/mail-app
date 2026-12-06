@@ -618,6 +618,48 @@ import Testing
     #expect(try await s.store.chosenTrash(of: s.account.id) == nil)
   }
 
+  /// What a delete's plan was given: the message's Trash.
+  private struct Planned: Error, Equatable {
+    var trash: MailboxID?
+  }
+
+  /// The inbox is never an account's Trash: the store refuses to choose it, and an inbox that
+  /// an earlier version stored as the Trash counts as no choice, so the user is asked again.
+  @Test func theInboxIsNeverTheChosenTrash() async throws {
+    let (store, account, boxes) = try await Fixtures.store(mailboxes: [
+      MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+      MailboxDescriptor(path: "Archive", delimiter: "/", role: .archive),
+    ])
+    let inbox = try #require(boxes.first { $0.path == "INBOX" })
+    let archive = try #require(boxes.first { $0.path == "Archive" })
+    #expect(!inbox.mayBeChosenAsTrash)
+    #expect(archive.mayBeChosenAsTrash)
+    try await store.writeMessages(
+      Fixtures.headers(1...1), to: inbox.id,
+      syncState: MailboxSyncState(uidValidity: 7, uidNext: 2))
+    let message = try #require(try await store.messages(in: inbox.id, limit: 1).messages.first)
+
+    try await store.setChosenTrash(archive.id, for: account.id)
+    await #expect(throws: MailStoreError.invalidAction(Mailbox.inboxAsTrashRefusal)) {
+      try await store.setChosenTrash(inbox.id, for: account.id)
+    }
+    #expect(try await store.chosenTrash(of: account.id) == archive.id)
+    await #expect(throws: Planned(trash: archive.id)) {
+      try await store.record(on: [message.id]) { throw Planned(trash: $0.trash) }
+    }
+
+    // Stored by an earlier version, which let the inbox through.
+    try await store.writer.write { db in
+      try db.execute(
+        sql: "UPDATE account SET trashMailboxId = ? WHERE id = ?",
+        arguments: [inbox.id.rawValue, account.id.rawValue.uuidString])
+    }
+    #expect(try await store.chosenTrash(of: account.id) == nil)
+    await #expect(throws: Planned(trash: nil)) {
+      try await store.record(on: [message.id]) { throw Planned(trash: $0.trash) }
+    }
+  }
+
   // MARK: - Completing
 
   @Test func completingAMoveGivesTheMessageItsNewUID() async throws {

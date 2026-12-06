@@ -175,7 +175,10 @@ actor AccountSyncer {
   ///
   /// The last of ``start()`` and ``stop()`` wins: a start while a stop waits for the previous
   /// task to end begins a new task, which runs once the previous one has ended.
-  func start() {
+  ///
+  /// - Parameter sendingOnly: Whether the task only sends the queue (``runSendingOnly(_:)``),
+  ///   for an account the engine does not sync, instead of syncing the account.
+  func start(sendingOnly: Bool = false) {
     guard loop == nil else { return }
     // A "sync now" asked for while stopped is served by the first pass.
     triggered = false
@@ -186,7 +189,11 @@ actor AccountSyncer {
     loop = Task {
       // A stopped task closes its session and reports "stopped" before this one begins.
       await previous?.value
-      await self.run(generation)
+      if sendingOnly {
+        await self.runSendingOnly(generation)
+      } else {
+        await self.run(generation)
+      }
     }
   }
 
@@ -402,6 +409,44 @@ actor AccountSyncer {
     }
     // Ended (stopped, or cancelled from within): a later start begins a new task. A task
     // started after a stop is not this one.
+    if generation == loopGeneration { loop = nil }
+  }
+
+  /// The task of an account the engine does not sync but sends for while it runs
+  /// (``SyncEngine/sendWhileRunning(_:since:)``): no pass, no body download. It looks at the
+  /// queue every ``SyncPolicy/pendingOperationCheckInterval`` and sends it when it holds
+  /// operations the last look or send did not leave in it (actions another process recorded
+  /// and left to this one), sends at once when asked to (``sendSoon()``), and tries again after
+  /// the usual backoff after a failure that may pass. A failure to sign in that a retry makes
+  /// worse (a rejected password) holds it, as in sync, until the account is updated; after any
+  /// other failure to open a session that cannot pass by itself (credentials missing, a server
+  /// that refuses), the queue is not tried again until it changes (a new action) or the account
+  /// is updated. It holds no connection while it waits.
+  private func runSendingOnly(_ generation: UInt64) async {
+    while !Task.isCancelled {
+      if consumeTrigger() {
+        // Updated with new settings or credentials: what waits is tried at once.
+        operationRetryAttempt = 0
+        operationRetryAt = nil
+        operationsRequested = true
+      }
+      let now = context.clock.now
+      if heldIssue == nil && operationsDue(at: now) {
+        _ = await sendBetweenPasses()
+        await closeSession()
+        continue
+      }
+      let checkAt = heldIssue == nil ? queueCheck(after: now) : nil
+      var wake = checkAt
+      if heldIssue == nil, operationsRequested, let retryAt = operationRetryAt {
+        wake = min(wake ?? retryAt, retryAt)
+      }
+      await sleep(until: wake)
+      if let checkAt, !triggered, context.clock.now >= checkAt { await checkForNewOperations() }
+    }
+    await closeSession()
+    // Ended (stopped): a later start begins a new task. A task started after a stop is not this
+    // one.
     if generation == loopGeneration { loop = nil }
   }
 

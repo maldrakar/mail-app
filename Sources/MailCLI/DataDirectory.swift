@@ -51,13 +51,19 @@ enum DataDirectory {
     MailDatabase, DataDirectoryLock
   ) {
     try create(directory)
-    let lock: DataDirectoryLock
+    let lock = try self.lock(directory)
+    return (try open(in: directory, busyTimeout: busyTimeout), lock)
+  }
+
+  /// Takes the data directory's lock (see ``openDatabaseForWriting(in:busyTimeout:)``), for a
+  /// command that opened the database before; fails at once with code `busy` while another
+  /// process holds it.
+  static func lock(_ directory: URL) throws -> DataDirectoryLock {
     do {
-      lock = try DataDirectoryLock(directory: directory)
+      return try DataDirectoryLock(directory: directory)
     } catch {
       throw CLIError(error)
     }
-    return (try open(in: directory, busyTimeout: busyTimeout), lock)
   }
 
   private static func create(_ directory: URL) throws {

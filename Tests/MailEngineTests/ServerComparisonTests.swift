@@ -121,7 +121,10 @@ struct ServerComparisonTests {
     let started = try await facade.engine.start(only: [bob.id, AccountID()])
     #expect(started == [bob.id])
     await facade.waitForPasses(bob.id, 1)
-    #expect(facade.engine.status.accounts[alice.id] == nil)
+    // Alice is not synced: her task only sends her queue (empty here), so she has no pass.
+    let aliceStatus = facade.engine.status.accounts[alice.id]
+    #expect((aliceStatus?.finishedPasses ?? 0) == 0)
+    #expect((aliceStatus?.activity ?? .stopped) == .stopped)
     #expect(try await facade.storedCount(bob.id) == 7)
     #expect(try await facade.storedCount(alice.id) == 0)
     #expect(facade.accounts.signIns(alice.id) == 0)
