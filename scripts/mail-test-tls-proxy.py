@@ -1,11 +1,13 @@
-"""TLS front for the local test IMAP server (started by scripts/mail-test-server.sh).
+"""Implicit-TLS front for the local test mail server (started by scripts/mail-test-server.sh,
+once for IMAP and once for SMTP submission).
 
 Usage: python3 -I mail-test-tls-proxy.py CERT KEY TARGET_PORT PORT_FILE
 
 Listens on a free port on 127.0.0.1 (written to PORT_FILE), terminates TLS with CERT/KEY and
 forwards the plaintext to 127.0.0.1:TARGET_PORT. It exists because Dovecot 2.4.3 from Homebrew on
 macOS drops every TLS session (implicit TLS and STARTTLS) right after login: the login process's
-TLS proxy stops passing client data to the imap process. One thread per connection; test use only.
+TLS proxy stops passing client data to the imap or submission process. One thread per
+connection; test use only.
 
 It detaches into its own session at start, so it does not die with the caller's process group; it
 is stopped by `mail-test-server.sh stop`, and exits by itself once PORT_FILE disappears (its run

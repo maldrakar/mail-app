@@ -533,6 +533,7 @@ struct ActionTests {
     await model.delete([ids[1]])
     #expect(model.prompt == nil)
     #expect(fixture.recorder.commands == [.delete([ids[1]], confirmingRemoval: false)])
+    await until { list.messages.map(\.id) == [ids[2]] }
     await eventually { server.uids(in: "Bin").count == 2 }
 
     // The chosen mailbox is gone from the server: the choice is forgotten, and asked again.
@@ -781,10 +782,10 @@ struct ActionTests {
     #expect(model.prompt == nil)
     #expect(model.actionsUnderWay == 0)
     #expect(model.messagesBeingDeleted.isEmpty)
-    // The list no longer shows the message sync dropped; the selection keeps it, as it keeps
-    // any message that left the list.
-    #expect(list.messages.count == 2)
-    #expect(!list.messages.contains { $0.id == withoutTrash })
+    // The list no longer shows the message sync dropped, once its own query of the store
+    // catches up (the mailbox's counts that the removal waited for follow the store apart from
+    // it); the selection keeps it, as it keeps any message that left the list.
+    await until { list.messages.count == 2 && !list.messages.contains { $0.id == withoutTrash } }
     #expect(list.selectedIDs == [withoutTrash])
     // The parts recorded stay done, and are sent.
     await until {
