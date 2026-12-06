@@ -104,6 +104,27 @@ final class ScriptedInput: TextInput {
 /// A provider that signs in like a real one: with the secret in the credential store it was
 /// given, which must be the fake server's password.
 struct FakeSigningInProvider: MailProvider {
+  var filesSentMessagesItself: Bool {
+    server.map { FakeMailProvider(server: $0).filesSentMessagesItself } ?? false
+  }
+
+  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    guard let server else {
+      let failure = OutgoingFailure(.noAnswer(.connectFailed), detail: "connection refused")
+      return SubmissionResult(outcome: .notSent(failure), server: nil)
+    }
+    return await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    guard let server else {
+      throw OutgoingFailure(.noAnswer(.connectFailed), detail: "connection refused")
+    }
+    return try await FakeMailProvider(server: server).checkOutgoingServer()
+  }
+
   let server: FakeMailServer?
   let password: String
   let credentials: any CredentialStore

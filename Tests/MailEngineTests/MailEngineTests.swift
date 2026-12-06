@@ -25,6 +25,18 @@ import Testing
 /// A provider that signs in like a real one: with the secret in the credential store, which
 /// must be the server's password.
 struct SigningInProvider: MailProvider {
+  var filesSentMessagesItself: Bool { FakeMailProvider(server: server).filesSentMessagesItself }
+
+  func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    await FakeMailProvider(server: server).submit(message, envelope: envelope)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await FakeMailProvider(server: server).checkOutgoingServer()
+  }
+
   let server: FakeMailServer
   let accountID: AccountID
   let credentials: any CredentialStore
@@ -375,6 +387,33 @@ struct AccountLifecycleTests {
     try await facade.engine.removeAccount(account.id)
     #expect(try await facade.credentials.secret(for: account.id) == nil)
     await facade.engine.stop()
+  }
+
+  /// Removing an account removes its separate outgoing secret with its secret, also after a
+  /// failed attempt; the other account keeps both of its own.
+  @Test func removingAnAccountRemovesItsSeparateOutgoingSecret() async throws {
+    let facade = try Facade()
+    let doomed = makeAccount("doomed")
+    let kept = makeAccount("kept")
+    for (account, password) in [(doomed, "in-a"), (kept, "in-b")] {
+      facade.accounts.add(account.id, server: makeServer(), password: password)
+      try await facade.engine.addAccount(account, secret: .password(password))
+    }
+    try await facade.credentials.setSeparateOutgoingSecret(.password("out-a"), for: doomed.id)
+    try await facade.credentials.setSeparateOutgoingSecret(.password("out-b"), for: kept.id)
+
+    facade.credentials.failDeleting(true)
+    await #expect(throws: CredentialStoreError.self) {
+      try await facade.engine.removeAccount(doomed.id)
+    }
+    facade.credentials.failDeleting(false)
+    try await facade.engine.removeAccount(doomed.id)
+    #expect(try await facade.credentials.secret(for: doomed.id) == nil)
+    #expect(try await facade.credentials.separateOutgoingSecret(for: doomed.id) == nil)
+    #expect(try await facade.credentials.outgoingSecret(for: doomed.id) == nil)
+    #expect(try await facade.credentials.secret(for: kept.id) == .password("in-b"))
+    #expect(try await facade.credentials.outgoingSecret(for: kept.id) == .password("out-b"))
+    #expect(try await facade.engine.accounts() == [kept])
   }
 
   /// A start while a removal waits for the account's session to close does not bring the
