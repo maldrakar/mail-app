@@ -13,7 +13,8 @@ Dovecot's LMTP service on the Unix socket LMTP_SOCKET, so a message submitted fo
 bob's INBOX. MAIL, RCPT and RSET are passed to LMTP as they come and LMTP's reply is passed back,
 so an unknown recipient is refused at RCPT by Dovecot's LMTP (550 5.1.1), and the submission
 service passes that reply on to its client. The message data (already dot-stuffed) is passed on
-byte for byte. LMTP answers DATA once per accepted recipient; the relay answers 250 if every
+byte for byte, up to and including the CRLF "." CRLF that ends it, found wherever the reads split
+it (see DataEnd; as for Dovecot 2.4.3, a "." line ended by a bare LF does not end the data). LMTP answers DATA once per accepted recipient; the relay answers 250 if every
 recipient was delivered, otherwise with the first failure, although the other recipients have
 the message (a real server answers per recipient or bounces; a client that retries on such a 4xx
 delivers duplicates to them).
@@ -38,8 +39,13 @@ check: until it does, the front answers everything but EHLO, HELO, NOOP, RSET an
 503 5.5.1 itself. Dovecot, which still holds the EHLO from before TLS, would otherwise accept AUTH
 and MAIL. Dovecot's reply to the new EHLO offers AUTH and no STARTTLS; a second STARTTLS gets
 503 5.5.1 from the front. From then on the front passes each command to Dovecot and its reply
-back, one at a time, along with SASL responses, message data and BDAT chunks. Dovecot sees a
-plaintext connection from 127.0.0.1, so it does not know the session is TLS.
+back, one at a time, along with SASL responses, message data (up to the CRLF "." CRLF that ends
+it, found with DataEnd as in the relay, wherever the reads split it) and BDAT chunks. Dovecot sees
+a plaintext connection from 127.0.0.1, so it does not know the session is TLS. Whatever Dovecot
+sends unprompted while the front waits for a command (a 421 before it closes, say) goes to the
+client at once; when either side closes its connection, the front closes the other (after TLS
+with close_notify), so a client sees Dovecot's 421 and then the end of the stream without
+sending anything.
 
 Both modes detach into their own session at start, so they do not die with the caller's process
 group; they are stopped by `mail-test-server.sh stop`, and exit by themselves once PORT_FILE
@@ -47,6 +53,7 @@ disappears (their run directory was removed).
 """
 
 import os
+import select
 import socket
 import socketserver
 import ssl
@@ -65,41 +72,46 @@ GREETING_VERBS = (b"EHLO", b"HELO", b"NOOP", b"RSET", b"QUIT")
 
 class LineReader:
     """Reads CRLF lines from a socket without reading ahead into a file object, so that the
-    bytes not yet consumed stay visible (and can be discarded or passed on)."""
+    bytes not yet consumed stay visible (and can be discarded or passed on). WAIT, if given, is
+    called before every read from the socket and returns once the socket has data."""
 
-    def __init__(self, sock):
+    def __init__(self, sock, wait=None):
         self.sock = sock
         self.buffer = b""
+        self.wait = wait
+
+    def fill(self):
+        """Adds what arrives next to the buffer; OSError at the end of the stream."""
+        if self.wait is not None:
+            self.wait()
+        data = self.sock.recv(65536)
+        if not data:
+            raise OSError("connection closed")
+        self.buffer += data
 
     def line(self):
         while b"\n" not in self.buffer:
             if len(self.buffer) > MAX_LINE:
                 raise OSError("line too long")
-            data = self.sock.recv(65536)
-            if not data:
-                raise OSError("connection closed")
-            self.buffer += data
+            self.fill()
         line, self.buffer = self.buffer.split(b"\n", 1)
         return line + b"\n"
 
-    def piece(self):
-        """The rest of the current line including its LF, or as much of it as has arrived: a
-        line of any length comes as one or more pieces, and only the last ends in LF."""
+    def take(self):
+        """Everything buffered, or else what arrives next."""
         if not self.buffer:
-            self.buffer = self.sock.recv(65536)
-            if not self.buffer:
-                raise OSError("connection closed")
-        end = self.buffer.find(b"\n") + 1 or len(self.buffer)
-        piece, self.buffer = self.buffer[:end], self.buffer[end:]
-        return piece
+            self.fill()
+        data, self.buffer = self.buffer, b""
+        return data
+
+    def unread(self, data):
+        self.buffer = data + self.buffer
 
     def exactly(self, size):
         """Yields the next SIZE bytes in pieces."""
         while size > 0:
             if not self.buffer:
-                self.buffer = self.sock.recv(65536)
-                if not self.buffer:
-                    raise OSError("connection closed")
+                self.fill()
             piece, self.buffer = self.buffer[:size], self.buffer[size:]
             size -= len(piece)
             yield piece
@@ -117,6 +129,46 @@ class LineReader:
                     raise OSError("malformed reply: %r" % line)
 
 
+class DataEnd:
+    """Finds the end of DATA content in a byte stream, wherever the reads split it.
+
+    The content ends with the first CRLF "." CRLF, or with "." CRLF at its very start (the content
+    begins at the start of a line). A read can end anywhere, in the middle of that sequence too
+    (TLS hands over one 16 KiB record at a time), so the last bytes already seen are kept and
+    searched again together with the next read. Only CRLF counts, as for Dovecot 2.4.3: a "." line
+    ended by a bare LF, or preceded by one, does not end the data there.
+    """
+
+    END = b"\r\n.\r\n"
+
+    def __init__(self):
+        self.tail = b"\r\n"  # the content starts at the start of a line
+
+    def find(self, data):
+        """The length of DATA's part up to and including the end of the content, or None if
+        the content goes on after DATA."""
+        joined = self.tail + data
+        index = joined.find(self.END)
+        if index >= 0:
+            return index + len(self.END) - len(self.tail)
+        self.tail = joined[1 - len(self.END):]
+        return None
+
+
+def pass_data(reader, send):
+    """Passes DATA content (dot-stuffed) from READER to SEND unchanged, up to and including its
+    final "." line. The bytes after it stay in READER: they are the next command."""
+    end = DataEnd()
+    while True:
+        data = reader.take()
+        length = end.find(data)
+        if length is not None:
+            send(data[:length])
+            reader.unread(data[length:])
+            return
+        send(data)
+
+
 def reply_bytes(lines):
     """A reply from lines whose code is already present; fixes the continuation markers."""
     out = b""
@@ -132,6 +184,33 @@ def close_all(*closables):
             closable.close()
         except OSError:
             pass
+
+
+def close_client(sock):
+    """Ends a client connection at once without losing what was sent last: close_notify after
+    TLS (a clean TLS shutdown) and the end of the stream, without waiting for the client's
+    close_notify. Then what the client still sends is read and dropped for up to a second before
+    the socket closes: closing with unread bytes would reset the connection, and a reset can make
+    the client lose replies it has not read yet."""
+    try:
+        if isinstance(sock, ssl.SSLSocket):
+            sock.settimeout(0)
+            try:
+                sock.unwrap()
+            except ssl.SSLWantReadError:  # close_notify sent; the client's is not awaited
+                pass
+        sock.shutdown(socket.SHUT_WR)
+        deadline = time.monotonic() + 1
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            if not sock.recv(65536):
+                break
+    except (OSError, ValueError):
+        pass
+    close_all(sock)
 
 
 # ---- relay ----
@@ -162,24 +241,20 @@ class LMTPClient:
         close_all(self.sock)
 
 
-class RelaySession(socketserver.StreamRequestHandler):
-    timeout = SESSION_TIMEOUT
-
+class RelaySession(socketserver.BaseRequestHandler):
     def send(self, data):
-        self.wfile.write(data if isinstance(data, bytes) else data.encode("ascii"))
-        self.wfile.flush()
+        self.request.sendall(data if isinstance(data, bytes) else data.encode("ascii"))
 
     def handle(self):
         self.lmtp = None
         self.recipients = 0  # recipients LMTP accepted in this transaction
         self.in_transaction = False
+        self.request.settimeout(SESSION_TIMEOUT)
+        self.reader = LineReader(self.request)
         try:
             self.send("220 %s ESMTP test relay\r\n" % HOSTNAME)
             while True:
-                line = self.rfile.readline(MAX_LINE)
-                if not line.endswith(b"\n"):
-                    return
-                if not self.dispatch(line.rstrip(b"\r\n")):
+                if not self.dispatch(self.reader.line().rstrip(b"\r\n")):
                     return
         except (OSError, ValueError):
             pass
@@ -248,17 +323,8 @@ class RelaySession(socketserver.StreamRequestHandler):
             self.reset()
             return
         self.send("354 End data with <CR><LF>.<CR><LF>\r\n")
-        # Dot-stuffed on both sides: passed on unchanged up to and including the "." line. A line
-        # longer than MAX_LINE comes in pieces; only a whole line can end the data.
-        at_line_start = True
-        while True:
-            piece = self.rfile.readline(MAX_LINE)
-            if not piece:
-                raise OSError("client closed the connection during DATA")
-            self.lmtp.sock.sendall(piece)
-            if at_line_start and piece in (b".\r\n", b".\n"):
-                break
-            at_line_start = piece.endswith(b"\n")
+        # Dot-stuffed on both sides: passed on unchanged up to and including the "." line.
+        pass_data(self.reader, self.lmtp.sock.sendall)
         failure = None
         for _ in range(self.recipients):
             code, lines = self.lmtp.reader.reply()
@@ -280,26 +346,75 @@ def ehlo_with_starttls(lines):
 
 
 class StartTLSSession(socketserver.BaseRequestHandler):
+    """One client session. It reads from the client only through wait_for_client, which also
+    watches Dovecot: what Dovecot sends while the front waits for a command goes to the client
+    at once, and when Dovecot closes the connection (after a 421, say) the session ends, so the
+    client sees the connection close without having to send anything."""
+
     def handle(self):
-        client = self.request
-        client.settimeout(SESSION_TIMEOUT)
+        self.client = self.request
+        self.client.settimeout(SESSION_TIMEOUT)
         try:
-            upstream = socket.create_connection(("127.0.0.1", self.server.target_port), SESSION_TIMEOUT)
+            self.upstream = socket.create_connection(("127.0.0.1", self.server.target_port), SESSION_TIMEOUT)
         except OSError:
-            client.sendall(b"421 4.3.0 submission service unavailable\r\n")
+            self.client.sendall(b"421 4.3.0 submission service unavailable\r\n")
             return
+        self.from_upstream = LineReader(self.upstream)
+        # False while message data or a BDAT chunk is passed on: what Dovecot sends then is the
+        # reply to that data (it may answer early), read once the data has been passed on.
+        self.unprompted_to_client = True
         try:
-            self.session(client, upstream)
-        except (OSError, ssl.SSLError):
+            self.session()
+        except OSError:  # ssl.SSLError included
             pass
         finally:
-            close_all(client, upstream)
+            self.pass_rest()
+            close_all(self.upstream)
+            close_client(self.client)
 
-    def session(self, client, upstream):
-        from_client, self.from_upstream = LineReader(client), LineReader(upstream)
-        self.upstream = upstream
+    def wait_for_client(self):
+        """Returns once the client has sent something (raises OSError if neither side does
+        within SESSION_TIMEOUT). Meanwhile it reads what Dovecot sends; at Dovecot's end of
+        stream it raises OSError, and the session ends."""
+        while not (isinstance(self.client, ssl.SSLSocket) and self.client.pending()):
+            readable, _, _ = select.select([self.client, self.upstream], [], [], SESSION_TIMEOUT)
+            if not readable:
+                raise OSError("session timed out")
+            if self.upstream in readable:
+                data = self.upstream.recv(65536)
+                if not data:
+                    raise OSError("Dovecot closed the connection")
+                self.from_upstream.buffer += data
+                if self.unprompted_to_client:
+                    data, self.from_upstream.buffer = self.from_upstream.buffer, b""
+                    self.client.sendall(data)
+            if self.client in readable:
+                return
+
+    def pass_rest(self):
+        """At the end of the session: passes on to the client whatever Dovecot sent that the
+        front has not passed on yet (its 421 before closing, say)."""
+        rest = self.from_upstream.buffer
+        try:
+            self.upstream.setblocking(False)
+            while True:
+                data = self.upstream.recv(65536)
+                if not data:
+                    break
+                rest += data
+        except OSError:  # nothing more for now (BlockingIOError) or the connection is gone
+            pass
+        if rest:
+            try:
+                self.client.settimeout(5)
+                self.client.sendall(rest)
+            except OSError:
+                pass
+
+    def session(self):
+        from_client = LineReader(self.client, self.wait_for_client)
         _, greeting = self.from_upstream.reply()
-        client.sendall(reply_bytes(greeting))
+        self.client.sendall(reply_bytes(greeting))
         while True:
             line = from_client.line()
             command = line.rstrip(b"\r\n")
@@ -307,41 +422,37 @@ class StartTLSSession(socketserver.BaseRequestHandler):
             if verb == b"STARTTLS":
                 if command.upper() == b"STARTTLS":
                     break
-                client.sendall(b"501 5.5.4 STARTTLS takes no parameters\r\n")
+                self.client.sendall(b"501 5.5.4 STARTTLS takes no parameters\r\n")
             elif verb in GREETING_VERBS:
                 code, lines = self.ask(line)
                 if verb == b"EHLO" and code == 250:
-                    client.sendall(ehlo_with_starttls(lines))
+                    self.client.sendall(ehlo_with_starttls(lines))
                 else:
-                    client.sendall(reply_bytes(lines))
+                    self.client.sendall(reply_bytes(lines))
                 if verb == b"QUIT":
                     return
             else:
-                client.sendall(b"530 5.7.0 Must issue a STARTTLS command first\r\n")
-        client.sendall(b"220 2.0.0 Ready to start TLS\r\n")
-        from_client.buffer = b""  # commands pipelined after STARTTLS are discarded (RFC 3207)
-        client.settimeout(30)
-        tls = self.server.context.wrap_socket(client, server_side=True)
-        tls.settimeout(SESSION_TIMEOUT)
-        try:
-            self.after_tls(tls, LineReader(tls))
-        finally:
-            try:  # close_notify, so clients see a clean TLS shutdown
-                tls.settimeout(1)
-                tls.unwrap()
-            except (OSError, ssl.SSLError, ValueError):
-                pass
-            close_all(tls)
+                self.client.sendall(b"530 5.7.0 Must issue a STARTTLS command first\r\n")
+        self.client.sendall(b"220 2.0.0 Ready to start TLS\r\n")
+        # Commands pipelined after STARTTLS are discarded (RFC 3207): the reader goes with them.
+        self.client.settimeout(30)
+        self.client = self.server.context.wrap_socket(self.client, server_side=True)
+        self.client.settimeout(SESSION_TIMEOUT)
+        self.after_tls(LineReader(self.client, self.wait_for_client))
 
     def ask(self, line):
         """Sends one line to Dovecot and returns its reply."""
         self.upstream.sendall(line)
         return self.from_upstream.reply()
 
-    def after_tls(self, tls, from_client):
+    def pass_reply(self):
+        self.client.sendall(reply_bytes(self.from_upstream.reply()[1]))
+
+    def after_tls(self, from_client):
         """One command at a time: each is passed on and its reply awaited before the next is read
         (pipelined commands wait in the buffer), so the front always knows what comes next: a
         command, a SASL response, message data or a BDAT chunk."""
+        tls = self.client
         greeted = False
         while True:
             line = from_client.line()
@@ -355,12 +466,14 @@ class StartTLSSession(socketserver.BaseRequestHandler):
                 tls.sendall(b"503 5.5.1 Send EHLO or HELO first: STARTTLS reset the session\r\n")
                 continue
             if verb == b"BDAT":
+                self.unprompted_to_client = False
                 self.upstream.sendall(line)
                 fields = command.split()
                 size = int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
                 for piece in from_client.exactly(size):
                     self.upstream.sendall(piece)
-                tls.sendall(reply_bytes(self.from_upstream.reply()[1]))
+                self.pass_reply()
+                self.unprompted_to_client = True
                 continue
             code, lines = self.ask(line)
             tls.sendall(reply_bytes(lines))
@@ -373,15 +486,10 @@ class StartTLSSession(socketserver.BaseRequestHandler):
                     code, lines = self.ask(from_client.line())
                     tls.sendall(reply_bytes(lines))
             elif verb == b"DATA" and code == 354:
-                # Passed on unchanged up to and including the "." line (a whole line only).
-                at_line_start = True
-                while True:
-                    piece = from_client.piece()
-                    self.upstream.sendall(piece)
-                    if at_line_start and piece in (b".\r\n", b".\n"):
-                        break
-                    at_line_start = piece.endswith(b"\n")
-                tls.sendall(reply_bytes(self.from_upstream.reply()[1]))
+                self.unprompted_to_client = False
+                pass_data(from_client, self.upstream.sendall)
+                self.pass_reply()
+                self.unprompted_to_client = True
 
 
 # ---- common ----

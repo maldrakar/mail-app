@@ -25,8 +25,9 @@
 #   - LOGINDISABLED, or anything else that depends on Dovecot knowing the session is TLS (Dovecot
 #     sees a plaintext connection from 127.0.0.1);
 #   - Dovecot's own TLS stack (clients talk to Python's ssl module);
-#   - abrupt connection loss over TLS: when Dovecot drops a connection, the proxies still end the
-#     TLS session cleanly with close_notify.
+#   - abrupt connection loss over TLS: when Dovecot drops a connection, the proxies pass on what it
+#     sent last (a 421, say) and end the TLS session at once, cleanly with close_notify, without
+#     waiting for the client to send anything.
 #
 # Submission: Dovecot's submission service needs a relay host; it forwards every message to the
 # relay mode of scripts/mail-test-smtp-relay.py, which hands it to Dovecot's LMTP service (Unix
@@ -39,7 +40,7 @@
 #     (Homebrew's Dovecot is built without --enable-experimental-mail-utf8, which it needs), DSN,
 #     STARTTLS. The STARTTLS port offers the same plus STARTTLS and minus AUTH before TLS*, and the
 #     same as the others after TLS*. Before TLS it answers everything but EHLO, HELO, NOOP, RSET,
-#     QUIT and STARTTLS with 530 5.7.0. After the handshake the client must send EHLO again:
+#     QUIT and STARTTLS with 530 5.7.0*. After the handshake the client must send EHLO again:
 #     until it does, everything but EHLO, HELO, NOOP, RSET and QUIT is refused with 503 5.5.1*.
 #     A second STARTTLS is refused with 503 5.5.1*.
 #   - AUTH works without TLS on the plaintext port (localhost). A wrong password is refused at
@@ -54,7 +55,11 @@
 #     it with SIZE=*, otherwise after the data's final dot*.
 #   - DATA and BDAT (CHUNKING) both work*; the message body arrives byte for byte*, including
 #     8-bit lines, lines starting with a dot and lines longer than 64 KiB*. Delivery adds
-#     Return-Path, Delivered-To and two Received headers at the top.
+#     Return-Path, Delivered-To and two Received headers at the top. Only CRLF "." CRLF ends the
+#     data (a "." line with a bare LF does not), wherever the client's writes or TLS records split
+#     it*.
+#   - When Dovecot ends a session (421 4.3.2 when its process is terminated), the client gets the
+#     421 and then the end of the stream on every port, without sending anything (STARTTLS port*).
 #   - Unlike a real server: when a message has several recipients and LMTP fails to store it for
 #     one of them after the data (a full or unwritable mailbox), the whole message is answered
 #     with that recipient's error although the others already have it, so a client that retries

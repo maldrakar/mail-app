@@ -221,14 +221,19 @@ fi
 # Python's smtplib and imaplib only (standard library); see the top of mail-test-server.sh for the
 # behaviour checked here.
 log "Submission: send to bob over the plaintext, implicit-TLS and STARTTLS ports and with BDAT;" \
-  "a wrong password, an unknown recipient and an oversized message are refused"
+  "a wrong password, an unknown recipient and an oversized message are refused; over STARTTLS the" \
+  "end of data is found wherever TLS records split it"
 python3 -I - "submission-$$-$RANDOM" >"$WORK/submission.log" 2>&1 <<'PY' ||
 import base64
 import imaplib
 import os
+import signal
 import smtplib
+import socket
 import ssl
+import subprocess
 import sys
+import time
 
 env = os.environ
 HOST = env["MAIL_TEST_SMTP_HOST"]
@@ -380,6 +385,205 @@ check(code == 250, "a message of exactly the size limit was refused: %d %r" % (c
 session.quit()
 print("ok: oversized message refused at MAIL (SIZE=) and after DATA; the largest allowed accepted")
 
+# The end of data over STARTTLS, wherever TLS records split it. Python's TLS sends at most 16,384
+# bytes per record and the STARTTLS front reads one record at a time, so data whose length, final
+# ".\r\n" included, is 1 or 2 more than a multiple of 16,384 ends with a record that holds only
+# "\n" or "\r\n" of it. Each message must be accepted at once (not after a timeout) and arrive once.
+RECORD = 16384
+exact = {}  # subject: the body that must arrive
+
+
+def filler(size):
+    """SIZE bytes (at least 2) of CRLF-ended lines, none starting with a dot."""
+    line = b"y" * 76 + b"\r\n"
+    body = line * (size // len(line))
+    rest = size - len(body)
+    if rest == 1:
+        body = body[: -len(line)] + b"y" * 77 + b"\r\n"
+    elif rest:
+        body += b"z" * (rest - 2) + b"\r\n"
+    return body
+
+
+lengths = [RECORD - 1, RECORD, RECORD + 1, RECORD + 2, 2 * RECORD + 1, 2 * RECORD + 2]
+# The largest message within the limit whose data ends 2 bytes into a record (MAX_SIZE - 1 bytes
+# with the default limit of 1 MiB); the server counts the message without the final ".\r\n".
+largest = MAX_SIZE + 3 - (MAX_SIZE + 1) % RECORD
+if largest > RECORD:
+    lengths.append(largest)
+session = connect("starttls")
+session.login(USER, PASSWORD)
+session.sock.settimeout(10)
+for length in lengths:
+    subject = "%s-len%d" % (MARKER, length)
+    head = message(subject, b"")
+    body = filler(length - 3 - len(head))
+    started = time.monotonic()
+    try:
+        refused = session.sendmail(SENDER, [RECIPIENT], head + body)
+    except (smtplib.SMTPException, OSError) as error:
+        check(False, "data of %d bytes: %r" % (length, error))
+    elapsed = time.monotonic() - started
+    check(not refused, "data of %d bytes: recipient refused: %r" % (length, refused))
+    check(elapsed < 5, "data of %d bytes: accepted only after %.1f s" % (length, elapsed))
+    exact[subject] = body
+session.quit()
+print("ok: over STARTTLS, data of %s bytes (with the final dot line) accepted at once"
+      % ", ".join(str(length) for length in lengths))
+
+
+PLAIN = base64.b64encode(b"\0%s\0%s" % (USER.encode(), PASSWORD.encode()))
+MAIL = b"MAIL FROM:<%s>\r\n" % SENDER.encode()
+RCPT = b"RCPT TO:<%s>\r\n" % RECIPIENT.encode()
+
+
+class Raw:
+    """A session with the STARTTLS port on a socket of its own: every send() is one write (one
+    TLS record after the handshake), sent at once (no Nagle delay)."""
+
+    def __init__(self):
+        sock = socket.create_connection((HOST, PORTS["starttls"]), timeout=10)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock, self.buffer = sock, b""
+        self.expect(220, "greeting")
+        self.command(b"EHLO [127.0.0.1]", 250)
+
+    def starttls(self, pipelined=b""):
+        """STARTTLS, with PIPELINED sent in the same write, and the handshake."""
+        self.send(b"STARTTLS\r\n" + pipelined)
+        self.expect(220, "STARTTLS")
+        check(not self.buffer, "raw: bytes after the 220 to STARTTLS: %r" % self.buffer)
+        self.sock = TLS.wrap_socket(self.sock, server_hostname=HOST)
+
+    def login(self):
+        """STARTTLS, the new EHLO and AUTH PLAIN with an initial response."""
+        self.starttls()
+        self.command(b"EHLO [127.0.0.1]", 250)
+        self.command(b"AUTH PLAIN " + PLAIN, 235)
+        return self
+
+    def send(self, data):
+        self.sock.sendall(data)
+
+    def line(self, what="a reply"):
+        while b"\r\n" not in self.buffer:
+            try:
+                data = self.sock.recv(65536)
+            except socket.timeout:
+                check(False, "raw: %s: no reply in time (received so far: %r)" % (what, self.buffer))
+            if not data:
+                return None
+            self.buffer += data
+        line, self.buffer = self.buffer.split(b"\r\n", 1)
+        return line
+
+    def expect(self, code, what):
+        lines = [self.line(what)]
+        while lines[-1] is not None and lines[-1][3:4] == b"-":
+            lines.append(self.line(what))
+        check(lines[-1] is not None and lines[-1][:3] == b"%d" % code,
+              "raw: %s: expected %d, got %r" % (what, code, lines))
+
+    def command(self, line, code):
+        self.send(line + b"\r\n")
+        self.expect(code, line.split()[0].decode())
+
+
+# Each entry: the writes that end the data, sent separately with a pause; the last of them may
+# carry the next command. The content is dot-stuffed on the wire ("..A dot" arrives as ".A dot").
+SPLITS = [
+    ("split-at-line-end", [b"\r\n", b".\r\n"], None),
+    ("split-after-dot", [b"\r\n.", b"\r\n"], None),
+    ("split-after-cr", [b"\r\n.\r", b"\n"], None),
+    ("split-then-noop", [b"\r\n", b".\r\nNOOP\r\n"], (b"NOOP", 250)),
+    ("split-then-quit", [b"\r\n", b".\r\nQUIT\r\n"], (b"QUIT", 221)),
+]
+raw = Raw().login()
+for name, writes, following in SPLITS:
+    subject = "%s-%s" % (MARKER, name)
+    raw.command(b"MAIL FROM:<%s>" % SENDER.encode(), 250)
+    raw.command(b"RCPT TO:<%s>" % RECIPIENT.encode(), 250)
+    raw.command(b"DATA", 354)
+    head = message(subject, b"")
+    raw.send(head + b"Raw line.\r\n..A dot-stuffed line\r\nLast line" + writes[0])
+    for write in writes[1:]:
+        time.sleep(0.1)
+        raw.send(write)
+    raw.expect(250, "%s: end of data" % name)
+    if following is not None:
+        raw.expect(following[1], "%s: %s in the same write as the end of data" % (name, following[0].decode()))
+    exact[subject] = b"Raw line.\r\n.A dot-stuffed line\r\nLast line\r\n"
+    print("ok: end of data written as %s accepted" % " | ".join(repr(write) for write in writes))
+check(raw.line() is None, "raw: the connection stayed open after QUIT")
+
+# The rest of what the STARTTLS front does, on raw sockets: before TLS, AUTH and MAIL are refused
+# with 530; a command pipelined after STARTTLS is discarded (were it run after the handshake, its
+# 503 would come before the reply to EHLO); AUTH PLAIN without an initial response and AUTH LOGIN;
+# MAIL, RCPT, RCPT and DATA in one write answered in order; BDAT with its chunk in the same write
+# as the command; an oversized message refused with 552 after its data.
+raw = Raw()
+raw.command(b"AUTH PLAIN " + PLAIN, 530)
+raw.command(MAIL.rstrip(), 530)
+raw.starttls(MAIL)
+raw.command(b"EHLO [127.0.0.1]", 250)
+raw.command(b"AUTH PLAIN", 334)
+raw.command(PLAIN, 235)
+subject = "%s-pipelined" % MARKER
+raw.send(MAIL + RCPT + b"RCPT TO:<nobody@example.test>\r\n" + b"DATA\r\n")
+for code, what in ((250, "MAIL"), (250, "RCPT"), (550, "RCPT nobody"), (354, "DATA")):
+    raw.expect(code, "pipelined %s" % what)
+raw.send(message(subject, b"Pipelined.\r\n") + b".\r\n")
+raw.expect(250, "pipelined: end of data")
+exact[subject] = b"Pipelined.\r\n"
+subject = "%s-chunk-over-tls" % MARKER
+data = message(subject, b"A chunk.\r\n.Not stuffed\r\n")
+raw.send(MAIL + RCPT)
+raw.expect(250, "MAIL before BDAT")
+raw.expect(250, "RCPT before BDAT")
+raw.send(b"BDAT %d LAST\r\n" % len(data) + data)
+raw.expect(250, "BDAT with its chunk in the same write")
+exact[subject] = b"A chunk.\r\n.Not stuffed\r\n"
+raw.command(b"QUIT", 221)
+raw = Raw()
+raw.starttls()
+raw.command(b"EHLO [127.0.0.1]", 250)
+raw.command(b"AUTH LOGIN", 334)
+raw.command(base64.b64encode(USER.encode()), 334)
+raw.command(base64.b64encode(PASSWORD.encode()), 235)
+raw.send(MAIL + RCPT + b"DATA\r\n")
+for code, what in ((250, "MAIL"), (250, "RCPT"), (354, "DATA")):
+    raw.expect(code, "oversized: %s" % what)
+raw.send(sized("%s-too-large-over-tls" % MARKER, MAX_SIZE + 1) + b".\r\n")
+raw.expect(552, "oversized: end of data")
+raw.command(b"QUIT", 221)
+print("ok: over STARTTLS: 530 before TLS, pipelining after STARTTLS discarded, AUTH PLAIN without"
+      " initial response, AUTH LOGIN, pipelined MAIL/RCPT/RCPT/DATA, BDAT, 552 for an oversized one")
+
+# When Dovecot ends a session (a 421 before it closes), the client gets the 421 and the end of the
+# stream at once, without sending anything. This run's submission processes only: the one that
+# appears with this session is its own.
+INSTANCE = "dovecot-mailtest-%s/submission" % os.path.basename(env["MAIL_TEST_SERVER_DIR"])
+
+
+def submission_processes():
+    found = subprocess.run(["pgrep", "-f", INSTANCE], stdout=subprocess.PIPE, universal_newlines=True)
+    return set(found.stdout.split())
+
+
+before = submission_processes()
+raw = Raw().login()
+for _ in range(50):
+    started = submission_processes() - before
+    if started:
+        break
+    time.sleep(0.1)
+check(len(started) == 1, "no single new submission process: %r" % started)
+os.kill(int(started.pop()), signal.SIGTERM)
+raw.sock.settimeout(3)
+raw.expect(421, "after Dovecot's submission process was terminated")
+check(raw.line() is None, "the connection stayed open after Dovecot closed it")
+print("ok: over STARTTLS, Dovecot's 421 and the end of the stream arrive without the client sending")
+
 # Every message arrived in bob's INBOX once, its body byte for byte; the oversized one did not.
 imap = imaplib.IMAP4(env["MAIL_TEST_IMAP_HOST"], int(env["MAIL_TEST_IMAP_PORT"]), timeout=30)
 imap.login(env["MAIL_TEST_USER2"], env["MAIL_TEST_PASSWORD2"])
@@ -404,8 +608,14 @@ status, data = imap.uid("FETCH", uids[0], "(BODY.PEEK[TEXT])")
 check(status == "OK" and data[0][1] == long_body, "the message with the long line differs")
 check(len(find("%s-largest" % MARKER)) == 1, "the largest allowed message did not arrive")
 check(not find("%s-oversized" % MARKER), "the oversized message arrived")
+check(not find("%s-too-large-over-tls" % MARKER), "the oversized message sent over STARTTLS arrived")
+for subject, body in exact.items():
+    uids = find(subject)
+    check(len(uids) == 1, "%s: expected one message in bob's INBOX, found %d" % (subject, len(uids)))
+    status, data = imap.uid("FETCH", uids[0], "(BODY.PEEK[TEXT])")
+    check(status == "OK" and data[0][1] == body, "%s: body differs" % subject)
 imap.logout()
-print("ok: %d messages arrived in bob's INBOX with their bodies intact" % len(sent))
+print("ok: %d messages arrived in bob's INBOX with their bodies intact" % (len(sent) + len(exact)))
 PY
   fail "submission checks failed: $(cat "$WORK/submission.log")"
 cat "$WORK/submission.log"
