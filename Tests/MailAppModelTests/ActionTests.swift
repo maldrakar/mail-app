@@ -378,6 +378,33 @@ struct ActionTests {
     await model.stopSync()
   }
 
+  /// A selection that holds only a message that left the list (as one that a partly failed
+  /// delete leaves): deleting it is refused for that message, and nothing is changed.
+  @Test func anActionOnASelectionThatLeftTheListIsRefused() async throws {
+    let fixture = try await synced()
+    let model = fixture.model
+    let server = fixture.servers[0]
+    let list = try await select(model, fixture.accounts[0], "Inbox")
+    let gone = try #require(list.messages.first { $0.header.subject == "Message 1" }).id
+    model.selectMessages([gone])
+    server.remove(MessageUIDSet(uids: [1]), from: "INBOX")
+    nextPeriodicSync()
+    await until { list.messages.count == 2 }
+    await settled(model)
+    #expect(list.selectedIDs == [gone])
+    fixture.recorder.clear()
+
+    await model.delete(Array(list.selectedIDs))
+    #expect(
+      model.actionFailure
+        == "Deleting could not be done: the message is no longer here (it was deleted or moved "
+        + "meanwhile). Nothing was changed.")
+    #expect(model.prompt == nil)
+    #expect(fixture.recorder.commands.isEmpty)
+    #expect(list.messages.count == 2)
+    await model.stopSync()
+  }
+
   @Test func deletingInTheTrashRemovesForGoodOnlyOnceConfirmed() async throws {
     let fixture = try await synced { $0.appendMessages(2, to: "Trash") }
     let model = fixture.model
