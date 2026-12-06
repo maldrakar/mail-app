@@ -74,7 +74,8 @@ public struct MessageWriter: Sendable {
   }
 
   /// Writes `message` to a new file at `url` (created owner-only; an existing file is an
-  /// error, never overwritten), flushed to disk. On any failure the file is removed.
+  /// error, never overwritten), flushed to disk with the folder that holds it, so that the file
+  /// is there after a crash once this returns. On any failure the file is removed.
   /// Message-ID and boundaries come from the system's random source.
   public func write(_ message: OutgoingMessage, toFile url: URL) throws -> WrittenMessage {
     var random = SystemRandomNumberGenerator()
@@ -86,11 +87,20 @@ public struct MessageWriter: Sendable {
   public func write(
     _ message: OutgoingMessage, toFile url: URL, random: inout some RandomNumberGenerator
   ) throws -> WrittenMessage {
+    try write(message, toFile: url, random: &random, closing: FileSink.systemClose)
+  }
+
+  /// ``write(_:toFile:random:)`` closing the file with `closing`: tests make closing fail.
+  func write(
+    _ message: OutgoingMessage, toFile url: URL, random: inout some RandomNumberGenerator,
+    closing: @escaping (Int32) -> Int32
+  ) throws -> WrittenMessage {
     let prepared = try PreparedMessage(message, options: options, random: &random)
-    var sink = try FileSink(creating: url)
+    var sink = try FileSink(creating: url, closing: closing)
     do {
       let result = try prepared.write(to: &sink)
       try sink.finish()
+      FileSink.syncFolder(of: url)
       return result
     } catch {
       sink.abandon()
@@ -145,6 +155,18 @@ public struct WrittenMessage: Sendable, Hashable {
   public var contains8BitBytes: Bool
   /// The transfer encoding of the text: 7bit, 8bit or quoted-printable.
   public var textTransferEncoding: TransferEncoding
+
+  /// Creates a result: for stores and fakes that stand in for the writer.
+  public init(
+    messageID: String, byteCount: Int64, needsSMTPUTF8: Bool, contains8BitBytes: Bool,
+    textTransferEncoding: TransferEncoding
+  ) {
+    self.messageID = messageID
+    self.byteCount = byteCount
+    self.needsSMTPUTF8 = needsSMTPUTF8
+    self.contains8BitBytes = contains8BitBytes
+    self.textTransferEncoding = textTransferEncoding
+  }
 }
 
 /// Why a message could not be written.
@@ -361,6 +383,15 @@ struct PreparedMessage {
 
   /// Writes the message to `sink`.
   func write(to sink: inout some MessageSink) throws -> WrittenMessage {
+    var measure = WriteMeasure()
+    return try write(to: &sink, measure: &measure)
+  }
+
+  /// Writes the message to `sink`, recording in `measure` how attachments were read and
+  /// encoded.
+  func write(to sink: inout some MessageSink, measure: inout WriteMeasure) throws
+    -> WrittenMessage
+  {
     var output = MessageOutput(sink: sink)
     defer { sink = output.sink }
     try output.append(header)
@@ -374,7 +405,8 @@ struct PreparedMessage {
       for (index, attachment) in attachments.enumerated() {
         try output.append([ASCII.cr, ASCII.lf] + delimiter + [ASCII.cr, ASCII.lf])
         try output.append(attachment.header)
-        try Self.writeBase64(attachment.source, index: index, to: &output)
+        try Self.writeBase64(
+          attachment.source, index: index, to: &output, measure: &measure)
       }
       try output.append(
         [ASCII.cr, ASCII.lf] + delimiter + [ASCII.dash, ASCII.dash, ASCII.cr, ASCII.lf])
@@ -388,14 +420,16 @@ struct PreparedMessage {
   /// An attachment's content in Base64, read a piece at a time.
   private static func writeBase64(
     _ source: OutgoingAttachment.Source, index: Int,
-    to output: inout MessageOutput<some MessageSink>
+    to output: inout MessageOutput<some MessageSink>, measure: inout WriteMeasure
   ) throws {
     var encoded = [UInt8](repeating: 0, count: Base64Writer.encodedPieceLength)
     var first = true
     func emit(_ piece: UnsafeRawBufferPointer) throws {
+      measure.largestPiece = max(measure.largestPiece, piece.count)
       let count = encoded.withUnsafeMutableBytes {
         Base64Writer.encode(piece, first: first, into: $0)
       }
+      measure.largestEncodeBuffer = max(measure.largestEncodeBuffer, encoded.count)
       first = false
       try encoded.withUnsafeBytes {
         try output.append(UnsafeRawBufferPointer(rebasing: $0[0..<count]))
@@ -417,12 +451,27 @@ struct PreparedMessage {
       var piece = [UInt8](repeating: 0, count: Base64Writer.bytesPerPiece)
       while true {
         let count = try piece.withUnsafeMutableBytes { try file.fill($0) }
+        measure.largestFileRead = max(measure.largestFileRead, count)
+        measure.fileBytesRead += Int64(count)
         if count == 0 { break }
         try piece.withUnsafeBytes { try emit(UnsafeRawBufferPointer(rebasing: $0[0..<count])) }
         if count < piece.count { break }
       }
     }
   }
+}
+
+/// How a message's attachments were read and encoded: what tests assert to show that an
+/// attachment is never held whole in memory.
+struct WriteMeasure {
+  /// The most bytes one read from an attachment's file gave.
+  var largestFileRead = 0
+  /// The bytes read from attachments' files in all.
+  var fileBytesRead: Int64 = 0
+  /// The most bytes encoded at once.
+  var largestPiece = 0
+  /// The largest buffer the Base64 was encoded into.
+  var largestEncodeBuffer = 0
 }
 
 /// The writer's output: a buffer of ``MessageWriter/chunkSize`` bytes in front of the sink.
@@ -511,12 +560,18 @@ private struct AttachmentFile {
 }
 
 /// A new file the message is written to.
-private struct FileSink: MessageSink {
+struct FileSink: MessageSink {
   let url: URL
-  let descriptor: Int32
+  /// The open file; -1 once closed.
+  private var descriptor: Int32
+  private let closing: (Int32) -> Int32
 
-  init(creating url: URL) throws {
+  /// The system's `close`.
+  static let systemClose: @Sendable (Int32) -> Int32 = { Glue.close($0) }
+
+  init(creating url: URL, closing: @escaping (Int32) -> Int32) throws {
     self.url = url
+    self.closing = closing
     let (descriptor, code) = url.withUnsafeFileSystemRepresentation { path -> (Int32, Int32) in
       guard let path else { return (-1, EINVAL) }
       let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -540,24 +595,48 @@ private struct FileSink: MessageSink {
     }
   }
 
-  /// Flushes the file to disk and closes it.
-  func finish() throws {
+  /// Flushes the file to disk and closes it. When closing fails (a write the file system
+  /// reports only then), the file is removed, compared through a duplicate descriptor that
+  /// keeps it open meanwhile, and the failure thrown. On other failures the file stays open
+  /// for ``abandon()``.
+  mutating func finish() throws {
     guard fsync(descriptor) == 0 else { throw MessageWriterError.fileNotWritten(code: errno) }
-    guard Glue.close(descriptor) == 0 else {
-      let code = errno
-      removeIfSame()
-      throw MessageWriterError.fileNotWritten(code: code)
+    let keeper = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+    guard keeper >= 0 else { throw MessageWriterError.fileNotWritten(code: errno) }
+    let closed = descriptor
+    descriptor = -1
+    if closing(closed) == 0 {
+      _ = Glue.close(keeper)
+      return
+    }
+    let code = errno
+    Self.removeIfOpen(url, keeper)
+    _ = Glue.close(keeper)
+    throw MessageWriterError.fileNotWritten(code: code)
+  }
+
+  /// Removes the file and closes it, unless ``finish()`` closed it.
+  mutating func abandon() {
+    guard descriptor >= 0 else { return }
+    Self.removeIfOpen(url, descriptor)
+    _ = closing(descriptor)
+    descriptor = -1
+  }
+
+  /// Flushes the folder holding `url`, so that its new name is on the disk too; best effort.
+  static func syncFolder(of url: URL) {
+    url.deletingLastPathComponent().withUnsafeFileSystemRepresentation { path in
+      guard let path else { return }
+      let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+      guard descriptor >= 0 else { return }
+      _ = fsync(descriptor)
+      _ = Glue.close(descriptor)
     }
   }
 
-  /// Removes the file and closes it.
-  func abandon() {
-    removeIfSame()
-    _ = Glue.close(descriptor)
-  }
-
-  /// Removes the file at `url` only while it is still the one created.
-  private func removeIfSame() {
+  /// Removes the file at `url` only while it is still the one open as `descriptor`, which the
+  /// caller keeps open until this returns.
+  private static func removeIfOpen(_ url: URL, _ descriptor: Int32) {
     var created = stat()
     guard fstat(descriptor, &created) == 0 else { return }
     url.withUnsafeFileSystemRepresentation { path in

@@ -29,8 +29,12 @@ public struct OutgoingMessage: Sendable {
   public var inReplyTo: [String]
   /// The message ids of the thread (References), oldest first, with or without angle brackets.
   public var references: [String]
-  /// The text, with any line breaks (CRLF, LF or CR). Quoted lines start with one `>` per
-  /// level followed by a space, as ``ReadableMessage/plainText`` gives them.
+  /// The text, with any line breaks (CRLF, LF or CR), in the reader's flowed model: quoted
+  /// lines start with one `>` per level followed by a space, as ``ReadableMessage/plainText``
+  /// gives them.
+  ///
+  /// A line's leading run of `>` is always its quote level, so an unquoted line cannot start
+  /// with `>`: `>x` is written as `x` quoted once, and reads back as `> x`.
   public var text: String
   /// The attachments, in order, after the text.
   public var attachments: [OutgoingAttachment]

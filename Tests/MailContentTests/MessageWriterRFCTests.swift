@@ -4,8 +4,10 @@ import Testing
 
 @testable import MailContent
 
-/// Exact bytes the writer gives, against the RFCs' own examples where they have them: a writer
-/// and a reader can agree with each other and both be wrong.
+/// Exact bytes the writer gives: against the RFCs' own examples where they have them (RFC 2047
+/// 8, RFC 2231 4), else against bytes worked out by hand from the rules of RFC 2047, 2231, 3676
+/// and 2045 (those RFCs give no such strings). A writer and a reader can agree with each other
+/// and both be wrong.
 @Suite struct MessageWriterRFCTests {
   typealias T = WriterTest
 
@@ -57,9 +59,9 @@ import Testing
         == [Array("title*=UTF-8''This%20is%20%2A%2A%2Afun%2A%2A%2A".utf8)])
   }
 
-  /// RFC 2231 3 and 4: a long value in sections `name*0*=charset''...`, `name*1*=...`, split
+  /// The rules of RFC 2231 3 and 4 (not an example of the RFC): a long value in sections `name*0*=charset''...`, `name*1*=...`, split
   /// between characters, every section on a line of its own.
-  @Test func rfc2231Sections() throws {
+  @Test func rulesOfRFC2231Sections() throws {
     let sections = try MediaParameters.extendedSections(
       String(repeating: "é", count: 30), parameter: "filename")
     let text = sections.map { String(decoding: $0, as: UTF8.self) }
@@ -96,10 +98,11 @@ import Testing
         """)
   }
 
-  /// RFC 3676 4.4: lines starting with a space, `From ` (not `From` alone) or `>` (here only in unquoted text,
-  /// where `>` would start a quote) are space-stuffed; 4.3 and 4.5: the signature separator is
-  /// left alone, quote marks start every line of a quoted paragraph.
-  @Test func rfc3676SpaceStuffingAndQuotes() {
+  /// The rules of RFC 3676 (not an example of the RFC, which has none of these strings): by
+  /// 4.4, lines starting with a space or `From ` (not `From` alone) are space-stuffed, and so
+  /// would be `>` in unquoted text, where here it starts a quote; by 4.3 and 4.5, the signature
+  /// separator is left alone and quote marks start every line of a quoted paragraph.
+  @Test func rulesOfRFC3676SpaceStuffingAndQuotes() {
     let lines = FlowedWriter.lines(
       "From here\n leading space\n> reply\n>> older\n>\n-- \nsig\n\nFrom")
     #expect(
@@ -108,9 +111,9 @@ import Testing
       ])
   }
 
-  /// RFC 3676 4.1 and 4.2: a long paragraph broken after spaces into lines of at most 78
+  /// The rules of RFC 3676 4.1 and 4.2 (not an example of the RFC): a long paragraph broken after spaces into lines of at most 78
   /// characters, each but the last ending in a space (soft); with DelSp=no the space is text.
-  @Test func rfc3676SoftBreaks() {
+  @Test func rulesOfRFC3676SoftBreaks() {
     let paragraph = Array(repeating: "aaaa", count: 20).joined(separator: " ")
     let first = String(repeating: "aaaa ", count: 15)
     let rest = Array(repeating: "aaaa", count: 5).joined(separator: " ")
@@ -134,9 +137,9 @@ import Testing
     #expect(FlowedWriter.lines("end   \n").map { String(decoding: $0, as: UTF8.self) } == ["end"])
   }
 
-  /// RFC 2045 6.7: `=` as `=3D`, bytes outside printable ASCII as `=XX`, white space at a line's
+  /// The rules of RFC 2045 6.7 (not an example of the RFC): `=` as `=3D`, bytes outside printable ASCII as `=XX`, white space at a line's
   /// end encoded, soft breaks keeping lines to 76 characters.
-  @Test func rfc2045QuotedPrintable() {
+  @Test func rulesOfRFC2045QuotedPrintable() {
     func encoded(_ text: String) -> [String] {
       QuotedPrintableWriter.encode(Array(text.utf8)).map { String(decoding: $0, as: UTF8.self) }
     }

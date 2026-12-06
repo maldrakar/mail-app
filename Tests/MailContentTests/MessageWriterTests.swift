@@ -37,7 +37,21 @@ import Testing
     #expect(read.result.textTransferEncoding == .sevenBit)
     #expect(!read.result.needsSMTPUTF8)
     #expect(!read.result.contains8BitBytes)
+    #expect(
+      read.result
+        == WrittenMessage(
+          messageID: "<lunch-1@example.com>", byteCount: Int64(read.data.count),
+          needsSMTPUTF8: false, contains8BitBytes: false, textTransferEncoding: .sevenBit))
     T.expectRoundTrip(message, read)
+  }
+
+  /// The contract of ``OutgoingMessage/text``: a line's leading run of `>` is its quote level,
+  /// so an unquoted line cannot start with `>`.
+  @Test func aLeadingRunOfQuoteMarksIsAlwaysAQuoteLevel() throws {
+    let message = T.message(text: ">x\n>>  y\n=> z\n")
+    let read = try T.write(message)
+    T.expectRoundTrip(message, read, text: "> x\n>>  y\n=> z\n")
+    #expect(read.string.hasSuffix("\r\n\r\n> x\r\n>>  y\r\n=> z\r\n"))
   }
 
   @Test func nonASCIISubjectAndDisplayNames() throws {
@@ -591,6 +605,29 @@ import Testing
       try MessageWriter().write(T.message(subject: "a\nb"), toFile: failing)
     }
     #expect(!FileManager.default.fileExists(atPath: failing.path))
+  }
+
+  /// A failure that only closing reports (a deferred write) removes the file, and the file is
+  /// closed once.
+  @Test func aFailingCloseRemovesTheFile() throws {
+    let directory = try T.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("closing.eml")
+    final class Closes {
+      var descriptors: [Int32] = []
+    }
+    let closes = Closes()
+    var random = SeededGenerator(seed: 3)
+    #expect(throws: MessageWriterError.fileNotWritten(code: EIO)) {
+      try MessageWriter().write(T.message(), toFile: url, random: &random) { descriptor in
+        closes.descriptors.append(descriptor)
+        _ = close(descriptor)
+        errno = EIO
+        return -1
+      }
+    }
+    #expect(!FileManager.default.fileExists(atPath: url.path))
+    #expect(closes.descriptors.count == 1)
   }
 
   @Test func boundaryNeverOccursInTheText() throws {

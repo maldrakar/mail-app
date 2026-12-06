@@ -4,14 +4,38 @@ import Testing
 
 @testable import MailContent
 
-/// A 50 MB attachment is written a piece at a time: the sink never sees more than the writer's
-/// buffer, and the message read back gives the attachment's bytes.
+/// A large attachment is read and encoded a piece at a time: no read from its file, no piece
+/// encoded and no buffer goes over the writer's fixed sizes, the file is read through the
+/// writer's own reads (not loaded whole some other way), the sink never sees more than the
+/// writer's output buffer, and the message read back gives the attachment's bytes.
+///
+/// By default a few megabytes (many Base64 pieces and output chunks); 50 MB on request:
+///
+///     MAIL_WRITER_LARGE=1 swift test --filter MessageWriterLargeAttachmentTests
 @Suite struct MessageWriterLargeAttachmentTests {
-  static let size = 50 * 1_024 * 1_024
+  /// The attachment's content repeats this block, whose length (a prime) lines up with neither
+  /// a Base64 line, a piece nor a chunk.
+  static let block: Data = {
+    var generator = SeededGenerator(seed: 0x5EED)
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(65_528)
+    while bytes.count < 65_521 {
+      withUnsafeBytes(of: generator.next()) { bytes.append(contentsOf: $0) }
+    }
+    return Data(bytes.prefix(65_521))
+  }()
 
-  /// The attachment's byte at `offset`: not periodic within a Base64 line or a piece.
-  static func byte(at offset: Int) -> UInt8 {
-    UInt8(truncatingIfNeeded: (UInt64(offset) &* 0x9E37_79B9_7F4A_7C15) >> 56)
+  /// `count` bytes of the attachment from `offset`.
+  static func content(at offset: Int, count: Int) -> Data {
+    var result = Data(capacity: count)
+    var position = offset
+    while result.count < count {
+      let start = position % block.count
+      let end = min(block.count, start + count - result.count)
+      result.append(block[start..<end])
+      position += end - start
+    }
+    return result
   }
 
   /// Records the size of every piece it is given and appends it to a file.
@@ -29,7 +53,18 @@ import Testing
     }
   }
 
-  @Test func fiftyMegabytesWithBoundedMemory() throws {
+  @Test func severalMegabytesWithBoundedMemory() throws {
+    try Self.writeAndReadBack(size: 4 * 1_024 * 1_024 + 1_001)
+  }
+
+  @Test(
+    .enabled(if: ProcessInfo.processInfo.environment["MAIL_WRITER_LARGE"] == "1"),
+    .timeLimit(.minutes(2)))
+  func fiftyMegabytesWithBoundedMemory() throws {
+    try Self.writeAndReadBack(size: 50 * 1_024 * 1_024)
+  }
+
+  static func writeAndReadBack(size: Int) throws {
     let directory = try WriterTest.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let attachmentURL = directory.appendingPathComponent("large.bin")
@@ -38,10 +73,8 @@ import Testing
     // The attachment, written a megabyte at a time.
     #expect(FileManager.default.createFile(atPath: attachmentURL.path, contents: nil))
     let attachmentHandle = try FileHandle(forWritingTo: attachmentURL)
-    var chunk = [UInt8](repeating: 0, count: 1 << 20)
-    for start in stride(from: 0, to: Self.size, by: chunk.count) {
-      for index in chunk.indices { chunk[index] = Self.byte(at: start + index) }
-      try attachmentHandle.write(contentsOf: Data(chunk))
+    for start in stride(from: 0, to: size, by: 1 << 20) {
+      try attachmentHandle.write(contentsOf: content(at: start, count: min(1 << 20, size - start)))
     }
     try attachmentHandle.close()
 
@@ -52,16 +85,23 @@ import Testing
     let message = WriterTest.message(
       text: "A large file.\n",
       attachments: [OutgoingAttachment(file: attachmentURL, mediaType: "application/octet-stream")])
-    let result = try MessageWriter().write(message, to: &sink, random: &random)
+    let prepared = try PreparedMessage(message, options: .init(), random: &random)
+    var measure = WriteMeasure()
+    let result = try prepared.write(to: &sink, measure: &measure)
     try handle.close()
 
-    // Bounded: no piece over the writer's buffer, and the message came in many pieces.
+    // Bounded: the whole file came through the writer's reads, none over a piece; no piece
+    // encoded and no encoding buffer over their fixed sizes; no chunk over the output buffer.
+    #expect(measure.fileBytesRead == Int64(size))
+    #expect(measure.largestFileRead == Base64Writer.bytesPerPiece)
+    #expect(measure.largestPiece <= Base64Writer.bytesPerPiece)
+    #expect(measure.largestEncodeBuffer <= Base64Writer.encodedPieceLength)
     #expect(sink.largest <= MessageWriter.chunkSize)
     #expect(sink.pieces >= sink.total / MessageWriter.chunkSize)
     #expect(sink.total == Int(result.byteCount))
     // Base64 in lines of 76 characters and CRLF: 4/3 of the size, plus the header and text.
-    let encoded = (Self.size + 2) / 3 * 4
-    let lines = (Self.size + 56) / 57
+    let encoded = (size + 2) / 3 * 4
+    let lines = (size + 56) / 57
     #expect(sink.total > encoded + 2 * (lines - 1))
     #expect(sink.total < encoded + 2 * lines + 2_000)
 
@@ -74,15 +114,11 @@ import Testing
     #expect(part.fileName == "large.bin")
     var offset = 0
     var mismatch: Int?
-    for piece in part.decodedChunks(maximumChunkSize: 1 << 20) {
-      piece.withUnsafeBytes { bytes in
-        for index in 0..<bytes.count where mismatch == nil {
-          if bytes[index] != Self.byte(at: offset + index) { mismatch = offset + index }
-        }
-      }
+    for piece in part.decodedChunks(maximumChunkSize: 1 << 20) where mismatch == nil {
+      if piece != content(at: offset, count: piece.count) { mismatch = offset }
       offset += piece.count
     }
     #expect(mismatch == nil)
-    #expect(offset == Self.size)
+    #expect(offset == size)
   }
 }
