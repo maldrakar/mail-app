@@ -9,7 +9,7 @@ import Synchronization
   import Musl
 #endif
 
-/// The lock that makes one process at a time the one that syncs a data directory (0018): the
+/// The lock that makes one process at a time the one that syncs a data directory (0024): the
 /// directory that holds the database and the message bodies.
 ///
 /// Whoever syncs a data directory holds it: the mail engine's `start()` takes it, and so does a

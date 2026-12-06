@@ -39,10 +39,10 @@ This folder holds the project's architectural and key product decisions, one per
 | [0015](0015-offline-depth.md) | Offline depth | Accepted |
 | [0016](0016-imap-client-library.md) | IMAP client library | Accepted |
 | [0017](0017-portable-core-linux.md) | Portable core, command-line client on Linux later | Accepted |
-| [0018](0018-body-download-defaults.md) | Body download defaults | Accepted |
+| [0018](0018-body-download-defaults.md) | Body download defaults | Superseded by [0024](0024-body-download-defaults-core-lock.md) |
 | [0019](0019-macos-app-structure.md) | Structure of the macOS app | Accepted |
 | [0020](0020-user-changes-local-first.md) | Changes made by the user: local first, through a queue | Accepted |
 | [0021](0021-message-reading-mime-html.md) | Reading a message: MIME parsing and HTML sanitising | Accepted |
 | [0022](0022-local-store-encryption.md) | Encryption of the local store | Accepted |
 | [0023](0023-xcode-27.md) | Xcode 27 and the JSON project format | Accepted |
-| [0024](0024-body-download-defaults-core-lock.md) | Body download defaults, with one syncing process enforced by the core (supersedes 0018) | Proposed |
+| [0024](0024-body-download-defaults-core-lock.md) | Body download defaults, with one syncing process enforced by the core (supersedes 0018) | Accepted |

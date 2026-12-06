@@ -16,7 +16,7 @@ import Testing
   import Musl
 #endif
 
-/// One syncing engine per data directory (0018): a start takes the directory's lock, which
+/// One syncing engine per data directory (0024): a start takes the directory's lock, which
 /// engines that only read do not need. Each engine here has a database connection of its own on
 /// the directory's database file, as two processes would.
 @Suite(.timeLimit(.minutes(1)))

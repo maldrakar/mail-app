@@ -16,7 +16,7 @@ import Observation
 /// over the values. Nothing here blocks the main actor.
 ///
 /// ## Sync
-/// ``open()`` starts sync once the store is open, which takes the data directory's lock (0018).
+/// ``open()`` starts sync once the store is open, which takes the data directory's lock (0024).
 /// When another process holds it (another copy of the app syncing the same container), sync is
 /// not started: ``syncState`` says so, and the mail stored so far is still shown. Sync is tried
 /// again every ``busyRetryInterval`` on the sync clock while it is busy (and at once by
