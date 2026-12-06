@@ -150,10 +150,14 @@ let package = Package(
       ],
       swiftSettings: strictSettings
     ),
-    // Test data shared by the transport's and the IMAP client's tests: test certificates and a
-    // seeded random generator.
+    // Test data and doubles shared by the transport's and the IMAP client's tests: test
+    // certificates, a seeded random generator, and a timeout clock moved by hand.
     .target(
       name: "MailTransportTestSupport",
+      dependencies: [
+        "MailTransport",
+        .product(name: "NIOCore", package: "swift-nio"),
+      ],
       swiftSettings: strictSettings
     ),
     .target(
@@ -291,6 +295,8 @@ let package = Package(
       dependencies: [
         "MailTransport",
         "MailTransportTestSupport",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOEmbedded", package: "swift-nio"),
         .product(name: "NIOSSL", package: "swift-nio-ssl"),
       ],
       swiftSettings: strictSettings

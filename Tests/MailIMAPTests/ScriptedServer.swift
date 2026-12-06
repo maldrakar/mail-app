@@ -1,5 +1,6 @@
 import Foundation
 import MailTransport
+import MailTransportTestSupport
 import NIOCore
 import NIOPosix
 import NIOSSL
@@ -159,23 +160,6 @@ final class AcceptedConnections: Sendable {
 
 struct ScriptError: Error, CustomStringConvertible {
   var description: String
-}
-
-/// A clock for the client's timeouts that moves only when a test advances it.
-final class ManualClock: Sendable {
-  private let base = NIODeadline.now().uptimeNanoseconds
-  private let offset = Atomic<Int64>(0)
-
-  var timeoutClock: TimeoutClock {
-    TimeoutClock(now: { [self] in
-      NIODeadline.uptimeNanoseconds(base + UInt64(offset.load(ordering: .relaxed)))
-    })
-  }
-
-  func advance(by duration: Duration) {
-    let (seconds, attoseconds) = duration.components
-    offset.add(seconds * 1_000_000_000 + attoseconds / 1_000_000_000, ordering: .relaxed)
-  }
 }
 
 /// The usual socket transport with an observer added at the end of the client's pipeline, after

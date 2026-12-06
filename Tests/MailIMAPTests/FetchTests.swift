@@ -1,5 +1,6 @@
 import Foundation
 import MailModel
+import MailTransportTestSupport
 import NIOCore
 import Testing
 

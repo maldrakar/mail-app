@@ -1,6 +1,7 @@
 import Foundation
 import MailContent
 import MailModel
+import MailTransportTestSupport
 import Testing
 
 @testable import MailIMAP
