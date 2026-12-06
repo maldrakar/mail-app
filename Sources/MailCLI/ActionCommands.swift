@@ -234,8 +234,9 @@ struct DeleteCommand: RunnableCommand {
       operations += result.operations
       delivery.merge(result.delivery) { _, new in new }
     }
-    let notRecorded = split.removed == nil ? withoutTrash : []
-    let done = action.ids.filter { !notRecorded.contains($0) }
+    // The second part's messages, when it did not complete.
+    let failedPart = split.removed == nil ? withoutTrash : []
+    let done = action.ids.filter { !failedPart.contains($0) }
     var counts: [AccountID: DeleteCounts] = [:]
     for id in done {
       guard let account = action.messages[id]?.accountID else { continue }
@@ -257,17 +258,21 @@ struct DeleteCommand: RunnableCommand {
           + "removed for good."
       }
     var failure = split.failure.map { action.explain($0) }
+    // An error that does not prove the engine recorded nothing may have come after it recorded
+    // the second part.
+    let failedPartMayBeRecorded = split.failure.map { !ActionRun.recordedNothing($0) } ?? false
     if split.interrupted {
       failure = CLIError(
         .interrupted,
-        "Interrupted before \(DeletePlan.named(notRecorded)) could be removed for good; "
-          + "\(notRecorded.count == 1 ? "it was" : "they were") not changed.")
+        "Interrupted before \(DeletePlan.named(failedPart)) could be removed for good; "
+          + "\(failedPart.count == 1 ? "it was" : "they were") not changed.")
     }
     return try await action.report(
       ActionRun.Outcome(
         result: ActionResult(operations: operations, delivery: delivery),
         interrupted: interrupted || split.interrupted, failure: failure,
-        notRecorded: failure == nil ? [] : notRecorded),
+        failedPart: failure == nil ? [] : failedPart,
+        failedPartMayBeRecorded: failedPartMayBeRecorded),
       name: "delete", summary: summary, counts: counts, context)
   }
 
@@ -278,7 +283,8 @@ struct DeleteCommand: RunnableCommand {
     var removed: ActionResult?
     /// SIGINT or SIGTERM came between the two parts: the second was not recorded.
     var interrupted = false
-    /// Why the second part failed, after the first was recorded (nothing of it recorded).
+    /// Why the second part failed, after the first was recorded. The second part may have been
+    /// recorded all the same, unless ``ActionRun/recordedNothing(_:)`` says otherwise.
     var failure: (any Error & Sendable)?
   }
 
@@ -532,10 +538,46 @@ struct ActionRun: Sendable {
   struct Outcome: Sendable {
     var result: ActionResult
     var interrupted: Bool
-    /// Why part of the call was not recorded, after another part was (a delete in two parts).
+    /// Why part of the call failed, after another part was recorded (a delete in two parts).
     var failure: CLIError? = nil
     /// The messages of the call that part concerns.
-    var notRecorded: [MessageID] = []
+    var failedPart: [MessageID] = []
+    /// Whether that part may have been recorded all the same: its failure does not prove that
+    /// nothing of it was (``ActionRun/recordedNothing(_:)``).
+    var failedPartMayBeRecorded = false
+
+    /// The messages of the part that failed, when nothing of it was recorded.
+    var notRecorded: [MessageID]? {
+      failure == nil || failedPart.isEmpty || failedPartMayBeRecorded ? nil : failedPart
+    }
+
+    /// The messages of the part that failed, when they may or may not have been recorded.
+    var mayBeRecorded: [MessageID]? {
+      failure == nil || failedPart.isEmpty || !failedPartMayBeRecorded ? nil : failedPart
+    }
+
+    /// The line on standard error for the part that failed: "Not recorded: message 7. ..."
+    /// or "May or may not have been recorded: message 7. ...".
+    var failureNote: HumanText? {
+      guard let failure else { return nil }
+      let what: HumanText =
+        failedPartMayBeRecorded ? "May or may not have been recorded" : "Not recorded"
+      return "\(what): \(DeletePlan.named(failedPart)). \(failure.message)"
+    }
+  }
+
+  /// Whether `error`, thrown by an engine's action, proves that it recorded nothing: the engine
+  /// throws these before it records, or in the transaction that records. `CancellationError`
+  /// too: once an action is recorded, cancelling it does not make it throw. Others (an unusable
+  /// lock file, a failed read of the store) may come after it recorded.
+  static func recordedNothing(_ error: any Error) -> Bool {
+    switch error {
+    case MailStoreError.messageNotFound, MailStoreError.mailboxNotFound,
+      MailStoreError.invalidAction, is MessageDeletionError, is CancellationError:
+      true
+    default:
+      false
+    }
   }
 
   /// Runs `action` with this run's engine. SIGINT or SIGTERM cancels it: before it is recorded
@@ -618,15 +660,15 @@ struct ActionRun: Sendable {
           error: outcome.failure.map {
             JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message.raw)
           },
-          notRecorded: outcome.notRecorded.isEmpty
-            ? nil : outcome.notRecorded.map(\.description)))
+          notRecorded: outcome.notRecorded?.map(\.description),
+          mayBeRecorded: outcome.mayBeRecorded?.map(\.description)))
       return status
     }
     context.printLine(result.operations.isEmpty ? "Nothing to change." : summary)
     for delivery in deliveries { delivery.print(context) }
-    if let failure = outcome.failure {
+    if let note = outcome.failureNote {
       // An error, beside what was recorded: on standard error.
-      context.note("Not recorded: \(DeletePlan.named(outcome.notRecorded)). \(failure.message)")
+      context.note(note)
     }
     if undone {
       context.note(

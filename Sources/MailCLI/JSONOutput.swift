@@ -119,10 +119,13 @@ enum JSONOutput {
     /// Whether SIGINT or SIGTERM cut the sending short (what was not sent stays queued).
     var interrupted: Bool
     var accounts: [AccountDelivery]
-    /// Why part of the call was not recorded after another part was (a delete in two parts).
+    /// Why part of the call failed after another part was recorded (a delete in two parts).
     var error: ErrorInfo?
-    /// The messages that part concerns.
+    /// The messages that part concerns, when nothing of it was recorded.
     var notRecorded: [String]?
+    /// The messages that part concerns, when its failure may have come after they were
+    /// recorded: they may or may not have been.
+    var mayBeRecorded: [String]?
   }
 
   /// What became of an action, or of a send of the queue, in one account.
