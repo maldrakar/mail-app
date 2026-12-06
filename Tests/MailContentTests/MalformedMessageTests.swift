@@ -92,8 +92,12 @@ struct MalformedMessageTests {
   }
 
   /// Text declared US-ASCII with eight-bit bytes in it reads as text without a charset does:
-  /// UTF-8 when valid, otherwise Windows-1252, with no unknown charset reported. (An
-  /// encoded-word in it stays as written, as one invalid in any charset does.)
+  /// UTF-8 when valid, otherwise Windows-1252, with no unknown charset reported; so does an
+  /// RFC 2231 parameter, which is decoded as a body is. An encoded-word declared US-ASCII
+  /// with an eight-bit byte stays as written instead: the header decoder keeps every
+  /// encoded-word whose bytes are invalid in its charset as written (invalid UTF-8 too), and
+  /// sync stores the subject through the same decoder, so the message list, which leaves
+  /// words in a built-in charset as stored, and the reading view agree.
   @Test func eightBitBytesInUSASCIIFallBackToReadableText() {
     var utf8 = Data("Content-Type: text/plain; charset=us-ascii\r\n\r\n".utf8)
     utf8.append(contentsOf: Array("Привет".utf8))
