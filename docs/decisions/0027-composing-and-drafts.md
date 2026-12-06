@@ -9,7 +9,7 @@ Stage 3 lets the user write new messages, reply, reply to all and forward, in th
 
 ## Decision
 
-- Plain text only. A message is UTF-8 text as format=flowed (RFC 3676, DelSp=no). It never needs 8BITMIME: text that is not 7-bit is quoted-printable and attachments base64, so the bytes fixed at Send (0026) suit any server. No HTML part, also in replies to HTML mail.
+- Plain text only. A message is UTF-8 text as format=flowed (RFC 3676, DelSp=no). Its body is always 7-bit: text that is not 7-bit is quoted-printable and attachments base64. Only a message to or from a non-ASCII address has 8-bit bytes, its headers in UTF-8 (RFC 6532), and needs SMTPUTF8 (0025); every other message suits any server. No HTML part, also in replies to HTML mail.
 - Every message is built by one portable builder in the core, used by the app and the command-line client alike; it writes the message to a file, attachments encoded as they are read, never the whole message in memory. Header text and file names outside ASCII are encoded (RFC 2047, RFC 2231).
 - Reply goes to the original's Reply-To, else its From. Reply to all adds its To and Cc, without the account's own address and without duplicates. Subjects gain one "Re:" or "Fwd:", not a stack.
 - The original is quoted as text below an attribution line ("On <date>, <name> wrote:"), one level deeper than it was: a line starts with one ">" per level and a space (">> text", not "> > text": RFC 3676 4.5 counts the ">"). An HTML-only original is quoted from its plain rendering (as `show` makes it). The quote is editable like the rest of the text.

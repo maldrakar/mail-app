@@ -31,7 +31,7 @@ Homebrew Dovecot (already needed by `scripts/integration.sh`) and the system's `
 
 ## Proposed bound for temporary failures (0026)
 
-A message that keeps failing temporarily (4xx, a recipient refused for now, network, timeout) returns to the user as a draft with the last reason once it has failed at least 6 times and its first failure is at least 24 hours old, both counted on the sync clock. A rejected password is not a temporary failure: it holds the account until the user acts. The numbers are a starting point for G2 and its tests.
+Only failures the server answered count: a 4xx reply at any step, a recipient refused for now (452, or the recipient limit of piece C). A message returns to the user as a draft with the last reason once it has had at least 6 such failures and the first of them is at least 24 hours old, both counted on the sync clock; the outbox entry stores that count, the first one's time and the last error. Failures before any answer from the server (no network, connection refused or timed out, TLS not established, a timeout or a dropped connection with no reply before the end of data) never count and never return a message: it waits, retried with sync's backoff (`SyncPolicy`'s `retryBaseDelay` and `retryMaximumDelay`) for as long as it takes, and `status` and the app show it as waiting with the last error. A message returned for the recipient limit names the limit when the server's answer does, and otherwise says how many recipients were accepted. A rejected password is not a temporary failure: it holds the account until the user acts. The numbers are a starting point for G2 and its tests.
 
 ## Files more than one piece edits
 
@@ -40,9 +40,12 @@ A message that keeps failing temporarily (4xx, a recipient refused for now, netw
 | `Package.swift` | A, C, E |
 | `scripts/integration.sh` | D, C |
 | `Sources/MailStore/Schema.swift` | G1 only |
-| `Sources/MailStore/MailDatabase.swift` | G1, F2 |
 | `Sources/MailEngine/MailEngine.swift` | F2, H1 |
+| `Sources/MailCLI/MailCLI.swift` | F1, H2 |
 | `Sources/MailCLI/AccountCommands.swift` | F2, H2 |
+| `Tests/MailEngineTests/MailEngineTests.swift` | F1, then F2 and H1 if their tests need it |
+| `Tests/MailCLITests/Harness.swift` | F1, then F2 and H2 if their tests need it |
+| `Tests/MailAppModelTests/Harness.swift` | F1, I |
 | `docs/cli.md` | F2, H2 |
 | `CLAUDE.md` | D |
 
@@ -60,10 +63,10 @@ Pieces that run at the same time (see Order) share none of these files.
 
 ### B1. Writing MIME (before acceptance)
 
-- Outcome: the core writes an RFC 5322 message to a file: header fields with RFC 2047 encoded words and folding, address lists, RFC 2231 file names, quoted-printable and base64 encoders that stream, format=flowed text (RFC 3676, quote depth as a run of ">"), multipart/mixed with attachments read and encoded in chunks, Message-ID (random, the sender's domain) and Date (UTC); no header naming the app. The writer takes a transfer encoding for each text part; the default is quoted-printable for text that is not 7-bit, and attachments are base64, so nothing it writes by default needs 8BITMIME (0027).
+- Outcome: the core writes an RFC 5322 message to a file: header fields with RFC 2047 encoded words and folding, address lists, RFC 2231 file names, quoted-printable and base64 encoders that stream, format=flowed text (RFC 3676, quote depth as a run of ">"), multipart/mixed with attachments read and encoded in chunks, Message-ID (random, the sender's domain) and Date (UTC); no header naming the app. The writer takes a transfer encoding for each text part; the default is quoted-printable for text that is not 7-bit, and attachments are base64, so nothing it writes by default needs 8BITMIME (0027). Only a non-ASCII address (one whose local part is not ASCII) is written as UTF-8 in the headers (RFC 6532), and the writer says so, since such a message needs SMTPUTF8 (0025).
 - Touches: new files in `Sources/MailContent/` and `Tests/MailContentTests/` only (no new target, so `Package.swift` is untouched).
 - Depends on: nothing. Plain text only, the header rules and UTC dates follow the proposed 0026 and 0027; if the owner answers otherwise, they are small changes here.
-- Done check: `scripts/check.sh` passes, and `swift test --filter MailContentTests` includes round trips: every message written is read back by the existing parser with the same headers, text and attachment bytes, including non-ASCII names and subjects, lines starting with a dot or "From ", the 998-byte line limit, every default-written message 7-bit, and a 50 MB attachment written with bounded memory (checked by the writer's buffer high-water mark, not by timing). Pass or fail.
+- Done check: `scripts/check.sh` passes, and `swift test --filter MailContentTests` includes round trips: every message written is read back by the existing parser with the same headers, text and attachment bytes, including non-ASCII names and subjects, lines starting with a dot or "From ", the 998-byte line limit, every default-written message 7-bit except the UTF-8 headers of one with a non-ASCII address (reported as needing SMTPUTF8), and a 50 MB attachment written with bounded memory (checked by the writer's buffer high-water mark, not by timing). Pass or fail.
 
 ### B2. Replies and forwards (after 0027)
 
@@ -74,10 +77,10 @@ Pieces that run at the same time (see Order) share none of these files.
 
 ### C. SMTP client (after 0025)
 
-- Outcome: a portable SMTP submission client as 0025 describes: implicit TLS and STARTTLS without downgrade, AUTH PLAIN and LOGIN (XOAUTH2 written and unit-tested, used in stage 5), SIZE, ENHANCEDSTATUSCODES, SMTPUTF8 when needed, 8BITMIME only for a message with 8-bit bytes, the message streamed from a file, bounded reply lines, timeouts from an injected clock, cancellation, classified results including "may have been accepted", and a check that connects and authenticates without sending.
+- Outcome: a portable SMTP submission client as 0025 describes: implicit TLS and STARTTLS without downgrade, AUTH PLAIN and LOGIN (XOAUTH2 written and unit-tested, used in stage 5), SIZE, ENHANCEDSTATUSCODES, SMTPUTF8 for a message with a non-ASCII address (with 8BITMIME where offered), 8BITMIME only for a message with 8-bit bytes, the message streamed from a file, bounded reply lines, timeouts from an injected clock, cancellation, classified results including "may have been accepted" and whether the server answered at all (0026's bound counts only answered failures), a 552 or enhanced 5.5.3 to RCPT after at least one recipient was accepted classified as the recipient limit (temporary, as 452; RFC 5321 4.5.3.1.10, RFC 3463) with the number accepted and any limit the answer names, and a check that connects and authenticates without sending.
 - Touches: `Package.swift`; new `Sources/MailSMTP/`, `Tests/MailSMTPTests/` (with a scripted SMTP server like the IMAP tests' `ScriptedServer`), `Tests/MailSMTPIntegrationTests/`; `scripts/integration.sh` (runs the new suite and fails when it is skipped, as for the other suites).
 - Depends on: A and D.
-- Done check: `scripts/check.sh` passes, with scripted-server tests for each step's 4xx and 5xx, a refused recipient (452 and 550), the answer lost after the terminator (result "may have been accepted"), the connection closed during data (result "not sent"), STARTTLS not offered and failed (nothing sent in clear), STARTTLS response injection (plaintext sent after the 220 to STARTTLS is discarded, not read as a reply), capabilities read again after TLS with the earlier ones thrown away (RFC 3207 4.2: a server that offered AUTH PLAIN before TLS and only LOGIN after gets LOGIN), an over-long reply line, a timeout driven by the clock, cancellation during data; and `scripts/integration.sh` passes with the new suite sending through Dovecot's submission service. Pass or fail.
+- Done check: `scripts/check.sh` passes, with scripted-server tests for each step's 4xx and 5xx, a refused recipient (452 and 550), 552 and 5.5.3 at the third RCPT (the recipient limit, two accepted) and 552 at the first (refused for good), connection refused and a timeout before the greeting (no answer), the answer lost after the terminator (result "may have been accepted"), the connection closed during data (result "not sent"), STARTTLS not offered and failed (nothing sent in clear), STARTTLS response injection (plaintext sent after the 220 to STARTTLS is discarded, not read as a reply), capabilities read again after TLS with the earlier ones thrown away (RFC 3207 4.2: a server that offered AUTH PLAIN before TLS and only LOGIN after gets LOGIN), an over-long reply line, a timeout driven by the clock, cancellation during data; and `scripts/integration.sh` passes with the new suite sending through Dovecot's submission service. Pass or fail.
 - Exclusive: `Package.swift`, `scripts/integration.sh`.
 
 ### D. Test server with submission (before acceptance)
@@ -92,8 +95,8 @@ Pieces that run at the same time (see Order) share none of these files.
 ### F1. A second credential for the outgoing server (after 0026)
 
 - Outcome: the credential store can hold, beside the account's secret, a separate outgoing secret as a second Keychain item of the account (0012's rules: synchronizable, never elsewhere); reading the outgoing secret falls back to the account's secret; removing the account's secrets removes both.
-- Touches: `Sources/MailCredentials/`, `Sources/MailCredentialsKeychain/`, `Sources/MailCLI/InsecureTestCredentialStore.swift`, their tests.
-- Depends on: 0026 accepted. Not on C: runs beside C.
+- Touches: `Sources/MailCredentials/` (the protocol and `InMemoryCredentialStore`), `Sources/MailCredentialsKeychain/`, and every other conformer of `CredentialStore`: `Sources/MailCLI/InsecureTestCredentialStore.swift`, `Sources/MailCLI/ObservedCredentialStore.swift`, `Sources/MailCLI/MailCLI.swift` (`NoCredentialStore`), `Tests/MailEngineTests/MailEngineTests.swift` (`ScriptedCredentialStore`), `Tests/MailAppModelTests/Harness.swift` (`RecordingCredentialStore`), `Tests/MailCLITests/Harness.swift` (`FailingReadsStore`); `Tests/MailCredentialsTests/`, `Tests/MailCredentialsKeychainTests/`.
+- Depends on: 0026 accepted. Not on C: runs beside C and B2, which edit none of these files.
 - Done check: `scripts/check.sh` passes; `MAIL_KEYCHAIN_TESTS=1 swift test --filter MailCredentialsKeychainTests` passes (opt-in, run by the piece's author and reported in the pull request). Pass or fail.
 
 ### E. Provider interface: submit, check, append (after 0026)
@@ -107,13 +110,13 @@ Pieces that run at the same time (see Order) share none of these files.
 ### F2. Outgoing server settings (after 0026)
 
 - Outcome: an account's outgoing server can be set and checked through the provider's check (0005; nothing sent); the command-line client gains `account set-outgoing` (host, port, security including STARTTLS, username, `--password-stdin` for a different outgoing password); `account list` shows it.
-- Touches: `Sources/MailEngine/MailEngine.swift`, `Sources/MailStore/MailDatabase.swift` (updating the outgoing columns that exist), `Sources/MailCLI/AccountCommands.swift`, their tests, docs/cli.md (the account section).
-- Depends on: E (and so C and F1); after G1, which edits `MailDatabase.swift` first.
+- Touches: `Sources/MailEngine/MailEngine.swift`, `Sources/MailCLI/AccountCommands.swift`, their tests, docs/cli.md (the account section). The store already writes every outgoing column (`MailDatabase.updateAccount`), so `Sources/MailStore/` is untouched.
+- Depends on: E (and so C and F1). Not on G1.
 - Done check: `scripts/check.sh` passes, and `scripts/integration.sh` passes with `account set-outgoing` checked against Dovecot's submission service (a wrong password refused with `authenticationRejected`). Pass or fail.
 
 ### G1. Store: outbox, drafts, Sent copies (after 0026 and 0027)
 
-- Outcome: a schema version with the outbox (per account, oldest first, with the saved step of the current attempt, the attempt count and the first failure's time), outgoing message files beside the bodies, local drafts with their attachments (a returned message among them), the per-account Sent settings (chosen Sent mailbox, Sent-copy mode, the last known size limit), an append kind in the 0020 queue for Sent copies (a local message row in Sent with no identifier until proven), and a mark for a copy kept on this device only. Removing an account with unsent outbox entries fails unless discarding them is asked for explicitly (no silent cascade, unlike `pendingOperation` today).
+- Outcome: a schema version with the outbox (per account, oldest first, with the saved step of the current attempt, the count of failures the server answered and the first one's time, and the last error), outgoing message files beside the bodies, local drafts with their attachments (a returned message among them), the per-account Sent settings (chosen Sent mailbox, Sent-copy mode, the last known size limit), an append kind in the 0020 queue for Sent copies (a local message row in Sent with no identifier until proven), and a mark for a copy kept on this device only. Removing an account with unsent outbox entries fails unless discarding them is asked for explicitly (no silent cascade, unlike `pendingOperation` today).
 - Touches: `Sources/MailStore/` (`Schema.swift`, `MailDatabase.swift` for account removal, and new files), `Sources/MailModel/` (outgoing types), `Tests/MailStoreTests/`.
 - Depends on: 0026 and 0027 accepted. Runs beside E.
 - Done check: `scripts/check.sh` passes, with migration tests from the current schema, tests that every state change of an outbox entry is one transaction, and a test that removing an account with unsent mail fails unless asked to discard. Pass or fail.
@@ -121,28 +124,28 @@ Pieces that run at the same time (see Order) share none of these files.
 
 ### G2. Sync sends the outbox (after 0026)
 
-- Outcome: the syncing process sends each account's outbox oldest first before each pass and as soon as a message is queued, following 0026: retry with backoff up to the bound above, a later message not held back by one in backoff or awaiting the user, the whole account held by a rejected password, a refused message returned as a draft, never a resend after the terminator, then the Sent copy through the queue (or a targeted sync of Sent where the provider files it), a copy refused for good kept locally and reported. `status` reports queued, failed, returned and "may have been sent" messages.
-- Touches: `Sources/MailSync/` (a new `AccountSyncer+Outbox.swift` and the pass's order), `Tests/MailSyncTests/`.
+- Outcome: the syncing process sends each account's outbox oldest first before each pass and as soon as a message is queued, following 0026: retry with backoff, a message that cannot reach the server waiting for as long as it takes and one the server keeps refusing for now returned at the bound above, a later message not held back by one in backoff or awaiting the user, the whole account held by a rejected password, a refused message returned as a draft, never a resend after the terminator, then the Sent copy through the queue (or a targeted sync of Sent where the provider files it), a copy refused for good kept locally and reported. It records each outbox entry's state and last error in the store and reports each account's queued, waiting (with the last error), returned and "may have been sent" messages in the sync status types it owns; the `status` command shows them in H2.
+- Touches: `Sources/MailSync/` (a new `AccountSyncer+Outbox.swift`, the pass's order, `SyncStatus.swift`), `Tests/MailSyncTests/`.
 - Depends on: E, G1. Runs beside F2.
-- Done check: `scripts/check.sh` passes, with fake-provider tests for each 0026 rule, a crash simulated after every saved step (the store reopened, nothing sent twice, nothing lost), a lost answer before and after the terminator, 452 at every attempt until the bound returns the message, a message behind one in backoff sent, two accounts where one fails, no Sent mailbox, a Sent copy refused for good (kept, marked, reported), and the provider filing its own copy; all driven by `ManualSyncClock`. Pass or fail.
+- Done check: `scripts/check.sh` passes, with fake-provider tests for each 0026 rule, a crash simulated after every saved step (the store reopened, nothing sent twice, nothing lost), a lost answer before and after the terminator, an account offline for 72 hours on the manual clock (every attempt refused, timed out or failing TLS before any answer) that returns nothing, shows the message waiting with the last error and sends it once the provider answers again, 4xx answers (452 at every attempt, and 421 at the greeting) reaching the bound and returning the message with offline failures between them not counted, the recipient limit (552 after two accepted) returned at the bound saying two recipients were accepted, a message behind one in backoff sent, two accounts where one fails, no Sent mailbox, a Sent copy refused for good (kept, marked, reported), and the provider filing its own copy; all driven by `ManualSyncClock`. Pass or fail.
 
 ### H1. Engine: composing and sending (after 0026 and 0027)
 
-- Outcome: the facade both clients use: create, save and discard drafts (new, reply, reply to all, forward, with attachments), list and send drafts, send (size checked against the known limit), act on the outbox (send again, mark as sent, discard), set the Sent mailbox and the Sent-copy mode, retry a copy kept on this device only, and remove an account with unsent mail only when told to discard it.
+- Outcome: the facade both clients use: create, save and discard drafts (new, reply, reply to all, forward, with attachments), list and send drafts, send (size checked against the known limit), list the outbox (each message's state and last error) and act on it (send again, mark as sent, discard), set the Sent mailbox and the Sent-copy mode, retry a copy kept on this device only, and remove an account with unsent mail only when told to discard it.
 - Touches: new `Sources/MailEngine/MailEngine+Compose.swift`, `Sources/MailEngine/MailEngine.swift` (account removal), `Tests/MailEngineTests/`, `Tests/MailEngineIntegrationTests/`.
 - Depends on: B2, F2, G2.
 - Done check: `scripts/check.sh` passes, and `scripts/integration.sh` passes with an engine-level reply sent through Dovecot that arrives with correct References and appears in alice's Sent once. Pass or fail.
 
 ### H2. Command-line client (after 0026)
 
-- Outcome: `send` (flags, the body from standard input or a file, attachments by path), `reply [--all]`, `forward`, `outbox` (list, send again, mark as sent, discard), `drafts` (list, show, send, discard; a draft's text cannot be edited in the command-line client: discard it and send anew), account settings for the Sent mailbox and the Sent-copy mode in the style of `delete --trash PATH`, and `account remove` refusing with unsent mail unless a flag confirms discarding it; all with `--json` and the existing exit statuses and error codes (new codes listed in docs/cli.md); they record first and send at once when no other process syncs.
-- Touches: new `Sources/MailCLI/ComposeCommands.swift`, `Sources/MailCLI/MailCLI.swift` (registration), `Sources/MailCLI/AccountCommands.swift`, `Tests/MailCLITests/`, `Tests/MailCLIIntegrationTests/`, docs/cli.md.
+- Outcome: `send` (flags, the body from standard input or a file, attachments by path), `reply [--all]`, `forward`, `outbox` (list, send again, mark as sent, discard, and `outbox retry-copy` for a Sent copy kept on this device only, which `outbox list` also shows), `drafts` (list, show, send, discard; a draft's text cannot be edited in the command-line client: discard it and send anew), `status` showing each account's queued, waiting (with the last error), returned and "may have been sent" messages and its Sent copies kept on this device only, account settings for the Sent mailbox and the Sent-copy mode in the style of `delete --trash PATH`, and `account remove` refusing with unsent mail unless a flag confirms discarding it; all with `--json` and the existing exit statuses and error codes (new codes listed in docs/cli.md); they record first and send at once when no other process syncs.
+- Touches: new `Sources/MailCLI/ComposeCommands.swift`, `Sources/MailCLI/MailCLI.swift` (registration), `Sources/MailCLI/AccountCommands.swift`, `Sources/MailCLI/ReadCommands.swift` (`StatusCommand`), `Tests/MailCLITests/`, `Tests/MailCLIIntegrationTests/`, docs/cli.md (the new commands, and `status` with its JSON).
 - Depends on: H1. Runs beside I.
 - Done check: `scripts/check.sh` passes, and `scripts/integration.sh` passes with `send` from standard input, `reply --all` and `forward` with an attachment checked in bob's INBOX and alice's Sent, and a send refused for good listed by `drafts` and discarded. Pass or fail.
 
 ### I. macOS app (after 0026 and 0027)
 
-- Outcome: a compose window (To, Cc, Bcc, Subject, the account to send from, attachments), Reply, Reply All and Forward on the reading view, drafts saved as the user types and restored after a relaunch, an outbox with "may have been sent" asking the user, returned messages opening as drafts, the Sent settings, outgoing settings in the add-account flow, and account removal asking before discarding unsent mail.
+- Outcome: a compose window (To, Cc, Bcc, Subject, the account to send from, attachments), Reply, Reply All and Forward on the reading view, drafts saved as the user types and restored after a relaunch, an outbox showing waiting messages with the last error and "may have been sent" asking the user, returned messages opening as drafts, the Sent settings, outgoing settings in the add-account flow, and account removal asking before discarding unsent mail.
 - Touches: `Sources/MailAppModel/` (new compose and outbox models), `Sources/MailAppUI/` (new views), `Tests/MailAppModelTests/`, `Tests/MailAppUITests/`, `App/` if the target needs anything.
 - Depends on: H1. Runs beside H2.
 - Done check: `scripts/check.sh` passes with new `MailAppModelTests` (which run on Linux too) for at least: a draft restored after the model is rebuilt over the same store (a relaunch); the autosave written after a change, driven by a manual clock; the "may have been sent" prompt offering Send again and Mark as sent; Send refused over the known size limit, naming it; a refused message reopened as a draft naming the refused address; account removal with unsent mail asking first. The CI `app` job builds the app. Pass or fail.
@@ -158,7 +161,7 @@ Pieces that run at the same time (see Order) share none of these files.
 1. B1 and D (before acceptance); A as soon as 0025 is accepted (A and D share no file).
 2. C (after A and D), F1 and B2 (once 0026 and 0027 are accepted).
 3. E (after C and F1) and G1 together.
-4. F2 and G2 together (F2 edits `MailDatabase.swift`, G2 only `Sources/MailSync/`).
+4. F2 as soon as E is done (beside G1 if it is still running), and G2 once E and G1 are (F2 edits `Sources/MailEngine/`, `Sources/MailCLI/` and docs/cli.md, G1 `Sources/MailStore/` and `Sources/MailModel/`, G2 only `Sources/MailSync/`).
 5. H1.
 6. H2 and I together, then J.
 
@@ -174,20 +177,20 @@ Pieces that run at the same time (see Order) share none of these files.
 - A provider refuses the address-literal EHLO, a From it does not consider the account's, or a large message without saying so before the data.
 - Users whose network blocks ports 465 and 587; Microsoft 365 tenants with SMTP AUTH disabled (0005 already names Graph for them).
 - Unverified: Microsoft is retiring basic authentication for SMTP (Outlook.com and Exchange Online), so Microsoft accounts may not be able to send with a password before OAuth arrives in stage 5.
-- A message with more recipients than the server takes per transaction cannot be sent in this stage; it returns to the user naming the limit.
+- A message with more recipients than the server takes per transaction cannot be sent in this stage; it returns to the user naming the limit, or how many recipients were accepted when the server names none.
 - The outbox's crash points are many; a missed one is a duplicate or a loss. G2's tests enumerate the saved steps.
 - Submission servers add a `Received` header with the user's IP address; the client cannot prevent it (to be listed in docs/known-limitations.md).
 
 ## Questions for the owner
 
 1. Build our own SMTP client on SwiftNIO rather than use a library? Recommended: yes ([0025](../decisions/0025-smtp-client.md)); no library passes the checklist.
-2. When the server refuses a recipient, send to nobody rather than to the others? Recommended: yes ([0026](../decisions/0026-sending-mail.md)): refused for good, the message returns as a draft naming the address, since a partial send followed by a corrected resend would give the others a duplicate. Refused for now, it is retried, but no temporary failure lasts for ever: after the bound above the message returns to the user. This includes a server that takes fewer recipients per transaction than the message has (452): such a message cannot be sent in this stage and comes back naming the limit, because splitting it over several transactions is left out (0027).
+2. When the server refuses a recipient, send to nobody rather than to the others? Recommended: yes ([0026](../decisions/0026-sending-mail.md)): refused for good, the message returns as a draft naming the address, since a partial send followed by a corrected resend would give the others a duplicate. Refused for now, it is retried, but not for ever: after the bound above, which counts only failures the server answered, the message returns to the user. This includes a server that takes fewer recipients per transaction than the message has (452, or 552 after a recipient was accepted): such a message cannot be sent in this stage and comes back naming the limit, or how many recipients were accepted, because splitting it over several transactions is left out (0027). Being offline never counts: a message that cannot reach the server waits, shown with the last error, for as long as it takes.
 3. When the answer is lost after the whole message went out, never resend automatically and ask the user? Recommended: yes (0026). This differs on purpose from 0020, which repeats a lost move: a duplicate move is invisible to others, a duplicate message is not.
 4. Sent copies: skip our own copy for providers known to file one (by provider kind: Gmail, Microsoft, Fastmail), append it for all others, with a per-account setting to correct either way or turn copies off? Recommended: yes (0026).
 5. A Sent copy the server refuses for good (over quota, too large) is never removed locally: it stays in Sent marked as kept on this device only, is reported, and can be retried. This departs from accepted 0020, which drops a refused operation and undoes its local effect, and would here delete the user's only record of a sent message. Accept the departure? Recommended: yes (0026).
 6. Write the Date header in UTC, so messages do not reveal the user's time zone? Recommended: yes (0026).
 7. Store a different outgoing password, where a server needs one, as a second Keychain item of the account? Recommended: yes (0026, under 0012's rules).
-8. Plain text only (format=flowed, 7-bit on the wire), with no HTML part even when replying to HTML? Recommended: yes ([0027](../decisions/0027-composing-and-drafts.md)); rich text is a stage of its own.
+8. Plain text only (format=flowed, a 7-bit body on the wire), with no HTML part even when replying to HTML? Recommended: yes ([0027](../decisions/0027-composing-and-drafts.md)); rich text is a stage of its own.
 9. Drafts on this device only in this stage, nothing written to the server's Drafts mailbox? Recommended: yes (0027); drafts across devices come with the iPhone stage.
 10. One sender identity per account, aliases later? Recommended: yes (0026).
 

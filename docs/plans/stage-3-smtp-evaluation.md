@@ -40,7 +40,7 @@ Dropped at the first look: Joannis/SMTPKitten (no licence file, so no permission
 | Implicit TLS (465) and STARTTLS (587) | to write; STARTTLS refused unless offered, never downgraded | both, but `.ifAvailable` sends in clear when the server does not offer STARTTLS (Configuration.swift:115) | both | both | both |
 | Reads EHLO capabilities | yes | **no**: continuation lines are dropped (`case (_, "-"): break`, SMTPResponseDecoder.swift:17), so no SIZE, 8BITMIME or SMTPUTF8 | yes (SMTPServer+Capabilities.swift) | yes (Capabilities.swift:52-55) | yes |
 | SIZE | yes: declared in MAIL FROM; Dovecot refused `SIZE=2000000` over its 1 MB limit with `552 5.2.3` | no | yes | yes | no |
-| 8BITMIME | yes (`BODY=8BITMIME` sent, 8-bit body delivered intact; our composed messages will not need it, 0027) | no | yes | yes | no |
+| 8BITMIME | yes (`BODY=8BITMIME` sent, 8-bit body delivered intact; our composed messages need it only with a non-ASCII address, beside SMTPUTF8, 0025) | no | yes | yes | no |
 | SMTPUTF8 (non-ASCII addresses) | to write, only when an address needs it | no | not found | no: "Non-ASCII addresses are rejected" (AddressSyntax.swift:26) | no |
 | Enhanced status codes | yes (`5.7.8`, `5.1.1`, `5.2.3` read) | no | not found | yes | no |
 | Temporary, permanent and authentication failures told apart | yes, by reply class and the command that failed | **no**: every non-2xx/3xx is `ServerError(serverMessage:)` (SMTPResponseDecoder.swift:18) | yes (`SMTPSendError`, with retryable / permanent / unsafeToRetry) | yes | partly |
