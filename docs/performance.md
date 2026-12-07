@@ -13,19 +13,85 @@ Run on 2026-12-02 on an Apple M4 Pro (macOS), with a local Dovecot 2.4 reached o
 
 Database after the first sync: 49 MB. `verify --deep` matched every mailbox.
 
+### Several mailboxes, with bodies
+
+Run on 2026-12-07 on the same Apple M4 Pro (macOS 27.2.1, 48 GB), Dovecot 2.4.3 over plaintext on localhost, release build: `scripts/measure-first-sync.sh 50000 --mailboxes 5 --bodies`. The same 50,000 message shapes (205 MB of Maildir) in five mailboxes: INBOX 25,000, Sent 10,000, Archive 7,500, Lists 5,000, Receipts 2,500. Not over TLS: the client cannot be told to trust the test server's certificate (see below). Other builds and tests ran on the machine at the same time, so the times are noisy and are to be measured again on a quiet machine.
+
+| | Wall time | Rate | Peak memory |
+|---|---|---|---|
+| First sync | 6.9 s | 7,300 messages/s | 54 MB |
+| Second sync, no changes | 0.16 s | | 31 MB |
+| `sync --bodies`, retention `all` | 2,423 s | 21 bodies/s, 0.02 MB/s | 40 MB |
+
+Database after the first sync: 51 MB. `verify --deep` matched every mailbox. All 50,000 bodies stored: 52 MB of raw messages, 205 MB of disk in the bodies directory (one small file per body).
+
+The body download slows down as the mailbox grows: the same profile took 24 s for 5,000 messages (209 bodies/s) and 94 s for 10,000 (107 bodies/s), so its time grows with about the square of the number of bodies. Two causes were measured on stores of synced headers, both still to be confirmed by a profile of a real run: choosing each next body sorts every body still queued (its query's order cannot use an index), about 2.0 ms per body at 5,000 messages and 11.2 ms at 20,000; and recording each stored body reads every message of its mailbox, about 0.84 ms at 5,000 and 6.0 ms at 20,000, a cost that does not shrink as the queue empties. Together they explain roughly 900 s of the 2,423 s; the rest is not explained yet.
+
 ## How to repeat it
 
 ```sh
-scripts/measure-first-sync.sh [count]   # default count: 50,000
+scripts/measure-first-sync.sh [count] [--mailboxes N] [--bodies] [--json PATH]   # default count: 50,000
 ```
 
-The script needs Homebrew Dovecot (`brew install dovecot`). It starts a throwaway Dovecot on localhost, writes `count` generated messages into one INBOX, builds the command-line client in release mode, adds the account, times a first and a second (no-change) one-pass `sync`, runs `verify --deep`, prints wall time, rate, peak memory and database size, and removes everything it created. It is heavy: run it on request only, never from `scripts/check.sh` or `scripts/integration.sh` (see [CLAUDE.md](../CLAUDE.md)).
+The script needs Homebrew Dovecot (`brew install dovecot`). It starts a throwaway Dovecot on localhost, writes `count` generated messages into one INBOX, builds the command-line client in release mode, adds the account, times a first and a second (no-change) one-pass `sync`, runs `verify --deep`, prints wall time, rate, peak memory and database size, and removes everything it created, also when it fails or is interrupted. It is heavy: run it on request only, never from `scripts/check.sh` or `scripts/integration.sh` (see [CLAUDE.md](../CLAUDE.md)). Without options it does exactly what it did for the 2026-12-02 baseline.
+
+- `--mailboxes N` spreads the messages over N mailboxes of uneven size: INBOX gets half, the other N-1 (Sent, then Archive, Lists, Receipts, ...) share the rest in the ratio N-1 : N-2 : ... : 1, each with dates over the same three years.
+- `--bodies` then sets the account's body retention to `all` (the generated dates span three years, the default keeps 90 days; no generated message comes near the 25 MB that leaves a body for on demand), times a one-pass `sync --bodies`, and prints bodies per second, MB per second, peak memory, the bodies' raw size and the disk use of the bodies directory. The run fails unless that sync exits 0 and `status` and `mailboxes` show a stored body for every message of every mailbox, with none queued, left for on demand or failed.
+- `--json PATH` (default: the environment variable `MAIL_MEASURE_OUTPUT`) appends one JSON object per line for each number, only when the whole run succeeded: `{"name":"sync.c50000.m1.first.wall","value":5.9,"unit":"s"}`, units `s`, `MB`, `MB_per_s`, `per_s` and `count`. The names are `sync.c<count>.m<N>.` followed by one of `server.messages`, `server.mailboxes`, `server.maildir`, `first.wall`, `first.rate`, `first.peak_memory`, `second.wall`, `second.peak_memory`, `database.size`, `stored.messages`, and with `--bodies` `bodies.wall`, `bodies.rate` (bodies per second), `bodies.mb_rate` (`MB_per_s`), `bodies.peak_memory`, `bodies.downloaded`, `bodies.downloaded_size` (raw, as `status` reports it) and `bodies.directory` (disk use): runs with another message count or number of mailboxes are not comparable, so they never share a name (the run in the table above writes `sync.c50000.m5.first.wall`, `sync.c50000.m5.bodies.rate` and so on). `--bodies` changes none of the header numbers, so it adds no part to their names. The numbers are written with a decimal point whatever the locale.
 
 ## What it shows and what it does not
 
-- It shows how fast the core fetches and stores headers, and how cheap a repeated sync of an unchanged mailbox is, when the server costs almost nothing.
-- The server is local and the connection is plaintext: there is no network latency, no TLS and no provider limits. A real provider over the internet will be slower; no such measurement is recorded here yet.
-- The first sync includes Dovecot building its own index of the mailbox.
+- It shows how fast the core fetches and stores headers, and how cheap a repeated sync of an unchanged mailbox is, when the server costs almost nothing; with `--mailboxes`, the same spread over several mailboxes; with `--bodies`, how fast the background download stores bodies, with how much memory and disk.
+- The server is local and the connection is plaintext: there is no network latency and no provider limits. A real provider over the internet will be slower; no such measurement is recorded here yet.
+- No TLS, even though the test server serves it: the command-line client trusts only the system's certificate authorities and cannot be told to trust the test server's per-run certificate (the integration tests pass it to the library directly), and trusting it in the Keychain would change the machine's settings. A trust setting for the test build of the client would close this gap.
+- The first sync includes Dovecot building its own index of the mailboxes.
 - The client is a release build; a debug build was not measured.
-- Headers only: a one-pass `sync` ends when the headers are stored, so message bodies are not part of the time, also when the script is run today. Bodies download only with `sync --bodies` or `sync --watch`, which the script does not use.
-- One mailbox of generated messages; real mailboxes have many mailboxes and other message shapes.
+- Without `--bodies`, headers only: a one-pass `sync` ends when the headers are stored.
+- The generated bodies are small (about 1 KB of raw message each on average, no attachments), so the body numbers show the cost of each body (its fetch, its file and its record), not the throughput for large messages; large and on-demand bodies are not measured.
+- Generated messages in at most 50 mailboxes; real mailboxes have other message shapes and mailbox counts.
+- The repeated sync finds no change; syncing new messages, flag changes and expunges is not measured.
+
+## Local store and message list
+
+Run on 2026-12-07 on an Apple M4 Pro (14 cores, 48 GB, macOS 27.2), release build, while other builds ran on the same machine (load average 6 to 8): the numbers are noisy and should be taken again on a quiet machine before budgets are set from them.
+
+```sh
+MAIL_STORE_MEASURE=1 MAIL_MEASURE_OUTPUT=store.jsonl \
+  swift test -c release -Xswiftc -enable-testing --filter StoreMeasurement
+```
+
+The test builds a store of 100,000 generated messages through the write sync uses (batches of 500 headers): two accounts, 60,000 messages in the first account's inbox, the rest in ten mailboxes of 400 to 12,000 messages across both accounts (the unified inbox holds 68,000). Headers are shaped like real mail: 400 senders, subjects of varying length (replies, forwards, some not in English, a few very long), one to three recipients and some copies, thread references, dates over six years, old mail almost all read and recent mail 40% unread, a few flagged and answered, a body structure of 150 to 450 bytes. Then it times each step below with the app's own code: the open the app uses, the store's reads, and, for the writes, the app's message list (`MessageList`) of the large inbox, built as the app builds it on macOS (with the system's charset decoder), with 1, 10 or 50 pages of 200 loaded by scrolling, and both accounts' sidebar observations. "Commit" is until the write returns; "settled" until the list and the sidebar show its result. The new headers are written with one list kept open, as the app keeps it; the flag changes with a list opened afresh; the batch of 1,000 is two writes of 500, as sync stores them, each batch with a list opened afresh. Each number is the median and the 95th percentile of 50 repetitions of each read, 30 of each single write and 10 of each batch: the median is the lower median (the ⌈n/2⌉th smallest of n samples) and the 95th percentile the nearest rank (the ⌈0.95 n⌉th smallest, so with 10 samples the largest).
+
+| Step | Median | p95 |
+|---|---|---|
+| Building the store (sync's write path only) | 68,000 messages/s | |
+| Database size | 72 MB | |
+| Opening the store (schema check included) | 1.3 ms | 1.6 ms |
+| First page of the large inbox (200 messages) | 2.3 ms | 2.5 ms |
+| A page 50,000 messages deep | 2.4 ms | 2.5 ms |
+| Sidebar of the large account (6 mailboxes, 85,600 messages) | 2.4 ms | 2.5 ms |
+| First page of the unified inbox | 2.5 ms | 2.7 ms |
+
+Sync-like writes to the large inbox, median, commit / settled:
+
+| Open while writing | One new header | One flag change | Batch of 1,000 new headers | Batch rate (settled) |
+|---|---|---|---|---|
+| Nothing | 3.2 / 3.2 ms | 3.1 / 3.1 ms | 16 / 16 ms | 61,000 /s |
+| Both sidebars | 6.1 / 6.2 ms | 6.0 / 6.1 ms | 27 / 27 ms | 37,000 /s |
+| Sidebars and 1 page | 10.8 / 11.1 ms | 8.4 / 8.8 ms | 33 / 62 ms | 16,000 /s |
+| Sidebars and 10 pages | 32 / 32 ms | 30 / 31 ms | 108 / 128 ms | 7,800 /s |
+| Sidebars and 50 pages | 133 / 137 ms | 128 / 139 ms | 403 / 425 ms | 2,400 /s |
+
+Peak memory of the process: 58 MB after building and reading the store, 160 MB at the end (the lists of 10,000 loaded messages and their first pages grown by the batches).
+
+## What these show and what they do not
+
+- Reads are fast and do not depend on how deep the page is: a page costs about 2.3 ms, of which SQLite's query is about 0.2 ms (its plan follows the inbox's date index, also for a cursor deep in the mailbox) and the rest is turning 200 rows into messages, about 10 µs each.
+- Every observation of the store runs again inside every write: the store's observations are GRDB value observations whose tracked region may change, and GRDB fetches those again on the writing connection before the write returns. A write therefore costs about 2.4 ms more for each loaded page of the list (2.5 ms per page between 10 and 50 pages, in the flag changes) and about as much for the large account's sidebar, whether or not the write touched what they show (the observations track whole tables, so writes to another mailbox or account run them too; that case was not timed separately). With 50 pages loaded, every write of sync and every action of the user waits about 130 ms, and sync stores headers 25 times slower than with nothing open.
+- New mail above an open list makes its first page cost twice: the first new header makes the first page hold more than its limit, which doubles (restarting the page's query), and from then on that page reads 400 rows at each write. This is why one page adds 4.7 ms to a new header's write but 2.4 ms to a flag change in a list just opened.
+- Between the commit and the settled list, the main actor takes the new rows (decoding the stored headers' charsets, then rebuilding the list's messages): about 0.3 ms with one page, about 4 ms for a new header and 11 ms for a flag change with 50 pages (10,000 messages) loaded.
+- Even with nothing open, a write to the 60,000-message inbox costs about 3 ms, against 0.3 ms in a 3,000-message inbox: after each write the store applies the pending flag operations again, and its query reads the mailbox's whole date index, even when no operation is pending.
+- The sidebar's counts read the account's indexes in full (about 2.4 ms for 85,600 messages) and run again at every write.
+- A batch of 1,000 new messages above an open list grows its first page to 1,200 rows, its limit doubling three times: most of the batch's time between the commit and the settled list.
+- Not measured: drawing the list and the sidebar in the app's views, the reading view, bodies, search, a mailbox shown while its first sync runs, a debug build, a slower Mac or disk, more than 100,000 messages, and stores grown over time (deleted rows, fragmentation).
+- The generated mail has no pending user actions; with many pending, the writes cost more.
