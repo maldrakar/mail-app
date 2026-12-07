@@ -284,7 +284,9 @@ extension MailEngine {
   /// What a message the outbox returned holds (its text, recipients, subject and attachments),
   /// read from its file without changing the draft or storing anything: for showing it before
   /// the user edits it. `nil` for a draft that holds no such message (its content is the
-  /// draft's own).
+  /// draft's own); also `nil` when the message's file could not be read because, after the
+  /// draft was read, the draft was restored (``restoreReturnedMessage(_:)``), sent or
+  /// discarded.
   ///
   /// - Throws: ``ComposeError/returnedMessageUnreadable(_:)`` when the message's file cannot
   ///   be read.
