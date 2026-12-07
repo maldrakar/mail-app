@@ -182,8 +182,9 @@
       .onDisappear {
         // The window closed: keep the draft (a new message with nothing in it is not kept).
         // While it is being sent, sending goes on.
-        // When the draft cannot be saved, the window opens again with the reason.
-        guard composer.state == .editing else { return }
+        // When the draft cannot be saved, the window opens again with the reason. A window
+        // whose message is in the outbox closes without saving.
+        guard composer.state == .editing || composer.state == .queued else { return }
         let composer = composer
         let openWindow = openWindow
         Task {
@@ -225,8 +226,19 @@
       }
     }
 
+    /// A picker for a new message when there are several accounts; otherwise the account, with
+    /// why it cannot change for a reply or forward (0026).
     @ViewBuilder private var from: some View {
-      if composer.accounts.count > 1 {
+      if let reason = composer.fixedAccountReason {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(composer.account.map(Self.label) ?? "")
+            .accessibilityLabel("From")
+          if composer.accounts.count > 1 {
+            Text(reason).font(.caption).foregroundStyle(.secondary)
+          }
+        }
+        .help(reason)
+      } else if composer.accounts.count > 1 {
         Picker("From", selection: fromBinding) {
           ForEach(composer.accounts) { account in
             Text(Self.label(account)).tag(account.id)
@@ -247,6 +259,25 @@
         if let notice = composer.returnedNotice {
           Label(notice, systemImage: "arrow.uturn.backward.circle")
             .foregroundStyle(.orange)
+        }
+        if let queued = composer.queuedNotice {
+          VStack(alignment: .leading, spacing: 4) {
+            Label(queued, systemImage: "tray.and.arrow.up")
+              .foregroundStyle(.orange)
+            Button("Close") { Task { await composer.close() } }
+          }
+        }
+        if let gone = composer.draftGoneNotice {
+          VStack(alignment: .leading, spacing: 4) {
+            Label(gone, systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.orange)
+            HStack {
+              Button("Keep as New Draft") { Task { await composer.keepAsNewDraft() } }
+              Button("Close Without Saving", role: .destructive) {
+                composer.closeWithoutSaving()
+              }
+            }
+          }
         }
         if let failure = composer.failure {
           HStack(alignment: .firstTextBaseline) {

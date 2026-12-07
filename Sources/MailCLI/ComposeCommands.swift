@@ -149,10 +149,14 @@ struct ReplyCommand: RunnableCommand {
 
   @OptionGroup var input: MessageInputOptions
 
+  /// Refused when given: a reply is sent from its original's account (0026).
+  @Option(help: .hidden) var from: String?
+
   mutating func validate() throws {
     guard ShowCommand.reference(message) != nil else {
       throw ValidationError("\"\(message)\" is not a message id printed by `messages`.")
     }
+    if from != nil { throw ResponseAccount.refusal("A reply") }
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
@@ -208,10 +212,14 @@ struct ForwardCommand: RunnableCommand {
 
   @OptionGroup var input: MessageInputOptions
 
+  /// Refused when given: a forward is sent from its original's account (0026).
+  @Option(help: .hidden) var from: String?
+
   mutating func validate() throws {
     guard ShowCommand.reference(message) != nil else {
       throw ValidationError("\"\(message)\" is not a message id printed by `messages`.")
     }
+    if from != nil { throw ResponseAccount.refusal("A forward") }
     guard !recipients.isEmpty else {
       throw ValidationError("Give at least one recipient with --to, --cc or --bcc.")
     }
@@ -232,6 +240,16 @@ struct ForwardCommand: RunnableCommand {
         draft.id, to: to, cc: cc, bcc: bcc, subject: draft.content.subject,
         text: draft.content.text)
     }
+  }
+}
+
+/// The rule that keeps a reply or forward in its original's account (0026).
+enum ResponseAccount {
+  /// The usage error for `--from` given to `reply` or `forward` (`what`: "A reply", say).
+  static func refusal(_ what: String) -> ValidationError {
+    ValidationError(
+      "\(what) is sent from the account that holds the original message, so --from cannot be "
+        + "given. Nothing was sent.")
   }
 }
 
@@ -783,6 +801,12 @@ struct ComposeRun: Sendable {
     case .draftChanged(let id):
       return CLIError(
         .failed, "Draft \(id) kept changing while it was being sent; nothing was sent. Try again.")
+    case .responseCannotChangeAccount(let id, let kind):
+      let what = kind == .forward ? "a forward" : "a reply"
+      return CLIError(
+        .notAllowed,
+        "Draft \(id) is \(what): it is sent from the account that holds the original message, "
+          + "so it cannot move to another account. Nothing was changed.")
     case .endOfDataNotRefused, .outgoingFileOfAnotherAccount:
       return CLIError(.failed, "\(error)")
     }
@@ -1041,11 +1065,29 @@ struct SendReport: Sendable {
         who + ": not sent, returned as draft \(number): " + why + " See it with "
           + "`\(name) drafts show \(number)`; discard it with `\(name) drafts discard \(number)` "
           + "and send anew.", style: .red)
+    case .leftForSyncingProcess where entry?.accountHold != nil:
+      // No sync sends it while the account's sending is held: only the user's act does.
+      // `account set-outgoing` (and `sync --account`) take the data directory's lock, so they
+      // answer `busy` until the other process ends; `outbox retry --account` releases the hold
+      // without it and leaves the message to that process.
+      let email = account?.emailAddress ?? ""
+      context.printLine(
+        who + ": in the outbox as message \(id), not sent: another \(name) process holds this "
+          + "data directory now, and sending from this account waits for you. " + why
+          + " Once that process has ended (stop a `\(name) sync --watch`), fix it with "
+          + "`\(name) account set-outgoing \(email)`, then send with `\(name) outbox retry "
+          + "--account \(email)`. If nothing needs fixing, `\(name) outbox retry --account "
+          + "\(email)` releases the hold now, and a `\(name) sync --watch` that is running sends "
+          + "it.", style: .yellow)
     case .leftForSyncingProcess:
+      // A sync holding the account's sign-in for the user (in its memory, which this process
+      // cannot read) may not send it: a one-pass sync's last look sends nothing of that account.
+      // A later sync, a new process, sends the outbox before it signs in to read mail.
       context.printLine(
         who + ": in the outbox as message \(id), not sent yet: another \(name) process holds "
-          + "this data directory now. A sync that is running sends it; if none is, the next "
-          + "`\(name) sync` or send does.")
+          + "this data directory now. A `\(name) sync` that is running sends it, though maybe "
+          + "not while this account needs attention there (a rejected password, say); otherwise "
+          + "the next `\(name) sync` or send does.")
     case .noLongerInOutbox:
       context.printLine(
         who + ": outbox message \(id) left the outbox meanwhile (another \(name) process sent "

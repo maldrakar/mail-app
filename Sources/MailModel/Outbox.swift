@@ -307,13 +307,18 @@ public struct OutboxEntry: Identifiable, Hashable, Sendable {
   public var sentAt: Date?
   /// The hold on the account's sending, when a rejected password holds it.
   public var accountHold: SendingHold?
+  /// For ``OutboxState/mayHaveBeenSent``: what the last look in the account's Sent mailbox
+  /// found, for an account whose provider files sent mail itself; `nil` while no look was made
+  /// (not known), and always for other accounts. Shown as evidence, never acted on (0026).
+  public var sentCopyEvidence: SentCopyEvidence?
 
   /// Creates a value.
   public init(
     id: OutboxEntryID, accountID: AccountID, state: OutboxState, message: OutboxMessage,
     file: OutgoingFile, sentCopyFile: OutgoingFile?, queuedAt: Date, attemptCount: Int,
     attemptStartedAt: Date?, failureCount: Int, firstFailureAt: Date?, lastError: SendFailure?,
-    lastErrorAt: Date?, retryAfter: Date?, sentAt: Date?, accountHold: SendingHold?
+    lastErrorAt: Date?, retryAfter: Date?, sentAt: Date?, accountHold: SendingHold?,
+    sentCopyEvidence: SentCopyEvidence? = nil
   ) {
     self.id = id
     self.accountID = accountID
@@ -331,7 +336,28 @@ public struct OutboxEntry: Identifiable, Hashable, Sendable {
     self.retryAfter = retryAfter
     self.sentAt = sentAt
     self.accountHold = accountHold
+    self.sentCopyEvidence = sentCopyEvidence
   }
+}
+
+/// What a look in an account's Sent mailbox found for a message that may have been sent
+/// (0026): whether a message with its `Message-ID` was there. Evidence only: it never changes
+/// the message's state, never marks it sent and never sends it; only the user decides.
+///
+/// Made only for an account whose provider files sent mail itself (no copy of the client's own
+/// is in Sent before the message was accepted). It reads the Sent mailbox as its last sync
+/// stored it: a look counts only after a sync of Sent that began once the message may have been
+/// sent. A look that could not be made (offline, no Sent mailbox, a failed sync of Sent) records
+/// nothing: not known, never "not found".
+public enum SentCopyEvidence: Hashable, Sendable {
+  /// No message with its `Message-ID` was in the Sent mailbox at the last look, made from a
+  /// sync of Sent that began at `checkedAt`. Not proof that it was not sent: a provider may
+  /// file its copy late, or not at all.
+  case notFound(checkedAt: Date)
+  /// A message with its `Message-ID` was in the Sent mailbox, seen by the look from a sync of
+  /// Sent that began at `foundAt`: the server most likely accepted it. Not proof of delivery.
+  /// `message` is that copy as this device stores it, while it does.
+  case found(foundAt: Date, message: MessageID?)
 }
 
 /// Who files an account's sent mail in its Sent mailbox (0026). The default follows the
@@ -494,4 +520,7 @@ public enum OutgoingMailError: Error, Hashable, Sendable {
   /// The draft changed (in this process or another) after it was read for this call: nothing
   /// changed. Read it again and repeat the call.
   case draftChanged(DraftID)
+  /// The draft is a reply, a reply to all or a forward (`kind`): it is sent from the account
+  /// that holds the original (0026), so it cannot move to another account. Nothing changed.
+  case responseCannotChangeAccount(DraftID, kind: DraftKind)
 }

@@ -3,6 +3,7 @@ import MailEngine
 import MailModel
 import MailSync
 import Observation
+import Synchronization
 
 /// One compose window: the recipients, subject, text and attachments of a message being
 /// written, the account it is sent from, and Send.
@@ -22,7 +23,17 @@ import Observation
 /// the draft is gone. What the engine refuses (no recipient, a message over the server's size
 /// limit, an attachment that cannot be read) is shown in ``failure`` in the engine's words. A
 /// message the server refused at once comes back as a draft: it is restored for editing and
-/// ``returnedNotice`` says why, naming a refused address.
+/// ``returnedNotice`` says why, naming a refused address. When Send fails after the engine put
+/// the message in the outbox (its draft is then gone), the window does not go back to editing a
+/// draft that no longer exists: it is ``State/queued``, and ``queuedNotice`` says that the
+/// message is in the outbox, why sending stopped, and what became of it since.
+///
+/// ## A draft gone elsewhere
+/// Another window or process can send or discard the draft while the window is open (the
+/// command-line client's `drafts send`, say). The window learns it when it next writes to the
+/// draft: ``draftGone`` is then true, nothing more is saved, the fields stop taking changes, and
+/// ``draftGoneNotice`` says so. Nothing typed is lost silently: closing the window or quitting
+/// is refused until the user chooses ``keepAsNewDraft()`` or ``closeWithoutSaving()``.
 @MainActor
 @Observable
 public final class ComposeModel: Identifiable {
@@ -35,6 +46,11 @@ public final class ComposeModel: Identifiable {
     /// The engine has the message (in the outbox or sent), or the window was closed or the draft
     /// discarded: the window closes.
     case finished
+    /// Send put the message in the outbox, then failed before it ended (the store or the data
+    /// directory's lock failed, say): its draft is gone, ``queuedNotice`` says what became of
+    /// the message, and the window takes no changes and saves nothing; it closes when the user
+    /// closes it (``close()``).
+    case queued
   }
 
   /// How long after the last change a draft is saved.
@@ -58,6 +74,9 @@ public final class ComposeModel: Identifiable {
   public private(set) var attachments: [DraftAttachment] = []
   /// What the message is: new, a reply, a forward.
   public private(set) var kind = DraftKind.new
+  /// Whether the draft is linked to its original (a reply or forward whose original is stored,
+  /// in the draft's account).
+  private var hasOriginal = false
   /// The draft behind the window, once saved.
   public private(set) var draftID: DraftID?
   /// Why the message came back unsent, when it did.
@@ -74,6 +93,12 @@ public final class ComposeModel: Identifiable {
   public private(set) var isChangingAccount = false
   /// What the engine said when it took the message, once it did.
   public private(set) var outcome: SendOutcome?
+  /// Whether the draft was found gone (sent or discarded elsewhere) when the window wrote to
+  /// it; see the type's documentation.
+  public private(set) var draftGone = false
+  /// In ``State/queued``: that the message was put in the outbox, why sending it stopped, and
+  /// what became of it since.
+  public private(set) var queuedNotice: String?
 
   /// Counts the changes; ``savedRevision`` is the last one saved.
   private(set) var revision = 0
@@ -86,8 +111,11 @@ public final class ComposeModel: Identifiable {
   @ObservationIgnored private var loading = false
   @ObservationIgnored private var autosave: Task<Void, Never>?
   @ObservationIgnored private var saving: Task<Void, Never>?
-  /// The notice in ``failure`` that quitting found this window's save still running.
-  @ObservationIgnored private var stillSavingNotice: String?
+  /// The notice in ``failure`` that quitting found this window's save still running, and the
+  /// quit it is about (each quit's save ends on its own).
+  @ObservationIgnored private var stillSavingNotice: (text: String, quit: UUID)?
+  /// Tests only: awaited by each save once it has read the fields, before it writes them.
+  @ObservationIgnored var beforeEachSave: (@MainActor () async -> Void)?
 
   init(account: AccountID, engine: MailEngine, clock: any SyncClock, owner: AppModel) {
     accountID = account
@@ -146,14 +174,41 @@ public final class ComposeModel: Identifiable {
   }
 
   /// Whether the window takes changes and Send now.
-  public var isEditable: Bool { state == .editing && !isChangingAccount }
+  public var isEditable: Bool { state == .editing && !isChangingAccount && !draftGone }
+
+  /// What the window says once its draft is gone elsewhere, or `nil`.
+  public var draftGoneNotice: String? {
+    guard draftGone else { return nil }
+    let attached = attachments.isEmpty ? "" : " Its attachments were not kept."
+    return "This message was sent or deleted elsewhere (in another window or by the "
+      + "command-line client), so what is written here is no longer saved.\(attached) Keep it "
+      + "as a new draft, or close it without saving."
+  }
 
   /// Whether Send can be pressed now.
   public var canSend: Bool { isEditable && attachmentsBeingAdded == 0 }
 
-  /// Whether the From account can change now: not while files are being attached (they are
-  /// copied for the account the draft is in).
-  public var canChangeAccount: Bool { isEditable && attachmentsBeingAdded == 0 }
+  /// Whether the From account can change now: only for a new message (``fixedAccountReason``),
+  /// and not while files are being attached (they are copied for the account the draft is in).
+  public var canChangeAccount: Bool {
+    fixedAccountReason == nil && isEditable && attachmentsBeingAdded == 0
+  }
+
+  /// Why the From account never changes for this message, or `nil` for a new message: a reply
+  /// or forward is sent from the account that holds the original (0026). One whose original is
+  /// no longer linked (deleted from the store, or the reply was moved by an earlier build, so
+  /// that it may sit in another account) is said to stay in the account it is in.
+  public var fixedAccountReason: String? {
+    let what: String
+    switch kind {
+    case .new: return nil
+    case .reply, .replyAll: what = "A reply"
+    case .forward: what = "A forward"
+    }
+    return hasOriginal
+      ? "\(what) is sent from the account that holds the original message."
+      : "\(what) cannot change account: it is sent from the account it is in."
+  }
 
   /// Clears ``failure``.
   public func dismissFailure() { failure = nil }
@@ -167,6 +222,7 @@ public final class ComposeModel: Identifiable {
     draftID = draft.id
     accountID = draft.accountID
     kind = draft.content.kind
+    hasOriginal = draft.content.originalMessage != nil
     to = AddressText.text(draft.content.to)
     cc = AddressText.text(draft.content.cc)
     bcc = AddressText.text(draft.content.bcc)
@@ -218,13 +274,16 @@ public final class ComposeModel: Identifiable {
   }
 
   private func performSave(creating: Bool) async {
-    guard revision != savedRevision || (creating && draftID == nil) else { return }
+    guard !draftGone, state != .queued,
+      revision != savedRevision || (creating && draftID == nil)
+    else { return }
     let snapshot = revision
     let fields = (
       to: AddressText(to).addresses, cc: AddressText(cc).addresses,
       bcc: AddressText(bcc).addresses,
       subject: subject.isEmpty ? nil : subject, text: text
     )
+    await beforeEachSave?()
     do {
       if let draftID {
         try await engine.updateDraft(
@@ -239,8 +298,45 @@ public final class ComposeModel: Identifiable {
       savedRevision = max(savedRevision, snapshot)
       saveFailure = nil
     } catch {
+      if foundGone(error) { return }
       saveFailure = "The draft could not be saved. \(OutgoingText.composeFailure(error))"
     }
+  }
+
+  /// Whether `error` says this window's draft is gone; it then sets ``draftGone``.
+  private func foundGone(_ error: any Error) -> Bool {
+    guard case OutgoingMailError.draftNotFound(let id) = error, id == draftID else { return false }
+    autosave?.cancel()
+    draftGone = true
+    saveFailure = nil
+    return true
+  }
+
+  /// Keeps what the window holds as a new message's draft, in the same account, in place of
+  /// the draft gone elsewhere: its recipients, subject and text (a reply or forward becomes a
+  /// new message; attachments, whose files went with the old draft, are not kept). Does
+  /// nothing unless ``draftGone``.
+  public func keepAsNewDraft() async {
+    guard draftGone, state == .editing else { return }
+    await saving?.value
+    draftGone = false
+    draftID = nil
+    kind = .new
+    hasOriginal = false
+    attachments = []
+    returned = nil
+    failure = nil
+    revision += 1
+    await save(creating: true)
+  }
+
+  /// Closes the window, letting go of what it holds: for a draft gone elsewhere
+  /// (``draftGone``), the user's choice. Does nothing otherwise.
+  public func closeWithoutSaving() {
+    guard draftGone, state == .editing else { return }
+    autosave?.cancel()
+    state = .finished
+    owner?.composerFinished(self)
   }
 
   /// Whether the window holds nothing the user wrote or attached.
@@ -256,7 +352,7 @@ public final class ComposeModel: Identifiable {
   /// Sends the message from another account: the draft is saved and moved there (0011), its
   /// attachments copied. A message that came back keeps ``returnedNotice`` only when the reason
   /// is about the message itself (a refused address, its size), not about the first account's
-  /// server. Refused while ``canChangeAccount`` is false.
+  /// server. Refused while ``canChangeAccount`` is false, and so always for a reply or forward.
   public func changeAccount(to account: AccountID) async {
     guard account != accountID, canChangeAccount else { return }
     isChangingAccount = true
@@ -275,6 +371,7 @@ public final class ComposeModel: Identifiable {
       // A reason about the first account's server is forgotten with the move.
       returned = moved.returned
     } catch {
+      if foundGone(error) { return }
       failure =
         "The message could not be moved to that account. \(OutgoingText.composeFailure(error))"
     }
@@ -288,6 +385,7 @@ public final class ComposeModel: Identifiable {
     attachmentsBeingAdded += 1
     defer { attachmentsBeingAdded -= 1 }
     await save(creating: true)
+    guard !draftGone else { return }
     guard let draftID else {
       failure = saveFailure
       return
@@ -298,6 +396,7 @@ public final class ComposeModel: Identifiable {
         let attachment = try await engine.addAttachment(url, to: draftID)
         attachments.append(attachment)
       } catch {
+        if foundGone(error) { return }
         failed.append("“\(url.lastPathComponent)”: \(OutgoingText.composeFailure(error))")
       }
     }
@@ -315,6 +414,7 @@ public final class ComposeModel: Identifiable {
     } catch OutgoingMailError.draftAttachmentNotFound {
       attachments.removeAll { $0.id == id }
     } catch {
+      if foundGone(error) { return }
       failure = "The attachment could not be removed. \(OutgoingText.composeFailure(error))"
     }
   }
@@ -335,15 +435,16 @@ public final class ComposeModel: Identifiable {
     state = .sending
     autosave?.cancel()
     await save(creating: true)
-    guard saveFailure == nil, let draftID else {
+    guard !draftGone, saveFailure == nil, let draftID else {
       failure = saveFailure
       state = .editing
       return
     }
     var retries = 0
+    let queued = QueuedEntry()
     while true {
       do {
-        let result = try await engine.sendDraft(draftID)
+        let result = try await engine.sendDraft(draftID, onQueued: { queued.set($0.entry) })
         if case .returned(let draft) = result.outcome {
           await reopen(draft)
           return
@@ -357,12 +458,52 @@ public final class ComposeModel: Identifiable {
         retries += 1
         await save()
       } catch {
-        failure = OutgoingText.composeFailure(error)
+        if let entry = queued.entry {
+          // The draft is gone: the outbox holds the message.
+          await queuedThenFailed(entry, error)
+          return
+        }
         state = .editing
+        if foundGone(error) { return }
+        failure = OutgoingText.composeFailure(error)
         if hasUnsavedChanges { scheduleAutosave() }
         return
       }
     }
+  }
+
+  /// Send put the message in the outbox as `entry` (its draft is gone), then failed with
+  /// `error` before it ended: the window says so and what became of the message since, as the
+  /// store has it (``queuedNotice``), and takes nothing more (``State/queued``). A message the
+  /// server returned meanwhile is shown for editing, as after any Send.
+  private func queuedThenFailed(_ entry: OutboxEntryID, _ error: any Error) async {
+    let failed = OutgoingText.composeFailure(error)
+    autosave?.cancel()
+    let since: String
+    do {
+      let found = try await engine.sendOutcome(of: entry)
+      switch found {
+      case .returned(let draft):
+        await reopen(draft)
+        return
+      case .sent:
+        since = "It was sent."
+      case .inOutbox, .leftForSyncingProcess:
+        since = "It is in the Outbox, which sends it or says why it waits."
+      case .noLongerInOutbox:
+        since =
+          "It is no longer in the Outbox: it was sent, discarded or taken back to the drafts "
+          + "elsewhere."
+      }
+      outcome = found
+    } catch {
+      since =
+        "What became of it since could not be read (\(OutgoingText.composeFailure(error))): "
+        + "look for it in the Outbox before writing it again."
+    }
+    queuedNotice =
+      "This message was put in the Outbox, then sending it stopped: \(failed) \(since)"
+    state = .queued
   }
 
   /// Shows a message that came back unsent, restored for editing.
@@ -378,13 +519,20 @@ public final class ComposeModel: Identifiable {
 
   /// Saves at once and closes the window; a new message with nothing written is not kept.
   /// When the save fails, nothing closes: the message stays open (and among the app model's
-  /// compose windows) with ``failure`` saying why, so that what was typed is not lost; returns
-  /// whether it closed.
+  /// compose windows) with ``failure`` saying why, so that what was typed is not lost; nor
+  /// when the draft is gone elsewhere (``draftGoneNotice``). A window whose message is in the
+  /// outbox (``State/queued``) closes without saving. Returns whether it closed.
   @discardableResult
   public func close() async -> Bool {
     guard state != .finished else { return true }
     autosave?.cancel()
+    if state == .queued {
+      state = .finished
+      owner?.composerFinished(self)
+      return true
+    }
     await save()
+    if draftGone { return false }
     if let saveFailure {
       failure = "\(saveFailure) The message stays open so that nothing you wrote is lost."
       return false
@@ -398,13 +546,15 @@ public final class ComposeModel: Identifiable {
   }
 
   /// Saves what was typed at once, the window staying open (the app quits); returns whether
-  /// the save succeeded (a failure is in ``saveFailure``).
+  /// the save succeeded (a failure is in ``saveFailure``; a draft gone elsewhere is
+  /// ``draftGone``).
   @discardableResult
   public func saveNow() async -> Bool {
-    guard state != .finished else { return true }
+    // A message in the outbox has nothing to save.
+    guard state != .finished, state != .queued else { return true }
     autosave?.cancel()
     await save()
-    return saveFailure == nil
+    return saveFailure == nil && !draftGone
   }
 
   /// The app did not quit because of this window's draft: ``failure`` says why.
@@ -412,20 +562,20 @@ public final class ComposeModel: Identifiable {
     failure = reason
   }
 
-  /// The app did not quit because this window's save had not ended in time: ``failure`` says
-  /// so until that save ends (``quitSaveEnded()``).
-  func quitRefusedWhileSaving(_ reason: String) {
+  /// The app did not quit (`quit`) because this window's save had not ended in time:
+  /// ``failure`` says so until that quit's save ends (``quitSaveEnded(quit:)``).
+  func quitRefusedWhileSaving(_ reason: String, quit: UUID) {
     failure = reason
-    stillSavingNotice = reason
+    stillSavingNotice = (reason, quit)
   }
 
-  /// The save that quitting started for this window ended: the notice that it was still
-  /// running goes, unless something else was said since. When the save failed, the window then
-  /// shows ``saveFailure``.
-  func quitSaveEnded() {
-    guard let notice = stillSavingNotice else { return }
+  /// The save that `quit` started for this window ended: the notice that it was still running
+  /// goes, unless something else was said since, or a later quit's save, still running, said
+  /// it again. When the save failed, the window then shows ``saveFailure``.
+  func quitSaveEnded(quit: UUID) {
+    guard let notice = stillSavingNotice, notice.quit == quit else { return }
     stillSavingNotice = nil
-    if failure == notice { failure = nil }
+    if failure == notice.text { failure = nil }
   }
 
   /// Discards the draft with its attachments and closes the window.
@@ -455,4 +605,13 @@ public final class ComposeModel: Identifiable {
   func stopAutosave() {
     autosave?.cancel()
   }
+}
+
+/// The outbox entry a send put its message in, as the engine names it once it is queued.
+private final class QueuedEntry: Sendable {
+  private let value = Mutex<OutboxEntryID?>(nil)
+
+  var entry: OutboxEntryID? { value.withLock { $0 } }
+
+  func set(_ entry: OutboxEntryID) { value.withLock { $0 = entry } }
 }

@@ -46,6 +46,23 @@ public enum OutgoingText {
     }
   }
 
+  /// What the last look in the account's Sent mailbox found for a message that may have been
+  /// sent, in a sentence; `nil` when no look was made. Evidence for the user's answer, never the
+  /// answer: a copy found says it most likely went out, none found says only when it was looked
+  /// for, as the provider may file it late or not at all.
+  public static func sentCopy(_ evidence: SentCopyEvidence?) -> String? {
+    switch evidence {
+    case nil:
+      return nil
+    case .found?:
+      return "A copy was found in the Sent mailbox, so the message most likely went out."
+    case .notFound(let checkedAt)?:
+      return "No copy was in the Sent mailbox when last checked, at "
+        + "\(checkedAt.formatted(date: .abbreviated, time: .shortened)). That does not mean it "
+        + "was not sent: the provider may file it there late, or not at all."
+    }
+  }
+
   /// What a message that came back unsent says above its text.
   public static func returnedNotice(_ returned: ReturnedMessage) -> String {
     var parts = ["This message came back unsent.", describe(returned.reason)]
@@ -94,6 +111,9 @@ public enum OutgoingText {
     case OutgoingMailError.outgoingFileOfAnotherAccount(let name):
       return "“\(name)” belongs to the message's other account (it was being attached while the "
         + "message moved). Try again."
+    case OutgoingMailError.responseCannotChangeAccount(_, let kind):
+      return "\(kind == .forward ? "A forward" : "A reply") cannot change account: it is sent "
+        + "from the account it is in."
     default:
       return AddAccountFailure(storing: error).message
     }

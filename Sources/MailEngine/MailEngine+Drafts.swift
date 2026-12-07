@@ -316,23 +316,28 @@ extension MailEngine {
     try outgoingStorage().outgoingFileURL(attachment.file)
   }
 
-  /// Moves a draft to another account (the user chose another From; 0011): it keeps its
-  /// identifier, recipients, subject and text, and its attachments are copied into the new
-  /// account's files (each gets a new identifier; the old copies are deleted). A returned
-  /// message is restored first (``restoreReturnedMessage(_:)``); it keeps the reason it came
-  /// back for when that is about the message (an address refused for good, too large, taken
-  /// back), and is no longer returned when it was the old account's server's answer about the
-  /// account or for now (a rejected password, a sender or other permanent refusal, a refusal
-  /// for now, the recipient limit), which the new account's server may not give. A reply or forward
-  /// keeps its kind and thread headers but no longer points at its original, which is the old
-  /// account's: the original is not marked answered once the reply is sent.
+  /// Moves a new message's draft to another account (the user chose another From; 0011): it
+  /// keeps its identifier, recipients, subject and text, and its attachments are copied into
+  /// the new account's files (each gets a new identifier; the old copies are deleted). A
+  /// returned message is restored first (``restoreReturnedMessage(_:)``); it keeps the reason
+  /// it came back for when that is about the message (an address refused for good, too large,
+  /// taken back), and is no longer returned when it was the old account's server's answer about
+  /// the account or for now (a rejected password, a sender or other permanent refusal, a
+  /// refusal for now, the recipient limit), which the new account's server may not give.
+  ///
+  /// A reply, a reply to all or a forward is sent from the account that holds the original
+  /// (0026) and is never moved: the call fails with
+  /// ``MailModel/OutgoingMailError/responseCannotChangeAccount(_:kind:)`` and changes nothing.
+  /// That holds as well for one an earlier build moved (it no longer points at its original):
+  /// it stays in the account it was moved to, where it can still be opened, sent and discarded.
   ///
   /// The move is one transaction of the store; the files are copied before it. A draft saved
   /// meanwhile is read again and moved as saved (up to three times). A draft already in
-  /// `account` is returned as it is.
+  /// `account` is returned as it is, whatever it is.
   ///
   /// - Returns: The stored draft.
-  /// - Throws: ``MailModel/OutgoingMailError/draftChanged(_:)`` when the draft kept changing
+  /// - Throws: ``MailModel/OutgoingMailError/responseCannotChangeAccount(_:kind:)`` for a reply
+  ///   or forward; ``MailModel/OutgoingMailError/draftChanged(_:)`` when the draft kept changing
   ///   while it was moved; a file error when an attachment's copy cannot be read or written
   ///   (an attachment removed meanwhile, say). The draft then stays in its account, unchanged
   ///   by this call; copies already made are deleted.
@@ -343,6 +348,10 @@ extension MailEngine {
     let database = self.database
     for attempt in 1...Self.draftReadAttempts {
       var draft = try await existingDraft(id)
+      // What a draft is written as never changes, so this holds for every attempt.
+      if draft.accountID != account, draft.content.kind != .new {
+        throw OutgoingMailError.responseCannotChangeAccount(id, kind: draft.content.kind)
+      }
       if draft.returned?.file != nil { draft = try await restoreReturnedMessage(id) }
       guard draft.accountID != account else { return draft }
       let expected = draft

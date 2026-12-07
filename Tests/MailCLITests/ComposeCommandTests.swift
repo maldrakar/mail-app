@@ -231,19 +231,78 @@ struct ComposeCommandTests {
     await rig.harness.clock.waitForSleepers(1)
     rig.harness.clock.advance(by: .seconds(3))
     let result = await running.value
+    // The line says who sends it, true also of a sync that holds the account's sign-in for the
+    // user (its last look then sends nothing of it).
+    let text = Task {
+      await rig.run(["send", "--from", alice, "--to", bob, "--subject", "Two"], stdin: "x\n")
+    }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let line = await text.value
     lock.release()
 
     #expect(result.status == 0, "\(result.errors)")
     let document = try json(result.output)
     #expect(document["result"] as? String == "leftForSyncingProcess")
     #expect(document["state"] as? String == "queued")
+    #expect(line.status == 0, "\(line.errors)")
+    #expect(
+      line.output.contains(
+        "not sent yet: another mail-app process holds this data directory now. A `mail-app "
+          + "sync` that is running sends it, though maybe not while this account needs attention "
+          + "there (a rejected password, say); otherwise the next `mail-app sync` or send does."),
+      "\(line.output)")
     #expect(rig.alice.submissions.isEmpty)
 
-    // The next sync sends it.
+    // The next sync sends them.
     let sync = await rig.run(["sync"])
     #expect(sync.status == 0, "\(sync.errors)")
-    #expect(rig.alice.acceptedSubmissions.count == 1)
+    #expect(rig.alice.acceptedSubmissions.count == 2)
     #expect(try await rig.outboxMessages(alice).isEmpty)
+  }
+
+  /// A message left for another process while its account's sending is held: no sync sends it
+  /// until the user acts, and the line says so and how, rather than that a sync will.
+  @Test func aMessageLeftForAnotherProcessWhileItsAccountIsHeldSaysWhatToDo() async throws {
+    let rig = try await SendingRig()
+    rig.alice.scriptSubmissionNext(.notSent(SendingRig.rejected))
+    #expect(await rig.send().status == 2)
+    let lock = try DataDirectoryLock(directory: rig.harness.dataDirectory)
+    let running = Task {
+      await rig.run(["send", "--from", alice, "--to", bob, "--subject", "Two"], stdin: "x\n")
+    }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let result = await running.value
+
+    #expect(result.status == 0, "\(result.errors)")
+    #expect(result.output.contains("not sent: another"), "\(result.output)")
+    #expect(result.output.contains("sending from this account waits for you"))
+    #expect(
+      result.output.contains(
+        "Once that process has ended (stop a `mail-app sync --watch`), fix it with `mail-app "
+          + "account set-outgoing alice@example.test`, then send with `mail-app outbox retry "
+          + "--account alice@example.test`."), "\(result.output)")
+    #expect(
+      result.output.contains(
+        "If nothing needs fixing, `mail-app outbox retry --account alice@example.test` releases "
+          + "the hold now"))
+    #expect(!result.output.contains("A `mail-app sync` that is running sends it"))
+    #expect(rig.alice.submissions.count == 1)
+
+    // What the line says holds while the other process does: fixing the outgoing server waits
+    // for it, and `outbox retry --account` releases the hold and leaves the message to it.
+    let fix = await rig.run(["account", "set-outgoing", "alice@example.test", "--json"])
+    #expect((try json(fix.errors)["error"] as? [String: Any])?["code"] as? String == "busy")
+    let retrying = Task { await rig.run(["outbox", "retry", "--account", alice, "--json"]) }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let retried = await retrying.value
+    #expect(retried.status == 0, "\(retried.errors)")
+    #expect(retried.output.contains("leftForSyncingProcess"), "\(retried.output)")
+    #expect(try await rig.outboxMessages(alice).allSatisfy { $0["held"] as? Bool == false })
+    #expect(rig.alice.submissions.count == 1)
+    lock.release()
   }
 
   @Test func recipientsAreReadStrictlyAndEachNamedOneGetsTheMessage() async throws {
@@ -646,6 +705,32 @@ struct ComposeCommandTests {
     #expect(missing.status == 1)
     #expect(try errorCode(missing) == "notFound")
     #expect(try await rig.drafts(bob).isEmpty)
+  }
+
+  /// A reply or forward is sent from the account that holds the original (0026): `--from`,
+  /// even naming that account, is a usage error that says so, and nothing is recorded or sent.
+  @Test(arguments: [
+    ["reply"], ["reply", "--all"], ["forward", "--to", "carol@example.test"],
+  ])
+  func aReplyOrForwardTakesNoOtherAccount(command: [String]) async throws {
+    let rig = try await SendingRig()
+    let id = try await rig.messageID(alice)
+    for from in [bob, alice] {
+      let result = await rig.run(command + [id, "--from", from, "--json"], stdin: "Hi.\n")
+      #expect(result.status == 64, "\(result.output)\(result.errors)")
+      #expect(try errorCode(result) == "usage")
+      #expect(
+        result.errors.contains("is sent from the account that holds the original message"),
+        "\(result.errors)")
+    }
+    let human = await rig.run(command + [id, "--from", bob], stdin: "Hi.\n")
+    #expect(human.status == 64)
+    #expect(human.errors.contains("--from cannot be given"), "\(human.errors)")
+    #expect(rig.alice.submissions.isEmpty && rig.bob.submissions.isEmpty)
+    for email in [alice, bob] {
+      #expect(try await rig.drafts(email).isEmpty)
+      #expect(try await rig.outboxMessages(email).isEmpty)
+    }
   }
 
   @Test func anUnknownMessageIsNotFound() async throws {

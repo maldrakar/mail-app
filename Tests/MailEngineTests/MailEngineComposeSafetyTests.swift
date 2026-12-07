@@ -458,34 +458,34 @@ extension MailEngineComposeTests {
 
   // MARK: Calls for clients
 
-  /// A draft moves to another account with its attachments, keeping its identifier; it is then
-  /// sent from that account. A returned message is restored as it moves.
+  /// A new message's draft moves to another account with its attachments, keeping its
+  /// identifier; it is then sent from that account. A returned message is restored as it moves.
   @Test func aDraftMovesToAnotherAccount() async throws {
     let rig = Rig()
     defer { rig.remove() }
     try await rig.setUp()
     let engine = try rig.engine()
-    let original = try await rig.message(1, of: rig.alice, in: engine)
-    let reply = try await engine.createReply(to: original, text: "Moving.")
+    let draft = try await engine.createDraft(
+      for: rig.alice.id, to: [EmailAddress(address: "carol@example.org")], subject: "Moving",
+      text: "Moving.")
     let attached = try await engine.addAttachment(
-      try rig.file("m.bin", Self.attachment), to: reply.id)
+      try rig.file("m.bin", Self.attachment), to: draft.id)
     #expect(try Data(contentsOf: engine.attachmentFileURL(attached)) == Self.attachment)
 
-    let moved = try await engine.moveDraft(reply.id, to: rig.bob.id)
+    let moved = try await engine.moveDraft(draft.id, to: rig.bob.id)
 
-    #expect(moved.id == reply.id)
+    #expect(moved.id == draft.id)
     #expect(moved.accountID == rig.bob.id)
-    #expect(moved.content.kind == .reply)
-    #expect(moved.content.text == reply.content.text)
-    #expect(moved.content.inReplyTo == reply.content.inReplyTo)
-    #expect(moved.content.originalMessage == nil)
+    #expect(moved.content.kind == .new)
+    #expect(moved.content.text == draft.content.text)
+    #expect(moved.content.to == draft.content.to)
     #expect(moved.attachments.map(\.name) == ["m.bin"])
     #expect(try Data(contentsOf: engine.attachmentFileURL(moved.attachments[0])) == Self.attachment)
     #expect(rig.outgoingFiles(of: rig.alice).isEmpty)
     #expect(rig.outgoingFiles(of: rig.bob).count == 1)
-    #expect(try await engine.moveDraft(reply.id, to: rig.bob.id) == moved)
+    #expect(try await engine.moveDraft(draft.id, to: rig.bob.id) == moved)
 
-    let result = try await engine.sendDraft(reply.id)
+    let result = try await engine.sendDraft(draft.id)
     #expect(result.outcome == .sent)
     let submission = try #require(rig.bobServer.acceptedSubmissions.last)
     #expect(submission.envelope.sender == "bob@example.test")
@@ -500,6 +500,67 @@ extension MailEngineComposeTests {
     #expect(back.content.text == "Come back.\n")
     #expect(back.attachments.map(\.name) == ["r.bin"])
     #expect(rig.outgoingFiles(of: rig.alice).isEmpty)
+  }
+
+  /// A reply, a reply to all and a forward are sent from the account that holds the original
+  /// (0026): moving one to another account is refused, and changes neither the draft nor its
+  /// files. "Moving" one to the account it is in returns it as it is.
+  @Test(arguments: [DraftKind.reply, .replyAll, .forward])
+  func aReplyOrForwardDoesNotMoveToAnotherAccount(kind: DraftKind) async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+    let original = try await rig.message(1, of: rig.alice, in: engine)
+    let response =
+      kind == .forward
+      ? try await engine.createForward(of: original, text: "Stay.")
+      : try await engine.createReply(to: original, all: kind == .replyAll, text: "Stay.")
+    #expect(response.content.kind == kind)
+    _ = try await engine.addAttachment(try rig.file("s.bin", Self.attachment), to: response.id)
+    let before = try #require(try await engine.draft(response.id))
+    let files = rig.outgoingFiles(of: rig.alice)
+
+    await #expect(throws: OutgoingMailError.responseCannotChangeAccount(response.id, kind: kind)) {
+      try await engine.moveDraft(response.id, to: rig.bob.id)
+    }
+
+    #expect(try await engine.draft(response.id) == before)
+    #expect(rig.outgoingFiles(of: rig.alice) == files)
+    #expect(rig.outgoingFiles(of: rig.bob).isEmpty)
+    #expect(try await engine.moveDraft(response.id, to: rig.alice.id) == before)
+  }
+
+  /// A reply an earlier build moved to another account (it lost its original) stays where it
+  /// is: it opens, sends from that account and is discarded, but moves nowhere.
+  @Test func aReplyMovedByAnEarlierBuildStaysUsable() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+    let id = try await engine.database.createDraft(
+      DraftContent(
+        kind: .reply, inReplyTo: "<original@example.test>",
+        references: ["<original@example.test>"], to: [EmailAddress(address: "carol@example.org")],
+        subject: "Re: Moved", text: "Moved before."),
+      for: rig.bob.id, at: Date())
+    let stored = try #require(try await engine.draft(id))
+    #expect(stored.accountID == rig.bob.id)
+
+    await #expect(throws: OutgoingMailError.responseCannotChangeAccount(id, kind: .reply)) {
+      try await engine.moveDraft(id, to: rig.alice.id)
+    }
+    let result = try await engine.sendDraft(id)
+    #expect(result.outcome == .sent)
+    let submission = try #require(rig.bobServer.acceptedSubmissions.last)
+    #expect(submission.envelope.sender == "bob@example.test")
+    #expect(rig.aliceServer.submissions.isEmpty)
+
+    let other = try await engine.database.createDraft(
+      DraftContent(kind: .forward, subject: "Fwd: Moved", text: "Moved too."),
+      for: rig.bob.id, at: Date())
+    try await engine.discardDraft(other)
+    #expect(try await engine.draft(other) == nil)
   }
 
   /// A returned message moved to another account keeps the reason it came back for when that
