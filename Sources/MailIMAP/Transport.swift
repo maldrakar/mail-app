@@ -49,6 +49,7 @@ struct PipelineHandles: Sendable {
   var responses: ResponseSequence
   var control: BridgeControl
   var statistics: TransportStatistics
+  var answers: SnifferControl
 }
 
 typealias ResponseSequence = NIOThrowingAsyncSequenceProducer<
@@ -58,7 +59,8 @@ typealias ResponseSequence = NIOThrowingAsyncSequenceProducer<
 
 extension IMAPTransport {
   /// Connects and installs the IMAP pipeline: an activity tracker on the decrypted bytes, the
-  /// swift-nio-imap codec with the configured size limit, and the bridge to async code.
+  /// sniffer that keeps an early answer to APPEND (``EarlyAnswerSniffer``), the swift-nio-imap
+  /// codec with the configured size limit, and the bridge to async code.
   ///
   /// ``IMAPConfiguration/connectTimeout`` is one deadline, taken here: the transport bounds the
   /// TCP connect by it, and the bridge fails with ``IMAPError/connectTimeout`` when the TLS
@@ -76,7 +78,9 @@ extension IMAPTransport {
         watch: .init(deadline: deadline, error: IMAPError.connectTimeout),
         clock: clock)
       let operations = channel.pipeline.syncOperations
+      let sniffer = EarlyAnswerSniffer()
       try operations.addHandler(tracker)
+      try operations.addHandler(sniffer)
       try operations.addHandler(
         IMAPClientHandler(
           parserOptions: ResponseParser.Options(bufferLimit: limit, literalSizeLimit: limit),
@@ -91,7 +95,10 @@ extension IMAPTransport {
       return PipelineHandles(
         channel: channel, responses: made.sequence,
         control: BridgeControl(eventLoop: channel.eventLoop, bridge: bound),
-        statistics: statistics)
+        statistics: statistics,
+        answers: SnifferControl(
+          eventLoop: channel.eventLoop,
+          sniffer: NIOLoopBound(sniffer, eventLoop: channel.eventLoop)))
     }
   }
 }

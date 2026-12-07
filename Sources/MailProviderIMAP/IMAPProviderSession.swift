@@ -311,6 +311,31 @@ final class IMAPProviderSession: MailProviderSession {
     }
   }
 
+  func appendMessage(
+    from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?
+  ) async throws -> NewUID {
+    do {
+      return try await perform("adding a message to \(mailbox)") {
+        let path = Mapping.normalizedPath(mailbox)
+        let appended = try await naming(mailbox) {
+          try await connection.append(
+            messageAt: file, to: path, flags: flags, internalDate: receivedDate)
+        }
+        guard let appended else { return .notReported }
+        return .reported(
+          validity: MailboxValidity(uidValidity: appended.uidValidity), uid: appended.uid)
+      }
+    } catch var error as MailProviderError {
+      // A refusal while the message was being sent closed the connection (the IMAP layer
+      // cannot go on in the middle of a message): the session has ended with it.
+      if !error.sessionEnded, await connection.isClosed {
+        await end(error.description)
+        error.sessionEnded = true
+      }
+      throw error
+    }
+  }
+
   /// Refuses a flag change that adds and removes the same flag or keyword (IMAP keywords are
   /// case-insensitive), or names a keyword IMAP cannot carry. Nothing is sent.
   static func check(_ change: FlagEdit) throws {

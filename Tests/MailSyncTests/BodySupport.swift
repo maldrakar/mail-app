@@ -189,6 +189,19 @@ func expectBodiesConsistent(
 /// A provider whose sessions hold chosen body fetches at gates: the `n`th body fetch of any of
 /// its sessions (counted from 1) waits at `gates[n]` before it starts.
 final class GatedBodyProvider: MailProvider {
+  var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
+
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await base.checkOutgoingServer()
+  }
+
   let base: FakeMailProvider
   let gates: [Int: Gate]
   private let count = Mutex(0)
@@ -215,6 +228,13 @@ final class GatedBodyProvider: MailProvider {
 }
 
 private struct GatedSession: MailProviderSession {
+  func appendMessage(
+    from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?
+  ) async throws -> NewUID {
+    try await base.appendMessage(
+      from: file, to: mailbox, flags: flags, receivedDate: receivedDate)
+  }
+
   let base: any MailProviderSession
   let owner: GatedBodyProvider
 
@@ -279,6 +299,19 @@ private struct GatedSession: MailProviderSession {
 /// (counted from 1) waits at `gates[n]`, and the openings in `rejecting` fail with `failure`
 /// (by default, a rejected password).
 final class GatedSignInProvider: MailProvider {
+  var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
+
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await base.checkOutgoingServer()
+  }
+
   let base: FakeMailProvider
   let gates: [Int: Gate]
   private let rejecting: Set<Int>
@@ -314,6 +347,19 @@ final class GatedSignInProvider: MailProvider {
 /// session leaves it unusable. `statusFailure` can fail the status of a mailbox (a pass that
 /// does not complete). Records when each body fetch was asked for, on `clock`.
 final class FailingBodyProvider: MailProvider {
+  var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
+
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await base.checkOutgoingServer()
+  }
+
   typealias Failure =
     @Sendable (_ path: String, _ uid: UInt32, _ attempt: Int) -> MailProviderError?
 
@@ -358,6 +404,13 @@ final class FailingBodyProvider: MailProvider {
 }
 
 private final class FailingBodySession: MailProviderSession {
+  func appendMessage(
+    from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?
+  ) async throws -> NewUID {
+    try await base.appendMessage(
+      from: file, to: mailbox, flags: flags, receivedDate: receivedDate)
+  }
+
   let base: any MailProviderSession
   let owner: FailingBodyProvider
   private let broken = Mutex(false)

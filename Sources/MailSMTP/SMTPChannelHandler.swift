@@ -222,6 +222,13 @@ final class SMTPChannelHandler: ChannelDuplexHandler {
     return promise.futureResult
   }
 
+  /// Succeeds while the session has not failed; otherwise fails with the recorded failure.
+  func ready() -> EventLoopFuture<Void> {
+    if let failure { return failed(failure) }
+    guard context != nil else { return failed(SMTPChannelError.closed) }
+    return eventLoop.makeSucceededVoidFuture()
+  }
+
   /// Checks the running watch now (tests advance their clock, then call this).
   func checkTimeout() {
     timeouts.check()
@@ -355,6 +362,10 @@ struct SMTPChannelControl: Sendable {
 
   func writeData(_ bytes: ByteBuffer, watch: TimeoutWatcher.Watch) -> EventLoopFuture<Void> {
     channel.eventLoop.flatSubmit { handler.value.writeData(bytes, watch: watch) }
+  }
+
+  func ready() -> EventLoopFuture<Void> {
+    channel.eventLoop.flatSubmit { handler.value.ready() }
   }
 
   /// Checks the running watch against the clock now (for tests with a hand-advanced clock).

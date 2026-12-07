@@ -81,6 +81,19 @@ final class ProviderObserver: Sendable {
 }
 
 struct ObservedProvider: MailProvider {
+  var filesSentMessagesItself: Bool { base.filesSentMessagesItself }
+
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    await base.submit(message, envelope: envelope, beforeCommitting: beforeCommitting)
+  }
+
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    try await base.checkOutgoingServer()
+  }
+
   let base: any MailProvider
   let observer: ProviderObserver
 
@@ -104,6 +117,13 @@ private final class IteratorBox<Element: Sendable>: @unchecked Sendable {
 }
 
 private struct ObservedSession: MailProviderSession {
+  func appendMessage(
+    from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?
+  ) async throws -> NewUID {
+    try await base.appendMessage(
+      from: file, to: mailbox, flags: flags, receivedDate: receivedDate)
+  }
+
   let base: any MailProviderSession
   let observer: ProviderObserver
 

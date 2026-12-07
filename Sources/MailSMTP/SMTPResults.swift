@@ -59,7 +59,7 @@ public enum SMTPStep: String, Sendable, Hashable, CustomStringConvertible {
   case recipient
   /// The DATA command, before the message.
   case data
-  /// Sending the message's content, before its end-of-data terminator.
+  /// Sending the message's content, and the caller's moment before the end-of-data terminator.
   case messageContent
   /// The terminator CRLF "." CRLF and the reply to it.
   case endOfData
@@ -124,6 +124,12 @@ public struct SMTPFailure: Error, Sendable, Hashable, CustomStringConvertible {
     /// file that cannot be read). Found before connecting, except a file that fails while it is
     /// read (step ``SMTPStep/messageContent``).
     case invalidRequest(String)
+    /// The caller stopped the send: the `beforeEndOfData` closure of
+    /// ``SMTPClient/send(_:envelope:credentials:beforeEndOfData:)`` threw (its error's
+    /// description is given). Step ``SMTPStep/messageContent``: the whole content had been
+    /// handed over, the terminator was not written, and the connection was closed, so the
+    /// server cannot have accepted the message.
+    case stoppedByCaller(String)
   }
 
   /// The server's reply that is the failure, when there is one.
@@ -140,14 +146,14 @@ public struct SMTPFailure: Error, Sendable, Hashable, CustomStringConvertible {
   /// ``Reason/recipientRefused(address:reply:acceptedBefore:)``,
   /// ``Reason/recipientLimit(accepted:limit:reply:)``). `false` for everything else: connection
   /// refused, a name that does not resolve, a TLS failure, a timeout (also before the greeting),
-  /// a dropped connection, cancellation, a protocol violation, and the client's own refusals
-  /// (too large, an extension not offered, an invalid request). Only answered failures count
-  /// toward returning a message to the user (0026).
+  /// a dropped connection, cancellation, a protocol violation, the client's own refusals (too
+  /// large, an extension not offered, an invalid request) and the caller's stop.
   public var serverAnswered: Bool { reply != nil }
 
   /// Whether trying again later may succeed without anyone changing anything: a 4xx reply (also
-  /// for a recipient), the recipient limit, and every failure without an answer
-  /// (``Reason/noAnswer(_:)``, ``Reason/protocolViolation(_:)``). `false` for a 5xx reply,
+  /// for a recipient), the recipient limit, every failure without an answer
+  /// (``Reason/noAnswer(_:)``, ``Reason/protocolViolation(_:)``) and the caller's stop
+  /// (``Reason/stoppedByCaller(_:)``). `false` for a 5xx reply,
   /// rejected credentials, a message too large, an extension not offered and an invalid request.
   ///
   /// For the outbox (0026): failures without an answer (``Reason/noAnswer(_:)``) and protocol
@@ -158,7 +164,7 @@ public struct SMTPFailure: Error, Sendable, Hashable, CustomStringConvertible {
   public var isTemporary: Bool {
     switch reason {
     case .refused(let reply), .recipientRefused(_, let reply, _): reply.isTemporaryFailure
-    case .recipientLimit, .noAnswer, .protocolViolation: true
+    case .recipientLimit, .noAnswer, .protocolViolation, .stoppedByCaller: true
     case .authenticationRejected, .messageTooLarge, .notOffered, .invalidRequest: false
     }
   }
@@ -179,6 +185,8 @@ public struct SMTPFailure: Error, Sendable, Hashable, CustomStringConvertible {
       case .noAnswer(let problem): "no answer from the server: \(problem)"
       case .protocolViolation(let detail): "SMTP protocol violation: \(detail)"
       case .invalidRequest(let detail): "invalid request: \(detail)"
+      case .stoppedByCaller(let detail):
+        "the caller stopped the send before the end of data: \(detail)"
       }
     return "\(step): \(what)"
   }
@@ -241,9 +249,9 @@ public enum SMTPConnectionProblem: Sendable, Hashable, CustomStringConvertible {
 /// terminator CRLF "." CRLF. The client always hands it to the channel whole, in one write (the
 /// message's last line end is held back for it, or added when the message lacks one). The
 /// send becomes "may have been accepted" at the moment the channel handler, on its event loop,
-/// writes that buffer: after the client checked that its task was not cancelled, and only if the
-/// connection had not already failed (a failure found then writes nothing and stays
-/// ``notSent(_:)``). From then on, any failure other than a 4xx or 5xx reply to the terminator —
+/// writes that buffer: after the caller's `beforeEndOfData` returned, after the client checked
+/// that its task was not cancelled, and only if the connection had not already failed (a
+/// failure found then writes nothing and stays ``notSent(_:)``). From then on, any failure other than a 4xx or 5xx reply to the terminator —
 /// the connection lost, a timeout, cancellation, TLS failing, a malformed or unexpected reply —
 /// is ``mayHaveBeenAccepted(_:)``, even if the bytes in fact never left the machine: the choice
 /// is conservative, so a message is never sent twice without asking. Every failure before that
