@@ -33,3 +33,4 @@ The command-line client on macOS is a first-class app, not a test tool: it grows
 - Working name is `mail-app`; it may change.
 - Apple Developer account and domain: the owner will set these up.
 - The order of stages after 3 may change.
+- Opening a draft another mail program left on the server as a new local draft (decision 0027) was deferred from stage 3 and is not yet placed in a stage.
