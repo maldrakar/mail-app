@@ -1,4 +1,5 @@
 import Foundation
+import MailContent
 import MailModel
 import MailStore
 import Observation
@@ -9,6 +10,7 @@ import Testing
 
 #if canImport(Darwin)
   import Darwin
+  import MailContentApple
 #elseif canImport(Glibc)
   import Glibc
 #elseif canImport(Musl)
@@ -291,12 +293,16 @@ struct StoreMeasurementTests {
     defer {
       for sidebar in sidebars { sidebar.stop() }
     }
-    await waitUntil { sidebars.allSatisfy { $0.summaries != nil } }
+    let sidebarFailure = { sidebars.lazy.compactMap(\.failure).first }
+    try await waitUntil(failure: sidebarFailure) { sidebars.allSatisfy { $0.summaries != nil } }
     let inboxSummary = { sidebars.first?.summaries?.first { $0.id == inbox.id } }
 
-    // One new header at a time, the newest of the mailbox.
+    // One new header at a time, the newest of the mailbox. The list keeps it as the app's list
+    // does: the first write makes its first page hold more than its limit, which doubles, so
+    // from then on the first page reads twice a page's rows at each write.
     let firstAdded = layout.nextUID
-    var list = setup.pages > 0 ? try await openList(store, inbox, pages: setup.pages) : nil
+    let list = setup.pages > 0 ? try await openList(store, inbox, pages: setup.pages) : nil
+    let headerFailure = { sidebarFailure() ?? list?.failure }
     var commits: [Duration] = []
     var settles: [Duration] = []
     for _ in 0..<writeRepetitions {
@@ -309,7 +315,7 @@ struct StoreMeasurementTests {
       let write = try await timed {
         try await store.writeMessages([header], to: inbox.id, syncState: state)
       }
-      await waitUntil {
+      try await waitUntil(failure: headerFailure) {
         inboxSummary()?.totalCount == expected
           && (list.map { $0.messages.first?.uid == uid } ?? true)
       }
@@ -318,11 +324,19 @@ struct StoreMeasurementTests {
     }
     report.timing("\(prefix).header.\(setup.name).commit", commits)
     report.timing("\(prefix).header.\(setup.name).settled", settles)
+    list?.close()
+    try await store.removeMessages(uidRanges: [firstAdded...(layout.nextUID - 1)], in: inbox.id)
+    try await waitUntil(failure: sidebarFailure) {
+      inboxSummary().map { $0.totalCount == layout.inboxCount } ?? true
+    }
 
-    // The seen flag of one message, deep in the loaded list, set and cleared in turn.
+    // The seen flag of one message, deep in a list opened afresh (each page with one page's
+    // rows), set and cleared in turn.
+    let flagList = setup.pages > 0 ? try await openList(store, inbox, pages: setup.pages) : nil
+    let flagFailure = { sidebarFailure() ?? flagList?.failure }
     let target: Message
-    if let list {
-      target = list.messages[list.messages.count - 100]
+    if let flagList {
+      target = flagList.messages[flagList.messages.count - 100]
     } else {
       target = try #require(try await store.messages(in: inbox.id, limit: 100).messages.last)
     }
@@ -336,19 +350,17 @@ struct StoreMeasurementTests {
       let expected = inboxSummary().map { $0.unreadCount + (seen ? -1 : 1) }
       let write = try await timed { try await store.applyFlagChanges([change], in: inbox.id) }
       let nowSeen = seen
-      await waitUntil {
+      try await waitUntil(failure: flagFailure) {
         inboxSummary()?.unreadCount == expected
-          && (list.map { $0.message(target.id)?.header.flags.contains(.seen) == nowSeen } ?? true)
+          && (flagList.map { $0.message(target.id)?.header.flags.contains(.seen) == nowSeen }
+            ?? true)
       }
       commits.append(write.duration)
       settles.append(write.start.duration(to: .now))
     }
     report.timing("\(prefix).flag.\(setup.name).commit", commits)
     report.timing("\(prefix).flag.\(setup.name).settled", settles)
-    list?.close()
-    list = nil
-    try await store.removeMessages(uidRanges: [firstAdded...(layout.nextUID - 1)], in: inbox.id)
-    await waitUntil { inboxSummary().map { $0.totalCount == layout.inboxCount } ?? true }
+    flagList?.close()
 
     // Batches of 1,000 new headers, each with a list opened afresh, so that the first page,
     // which grows with the new mail above it, starts each batch with one page's rows.
@@ -356,6 +368,7 @@ struct StoreMeasurementTests {
     settles = []
     for _ in 0..<batchRepetitions {
       let batchList = setup.pages > 0 ? try await openList(store, inbox, pages: setup.pages) : nil
+      let batchFailure = { sidebarFailure() ?? batchList?.failure }
       let loaded = batchList?.messages.count ?? 0
       let first = layout.nextUID
       var batches: [[MessageHeader]] = []
@@ -380,7 +393,7 @@ struct StoreMeasurementTests {
           try await store.writeMessages(headers, to: inbox.id, syncState: state)
         }
       }
-      await waitUntil {
+      try await waitUntil(failure: batchFailure) {
         inboxSummary()?.totalCount == expected
           && (batchList.map {
             $0.messages.first?.uid == last && $0.messages.count == loaded + batchSize
@@ -390,7 +403,9 @@ struct StoreMeasurementTests {
       settles.append(write.start.duration(to: .now))
       batchList?.close()
       try await store.removeMessages(uidRanges: [first...last], in: inbox.id)
-      await waitUntil { inboxSummary().map { $0.totalCount == layout.inboxCount } ?? true }
+      try await waitUntil(failure: sidebarFailure) {
+        inboxSummary().map { $0.totalCount == layout.inboxCount } ?? true
+      }
     }
     let name = "\(prefix).batch_\(batchSize).\(setup.name)"
     report.timing("\(name).commit", commits)
@@ -398,15 +413,27 @@ struct StoreMeasurementTests {
     report.value("\(name).rate", Double(batchSize) / median(settles).seconds, unit: "per_s")
   }
 
+  /// The charsets the app's lists decode with: the system's on Apple platforms, as the app
+  /// passes them (`MailAppScene`), none elsewhere.
+  static var additionalCharsets: (any CharsetDecoder)? {
+    #if canImport(Darwin)
+      SystemCharsetDecoder()
+    #else
+      nil
+    #endif
+  }
+
   /// A list of the mailbox with `pages` pages loaded, as the view loads them by scrolling.
   static func openList(_ store: MailDatabase, _ mailbox: Mailbox, pages: Int) async throws
     -> MessageList
   {
-    let list = MessageList(database: store, mailbox: mailbox)
-    await waitUntil { !list.isLoading }
+    let list = MessageList(
+      database: store, mailbox: mailbox, additionalCharsets: additionalCharsets)
+    let failure = { list.failure }
+    try await waitUntil(failure: failure) { !list.isLoading }
     while list.messages.count < pages * pageSize, list.hasMore, list.failure == nil {
       list.loadMore()
-      await waitUntil { !list.isLoadingMore }
+      try await waitUntil(failure: failure) { !list.isLoadingMore }
     }
     try #require(list.failure == nil)
     // Fewer when a small store's inbox holds fewer.
@@ -438,27 +465,55 @@ struct StoreMeasurementTests {
     return (value, start, start.duration(to: .now))
   }
 
+  /// How long ``waitUntil(failure:_:)`` waits for its condition before it gives up: far above
+  /// any measured time, so that only a hang reaches it.
+  static let waitLimit: Duration = .seconds(120)
+
+  /// The awaited state never came: an observation failed, or nothing changed for too long.
+  struct WaitFailed: Error {
+    var reason: String
+  }
+
   /// Returns once `condition` holds, waiting for a change of the observable state it reads
-  /// (the list's messages, a sidebar's summaries).
-  static func waitUntil(_ condition: () -> Bool) async {
-    while !condition() {
-      if Task.isCancelled {
-        Issue.record("cancelled while waiting for the store's observations")
-        return
+  /// (the list's messages, a sidebar's summaries). Throws, with a recorded issue, as soon as
+  /// `failure` names one (a list or a sidebar could not read the store), and after
+  /// ``waitLimit`` without the condition holding. The limit is a separate task's timer, which
+  /// ends the wait only on a hang; the wait itself is for the observed state to change.
+  static func waitUntil(failure: () -> String?, _ condition: () -> Bool) async throws {
+    if failure() == nil, condition() { return }
+    let waiter = Waiter()
+    let watchdog = Task {
+      try? await Task.sleep(for: waitLimit)
+      if !Task.isCancelled { waiter.expire() }
+    }
+    defer { watchdog.cancel() }
+    while true {
+      if let failure = failure() {
+        Issue.record("the store's observations failed: \(failure)")
+        throw WaitFailed(reason: failure)
       }
-      let slot = ContinuationSlot()
+      if condition() { return }
+      let reason =
+        waiter.isExpired
+        ? "the awaited state did not come within \(waitLimit)"
+        : Task.isCancelled ? "cancelled while waiting for the store's observations" : nil
+      if let reason {
+        Issue.record("\(reason)")
+        throw WaitFailed(reason: reason)
+      }
       await withTaskCancellationHandler {
         await withCheckedContinuation { continuation in
-          slot.set(continuation)
+          waiter.set(continuation)
           withObservationTracking {
+            _ = failure()
             _ = condition()
           } onChange: {
-            slot.resume()
+            waiter.resume()
           }
-          if Task.isCancelled { slot.resume() }
+          if Task.isCancelled { waiter.resume() }
         }
       } onCancel: {
-        slot.resume()
+        waiter.resume()
       }
     }
   }
@@ -494,6 +549,8 @@ struct StoreMeasurementTests {
 @Observable
 private final class SidebarObserver {
   private(set) var summaries: [MailboxSummary]?
+  /// Why the observation ended, if it failed.
+  private(set) var failure: String?
   @ObservationIgnored private var task: Task<Void, Never>?
 
   init(store: MailDatabase, account: AccountID) {
@@ -505,7 +562,7 @@ private final class SidebarObserver {
         }
       } catch is CancellationError {
       } catch {
-        Issue.record("the sidebar's observation failed: \(error)")
+        self?.failure = "the sidebar's observation failed: \(error)"
       }
     }
   }
@@ -515,16 +572,35 @@ private final class SidebarObserver {
   }
 }
 
-/// A continuation resumed once, by whichever of its resumers comes first.
-private final class ContinuationSlot: Sendable {
-  private let continuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+/// The continuation of one wait, resumed once, by whichever of its resumers comes first, and
+/// whether the wait's limit has passed (which also resumes the continuations set after it).
+private final class Waiter: Sendable {
+  private struct State {
+    var continuation: CheckedContinuation<Void, Never>?
+    var isExpired = false
+  }
+
+  private let state = Mutex(State())
+
+  var isExpired: Bool { state.withLock { $0.isExpired } }
 
   func set(_ continuation: CheckedContinuation<Void, Never>) {
-    self.continuation.withLock { $0 = continuation }
+    let expired = state.withLock { state in
+      if !state.isExpired { state.continuation = continuation }
+      return state.isExpired
+    }
+    if expired { continuation.resume() }
   }
 
   func resume() {
-    continuation.withLock { $0.take() }?.resume()
+    state.withLock { $0.continuation.take() }?.resume()
+  }
+
+  func expire() {
+    state.withLock { state in
+      state.isExpired = true
+      return state.continuation.take()
+    }?.resume()
   }
 }
 
