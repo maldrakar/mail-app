@@ -20,7 +20,27 @@ enum Schema {
     migrator.registerMigration("v6", migrate: v6)
     migrator.registerMigration("v7", migrate: v7)
     migrator.registerMigration("v8", migrate: v8)
+    migrator.registerMigration("v9", migrate: v9)
     return migrator
+  }
+
+  /// The evidence for a message that may have been sent (0026): what the last look in its
+  /// account's Sent mailbox found. Additive: three columns of `outboxEntry`, `NULL` in every
+  /// existing row (no look made).
+  /// - `sentCopyCheckedAt`: when the sync of Sent that the last look read began.
+  /// - `sentCopyFoundAt`: when the sync of Sent that found a message with the entry's
+  ///   `Message-ID` began; `NULL` while none was found.
+  /// - `sentCopyMessageId`: that message's row, while it is stored (forgotten when it is
+  ///   deleted). No message content is stored.
+  private static func v9(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        ALTER TABLE outboxEntry ADD COLUMN sentCopyCheckedAt INTEGER;
+        ALTER TABLE outboxEntry ADD COLUMN sentCopyFoundAt INTEGER;
+        ALTER TABLE outboxEntry ADD COLUMN sentCopyMessageId INTEGER
+          REFERENCES message(id) ON DELETE SET NULL;
+        CREATE INDEX outboxEntry_sentCopyMessage ON outboxEntry(sentCopyMessageId);
+        """)
   }
 
   /// `accountSending` is rebuilt as a table with a rowid, so that the observations that read it

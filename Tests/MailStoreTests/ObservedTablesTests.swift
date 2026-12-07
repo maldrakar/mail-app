@@ -217,7 +217,7 @@ import Testing
           try Self.objects(db)
         )
       }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"])
     #expect(after == before && after.count == 2)
     #expect(foreignKeyFailures == 0 && integrity == ["ok"])
     #expect(!withoutRowid.contains("accountSending"))

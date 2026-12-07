@@ -33,7 +33,9 @@ import Synchronization
 ///   for a Sent mailbox when the account has none; nothing when the provider files the copy
 ///   itself (a targeted sync of Sent follows between passes) or copies are off. A reply marks
 ///   its original answered, through the queue.
-/// - may have been accepted: `mayHaveBeenSent`, never sent again by itself.
+/// - may have been accepted: `mayHaveBeenSent`, never sent again by itself. Where the provider
+///   files sent mail itself, each sync of Sent from then on looks there for a copy with its
+///   Message-ID, shown as evidence and never acted on (``lookForSentCopies(in:)``).
 /// - not sent, by category: one that waits (no answer, a credential that cannot be read now) is
 ///   tried again after sync's backoff, for as long as it takes, never counted; a refusal for now
 ///   counts towards the bound (``SyncPolicy/returnAfterRefusals`` and
@@ -62,8 +64,10 @@ extension AccountSyncer {
   enum AttemptEnd: Equatable {
     /// The server accepted the message; its copy follows `mode`.
     case sent(SentCopyMode)
-    /// The message is not sent (it waits, may have been sent, or was returned).
+    /// The message is not sent (it waits, or was returned).
     case unsent
+    /// The message may have been sent: it waits for the user.
+    case mayHaveBeenSent
     /// The account's sending is held for the user.
     case held
   }
@@ -188,6 +192,7 @@ extension AccountSyncer {
     await publishOutbox()
     var tried = Set<OutboxEntryID>()
     var filedByProvider = false
+    var mayHaveBeenFiled = false
     while true {
       try Task.checkCancellation()
       let due = try await database.dueOutboxEntries(of: id, at: context.clock.now)
@@ -206,9 +211,12 @@ extension AccountSyncer {
         continue
       }
       if end == .sent(.providerFiles) { filedByProvider = true }
+      if end == .mayHaveBeenSent && provider.filesSentMessagesItself { mayHaveBeenFiled = true }
       await publishOutbox()
     }
-    if filedByProvider && syncingSent { await syncSentMailbox() }
+    // A copy the provider filed shows at once; one of a message that may have been sent is
+    // looked for (``lookForSentCopies(in:)``).
+    if (filedByProvider || mayHaveBeenFiled) && syncingSent { await syncSentMailbox() }
     return !tried.isEmpty
   }
 
@@ -332,7 +340,7 @@ extension AccountSyncer {
           message: "The server did not answer the end of the message, which it may have "
             + "accepted: \(Self.describe(failure))"),
         at: now)
-      return .unsent
+      return .mayHaveBeenSent
 
     case .notSent(let failure):
       return try await recordUnsent(failure, of: entry, marked: marked, at: now)
@@ -348,7 +356,7 @@ extension AccountSyncer {
       // After the mark the store takes only a refusal of the end of data as proof: the safe
       // side, never a second copy.
       try await database.markMayHaveBeenSent(entry.id, reason, at: now)
-      return .unsent
+      return .mayHaveBeenSent
     }
     let retryAfter = now.addingTimeInterval(
       context.policy.retryDelay(attempt: entry.attemptCount + 1, random: context.random()))
@@ -443,8 +451,8 @@ extension AccountSyncer {
   }
 
   /// A targeted sync of the account's Sent mailbox, after a message whose copy the provider
-  /// files itself was sent: the copy shows without waiting for the next pass. A failure is left
-  /// to the next pass.
+  /// files itself was sent (the copy shows without waiting for the next pass), or may have been
+  /// (its copy is looked for at once). A failure is left to the next pass.
   private func syncSentMailbox() async {
     guard let sent = try? await database.sentSettings(of: id).sentMailbox,
       let mailbox = try? await database.mailboxes(of: id).first(where: { $0.id == sent })?.mailbox
@@ -452,7 +460,35 @@ extension AccountSyncer {
     let saved = passState
     passState = PassState()
     defer { passState = saved }
-    try? await syncMailbox(mailbox, storedCount: nil)
+    guard let started = try? await syncMailbox(mailbox, storedCount: nil) else { return }
+    await lookForSentCopies(in: [mailbox.id: started])
+  }
+
+  /// Looks in the account's Sent mailbox for the copies of its messages that may have been sent,
+  /// once a sync brought Sent up to date (`synced`: the mailboxes brought up to date, with when
+  /// their sync began), and publishes the outbox when that changed what it shows. Evidence only
+  /// (0026): it records what it found with each message
+  /// (``MailModel/OutboxEntry/sentCopyEvidence``) and never changes its state, never sends,
+  /// marks sent or discards anything.
+  ///
+  /// Only for an account whose provider files sent mail itself: for any other, the client puts
+  /// the copy in Sent only after the server accepted a message, so a copy there would prove
+  /// nothing new, and no look is made. It reads what the sync of Sent stored, matching the
+  /// `Message-ID` as a Sent copy's append is proven (``resolveMoves(in:into:)``): no command of
+  /// its own goes to the server. A Sent mailbox that was not brought up to date (offline, a
+  /// failed sync, none known) is no look: what was recorded before stays, and a message never
+  /// looked for stays not known. One look per pass at most; none without such a message.
+  func lookForSentCopies(in synced: [MailboxID: Date]) async {
+    guard provider.filesSentMessagesItself, !synced.isEmpty,
+      let sent = try? await database.sentSettings(of: id).sentMailbox,
+      let started = synced[sent]
+    else { return }
+    guard
+      let changed = try? await database.recordSentCopyLook(
+        of: id, in: sent, syncStartedAt: started),
+      !changed.isEmpty
+    else { return }
+    await publishOutbox()
   }
 
   /// Sends a Sent copy's append (``MailStore/PendingOperation/Kind/append``), with the same

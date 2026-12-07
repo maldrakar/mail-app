@@ -803,6 +803,9 @@ enum OutboxText {
         context.printLine(
           "  Message \(message.id) may have been sent: if it arrived, `\(name) outbox mark-sent "
             + "\(message.id)`; if not, `\(name) outbox send-again \(message.id)`.")
+        if let check = message.sentCopyCheck {
+          context.printLine("    " + sentCopyCheck(check, context))
+        }
       }
     }
     if !outbox.keptSentCopies.isEmpty {
@@ -826,6 +829,19 @@ enum OutboxText {
         "  Put one in the Sent mailbox with `\(name) outbox retry-copy ID`, or let it go with "
           + "`\(name) outbox discard-copy ID`.")
     }
+  }
+
+  /// What the last look in the Sent mailbox found for a message that may have been sent: the
+  /// evidence, never a verdict.
+  static func sentCopyCheck(
+    _ check: JSONOutput.OutboxMessage.SentCopyCheck, _ context: CommandContext
+  ) -> HumanText {
+    let when = context.formatDate(check.checkedAt)
+    return check.found
+      ? "A copy with its Message-ID was in the account's Sent mailbox (seen \(when)): it most "
+        + "likely went out."
+      : "No copy with its Message-ID was in the account's Sent mailbox when last checked "
+        + "(\(when)). That does not show it was not sent: the provider may file it later."
   }
 
   static func keptReason(_ reason: String) -> String {
@@ -906,6 +922,25 @@ extension JSONOutput {
     var retryAfter: Date?
     /// With `sentCopyWaiting`: when it was sent.
     var sentAt: Date?
+    /// With `mayHaveBeenSent`, for an account whose provider files sent mail itself: what the
+    /// last look in its Sent mailbox found; left out while none was made. Evidence only.
+    var sentCopyCheck: SentCopyCheck?
+
+    /// What the last look in the Sent mailbox found for a message that may have been sent.
+    struct SentCopyCheck: Encodable {
+      /// Whether a message with its Message-ID was there.
+      var found: Bool
+      /// When the sync of the Sent mailbox that the look read began.
+      var checkedAt: Date
+
+      init?(_ evidence: SentCopyEvidence?) {
+        switch evidence {
+        case nil: return nil
+        case .notFound(let checkedAt)?: (found, self.checkedAt) = (false, checkedAt)
+        case .found(let foundAt, _)?: (found, checkedAt) = (true, foundAt)
+        }
+      }
+    }
 
     init(_ entry: OutboxEntry) {
       id = entry.id.description
@@ -924,6 +959,8 @@ extension JSONOutput {
       lastErrorAt = entry.lastErrorAt
       retryAfter = entry.retryAfter
       sentAt = entry.sentAt
+      sentCopyCheck =
+        entry.state == .mayHaveBeenSent ? SentCopyCheck(entry.sentCopyEvidence) : nil
     }
   }
 

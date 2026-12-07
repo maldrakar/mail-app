@@ -356,6 +356,65 @@ struct ComposeTests {
     #expect(server.submissions.count == 1, "marked as sent, not sent again")
   }
 
+  /// Send puts the message in the outbox, then fails before it ends (here, another process held
+  /// the data directory's lock, and once it let go the lock file could not be used): the draft
+  /// is gone with the queueing, so the window does not go back to editing it, and never says it
+  /// was sent or deleted elsewhere or offers to keep a copy (which could send it twice). It says
+  /// that the message is in the outbox and why sending stopped, saves nothing, and closes
+  /// without asking; quitting is not held up by it.
+  @Test func aSendThatFailsOnceTheMessageIsQueuedSaysItIsInTheOutbox() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let engine = try #require(model.engine)
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+
+    // Another process holds the lock: Send queues the message, then waits for the lock.
+    let directory = fixture.directory.url
+    let lock = try DataDirectoryLock(directory: directory)
+    let sending = Task { await composer.send() }
+    await servers.clock.waitForSleepers(1)
+    #expect(try await engine.outbox(of: account).count == 1)
+    lock.release()
+    let lockFile = directory.appendingPathComponent(DataDirectoryLock.fileName)
+    try FileManager.default.removeItem(at: lockFile)
+    try FileManager.default.createDirectory(at: lockFile, withIntermediateDirectories: false)
+    servers.clock.advance(by: .seconds(1))
+    await sending.value
+
+    #expect(composer.state == .queued)
+    let notice = try #require(composer.queuedNotice)
+    #expect(notice.hasPrefix("This message was put in the Outbox, then sending it stopped: "))
+    #expect(notice.hasSuffix("It is in the Outbox, which sends it or says why it waits."))
+    guard case .inOutbox(let entry) = composer.outcome else {
+      Issue.record("not in the outbox: \(String(describing: composer.outcome))")
+      return
+    }
+    #expect(entry.state == .queued)
+    #expect(!composer.isEditable && !composer.canSend)
+    #expect(composer.failure == nil)
+
+    // Nothing more is saved: the draft is not found gone, and no copy is offered.
+    composer.text = "Typed after Send"
+    #expect(await composer.saveNow())
+    await composer.keepAsNewDraft()
+    #expect(!composer.draftGone)
+    #expect(composer.draftGoneNotice == nil)
+    #expect(composer.saveFailure == nil)
+    #expect(try await engine.drafts(of: account).isEmpty)
+    #expect(try await engine.outbox(of: account).map(\.id) == [entry.id])
+    #expect(fixture.servers[0].submissions.isEmpty)
+    #expect(await model.saveComposersBeforeQuitting())
+
+    #expect(await composer.close())
+    #expect(composer.state == .finished)
+    #expect(model.composer(composer.id) == nil)
+    #expect(try await engine.drafts(of: account).isEmpty)
+  }
+
   @Test func oneAccountFailingDoesNotHoldTheOthersMessage() async throws {
     let fixture = try await fixture(Self.hosts)
     defer { fixture.directory.remove() }
@@ -425,8 +484,10 @@ struct ComposeTests {
   }
 
   /// A reply or forward stays in the account that holds the original (0026): its window offers
-  /// no other account and says why, and asking to move it changes nothing. A new message can
-  /// change account.
+  /// no other account and says why, and asking to move it changes nothing. These drafts are not
+  /// linked to an original (as one an earlier build moved to another account, or whose original
+  /// was deleted): the window says only that they stay where they are. A new message can change
+  /// account.
   @Test func aReplyOrForwardKeepsTheAccountOfTheOriginal() async throws {
     let fixture = try await fixture(Self.hosts)
     defer { fixture.directory.remove() }
@@ -440,8 +501,14 @@ struct ComposeTests {
       let composer = try #require(await model.openDraft(id))
       #expect(composer.kind == kind)
       #expect(!composer.canChangeAccount)
-      let reason = try #require(composer.fixedAccountReason)
-      #expect(reason.contains("from the account that holds the original message"))
+      let what = kind == .forward ? "A forward" : "A reply"
+      #expect(
+        composer.fixedAccountReason
+          == "\(what) cannot change account: it is sent from the account it is in.")
+      // The engine's refusal, which the window never asks for, is said in words too.
+      #expect(
+        OutgoingText.composeFailure(OutgoingMailError.responseCannotChangeAccount(id, kind: kind))
+          == "\(what) cannot change account: it is sent from the account it is in.")
 
       await composer.changeAccount(to: second)
 
@@ -536,6 +603,9 @@ struct ComposeTests {
     #expect(reply.text.contains("> Text of Recent."))
     #expect(reply.draftID != nil)
     #expect(model.composeFailure == nil)
+    #expect(
+      reply.fixedAccountReason
+        == "A reply is sent from the account that holds the original message.")
 
     // The old message's body is on the server only, which cannot be reached: nothing opens.
     servers.setAnswering(false, at: host)
@@ -775,6 +845,7 @@ struct ComposeTests {
     let notice = try #require(composer.draftGoneNotice)
     #expect(notice.contains("sent or deleted elsewhere"))
     #expect(notice.contains("Keep it as a new draft, or close it without saving."))
+    #expect(!notice.contains("attachments"))
     #expect(await composer.close() == false)
     #expect(model.composer(composer.id) === composer)
     // Nothing more is saved, nor sent.
@@ -822,6 +893,39 @@ struct ComposeTests {
     #expect(composer.state == .finished)
     #expect(model.composer(composer.id) == nil)
     #expect(try await engine.drafts(of: account).isEmpty)
+  }
+
+  /// A window with an attachment whose draft is discarded elsewhere says that its attachments
+  /// were not kept (their files went with the draft); kept as a new draft, it has none.
+  @Test func aWindowWhoseDraftWentElsewhereSaysItsAttachmentsWereNotKept() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let engine = try #require(model.engine)
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await composer.addAttachments([try file("notes.txt", size: 300, in: fixture.directory)])
+    #expect(composer.attachments.map(\.name) == ["notes.txt"])
+    await saved(composer)
+    try await engine.discardDraft(try #require(composer.draftID))
+    composer.text = "Typed after it was discarded"
+
+    #expect(await composer.close() == false)
+    #expect(composer.draftGone)
+    let notice = try #require(composer.draftGoneNotice)
+    #expect(
+      notice.contains(
+        "so what is written here is no longer saved. Its attachments were not kept. Keep it as "
+          + "a new draft, or close it without saving."), "\(notice)")
+
+    await composer.keepAsNewDraft()
+    #expect(composer.attachments.isEmpty)
+    #expect(composer.draftGoneNotice == nil)
+    await saved(composer)
+    let keptID = try #require(composer.draftID)
+    let kept = try #require(try await engine.draft(keptID))
+    #expect(kept.content.text == "Typed after it was discarded")
+    #expect(kept.attachments.isEmpty)
   }
 
   /// Quitting with a window whose draft is gone elsewhere is refused until the user chooses:
