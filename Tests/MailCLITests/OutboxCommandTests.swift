@@ -120,6 +120,61 @@ struct OutboxCommandTests {
     #expect(try await rig.outboxMessages(alice).map { $0["id"] as? String } == [other])
   }
 
+  /// Where the provider files sent mail itself, `outbox list` shows what the last look in Sent
+  /// found for a message that may have been sent, as text and as `sentCopyCheck`: nothing
+  /// before a look, then not found, then found once the provider filed it; never a change of
+  /// state. Bob's provider files nothing: his message never gets the field.
+  @Test func theLookInSentForAMessageThatMayHaveBeenSentIsShown() async throws {
+    let rig = try await SendingRig()
+    rig.alice.setFilesSentMessagesItself(true)
+    for server in [rig.alice, rig.bob] {
+      server.scriptSubmissionNext(.mayHaveBeenAccepted(SendingRig.lost))
+    }
+    let sent = await rig.send()
+    let entry = try #require(try json(sent.output)["entry"] as? String)
+    let fromBob = await rig.send(from: bob, to: alice)
+    let bobs = try #require(try json(fromBob.output)["entry"] as? String)
+    let messageID = try #require(
+      try await rig.outboxMessages(alice).first?["messageId"] as? String)
+
+    let synced = await rig.run(["sync"])
+    #expect(synced.status == 0, "\(synced.errors)")
+    let notFound = try #require(try await rig.outboxMessages(alice).first)
+    #expect(notFound["id"] as? String == entry)
+    #expect(notFound["state"] as? String == "mayHaveBeenSent")
+    let check = try #require(notFound["sentCopyCheck"] as? [String: Any])
+    #expect(check["found"] as? Bool == false)
+    #expect(check["checkedAt"] is String)
+    let text = await rig.run(["outbox", "list"])
+    #expect(
+      text.output.contains(
+        "No copy with its Message-ID was in the account's Sent mailbox when last checked ("),
+      "\(text.output)")
+    #expect(
+      text.output.contains(
+        "That does not show it was not sent: the provider may file it later."))
+
+    var header = FakeMailServer.sampleHeader(90)
+    header.messageIDHeader = messageID
+    rig.alice.append(header, to: "Sent")
+    _ = await rig.run(["sync"])
+    let found = try #require(try await rig.outboxMessages(alice).first)
+    #expect(found["state"] as? String == "mayHaveBeenSent")
+    #expect((found["sentCopyCheck"] as? [String: Any])?["found"] as? Bool == true)
+    let foundText = await rig.run(["outbox", "list"])
+    #expect(
+      foundText.output.contains(
+        "A copy with its Message-ID is in the account's Sent mailbox (seen "),
+      "\(foundText.output)")
+    #expect(foundText.output.contains("it most likely went out."))
+    #expect(rig.alice.submissions.count == 1)
+
+    let fromBobListed = try #require(try await rig.outboxMessages(bob).first)
+    #expect(fromBobListed["id"] as? String == bobs)
+    #expect(fromBobListed["state"] as? String == "mayHaveBeenSent")
+    #expect(fromBobListed["sentCopyCheck"] == nil)
+  }
+
   @Test func retrySendsEveryAccountsWaitingMessages() async throws {
     let rig = try await SendingRig()
     _ = try await waiting(rig, subject: "One")
