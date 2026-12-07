@@ -21,6 +21,10 @@ struct StatusCommand: RunnableCommand {
       Why actions wait in the queue is known only to the process that sends them: --send sends \
       them now and says why when that fails (while another process holds the data directory, \
       they are not sent: run it again once that process has ended).
+
+      Each account's outbox follows, when it holds anything: the messages queued, waiting \
+      (with the last error), that may have been sent and that came back as drafts, a hold on \
+      its sending, and the Sent copies kept on this device only (see `outbox list`).
       """)
 
   @OptionGroup var global: GlobalOptions
@@ -48,6 +52,47 @@ struct StatusCommand: RunnableCommand {
     var bodies: JSONOutput.Bodies
     /// The user's actions (0020).
     var operations: Operations
+    /// The account's mail to send (0026).
+    var outbox: OutboxReport
+  }
+
+  /// An account's outbox: the hold on its sending, its messages by state, the messages that
+  /// came back as drafts, and the Sent copies kept on this device only.
+  struct OutboxReport: Encodable {
+    var hold: JSONOutput.Hold?
+    /// Queued for their first attempt, or being sent.
+    var queued: [JSONOutput.OutboxMessage]
+    /// Waiting for their next attempt after a failure (each with its last error).
+    var waiting: [JSONOutput.OutboxMessage]
+    var mayHaveBeenSent: [JSONOutput.OutboxMessage]
+    /// Messages refused for good, back in the drafts.
+    var returned: [JSONOutput.DraftInfo]
+    var keptSentCopies: [JSONOutput.KeptSentCopyInfo]
+    /// Messages sent whose Sent copy waits for a Sent mailbox.
+    var sentCopiesWaiting: Int
+
+    init(_ account: Account, _ engine: MailEngine) async throws {
+      let outbox = try await JSONOutput.AccountOutbox(account, engine)
+      hold = outbox.hold
+      let states = Dictionary(grouping: outbox.messages, by: \.state)
+      queued = outbox.messages.filter {
+        [OutboxState.queued, .sending, .awaitingAnswer].map(\.rawValue).contains($0.state)
+      }
+      waiting = states[OutboxState.waiting.rawValue] ?? []
+      mayHaveBeenSent = states[OutboxState.mayHaveBeenSent.rawValue] ?? []
+      sentCopiesWaiting = states[OutboxState.sentCopyWaiting.rawValue]?.count ?? 0
+      keptSentCopies = outbox.keptSentCopies
+      var returned: [JSONOutput.DraftInfo] = []
+      for draft in try await engine.drafts(of: account.id) where draft.returned != nil {
+        returned.append(try await JSONOutput.DraftInfo(draft, engine))
+      }
+      self.returned = returned
+    }
+
+    var isEmpty: Bool {
+      hold == nil && queued.isEmpty && waiting.isEmpty && mayHaveBeenSent.isEmpty
+        && returned.isEmpty && keptSentCopies.isEmpty && sentCopiesWaiting == 0
+    }
   }
 
   /// The user's actions in an account: those still queued, what a send now came to, and the
@@ -130,7 +175,8 @@ struct StatusCommand: RunnableCommand {
             send: nothingToSend.contains(account.id)
               ? Send(result: "nothingToSend")
               : sent[account.id].map { Send(result: $0.result, error: $0.json.error) },
-            undone: report.map(JSONOutput.Undone.init))))
+            undone: report.map(JSONOutput.Undone.init)),
+          outbox: try await OutboxReport(account, engine)))
     }
     let shown = accounts.flatMap { undone[$0.id] ?? [] }
     if dismiss, !shown.isEmpty {
@@ -170,10 +216,14 @@ struct StatusCommand: RunnableCommand {
       ])
     }
     context.printTable(table)
-    for account in accounts {
+    for (account, state) in zip(accounts, states) {
       if let delivery = sent[account.id] {
         context.printLine()
         delivery.print(context)
+      }
+      if !state.outbox.isEmpty {
+        context.printLine()
+        Self.print(state.outbox, of: account, context)
       }
       guard let report = undone[account.id], !report.isEmpty else { continue }
       context.printLine()
@@ -194,6 +244,65 @@ struct StatusCommand: RunnableCommand {
       context.note("Interrupted: what was not sent stays queued; the next sync sends it.")
     }
     return status
+  }
+
+  /// Writes an account's outbox: a line of counts, then one line for each message that needs
+  /// a look.
+  static func print(_ outbox: OutboxReport, of account: Account, _ context: CommandContext) {
+    let name = AppIdentity.name
+    let email = account.emailAddress
+    var parts: [String] = []
+    func count(_ number: Int, _ what: String) {
+      if number > 0 { parts.append("\(number) \(what)") }
+    }
+    count(outbox.queued.count, "queued")
+    count(outbox.waiting.count, "waiting")
+    count(outbox.mayHaveBeenSent.count, "may have been sent")
+    count(outbox.returned.count, "returned as a draft")
+    count(outbox.sentCopiesWaiting, "sent, waiting for a Sent mailbox")
+    count(
+      outbox.keptSentCopies.count,
+      outbox.keptSentCopies.count == 1
+        ? "Sent copy kept on this device only" : "Sent copies kept on this device only")
+    let attention =
+      outbox.hold != nil || !outbox.mayHaveBeenSent.isEmpty || !outbox.returned.isEmpty
+    context.printLine(
+      "\(email): outbox: \(parts.isEmpty ? "empty" : parts.joined(separator: ", ")).",
+      style: attention ? .red : (outbox.waiting.isEmpty ? nil : .yellow))
+    if let hold = outbox.hold {
+      context.printLine(
+        "  Sending is held since \(context.formatDate(hold.since)): "
+          + OutboxText.sentence("\(hold.error.message)") + " Fix it (`\(name) account "
+          + "set-outgoing \(email)`), then send with `\(name) outbox retry --account \(email)`.")
+    }
+    for message in outbox.waiting {
+      var when: HumanText = ""
+      if let retry = message.retryAfter {
+        when = " Tried again by the next sync from \(context.formatDate(retry))."
+      }
+      context.printLine(
+        "  Message \(message.id) to \(message.to.map(\.address).joined(separator: ", ")) waits: "
+          + OutboxText.sentence("\(message.error?.message ?? "")") + when)
+    }
+    for message in outbox.mayHaveBeenSent {
+      context.printLine(
+        "  Message \(message.id) to \(message.to.map(\.address).joined(separator: ", ")) may "
+          + "have been sent: " + OutboxText.sentence("\(message.error?.message ?? "")")
+          + " If it arrived, `\(name) outbox mark-sent \(message.id)`; if not, "
+          + "`\(name) outbox send-again \(message.id)`.")
+    }
+    for draft in outbox.returned {
+      context.printLine(
+        "  Draft \(draft.id) came back: "
+          + OutboxText.sentence("\(draft.returned?.error.message ?? "")")
+          + " See it with `\(name) drafts show \(draft.id)`.")
+    }
+    for copy in outbox.keptSentCopies {
+      context.printLine(
+        "  Sent copy \(copy.id) (\(copy.subject ?? "no subject")) is kept on this device only: "
+          + "\(OutboxText.keptReason(copy.reason)). `\(name) outbox retry-copy \(copy.id)` "
+          + "tries again.")
+    }
   }
 }
 

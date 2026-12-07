@@ -26,6 +26,10 @@ struct SyncCommand: RunnableCommand {
       stopped because the account needs attention; bodies left for on demand because they \
       are large, or that the server refused, do not count as a failure). With --watch, \
       bodies download as long as it runs.
+
+      The messages of the outbox that are due are sent too. With --account, a hold on that \
+      account's sending (a password the outgoing server rejected) is released first and its \
+      outbox sent; without it, a hold stays until the user acts.
       """)
 
   @OptionGroup var global: GlobalOptions
@@ -90,6 +94,9 @@ struct SyncCommand: RunnableCommand {
     // this release and the start; the start then fails with `busy` as the open above would
     // have, and never do two processes sync at once.
     lock.release()
+    if account != nil, let target = listed.first {
+      try await Self.releaseHold(of: target, engine, context)
+    }
     let ids: Set<AccountID>
     do {
       ids = try await engine.start(only: Set(listed.map(\.id)), since: before)
@@ -164,6 +171,31 @@ struct SyncCommand: RunnableCommand {
   private enum Outcome: Sendable {
     case finished(SyncStatus)
     case interrupted
+  }
+
+  /// A sync that names an account is the user acting on it (0026): a hold on its sending (a
+  /// rejected password, say) is released, and its outbox is sent now, before the sync starts
+  /// (which sends what is due after that). Without --account nothing is released: a sync that
+  /// runs by itself must not retry a password the server rejected.
+  static func releaseHold(
+    of account: Account, _ engine: MailEngine, _ context: CommandContext
+  ) async throws {
+    guard let hold = try await engine.sentSettings(of: account.id).hold else { return }
+    let outcomes: [OutboxEntryID: SendOutcome]
+    do {
+      outcomes = try await engine.retrySending(of: account.id)
+    } catch let error as DataDirectoryLockError {
+      throw CLIError(error)
+    }
+    let sent = outcomes.values.filter { $0 == .sent }.count
+    let left = outcomes.count - sent
+    var text: HumanText =
+      "\(account.emailAddress): sending was held since \(context.formatDate(hold.since)) "
+      + "(\(hold.failure.message)); released, and the outbox sent again: \(sent) sent"
+    if left > 0 {
+      text = text + ", \(left) still in the outbox or returned (`\(AppIdentity.name) status`)"
+    }
+    context.note(text + ".")
   }
 
   /// Hands the buffered updates to `report`, in order, until it returns `true` (then returns

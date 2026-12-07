@@ -13,7 +13,7 @@ struct AccountCommand: ParsableCommand {
     subcommands: [
       AccountAddCommand.self, AccountListCommand.self, AccountRemoveCommand.self,
       AccountSetPasswordCommand.self, AccountSetOutgoingCommand.self,
-      AccountSetRetentionCommand.self,
+      AccountSetRetentionCommand.self, AccountSetSentCommand.self,
     ])
 }
 
@@ -243,7 +243,8 @@ struct AccountListCommand: RunnableCommand {
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
-    let accounts = try await context.openDatabase().accounts()
+    let database = try await context.openDatabase()
+    let accounts = try await database.accounts()
     // Whether each account has a separate outgoing password: unknown (`nil`) where there is no
     // credential store or it cannot be read; the list is shown all the same.
     let store = try? context.credentialStore()
@@ -251,11 +252,17 @@ struct AccountListCommand: RunnableCommand {
     for account in accounts {
       separate[account.id] = try? await store?.hasSeparateOutgoingSecret(for: account.id)
     }
+    let engine = context.localEngine(database: database)
+    var sent: [AccountID: JSONOutput.SentInfo] = [:]
+    for account in accounts {
+      sent[account.id] = try await JSONOutput.SentInfo(account, engine, database)
+    }
     if context.json {
       context.printDocument(
         Document(
           accounts: accounts.map {
-            JSONOutput.OutgoingAccountInfo($0, separateOutgoingPassword: separate[$0.id])
+            JSONOutput.OutgoingAccountInfo(
+              $0, separateOutgoingPassword: separate[$0.id], sent: sent[$0.id])
           }))
       return ExitStatus.success
     }
@@ -267,7 +274,7 @@ struct AccountListCommand: RunnableCommand {
       .init(header: "ID"), .init(header: "EMAIL", flexible: true),
       .init(header: "NAME", flexible: true), .init(header: "PROVIDER"),
       .init(header: "SERVER", flexible: true), .init(header: "OUTGOING", flexible: true),
-      .init(header: "BODIES KEPT"),
+      .init(header: "BODIES KEPT"), .init(header: "SENT COPIES", flexible: true),
     ])
     for account in accounts {
       var outgoing = AccountChecks.outgoingLabel(account)
@@ -277,6 +284,7 @@ struct AccountListCommand: RunnableCommand {
         Cell(account.displayName), Cell(account.providerKind.rawValue),
         Cell(AccountChecks.serverLabel(account)), Cell(outgoing),
         Cell(BodyText.retention(account.bodyRetention)),
+        Cell(sent[account.id].map(SentText.label) ?? ""),
       ])
     }
     context.printTable(table)
@@ -286,25 +294,54 @@ struct AccountListCommand: RunnableCommand {
 
 extension JSONOutput {
   /// An account object with whether the account has a separate outgoing password: `true` or
-  /// `false`, left out when the credential store could not tell. Never the password.
+  /// `false`, left out when the credential store could not tell. Never the password. With
+  /// `account list`, also its Sent settings (`sent`).
   struct OutgoingAccountInfo: Encodable {
     var account: AccountInfo
     var separateOutgoingPassword: Bool?
+    var sent: SentInfo?
 
-    init(_ account: Account, separateOutgoingPassword: Bool?) {
+    init(_ account: Account, separateOutgoingPassword: Bool?, sent: SentInfo? = nil) {
       self.account = AccountInfo(account)
       self.separateOutgoingPassword = separateOutgoingPassword
+      self.sent = sent
     }
 
     private enum CodingKeys: String, CodingKey {
-      case separateOutgoingPassword
+      case separateOutgoingPassword, sent
     }
 
     func encode(to encoder: any Encoder) throws {
-      // The account object's fields and this one, in one object.
+      // The account object's fields and these, in one object.
       try account.encode(to: encoder)
       var container = encoder.container(keyedBy: CodingKeys.self)
       try container.encodeIfPresent(separateOutgoingPassword, forKey: .separateOutgoingPassword)
+      try container.encodeIfPresent(sent, forKey: .sent)
+    }
+  }
+
+  /// An account's Sent settings: where copies of the messages it sends go.
+  struct SentInfo: Encodable {
+    /// The Sent mailbox's path; left out when there is none.
+    var mailbox: String?
+    /// `server` when the server marks it as Sent, `chosen` when it was chosen with
+    /// `account set-sent --mailbox`; left out when there is none.
+    var mailboxFrom: String?
+    /// How copies are made now: `append` (this client puts a copy in the Sent mailbox),
+    /// `providerFiles` (the provider files sent messages itself) or `none`.
+    var copies: String
+    /// Whether `copies` is the provider's default (no choice made with `--copies`).
+    var copiesDefault: Bool
+
+    init(_ account: Account, _ engine: MailEngine, _ database: MailDatabase) async throws {
+      let settings = try await engine.sentSettings(of: account.id)
+      let mailboxes = try await database.mailboxes(of: account.id)
+      if let id = settings.sentMailbox, let found = mailboxes.first(where: { $0.id == id }) {
+        mailbox = found.mailbox.path
+        mailboxFrom = settings.markedMailbox == id ? "server" : "chosen"
+      }
+      copies = try await engine.sentCopyMode(of: account.id).rawValue
+      copiesDefault = settings.copyMode == nil
     }
   }
 }
@@ -325,14 +362,25 @@ struct AccountRemoveCommand: RunnableCommand {
   @Flag(help: "Do not ask for confirmation (needed when not on a terminal).")
   var yes = false
 
+  @Flag(
+    help: ArgumentHelp(
+      "Confirm discarding the account's unsent mail: the messages in its outbox that were "
+        + "not sent (or may not have been). Without it, an account with unsent mail is not "
+        + "removed."))
+  var discardUnsent = false
+
   struct Document: Encodable {
     var removed: JSONOutput.AccountInfo
+    /// The unsent messages discarded with it.
+    var discardedUnsent: Int
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     let (database, lock) = try await context.openDatabaseForWriting()
     defer { withExtendedLifetime(lock) {} }
     let target = try AccountSelection.resolve(account, in: try await database.accounts())
+    let unsent = try await database.outbox(of: target.id).filter(\.state.isUnsent).count
+    if unsent > 0, !discardUnsent { throw Self.refusal(target, count: unsent) }
     if !yes {
       let answer = try context.ask(
         "Remove \(target.emailAddress) and its downloaded mail from this "
@@ -349,13 +397,35 @@ struct AccountRemoveCommand: RunnableCommand {
       // No credential store here, so no secret was ever stored here.
       store = InMemoryCredentialStore()
     }
-    try await context.engine(database: database, store: store).removeAccount(target.id)
+    do {
+      try await context.engine(database: database, store: store).removeAccount(
+        target.id, discardingUnsentMail: discardUnsent)
+    } catch OutgoingMailError.unsentMail(_, let count) {
+      // Queued meanwhile by another process.
+      throw Self.refusal(target, count: count)
+    }
     if context.json {
-      context.printDocument(Document(removed: JSONOutput.AccountInfo(target)))
+      context.printDocument(
+        Document(
+          removed: JSONOutput.AccountInfo(target), discardedUnsent: discardUnsent ? unsent : 0))
     } else {
       context.printLine("Removed \(target.emailAddress).")
+      if discardUnsent, unsent > 0 {
+        context.printLine(
+          "Discarded \(unsent) unsent message\(unsent == 1 ? "" : "s") of its outbox.")
+      }
     }
     return ExitStatus.success
+  }
+
+  static func refusal(_ account: Account, count: Int) -> CLIError {
+    let messages = count == 1 ? "1 unsent message" : "\(count) unsent messages"
+    return CLIError(
+      .unsentMail,
+      "\(account.emailAddress) has \(messages) in its outbox (not sent, or perhaps not); "
+        + "removing it would discard \(count == 1 ? "it" : "them"). Nothing was removed. See "
+        + "\(count == 1 ? "it" : "them") with `\(AppIdentity.name) outbox list --account "
+        + "\(account.emailAddress)`; pass --discard-unsent to remove the account all the same.")
   }
 }
 
@@ -682,5 +752,153 @@ struct AccountSetRetentionCommand: RunnableCommand {
         "\(target.emailAddress) keeps message bodies \(kept); the next sync applies it.")
     }
     return ExitStatus.success
+  }
+}
+
+// MARK: - set-sent
+
+struct AccountSetSentCommand: RunnableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "set-sent",
+    abstract: "Set where copies of the messages an account sends go.",
+    discussion: """
+      --copies chooses how a copy of each message sent is kept: append (this client puts it \
+      in the Sent mailbox), provider (the provider files sent messages itself, as Gmail does: \
+      nothing is appended, so there is no second copy), none (no copy), or default (the \
+      provider's way: provider for providers that file sent messages themselves, append \
+      otherwise).
+
+      --mailbox chooses the Sent mailbox, for a server that marks none as Sent (the server's \
+      mark wins while there is one); --default-mailbox clears the choice. Sent messages whose \
+      copy waited for a Sent mailbox are filed there now, sent as an action is.
+      """)
+
+  @OptionGroup var global: GlobalOptions
+
+  @Argument(help: "The account: its ID (or a prefix of it), address or name.")
+  var account: String
+
+  @Option(
+    help: ArgumentHelp(
+      "Use the mailbox at this path as the Sent mailbox, as `mailboxes` shows it.",
+      valueName: "path"))
+  var mailbox: String?
+
+  @Flag(help: "Clear the Sent mailbox chosen with --mailbox.")
+  var defaultMailbox = false
+
+  @Option(
+    help: ArgumentHelp(
+      "How copies are kept: append, provider, none, or default.", valueName: "mode"))
+  var copies: String?
+
+  mutating func validate() throws {
+    guard mailbox != nil || defaultMailbox || copies != nil else {
+      throw ValidationError("Give --mailbox, --default-mailbox or --copies.")
+    }
+    guard !(mailbox != nil && defaultMailbox) else {
+      throw ValidationError("--mailbox and --default-mailbox do not go together.")
+    }
+    if let copies, Self.parse(copies) == nil {
+      throw ValidationError(
+        "Unknown copy mode \"\(copies)\"; use append, provider, none or default.")
+    }
+  }
+
+  /// The mode `text` names; `.some(nil)` for the provider's default, `nil` for none.
+  static func parse(_ text: String) -> SentCopyMode?? {
+    switch text.lowercased() {
+    case "append": .some(.append)
+    case "provider", "providerfiles": .some(.providerFiles)
+    case "none": .some(SentCopyMode.none)
+    case "default": .some(nil)
+    default: nil
+    }
+  }
+
+  struct Document: Encodable {
+    var account: JSONOutput.OutgoingAccountInfo
+  }
+
+  func execute(_ context: CommandContext) async throws -> Int32 {
+    // Filing the copies that waited takes the data directory's lock itself, as an action
+    // does: no lock here.
+    let run = try await ComposeRun.prepare(context)
+    let target = try AccountSelection.resolve(account, in: run.accounts)
+    var chosen: MailboxID?
+    if let mailbox {
+      let mailboxes = try await run.database.mailboxes(of: target.id)
+      guard let found = mailboxes.first(where: { $0.mailbox.path == mailbox }) else {
+        throw CLIError(
+          .notFound,
+          "\(target.emailAddress) has no mailbox \"\(mailbox)\"; list them with "
+            + "`\(AppIdentity.name) mailboxes`.")
+      }
+      chosen = found.id
+    }
+    let mode = copies.flatMap(Self.parse)
+    let engine = run.engine
+    let clearMailbox = defaultMailbox
+    let id = target.id
+    let choice = chosen
+    _ = try await run.sending(target, context) {
+      if let mode { try await engine.setSentCopyMode(mode, for: id) }
+      if let choice {
+        try await engine.setSentMailbox(choice, for: id)
+      } else if clearMailbox {
+        try await engine.setSentMailbox(nil, for: id)
+      }
+    }
+    let sent = try await JSONOutput.SentInfo(target, engine, run.database)
+    if context.json {
+      context.printDocument(
+        Document(
+          account: JSONOutput.OutgoingAccountInfo(
+            target, separateOutgoingPassword: nil, sent: sent)))
+    } else {
+      context.printLine("\(target.emailAddress): " + SentText.sentence(sent))
+      let settings = try await engine.sentSettings(of: id)
+      if let chosen, let marked = settings.markedMailbox, marked != chosen {
+        context.note(
+          "Its server marks another mailbox as Sent, which is used while it does; "
+            + "\(mailbox ?? "") is used once it no longer does.")
+      }
+    }
+    return ExitStatus.success
+  }
+}
+
+/// An account's Sent settings in words.
+enum SentText {
+  /// For the table of `account list`: "append to Sent", "provider files them", "none".
+  static func label(_ sent: JSONOutput.SentInfo) -> String {
+    var text: String
+    switch SentCopyMode(rawValue: sent.copies) {
+    case .append?: text = sent.mailbox.map { "append to \($0)" } ?? "append (no Sent mailbox)"
+    case .providerFiles?: text = "provider files them"
+    case SentCopyMode.none?, nil: text = "none"
+    }
+    if sent.mailboxFrom == "chosen", sent.copies == SentCopyMode.append.rawValue {
+      text += " (chosen)"
+    }
+    return text
+  }
+
+  /// "this client appends a copy of each message it sends to Sent."
+  static func sentence(_ sent: JSONOutput.SentInfo) -> HumanText {
+    let how: HumanText
+    switch SentCopyMode(rawValue: sent.copies) {
+    case .append?:
+      if let mailbox = sent.mailbox {
+        how = "this client appends a copy of each message it sends to \(mailbox)"
+      } else {
+        how =
+          "this client appends a copy of each message it sends to the Sent mailbox, once there "
+          + "is one (none is marked or chosen yet)"
+      }
+    case .providerFiles?: how = "the provider files a copy of each message sent itself"
+    case SentCopyMode.none?, nil: how = "no copy of the messages it sends is kept"
+    }
+    return how + (sent.copiesDefault ? " (the provider's default)." : ".")
   }
 }
