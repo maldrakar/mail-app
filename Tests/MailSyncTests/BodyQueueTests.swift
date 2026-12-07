@@ -65,9 +65,10 @@ struct BodyQueueTests {
     #expect(byStandard["INBOX"] == [1, 2])
   }
 
-  /// The inbox first, newest first; then every other mailbox, newest first across them; then
-  /// junk and trash.
-  @Test func bodiesComeInboxFirstThenNewestFirstAcrossMailboxes() async throws {
+  /// The inbox first, newest first; then the other mailboxes one after the other, each newest
+  /// first (a slightly older body of one mailbox comes before newer ones of the next); then junk
+  /// and trash. Within each group the mailboxes come in the order a pass syncs them.
+  @Test func bodiesComeInboxFirstThenOneMailboxAfterAnother() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
     let harness = try Harness(bodiesDirectory: folder.url)
@@ -87,9 +88,37 @@ struct BodyQueueTests {
     let order = server.bodyFetches.map { "\($0.path) \($0.uid)" }
     #expect(
       order == [
-        "INBOX 2", "INBOX 1", "Drafts 1", "Archive 1", "Sent 1", "Archive 2", "Trash 1", "Junk 1",
+        "INBOX 2", "INBOX 1", "Sent 1", "Drafts 1", "Archive 1", "Archive 2", "Junk 1", "Trash 1",
       ])
     try await expectBodiesConsistent(harness.database, account, server, folder)
+  }
+
+  /// The mailboxes, of every role and several without one, come in the order of a pass: the
+  /// store's order and the pass's agree.
+  @Test func theMailboxesComeInTheOrderOfAPass() async throws {
+    let folder = BodiesFolder()
+    defer { folder.remove() }
+    let harness = try Harness(bodiesDirectory: folder.url)
+    let now = harness.clock.now
+    let roles: [(String, MailboxRole)] = [
+      ("[Gmail]/All Mail", .allMail), ("Trash", .trash), ("Zeta", .none), ("Junk", .junk),
+      ("Alpha", .none), ("Sent", .sent), ("INBOX", .inbox), ("Drafts", .drafts),
+      ("Archive", .archive), ("Starred", .flagged), ("Alpha/Beta", .none), ("Incoming", .inbox),
+    ]
+    let server = FakeMailServer(mailboxes: roles.map { FakeMailServer.mailbox($0.0, role: $0.1) })
+    for (index, (path, _)) in roles.enumerated() {
+      server.appendBody(index, received: now - Double(index) * day, to: path)
+    }
+    let account = try await addAccount(harness, "alice", server: server)
+    try await harness.syncOnce(account)
+
+    let mailboxes = try await harness.database.mailboxes(of: account.id).map(\.mailbox)
+    #expect(server.bodyFetches.map(\.path) == AccountSyncer.syncOrder(mailboxes).map(\.path))
+    #expect(
+      server.bodyFetches.map(\.path) == [
+        "INBOX", "Incoming", "Sent", "Drafts", "Archive", "Starred", "Alpha", "Alpha/Beta", "Zeta",
+        "Junk", "Trash", "[Gmail]/All Mail",
+      ])
   }
 
   @Test func storedBodiesAreNotFetchedAgainNotEvenByANewEngine() async throws {

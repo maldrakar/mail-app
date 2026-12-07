@@ -172,6 +172,9 @@ extension AccountSyncer {
 
   /// The inbox first, then the mailboxes people look at most, then the rest by path, and the
   /// large or least useful ones (junk, trash, all mail) last.
+  ///
+  /// The background download takes the mailboxes in the same order, in the store's query
+  /// (`MailDatabase.queueOrder`); a test checks that the two agree.
   static func syncOrder(_ mailboxes: [Mailbox]) -> [Mailbox] {
     func rank(_ mailbox: Mailbox) -> Int {
       if mailbox.path == "INBOX" { return 0 }

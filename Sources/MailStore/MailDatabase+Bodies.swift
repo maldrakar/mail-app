@@ -136,12 +136,28 @@ extension MailDatabase {
   }
 
   /// The order of the background download: the inbox first, then every other mailbox, and the
-  /// junk, trash and all-mail mailboxes last; newest first within each group, across its
-  /// mailboxes.
+  /// junk, trash and all-mail mailboxes last; within each group one mailbox after the other,
+  /// newest first within each mailbox.
+  ///
+  /// The mailboxes come in the order a sync pass takes them (`AccountSyncer.syncOrder`): by
+  /// role (inbox; sent, drafts, archive, flagged, the others; junk, trash, all mail), then by
+  /// path (compared code point by code point). The first rank of each group is the group itself,
+  /// so the groups and their order are unchanged. Role and path are unique within the account
+  /// and the same in every run and every process, so the order is too, and they are columns of
+  /// the mailbox row: sorting by them costs nothing more than the sort the query already does.
+  /// Finishing one mailbox before the next spares the server most mailbox switches (each one a
+  /// new selection: a round trip, and a scan of the mailbox on some servers); a slightly older
+  /// body of one mailbox may come before a newer one of the next. Taking first the mailbox with
+  /// the newest queued body was not chosen: once its newest bodies are stored another mailbox's
+  /// are newer, so without state of its own the download would switch back and forth as before;
+  /// and a mailbox's newest message changes as mail arrives, so that order would not be stable.
   private static let queueOrder = """
     CASE WHEN mailbox.path = 'INBOX' OR mailbox.role = 'inbox' THEN 0
-      WHEN mailbox.role IN ('junk', 'trash', 'allMail') THEN 2 ELSE 1 END,
-    message.receivedDate DESC, message.id DESC
+      WHEN mailbox.role = 'sent' THEN 1 WHEN mailbox.role = 'drafts' THEN 2
+      WHEN mailbox.role = 'archive' THEN 3 WHEN mailbox.role = 'flagged' THEN 4
+      WHEN mailbox.role = 'junk' THEN 6 WHEN mailbox.role = 'trash' THEN 7
+      WHEN mailbox.role = 'allMail' THEN 8 ELSE 5 END,
+    mailbox.path, message.receivedDate DESC, message.id DESC
     """
 
   /// What the store records about a message's body, or `nil` when the message is not stored.
@@ -173,11 +189,12 @@ extension MailDatabase {
 
   /// The statement of ``bodyQueue(of:window:excludingMailboxes:excludingMessages:limit:)``.
   ///
-  /// The order puts each mailbox's group first, so no index can give it across mailboxes, and
-  /// sorting every queued body made each call cost as much as the queue. Instead, for each
-  /// mailbox of the account (few), the newest `limit` wanted bodies are read from
-  /// `message_body_queue` (the mailbox's bodies still wanted, by date), and only those are
-  /// sorted: the first `limit` of the whole queue are among them. Only rows of that index that
+  /// The order (``queueOrder``) puts each mailbox's rank first, so no index of the messages can
+  /// give it across mailboxes, and sorting every queued body made each call cost as much as the
+  /// queue. Instead, for each mailbox of the account (few), the newest `limit` wanted bodies are
+  /// read from `message_body_queue` (the mailbox's bodies still wanted, by date), and only
+  /// those are sorted: the first `limit` of the whole queue are among them, as the order takes
+  /// each mailbox's bodies newest first. Only rows of that index that
   /// the window or the set-aside rules skip (a body over the size limit, set aside, without a
   /// UID, removed) are read in vain, and they are few.
   static func bodyQueueQuery(
