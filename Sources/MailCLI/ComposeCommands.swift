@@ -5,6 +5,7 @@ import MailEngine
 import MailModel
 import MailStore
 import MailSync
+import Synchronization
 
 // Composing and sending (0026): `send`, `reply` and `forward`. Each writes the message, puts it
 // in its account's outbox, and sends it at once when no other process holds the data
@@ -46,9 +47,9 @@ struct MessageInputOptions: ParsableArguments {
 struct RecipientOptions: ParsableArguments {
   @Option(
     help: ArgumentHelp(
-      "A recipient, or several separated by commas, as in a To field "
-        + "(\"Bob <bob@example.com>, carol@example.com\"); repeat for more.", valueName: "address"
-    ))
+      "A recipient, or several separated by commas, each one address alone or after a name "
+        + "(\"Bob <bob@example.com>, carol@example.com\"; quote a name with a comma: "
+        + "'\"Smith, Carol\" <carol@example.com>'); repeat for more.", valueName: "address"))
   var to: [String] = []
 
   @Option(help: ArgumentHelp("A copy recipient (Cc), as --to.", valueName: "address"))
@@ -114,12 +115,9 @@ struct SendCommand: RunnableCommand {
     let engine = run.engine
     let subject = subject
     let id = account.id
-    let (result, interrupted) = try await run.sending(account, context) {
-      try await engine.send(
-        from: id, to: to, cc: cc, bcc: bcc, subject: subject, text: text,
-        attachments: files.map { OutgoingAttachment(file: $0) })
+    return try await run.composing(account, attaching: files, context) {
+      try await engine.createDraft(for: id, to: to, cc: cc, bcc: bcc, subject: subject, text: text)
     }
-    return run.report(result, of: account, interrupted: interrupted, context)
   }
 }
 
@@ -166,26 +164,24 @@ struct ReplyCommand: RunnableCommand {
     let text = try MessageText.read(input.bodyFile, context)
     let engine = run.engine
     let all = all
-    let (result, interrupted) = try await run.sending(account, context) {
-      try await ComposeRun.sendDraft(engine, attaching: files) {
-        let draft = try await engine.createReply(to: original, all: all, text: text)
-        let content = draft.content
-        let to = Recipients.adding(added.to, to: content.to)
-        let cc = Recipients.adding(added.cc, to: content.cc)
-        let bcc = Recipients.adding(added.bcc, to: content.bcc)
-        guard !(to.isEmpty && cc.isEmpty && bcc.isEmpty) else {
-          await ComposeRun.discard(draft.id, engine)
-          throw CLIError(
-            .noRecipients,
-            "Message \(original) has no sender that can be written as an address, so the reply "
-              + "has no recipient. Nothing was sent. Give one with --to.")
-        }
-        guard to != content.to || cc != content.cc || bcc != content.bcc else { return draft }
-        return try await engine.updateDraft(
-          draft.id, to: to, cc: cc, bcc: bcc, subject: content.subject, text: content.text)
+    return try await run.composing(account, attaching: files, context) {
+      try await engine.createReply(to: original, all: all, text: text)
+    } adjust: { draft in
+      let content = draft.content
+      let to = Recipients.adding(added.to, to: content.to)
+      let cc = Recipients.adding(added.cc, to: content.cc)
+      let bcc = Recipients.adding(added.bcc, to: content.bcc)
+      guard !(to.isEmpty && cc.isEmpty && bcc.isEmpty) else {
+        // The draft is discarded as for any failure before the message is queued.
+        throw CLIError(
+          .noRecipients,
+          "Message \(original) has no sender that can be written as an address, so the reply "
+            + "has no recipient. Nothing was sent. Give one with --to.")
       }
+      guard to != content.to || cc != content.cc || bcc != content.bcc else { return draft }
+      return try await engine.updateDraft(
+        draft.id, to: to, cc: cc, bcc: bcc, subject: content.subject, text: content.text)
     }
-    return run.report(result, of: account, interrupted: interrupted, context)
   }
 }
 
@@ -229,24 +225,26 @@ struct ForwardCommand: RunnableCommand {
     let account = try await run.account(of: original)
     let text = try MessageText.read(input.bodyFile, context)
     let engine = run.engine
-    let (result, interrupted) = try await run.sending(account, context) {
-      try await ComposeRun.sendDraft(engine, attaching: files) {
-        let draft = try await engine.createForward(of: original, text: text)
-        return try await engine.updateDraft(
-          draft.id, to: to, cc: cc, bcc: bcc, subject: draft.content.subject,
-          text: draft.content.text)
-      }
+    return try await run.composing(account, attaching: files, context) {
+      try await engine.createForward(of: original, text: text)
+    } adjust: { draft in
+      try await engine.updateDraft(
+        draft.id, to: to, cc: cc, bcc: bcc, subject: draft.content.subject,
+        text: draft.content.text)
     }
-    return run.report(result, of: account, interrupted: interrupted, context)
   }
 }
 
 // MARK: - Input
 
 /// Recipients given on the command line.
+///
+/// Read strictly, as typed: every comma-separated entry must be exactly one address the
+/// message can be written with, either alone (`bob@example.com`) or after a name
+/// (`Bob <bob@example.com>`, `"Smith, Carol" <carol@example.com>`). Anything else is a usage
+/// error naming the option and the entry, before anything is recorded: a recipient the user
+/// named is never left out. Empty entries (a trailing comma) name nobody and are skipped.
 enum Recipients {
-  /// The addresses of `values`, each a comma-separated list as in a To field (display names,
-  /// quoted or not, and `<angle>` addresses allowed).
   static func parse(_ values: [String], option: String) throws -> [EmailAddress] {
     var addresses: [EmailAddress] = []
     for value in values {
@@ -254,23 +252,151 @@ enum Recipients {
       else {
         throw CLIError.usage("\(option) must be a single line.")
       }
-      guard !value.trimmingCharacters(in: .whitespaces).isEmpty else {
-        throw CLIError.usage("\(option) is empty.")
+      let found = try entries(of: value, option: option).compactMap {
+        try address(in: $0, option: option)
       }
-      // Read as the header field would be, by the same parser that reads received mail.
-      let parsed = MessageParser().parse(Data("To: \(value)\r\n\r\n".utf8)).to
-      guard !parsed.isEmpty else {
-        throw CLIError.usage("\"\(value)\" (\(option)) is not an email address.")
+      guard !found.isEmpty else {
+        throw CLIError.usage("\(option) \"\(value)\" holds no email address.")
       }
-      for address in parsed {
-        let parts = address.address.split(separator: "@", omittingEmptySubsequences: false)
-        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
-          throw CLIError.usage("\"\(address.address)\" (\(option)) is not an email address.")
-        }
-        addresses.append(address)
-      }
+      addresses += found
     }
     return addresses
+  }
+
+  /// `value` cut at its commas, except those in quotes or angle brackets.
+  static func entries(of value: String, option: String) throws -> [String] {
+    var entries: [String] = []
+    var current = ""
+    var quoted = false
+    var escaped = false
+    var angled = false
+    for character in value {
+      if escaped {
+        escaped = false
+      } else if quoted {
+        if character == "\\" { escaped = true } else if character == "\"" { quoted = false }
+      } else if angled {
+        if character == ">" { angled = false }
+      } else if character == "\"" {
+        quoted = true
+      } else if character == "<" {
+        angled = true
+      } else if character == "," {
+        entries.append(current)
+        current = ""
+        continue
+      } else if character == ":" || character == ";" {
+        throw CLIError.usage(
+          "\(option) \"\(value)\": a group (\"Name: a@b, c@d;\") cannot be given; list its "
+            + "addresses, and put a name with a colon in quotes.")
+      }
+      current.append(character)
+    }
+    guard !quoted, !escaped else {
+      throw CLIError.usage("\(option) \"\(value)\" has a quote that is not closed.")
+    }
+    guard !angled else {
+      throw CLIError.usage("\(option) \"\(value)\" has a \"<\" that is not closed.")
+    }
+    entries.append(current)
+    return entries
+  }
+
+  /// The one address of an entry, or `nil` for an empty entry.
+  static func address(in entry: String, option: String) throws -> EmailAddress? {
+    let text = entry.trimmingCharacters(in: .whitespaces)
+    guard !text.isEmpty else { return nil }
+    func refused(_ why: String) -> CLIError {
+      CLIError.usage("\(option) \"\(text)\" \(why)")
+    }
+    var name: String?
+    var spec: String
+    if let open = Self.unquotedIndex(of: "<", in: text) {
+      guard let close = text[open...].firstIndex(of: ">") else {
+        throw refused("has a \"<\" that is not closed.")
+      }
+      guard text[text.index(after: close)...].allSatisfy(\.isWhitespace) else {
+        throw refused("has text after its address: separate addresses with commas.")
+      }
+      guard Self.unquotedIndex(of: ">", in: String(text[..<open])) == nil else {
+        throw refused("is not one email address.")
+      }
+      spec = text[text.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+      guard !spec.isEmpty else { throw refused("has no address between < and >.") }
+      name = Self.unquoted(text[..<open].trimmingCharacters(in: .whitespaces))
+      if name?.isEmpty == true { name = nil }
+    } else {
+      spec = text
+      guard spec.contains("@") else {
+        throw refused("has no email address: write one, or \"Name <address>\".")
+      }
+      guard Self.unquotedIndex(where: { $0.isWhitespace }, in: spec) == nil else {
+        throw refused(
+          "is not one email address: separate addresses with commas, and write a name as "
+            + "\"Name <address>\".")
+      }
+    }
+    // As the engine reads it before writing the message (a local part that needs quotes gets
+    // them), then as the writer would check it.
+    let address = MessageResponses.writable(EmailAddress(name: name, address: spec))
+    guard Self.isWritable(address) else {
+      throw refused("is not an email address a message can be sent to.")
+    }
+    return address
+  }
+
+  /// Whether the message writer takes `address` as a recipient.
+  static func isWritable(_ address: EmailAddress) -> Bool {
+    let probe = EmailAddress(address: "probe@example.invalid")
+    let message = OutgoingMessage(from: probe, to: [address], date: Date(timeIntervalSince1970: 0))
+    var sink = DataMessageSink()
+    var random = SystemRandomNumberGenerator()
+    return (try? MessageWriter().write(message, to: &sink, random: &random)) != nil
+  }
+
+  /// The first index of `character` in `text` outside quotes.
+  static func unquotedIndex(of character: Character, in text: String) -> String.Index? {
+    unquotedIndex(where: { $0 == character }, in: text)
+  }
+
+  static func unquotedIndex(where matches: (Character) -> Bool, in text: String)
+    -> String.Index?
+  {
+    var quoted = false
+    var escaped = false
+    for index in text.indices {
+      let character = text[index]
+      if escaped {
+        escaped = false
+      } else if quoted {
+        if character == "\\" { escaped = true } else if character == "\"" { quoted = false }
+      } else if character == "\"" {
+        quoted = true
+      } else if matches(character) {
+        return index
+      }
+    }
+    return nil
+  }
+
+  /// A display name without its quotes, and with the characters they escaped as they are.
+  static func unquoted(_ text: String) -> String {
+    var result = ""
+    var quoted = false
+    var escaped = false
+    for character in text {
+      if escaped {
+        result.append(character)
+        escaped = false
+      } else if quoted && character == "\\" {
+        escaped = true
+      } else if character == "\"" {
+        quoted.toggle()
+      } else {
+        result.append(character)
+      }
+    }
+    return result.trimmingCharacters(in: .whitespaces)
   }
 
   /// `list` with `added` after it, each address once (compared without regard to case).
@@ -297,15 +423,21 @@ enum MessageText {
       guard let data = FileManager.default.contents(atPath: url.path) else {
         throw CLIError(.notFound, "Cannot read the text from \(file): no readable file there.")
       }
-      guard let text = String(data: data, encoding: .utf8) else {
-        throw CLIError.usage("\(file) is not UTF-8 text.")
+      guard let text = String(validating: data, as: UTF8.self) else {
+        throw CLIError.usage("\(file) is not UTF-8 text. Nothing was sent.")
       }
       return text
     }
     if context.terminal.inputIsTerminal {
       context.note("Type the message's text; end it with Ctrl-D on a line of its own.")
     }
-    return context.environment.input.readAll()
+    // Read as bytes and checked, as a file is: bytes that are not UTF-8 are refused, never
+    // sent replaced.
+    guard let text = String(validating: context.environment.input.readAllBytes(), as: UTF8.self)
+    else {
+      throw CLIError.usage("The text on standard input is not UTF-8. Nothing was sent.")
+    }
+    return text
   }
 }
 
@@ -377,9 +509,10 @@ struct ComposeRun: Sendable {
     accounts.first { $0.id == id }
   }
 
-  /// Runs a send (or anything that composes) for `account`: SIGINT or SIGTERM cancels it;
-  /// before the message is queued the command fails as interrupted, after it the engine says
-  /// what became of it. Errors are explained.
+  /// Runs a change of the outbox, the drafts or the Sent settings for `account`: SIGINT or
+  /// SIGTERM cancels it, and the command fails as interrupted unless the call returned.
+  /// Errors are explained. (A send says what became of the message instead: see
+  /// ``composing(_:attaching:_:create:adjust:)`` and ``sendingDraft(_:of:_:)``.)
   func sending<Value: Sendable>(
     _ account: Account?, _ context: CommandContext,
     _ work: @escaping @Sendable () async throws -> Value
@@ -387,37 +520,207 @@ struct ComposeRun: Sendable {
     do {
       return try await Cancellable.run(context, work)
     } catch let error as CLIError where error.code == .interrupted {
-      // The engine may have queued the message before the interrupt came.
       throw CLIError(
         .interrupted,
-        "Interrupted. A message queued before is in the outbox (`\(AppIdentity.name) outbox "
-          + "list` shows it); the next `\(AppIdentity.name) sync` sends it.")
+        "Interrupted. What was recorded before stays recorded, and what it queued is sent by "
+          + "the next `\(AppIdentity.name) sync`; `\(AppIdentity.name) outbox list` shows where "
+          + "the outbox stands.")
     } catch {
       throw explain(error, account: account)
     }
   }
 
-  /// Makes a draft with `make`, attaches `files` to it and sends it. When anything fails
-  /// before the message is queued, the draft is discarded: this client cannot edit drafts, so
-  /// nothing is left half done.
-  static func sendDraft(
-    _ engine: MailEngine, attaching files: [URL],
-    _ make: @escaping @Sendable () async throws -> Draft
-  ) async throws -> SendResult {
-    let draft = try await make()
+  /// Makes a draft (`create`, then `adjust`), attaches `files` and sends it, then says what
+  /// became of the message and returns the exit status. When anything fails before the
+  /// message is queued, the draft is discarded: this client cannot edit drafts, so nothing is
+  /// left half done. SIGINT or SIGTERM cancels the send; what became of the message is then
+  /// read from the store (``afterInterrupt(of:_:_:_:keepsDraft:)``).
+  func composing(
+    _ account: Account, attaching files: [URL], _ context: CommandContext,
+    create: @escaping @Sendable () async throws -> Draft,
+    adjust: @escaping @Sendable (Draft) async throws -> Draft = { $0 }
+  ) async throws -> Int32 {
+    let before = try await SendSnapshot(self, account: account.id)
+    let progress = SendProgress()
+    let engine = engine
     do {
+      let (result, interrupted) = try await Cancellable.run(context) {
+        try await Self.compose(engine, attaching: files, progress, create: create, adjust: adjust)
+      }
+      return report(
+        SendReport(result, account: account, accounts: accounts, interrupted: interrupted),
+        context)
+    } catch let error as CLIError where error.code == .interrupted {
+      return try await afterInterrupt(of: account, progress, before, context)
+    } catch {
+      throw explain(error, account: account)
+    }
+  }
+
+  /// The steps of ``composing(_:attaching:_:create:adjust:)``: the draft is made, adjusted,
+  /// given its attachments and sent; when any step fails, it is discarded unless its message
+  /// was queued, and `progress` says which.
+  static func compose(
+    _ engine: MailEngine, attaching files: [URL], _ progress: SendProgress,
+    create: @escaping @Sendable () async throws -> Draft,
+    adjust: @escaping @Sendable (Draft) async throws -> Draft
+  ) async throws -> SendResult {
+    let created = try await create()
+    progress.made(created)
+    do {
+      let draft = try await adjust(created)
+      progress.made(draft)
       for file in files { try await engine.addAttachment(file, to: draft.id) }
       return try await engine.sendDraft(draft.id)
     } catch {
-      // Once queued the draft is gone and this does nothing.
-      await discard(draft.id, engine)
+      progress.settled(queued: await discardUnlessQueued(created.id, engine))
       throw error
     }
   }
 
-  /// Discards a draft, also when the task was cancelled.
-  static func discard(_ id: DraftID, _ engine: MailEngine) async {
-    await Task { try? await engine.discardDraft(id) }.value
+  /// Sends a stored draft (`drafts send`) and says what became of it, as
+  /// ``composing(_:attaching:_:create:adjust:)`` does. The draft is the user's: when the send
+  /// fails or is interrupted before the message is queued, it is kept.
+  func sendingDraft(_ draft: Draft, of account: Account, _ context: CommandContext)
+    async throws -> Int32
+  {
+    let before = try await SendSnapshot(self, account: account.id)
+    let progress = SendProgress()
+    progress.made(draft)
+    let engine = engine
+    let id = draft.id
+    do {
+      let (result, interrupted) = try await Cancellable.run(context) {
+        try await engine.sendDraft(id)
+      }
+      return report(
+        SendReport(result, account: account, accounts: accounts, interrupted: interrupted),
+        context)
+    } catch let error as CLIError where error.code == .interrupted {
+      progress.settled(queued: await Self.isQueued(id, engine))
+      return try await afterInterrupt(of: account, progress, before, context, keepsDraft: true)
+    } catch {
+      throw explain(error, account: account)
+    }
+  }
+
+  /// What a send cut short by SIGINT or SIGTERM left, as the store holds it now, said as a
+  /// send's outcome is: nothing queued (the command fails as interrupted); or the message in
+  /// the outbox (with its state), returned as a draft, or sent; or, when the store cannot tell
+  /// which of these it came to, that it cannot be told and how to find out. Never that a
+  /// message will be sent when it may already have been.
+  func afterInterrupt(
+    of account: Account, _ progress: SendProgress, _ before: SendSnapshot,
+    _ context: CommandContext, keepsDraft: Bool = false
+  ) async throws -> Int32 {
+    guard let draft = progress.draft, progress.queued != false else {
+      throw CLIError(
+        .interrupted,
+        keepsDraft
+          ? "Interrupted before the draft was queued: nothing was sent, and the draft is kept."
+          : "Interrupted before the message was queued: nothing was sent.")
+    }
+    let fate =
+      progress.queued == true
+      ? await fate(ofQueued: draft, since: before, account: account.id) : SendFate()
+    return report(SendReport(fate, account: account, accounts: accounts), context)
+  }
+
+  /// What became of the message a draft was queued as, found by what is new in the store since
+  /// `before`: a message of the outbox with the draft's kind, subject and original; else a
+  /// draft returned with them; else the one outbox message this process recorded sent. When
+  /// none, or more than one, fits, it cannot be told (``SendFate/outcome`` is `nil`).
+  func fate(ofQueued draft: Draft, since before: SendSnapshot, account: AccountID) async
+    -> SendFate
+  {
+    let content = draft.content
+    do {
+      let fresh = try await engine.outbox(of: account).filter {
+        $0.id.rawValue > before.lastEntry && $0.message.kind == content.kind
+          && $0.message.subject == content.subject
+          && $0.message.originalMessage == content.originalMessage
+      }
+      if let entry = fresh.first {
+        guard fresh.count == 1 else { return SendFate() }
+        return SendFate(
+          entry: entry.id, messageID: entry.message.messageIDHeader, outcome: .inOutbox(entry))
+      }
+      let returned = try await engine.drafts(of: account).filter {
+        !before.drafts.contains($0.id) && $0.returned != nil && $0.content.kind == content.kind
+          && $0.content.subject == content.subject
+      }
+      if let back = returned.first {
+        guard returned.count == 1 else { return SendFate() }
+        return SendFate(messageID: back.returned?.messageIDHeader, outcome: .returned(back))
+      }
+    } catch {
+      return SendFate()
+    }
+    let sent = sentHere(after: before.lastEntry)
+    guard sent.count == 1 else { return SendFate() }
+    return SendFate(entry: sent[0], outcome: .sent)
+  }
+
+  /// What became of an outbox message whose send (again) was cut short: as the outbox holds
+  /// it; sent, when this process recorded it so; the draft it came back as; else not known.
+  func fate(of entry: OutboxEntryID, messageID: String, account: AccountID) async -> SendFate {
+    do {
+      if let found = try await engine.outboxEntry(entry) {
+        return SendFate(entry: entry, messageID: messageID, outcome: .inOutbox(found))
+      }
+      if database.wasSentInThisProcess(entry) {
+        return SendFate(entry: entry, messageID: messageID, outcome: .sent)
+      }
+      if let back = try await engine.drafts(of: account).first(where: {
+        $0.returned?.messageIDHeader == messageID
+      }) {
+        return SendFate(entry: entry, messageID: messageID, outcome: .returned(back))
+      }
+    } catch {}
+    return SendFate(entry: entry, messageID: messageID)
+  }
+
+  /// How far past the highest outbox number known before a send the numbers are searched for
+  /// the one this process recorded sent. The store numbers outbox messages in increasing
+  /// order and never reuses a number; the messages sent and gone since the highest one still
+  /// listed use up numbers in between, so the span is wide.
+  static let sentSearchSpan: Int64 = 1_000_000
+
+  /// The outbox messages numbered after `last` that this process recorded sent: those its
+  /// interrupted send sent (no other process records sends in this process's store).
+  func sentHere(after last: Int64) -> [OutboxEntryID] {
+    var found: [OutboxEntryID] = []
+    for raw in (last + 1)...(last + Self.sentSearchSpan) {
+      let id = OutboxEntryID(rawValue: raw)
+      if database.wasSentInThisProcess(id) { found.append(id) }
+    }
+    return found
+  }
+
+  /// Discards a draft unless its message was queued (which deletes the draft), also when the
+  /// task was cancelled. Returns whether it was queued, or `nil` when the store could not say.
+  static func discardUnlessQueued(_ id: DraftID, _ engine: MailEngine) async -> Bool? {
+    await Task {
+      do {
+        guard try await engine.draft(id) != nil else { return true }
+      } catch {
+        return nil
+      }
+      try? await engine.discardDraft(id)
+      return false
+    }.value
+  }
+
+  /// Whether a draft's message was queued (the draft is gone), also when the task was
+  /// cancelled; `nil` when the store could not say.
+  static func isQueued(_ id: DraftID, _ engine: MailEngine) async -> Bool? {
+    await Task {
+      do {
+        return try await engine.draft(id) == nil
+      } catch {
+        return nil
+      }
+    }.value
   }
 
   /// An error of composing, sending, or acting on the outbox or the drafts, explained.
@@ -529,23 +832,62 @@ struct ComposeRun: Sendable {
   }
 
   /// Writes what became of a message sent (or sent again), and returns the exit status.
-  func report(
-    _ result: SendResult, of account: Account?, interrupted: Bool, _ context: CommandContext
-  ) -> Int32 {
-    let report = SendReport(result, account: account, accounts: accounts)
-    let status = interrupted ? ExitStatus.interrupted : report.status
+  func report(_ report: SendReport, _ context: CommandContext) -> Int32 {
     if context.json {
       var info = report.json
-      info.interrupted = interrupted
+      info.interrupted = report.interrupted
       context.printDocument(info)
     } else {
       report.print(context)
-      if interrupted {
-        context.note("Interrupted: the message stays in the outbox; the next sync sends it.")
+    }
+    return report.status
+  }
+}
+
+/// What a send has done so far, for saying what became of it when it is cut short.
+final class SendProgress: Sendable {
+  private struct State {
+    var draft: Draft?
+    var queued: Bool?
+  }
+
+  private let state = Mutex(State())
+
+  /// The draft made (and adjusted) to be sent, once there is one.
+  var draft: Draft? { state.withLock { $0.draft } }
+  /// After a failure: whether the message was queued (its draft gone); `nil` when not known.
+  var queued: Bool? { state.withLock { $0.queued } }
+
+  func made(_ draft: Draft) { state.withLock { $0.draft = draft } }
+
+  func settled(queued: Bool?) { state.withLock { $0.queued = queued } }
+}
+
+/// What the store held before a send, to tell what the send added.
+struct SendSnapshot: Sendable {
+  /// The highest number of an outbox message of any account (0 for none).
+  let lastEntry: Int64
+  /// The account's drafts.
+  let drafts: Set<DraftID>
+
+  init(_ run: ComposeRun, account: AccountID) async throws {
+    var last: Int64 = 0
+    for other in run.accounts {
+      for entry in try await run.engine.outbox(of: other.id) {
+        last = max(last, entry.id.rawValue)
       }
     }
-    return status
+    lastEntry = last
+    drafts = Set(try await run.engine.drafts(of: account).map(\.id))
   }
+}
+
+/// What became of a message whose send was cut short, as far as the store tells.
+struct SendFate: Sendable {
+  var entry: OutboxEntryID?
+  var messageID: String?
+  /// `nil` when it cannot be told.
+  var outcome: SendOutcome?
 }
 
 // MARK: - Reporting a send
@@ -556,35 +898,54 @@ struct SendReport: Sendable {
   enum Result: String, Sendable {
     case sent, queued, waiting, held, mayHaveBeenSent, beingSent, returned
     case leftForSyncingProcess, noLongerInOutbox
+    /// Cut short by SIGINT or SIGTERM after it was queued, and the store cannot tell whether
+    /// it was sent.
+    case unknown
   }
 
   let account: Account?
   let accountID: AccountID?
-  let send: SendResult
+  /// The outbox entry's number, when known (also once it left the outbox).
+  let entryID: OutboxEntryID?
+  /// The Message-ID, when known.
+  let messageID: String?
   let result: Result
   /// The entry as the outbox holds it, while it is there.
   let entry: OutboxEntry?
   /// The draft it came back as.
   let draft: Draft?
+  /// Whether SIGINT or SIGTERM cut the send short.
+  let interrupted: Bool
 
-  /// - Parameter account: The message's account, when the caller knows it; else it is read
-  ///   from the outbox entry or the draft.
-  init(_ send: SendResult, account known: Account?, accounts: [Account]) {
-    self.send = send
+  /// - Parameters:
+  ///   - outcome: What became of it; `nil` when it cannot be told.
+  ///   - account: The message's account, when the caller knows it; else it is read from the
+  ///     outbox entry or the draft.
+  init(
+    entry entryID: OutboxEntryID?, messageID: String?, outcome: SendOutcome?,
+    account known: Account?, accounts: [Account], interrupted: Bool
+  ) {
+    self.entryID = entryID
+    self.messageID = messageID
+    self.interrupted = interrupted
     var entry: OutboxEntry?
     var draft: Draft?
-    switch send.outcome {
-    case .sent: result = .sent
-    case .returned(let returned):
+    switch outcome {
+    case nil: result = .unknown
+    case .sent?: result = .sent
+    case .returned(let returned)?:
       result = .returned
       draft = returned
-    case .noLongerInOutbox: result = .noLongerInOutbox
-    case .leftForSyncingProcess(let found):
+    case .noLongerInOutbox?: result = .noLongerInOutbox
+    case .leftForSyncingProcess(let found)?:
       result = .leftForSyncingProcess
       entry = found
-    case .inOutbox(let found):
+    case .inOutbox(let found)?:
       entry = found
-      result = OutboxText.result(found)
+      // Cut short while the server's answer to the whole message was awaited: it may have
+      // been sent (the next sync records it so).
+      result =
+        interrupted && found.state == .awaitingAnswer ? .mayHaveBeenSent : OutboxText.result(found)
     }
     self.entry = entry
     self.draft = draft
@@ -592,29 +953,59 @@ struct SendReport: Sendable {
     account = accountID.flatMap { id in accounts.first { $0.id == id } } ?? known
   }
 
+  init(_ send: SendResult, account: Account?, accounts: [Account], interrupted: Bool = false) {
+    self.init(
+      entry: send.entry, messageID: send.messageID, outcome: send.outcome, account: account,
+      accounts: accounts, interrupted: interrupted)
+  }
+
+  /// What a send cut short left (``ComposeRun/afterInterrupt(of:_:_:_:keepsDraft:)``).
+  init(_ fate: SendFate, account: Account?, accounts: [Account]) {
+    self.init(
+      entry: fate.entry, messageID: fate.messageID, outcome: fate.outcome, account: account,
+      accounts: accounts, interrupted: true)
+  }
+
   /// 0 when the message was sent or will be (it waits for the network or another process),
   /// 1 when the server refused it for good (returned as a draft), 2 when the user must act
-  /// (sending is held; it may have been sent).
+  /// (sending is held; it may have been sent). Cut short by SIGINT or SIGTERM and not sent
+  /// (or not known to be): 130.
   var status: Int32 {
     switch result {
-    case .sent, .queued, .waiting, .beingSent, .leftForSyncingProcess, .noLongerInOutbox:
-      ExitStatus.success
+    case .queued, .waiting, .beingSent, .leftForSyncingProcess:
+      interrupted ? ExitStatus.interrupted : ExitStatus.success
+    case .sent, .noLongerInOutbox: ExitStatus.success
     case .returned: ExitStatus.failure
     case .held, .mayHaveBeenSent: ExitStatus.needsAttention
+    case .unknown: ExitStatus.interrupted
     }
   }
 
   /// Why it is not sent, explained.
   var error: CLIError? {
     if let failure = draft?.returned?.reason { return OutboxText.error(failure) }
+    if result == .unknown {
+      return CLIError(
+        .interrupted, "Interrupted after it was queued; whether it was sent cannot be told here.")
+    }
     guard let entry else { return nil }
     if let hold = entry.accountHold { return OutboxText.error(hold.failure) }
-    return entry.lastError.map(OutboxText.error)
+    if let failure = entry.lastError { return OutboxText.error(failure) }
+    guard interrupted else { return nil }
+    switch entry.state {
+    case .queued, .sending:
+      return CLIError(.interrupted, "Interrupted before it was sent.")
+    case .awaitingAnswer:
+      return CLIError(
+        .interrupted, "Interrupted while the server's answer to the whole message was awaited.")
+    default:
+      return nil
+    }
   }
 
   var json: JSONOutput.SendInfo {
     JSONOutput.SendInfo(
-      account: accountID?.description, email: account?.emailAddress, messageId: send.messageID,
+      account: accountID?.description, email: account?.emailAddress, messageId: messageID,
       result: result.rawValue,
       entry: entry.map { $0.id.description }, state: entry?.state.rawValue,
       draft: draft.map { $0.id.description },
@@ -628,17 +1019,38 @@ struct SendReport: Sendable {
     let name = AppIdentity.name
     let who: HumanText = "\(account?.emailAddress ?? "Message")"
     let why = error.map { OutboxText.sentence($0.message) } ?? ""
-    let id = entry?.id.description ?? send.entry.description
+    let id = entry?.id.description ?? entryID?.description ?? "?"
     switch result {
     case .sent:
-      context.printLine(who + ": sent \(send.messageID).")
+      var line: HumanText = who + ": sent \(messageID ?? "(outbox message \(id))")."
+      if interrupted {
+        line =
+          line + " The interrupt came after the server had accepted it; a copy for the Sent "
+          + "mailbox not filed yet is filed by a later `\(name) sync`."
+      }
+      context.printLine(line)
+    case .queued where interrupted:
+      context.printLine(
+        who + ": interrupted before it was sent: in the outbox as message \(id), not sent yet; "
+          + "the next `\(name) sync` sends it.", style: .yellow)
     case .queued:
       context.printLine(
         who + ": in the outbox as message \(id), not sent yet; the next `\(name) sync` sends it.")
+    case .beingSent where interrupted:
+      context.printLine(
+        who + ": interrupted while it was being sent, before the server was given the whole "
+          + "message: not sent, in the outbox as message \(id); the next `\(name) sync` sends it "
+          + "(`\(name) outbox list` shows it).", style: .yellow)
     case .beingSent:
       context.printLine(
         who + ": outbox message \(id) is being sent by another \(name) process; "
           + "`\(name) outbox list` shows what becomes of it.")
+    case .unknown:
+      context.printLine(
+        who + ": interrupted after the message was queued, and whether it was sent cannot be "
+          + "told here. Run `\(name) outbox list`: a message still listed there is not sent "
+          + "yet; one no longer listed was sent, and after the next `\(name) sync` it is in the "
+          + "Sent mailbox. Check before sending it again.", style: .red)
     case .waiting:
       var when: HumanText = "the next `\(name) sync` tries again"
       if let retry = entry?.retryAfter {
@@ -653,6 +1065,11 @@ struct SendReport: Sendable {
         who + ": not sent, held in the outbox as message \(id): sending from this account waits "
           + "for you. " + why + " Fix it (`\(name) account set-outgoing \(email)`), then send "
           + "with `\(name) outbox retry --account \(email)`.", style: .red)
+    case .mayHaveBeenSent where entry?.state == .awaitingAnswer:
+      context.printLine(
+        who + ": may have been sent (outbox message \(id)): " + why + " The next `\(name) sync` "
+          + "records it so; then, if it arrived, run `\(name) outbox mark-sent \(id)`; if not, "
+          + "`\(name) outbox send-again \(id)` (it may then arrive twice).", style: .red)
     case .mayHaveBeenSent:
       context.printLine(
         who + ": may have been sent (outbox message \(id)): " + why + " If it arrived, run "
@@ -672,7 +1089,7 @@ struct SendReport: Sendable {
     case .noLongerInOutbox:
       context.printLine(
         who + ": outbox message \(id) left the outbox meanwhile (another \(name) process sent "
-          + "or discarded it); the Sent mailbox shows \(send.messageID) if it was sent.")
+          + "or discarded it); the Sent mailbox shows \(messageID ?? "it") if it was sent.")
     }
   }
 }
@@ -685,10 +1102,11 @@ extension JSONOutput {
     /// its account is not known).
     var account: String?
     var email: String?
-    /// The Message-ID header, with its angle brackets.
-    var messageId: String
+    /// The Message-ID header, with its angle brackets (left out when an interrupted send
+    /// cannot tell it).
+    var messageId: String?
     /// `sent`, `queued`, `waiting`, `held`, `mayHaveBeenSent`, `beingSent`, `returned`,
-    /// `leftForSyncingProcess` or `noLongerInOutbox`.
+    /// `leftForSyncingProcess`, `noLongerInOutbox` or `unknown`.
     var result: String
     /// The outbox entry's id and state, while it is in the outbox.
     var entry: String?

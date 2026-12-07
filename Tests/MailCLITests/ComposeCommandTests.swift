@@ -66,6 +66,18 @@ struct ComposeCommandTests {
     ["--to", ""],
     ["--to", "bob@example.test", "--subject", "Two\nlines"],
     ["--subject", "No recipient"],
+    // Every entry must be one address: none is left out.
+    ["--to", "bob@example.test, carol@example.test dave@example.test"],
+    ["--to", "bob@example.test, Carol Smith"],
+    ["--to", "bob@example.test, Carol <>"],
+    ["--cc", "Friends: carol@example.test, dave@example.test;", "--to", "bob@example.test"],
+    ["--to", "Bob <bob@example.test> carol@example.test"],
+    ["--to", "\"Bob <bob@example.test>"],
+    ["--to", "Bob <bob@example.test"],
+    ["--to", ","],
+    ["--to", "bob@"],
+    ["--to", "@example.test"],
+    ["--bcc", "bob@exa mple.test", "--to", "bob@example.test"],
   ])
   func badRecipientsAndSubjectsAreRefusedBeforeAnythingIsRecorded(arguments: [String])
     async throws
@@ -228,6 +240,124 @@ struct ComposeCommandTests {
     #expect(try await rig.outboxMessages(alice).isEmpty)
   }
 
+  @Test func recipientsAreReadStrictlyAndEachNamedOneGetsTheMessage() async throws {
+    let rig = try await SendingRig()
+    let refused = await rig.run(
+      ["send", "--from", alice, "--to", "bob@example.test, Carol Smith", "--json"], stdin: "x\n")
+    #expect(refused.status == 64)
+    let error = try #require(try json(refused.errors)["error"] as? [String: Any])
+    #expect(error["code"] as? String == "usage")
+    let message = try #require(error["message"] as? String)
+    #expect(message.contains("--to") && message.contains("Carol Smith"), "\(message)")
+
+    // Quoted commas belong to the name; a trailing comma names nobody.
+    let sent = await rig.run(
+      [
+        "send", "--from", alice, "--to", "\"Smith, Carol\" <carol@example.test>, bob@example.test,",
+        "--cc", #""Dave \"D\" Jones" <dave@example.test>"#, "--subject", "Names",
+      ], stdin: "x\n")
+    #expect(sent.status == 0, "\(sent.output)\(sent.errors)")
+    #expect(
+      Set(rig.alice.acceptedSubmissions.last?.envelope.recipients ?? [])
+        == ["carol@example.test", "bob@example.test", "dave@example.test"])
+    let text = try #require(acceptedTexts(rig.alice).last)
+    #expect(text.contains("Smith, Carol"), "\(text)")
+
+    let parsed = try Recipients.parse(
+      ["\"Smith, Carol\" <carol@example.test>, bob@example.test,", "Dave <dave@example.test>"],
+      option: "--to")
+    #expect(
+      parsed.map(\.address) == ["carol@example.test", "bob@example.test", "dave@example.test"])
+    #expect(parsed.map(\.name) == ["Smith, Carol", nil, "Dave"])
+    let escaped = try Recipients.parse([#""Dave \"D\" Jones" <dave@example.test>"#], option: "--cc")
+    #expect(escaped.first?.name == "Dave \"D\" Jones")
+  }
+
+  @Test func textThatIsNotUTF8IsRefusedBeforeAnythingIsRecorded() async throws {
+    let rig = try await SendingRig()
+    let result = await rig.harness.run(
+      ["send", "--from", alice, "--to", bob, "--subject", "Bytes", "--json"],
+      stdinBytes: Data([0x48, 0x69, 0xFF, 0xFE, 0x0A]))
+    #expect(result.status == 64, "\(result.output)\(result.errors)")
+    #expect(try errorCode(result) == "usage")
+    #expect(result.errors.contains("standard input is not UTF-8"), "\(result.errors)")
+
+    let body = rig.harness.directory.appendingPathComponent("latin1.txt")
+    try Data([0x63, 0x61, 0x66, 0xE9, 0x0A]).write(to: body)
+    let file = await rig.send(extra: ["--body-file", body.path])
+    #expect(file.status == 64, "\(file.output)\(file.errors)")
+
+    #expect(rig.alice.submissions.isEmpty)
+    #expect(try await rig.outboxMessages(alice).isEmpty)
+    #expect(try await rig.drafts(alice).isEmpty)
+
+    // Bytes that are UTF-8 are sent as they are.
+    let good = await rig.harness.run(
+      ["send", "--from", alice, "--to", bob, "--subject", "Bytes"],
+      stdinBytes: Data("Grüße.\n".utf8))
+    #expect(good.status == 0, "\(good.errors)")
+    #expect(rig.alice.acceptedSubmissions.count == 1)
+  }
+
+  // MARK: Interrupted
+
+  /// A context and a compose run of the rig's data directory, to call the run directly.
+  private func composeRun(_ rig: SendingRig) async throws -> (ComposeRun, CommandContext) {
+    let context = CommandContext(
+      environment: rig.harness.environment(output: CapturedOutput(), errors: CapturedOutput()),
+      global: try GlobalOptions.parse(["--data-dir", rig.harness.dataDirectory.path]))
+    return (try await ComposeRun.prepare(context), context)
+  }
+
+  @Test func anInterruptBeforeTheMessageIsQueuedLeavesNothing() async throws {
+    let rig = try await SendingRig()
+    let (run, context) = try await composeRun(rig)
+    let account = try #require(run.accounts.first { $0.emailAddress == alice })
+    let engine = run.engine
+    let harness = rig.harness
+    let id = account.id
+    let to = EmailAddress(address: bob)
+
+    await #expect {
+      _ = try await run.composing(account, attaching: [], context) {
+        try await engine.createDraft(
+          for: id, to: [to], cc: [], bcc: [], subject: "Cut", text: "Cut short.")
+      } adjust: { _ in
+        // The interrupt comes while the draft is made, before it is queued.
+        harness.interrupt()
+        while !Task.isCancelled { await Task.yield() }
+        throw CancellationError()
+      }
+    } throws: { error in
+      guard let error = error as? CLIError else { return false }
+      return error.code == .interrupted
+        && error.message.raw.contains("before the message was queued: nothing was sent")
+    }
+    #expect(try await rig.drafts(alice).isEmpty)
+    #expect(try await rig.outboxMessages(alice).isEmpty)
+    #expect(rig.alice.submissions.isEmpty)
+  }
+
+  @Test func aStepThatFailsAfterTheDraftIsMadeLeavesNoDraft() async throws {
+    let rig = try await SendingRig()
+    let (run, context) = try await composeRun(rig)
+    let account = try #require(run.accounts.first { $0.emailAddress == alice })
+    let engine = run.engine
+    let original = try #require(ShowCommand.reference(try await rig.messageID(alice)))
+
+    await #expect {
+      _ = try await run.composing(account, attaching: [], context) {
+        try await engine.createReply(to: original)
+      } adjust: { _ in
+        throw CLIError(.failed, "The step failed.")
+      }
+    } throws: { error in
+      (error as? CLIError)?.code == .failed
+    }
+    #expect(try await rig.drafts(alice).isEmpty)
+    #expect(rig.alice.submissions.isEmpty)
+  }
+
   @Test func anInterruptedSendLeavesTheMessageInTheOutbox() async throws {
     let rig = try await SendingRig()
     rig.alice.hangNext(.submit)
@@ -236,24 +366,82 @@ struct ComposeCommandTests {
     rig.harness.interrupt()
     let result = await running.value
 
+    // Cut short before the server was given the whole message: not sent, and said so.
     #expect(result.status == 130, "\(result.output)\(result.errors)")
-    #expect(try errorCode(result) == "interrupted")
-    #expect(result.errors.contains("outbox list"), "\(result.errors)")
+    let document = try json(result.output)
+    #expect(document["result"] as? String == "beingSent", "\(document)")
+    #expect(document["state"] as? String == "sending")
+    #expect(document["interrupted"] as? Bool == true)
+    #expect((document["error"] as? [String: Any])?["code"] as? String == "interrupted")
+    let entry = try #require(document["entry"] as? String)
     let left = try await rig.outboxMessages(alice)
     #expect(left.map { $0["state"] as? String } == ["sending"])
+    #expect(left.first?["id"] as? String == entry)
     #expect(rig.alice.acceptedSubmissions.isEmpty)
     // Until a sync settles it, it cannot be sent again or discarded.
-    let entry = try #require(left.first?["id"] as? String)
     for action in ["send-again", "discard"] {
       let refused = await rig.run(["outbox", action, entry, "--json"])
       #expect(refused.status == 1, "\(action)")
       #expect(try errorCode(refused) == "notAllowed", "\(action)")
     }
 
-    // The next sync sends it.
+    // In words.
+    rig.alice.hangNext(.submit)
+    let words = Task {
+      await rig.run(["send", "--from", alice, "--to", bob, "--subject", "Two"], stdin: "x\n")
+    }
+    await rig.alice.waitForHangingCalls(1)
+    rig.harness.interrupt()
+    let text = await words.value
+    #expect(text.status == 130)
+    // (The first message, settled, is tried first: this one is cut short while it waits.)
+    #expect(text.output.contains("in the outbox as message"), "\(text.output)")
+    #expect(text.output.contains("not sent"), "\(text.output)")
+
+    // The next sync sends them.
     let sync = await rig.run(["sync"])
     #expect(sync.status == 0, "\(sync.errors)")
+    #expect(rig.alice.acceptedSubmissions.count == 2)
+    #expect(try await rig.outboxMessages(alice).isEmpty)
+  }
+
+  @Test func anInterruptAfterTheServerAcceptedTheMessageSaysItWasSent() async throws {
+    let rig = try await SendingRig()
+    rig.alice.hangNext(.appendMessage)
+    let running = Task { await rig.send() }
+    await rig.alice.waitForHangingCalls(1)
+    rig.harness.interrupt()
+    let result = await running.value
+
+    #expect(result.status == 0, "\(result.output)\(result.errors)")
+    let document = try json(result.output)
+    #expect(document["result"] as? String == "sent", "\(document)")
+    #expect(document["interrupted"] as? Bool == true)
+    #expect(document["error"] == nil)
     #expect(rig.alice.acceptedSubmissions.count == 1)
+    #expect(try await rig.outboxMessages(alice).isEmpty)
+
+    // In words: sent, and nothing suggests it was not.
+    rig.alice.hangNext(.appendMessage)
+    let words = Task {
+      await rig.run(["send", "--from", alice, "--to", bob, "--subject", "Two"], stdin: "x\n")
+    }
+    await rig.alice.waitForHangingCalls(1)
+    rig.harness.interrupt()
+    let text = await words.value
+    #expect(text.status == 0, "\(text.output)\(text.errors)")
+    #expect(text.output.hasPrefix("alice@example.test: sent"), "\(text.output)")
+    #expect(!text.output.contains("not sent") && !text.errors.contains("not sent"))
+    #expect(rig.alice.acceptedSubmissions.count == 2)
+
+    // Syncs file the Sent copies (the first looks for those whose append was cut short, a
+    // later one appends them), once each, and send nothing again.
+    for _ in 0..<3 {
+      let sync = await rig.run(["sync"])
+      #expect(sync.status == 0, "\(sync.errors)")
+    }
+    #expect(rig.count(rig.alice) == 2)
+    #expect(rig.alice.acceptedSubmissions.count == 2)
     #expect(try await rig.outboxMessages(alice).isEmpty)
   }
 
@@ -282,6 +470,39 @@ struct ComposeCommandTests {
     #expect(rig.bob.submissions.isEmpty)
     #expect(try await rig.drafts(alice).isEmpty)
     #expect(rig.count(rig.alice) == 2)
+  }
+
+  @Test func aReplyWithNoRecipientAsksForOneAndLeavesNoDraft() async throws {
+    let rig = try await SendingRig()
+    let message = """
+      From: undisclosed\r
+      To: alice@example.test\r
+      Subject: No sender\r
+      Date: Thu, 28 May 2026 08:02:00 +0000\r
+      Message-ID: <\(UUID().uuidString)@example.test>\r
+      Content-Type: text/plain; charset=utf-8\r
+      \r
+      Who sent this?\r
+
+      """
+    rig.alice.append(header("No sender", minute: 2), body: Data(message.utf8), to: "INBOX")
+    let sync = await rig.run(["sync"])
+    try #require(sync.status == 0, "\(sync.errors)")
+    let id = try await rig.messageID(alice, subject: "No sender")
+
+    let reply = await rig.run(["reply", id, "--json"], stdin: "Thanks.\n")
+    #expect(reply.status == 64, "\(reply.output)\(reply.errors)")
+    #expect(try errorCode(reply) == "noRecipients")
+    #expect(reply.errors.contains("--to"), "\(reply.errors)")
+    #expect(try await rig.drafts(alice).isEmpty)
+    #expect(try await rig.outboxMessages(alice).isEmpty)
+    #expect(rig.alice.submissions.isEmpty)
+
+    // With one it is sent.
+    let given = await rig.run(["reply", id, "--to", "carol@example.test"], stdin: "Thanks.\n")
+    #expect(given.status == 0, "\(given.errors)")
+    #expect(rig.alice.acceptedSubmissions.last?.envelope.recipients == ["carol@example.test"])
+    #expect(try await rig.drafts(alice).isEmpty)
   }
 
   @Test func aForwardNeedsARecipientAndTakesAttachments() async throws {

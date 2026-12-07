@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailProviderTestSupport
+import MailStore
 import Testing
 
 @testable import MailCLI
@@ -218,6 +219,54 @@ struct OutboxCommandTests {
     #expect(try errorCode(gone) == "notFound")
   }
 
+  @Test func aReturnedMessageThatCannotBeReadNeverHidesItsDraft() async throws {
+    let rig = try await SendingRig()
+    let draft = try await returned(rig)
+    // The message as it was written is lost.
+    let files = FileManager.default.enumerator(
+      at: rig.harness.dataDirectory, includingPropertiesForKeys: nil)
+    var removed = 0
+    while let file = files?.nextObject() as? URL {
+      guard file.pathExtension == "outgoing" else { continue }
+      try FileManager.default.removeItem(at: file)
+      removed += 1
+    }
+    try #require(removed > 0)
+
+    let status = await rig.run(["status", "--json"])
+    #expect(status.status == 0, "\(status.errors)")
+    #expect((try await rig.statusOutbox(alice)["returned"] as? [Any])?.count == 1)
+    let statusText = await rig.run(["status"])
+    #expect(statusText.status == 0, "\(statusText.errors)")
+    #expect(statusText.output.contains("1 returned as a draft"), "\(statusText.output)")
+
+    let listed = try #require(try await rig.drafts(alice).first)
+    #expect(listed["id"] as? String == draft)
+    #expect(listed["subject"] as? String == "Hello")
+    #expect(
+      (listed["to"] as? [[String: Any]])?.first?["address"] as? String == "nosuch@example.test")
+    #expect(listed["returned"] != nil)
+    let listText = await rig.run(["drafts", "list"])
+    #expect(listText.status == 0, "\(listText.errors)")
+    #expect(listText.output.contains(draft))
+
+    let shown = await rig.run(["drafts", "show", draft, "--json"])
+    #expect(shown.status == 1, "\(shown.output)\(shown.errors)")
+    let info = try #require(try json(shown.output)["draft"] as? [String: Any])
+    #expect(info["messageUnreadable"] as? Bool == true)
+    #expect(info["subject"] as? String == "Hello")
+    #expect(info["text"] == nil)
+    let shownText = await rig.run(["drafts", "show", draft])
+    #expect(shownText.status == 1)
+    #expect(shownText.output.contains("Refused:  nosuch@example.test"), "\(shownText.output)")
+    #expect(shownText.output.contains("cannot be read"), "\(shownText.output)")
+
+    // It can still be discarded.
+    let discarded = await rig.run(["drafts", "discard", draft])
+    #expect(discarded.status == 0, "\(discarded.errors)")
+    #expect(try await rig.drafts(alice).isEmpty)
+  }
+
   @Test func aDraftIsSent() async throws {
     let rig = try await SendingRig()
     let entry = try await waiting(rig)
@@ -291,6 +340,38 @@ struct OutboxCommandTests {
     #expect(rig.alice.acceptedSubmissions.count == 1)
     #expect(try await rig.outboxMessages(alice).isEmpty)
     #expect(try await rig.statusOutbox(alice)["hold"] == nil)
+  }
+
+  @Test func whileAnotherProcessSyncsRetryReleasesTheHoldThatSyncCannot() async throws {
+    let rig = try await SendingRig()
+    let entry = try await held(rig)
+    let lock = try DataDirectoryLock(directory: rig.harness.dataDirectory)
+
+    // Another process holds the data directory: `sync --account` fails at once with `busy`,
+    // and the hold stays.
+    let sync = await rig.run(["sync", "--account", alice, "--json"])
+    #expect(sync.status != 0)
+    #expect(try errorCode(sync) == "busy", "\(sync.errors)")
+    #expect(try await rig.statusOutbox(alice)["hold"] != nil)
+
+    // `outbox retry --account` releases it, and leaves the message to the syncing process.
+    let running = Task { await rig.run(["outbox", "retry", "--account", alice, "--json"]) }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let retry = await running.value
+    #expect(retry.status == 0, "\(retry.output)\(retry.errors)")
+    let messages = try #require(try json(retry.output)["messages"] as? [[String: Any]])
+    #expect(messages.map { $0["result"] as? String } == ["leftForSyncingProcess"])
+    #expect(messages.first?["entry"] as? String == entry)
+    #expect(try await rig.statusOutbox(alice)["hold"] == nil)
+    #expect(rig.alice.submissions.count == 1)
+
+    // Once the other process is done, a sync sends it.
+    lock.release()
+    let next = await rig.run(["sync"])
+    #expect(next.status == 0, "\(next.errors)")
+    #expect(rig.alice.acceptedSubmissions.count == 1)
+    #expect(try await rig.outboxMessages(alice).isEmpty)
   }
 
   @Test func retryReleasesTheHoldOfTheAccountItNames() async throws {

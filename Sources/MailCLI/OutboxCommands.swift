@@ -119,12 +119,25 @@ struct OutboxSendAgainCommand: RunnableCommand {
   func execute(_ context: CommandContext) async throws -> Int32 {
     guard let id = entryID(id) else { throw CLIError.usage("No id.") }
     let run = try await ComposeRun.prepare(context)
-    let account = try await run.engine.outboxEntry(id).flatMap { run.account($0.accountID) }
+    let found = try await run.engine.outboxEntry(id)
+    let account = found.flatMap { run.account($0.accountID) }
     let engine = run.engine
-    let (result, interrupted) = try await run.sending(account, context) {
-      try await engine.sendAgain(id)
+    do {
+      let (result, interrupted) = try await Cancellable.run(context) {
+        try await engine.sendAgain(id)
+      }
+      return run.report(
+        SendReport(result, account: account, accounts: run.accounts, interrupted: interrupted),
+        context)
+    } catch let error as CLIError where error.code == .interrupted {
+      // What the store holds for it now: it may have been sent before the interrupt came.
+      guard let found, let account else { throw error }
+      let fate = await run.fate(
+        of: id, messageID: found.message.messageIDHeader, account: account.id)
+      return run.report(SendReport(fate, account: account, accounts: run.accounts), context)
+    } catch {
+      throw run.explain(error, account: account)
     }
-    return run.report(result, of: account, interrupted: interrupted, context)
   }
 }
 
@@ -296,34 +309,53 @@ struct OutboxRetryCommand: RunnableCommand {
       guard held || entries.contains(where: { $0.state.isUnsent && $0.state != .mayHaveBeenSent })
       else { continue }
       let id = account.id
-      let (outcomes, cut) = try await run.sending(account, context) {
-        try await engine.retrySending(of: id)
-      }
-      interrupted = interrupted || cut
-      for entry in entries where entry.state.isUnsent {
-        guard let outcome = outcomes[entry.id] else { continue }
-        reports.append(
-          SendReport(
-            SendResult(entry: entry.id, messageID: entry.message.messageIDHeader, outcome: outcome),
-            account: account, accounts: run.accounts))
+      do {
+        let (outcomes, cut) = try await Cancellable.run(context) {
+          try await engine.retrySending(of: id)
+        }
+        interrupted = interrupted || cut
+        for entry in entries where entry.state.isUnsent {
+          guard let outcome = outcomes[entry.id] else { continue }
+          reports.append(
+            SendReport(
+              SendResult(
+                entry: entry.id, messageID: entry.message.messageIDHeader, outcome: outcome),
+              account: account, accounts: run.accounts, interrupted: cut))
+        }
+      } catch let error as CLIError where error.code == .interrupted {
+        // What the store holds now for each message the retry may have tried: some may have
+        // been sent before the interrupt came.
+        interrupted = true
+        for entry in entries where entry.state.isUnsent && entry.state != .mayHaveBeenSent {
+          let fate = await run.fate(
+            of: entry.id, messageID: entry.message.messageIDHeader, account: account.id)
+          reports.append(SendReport(fate, account: account, accounts: run.accounts))
+        }
+      } catch {
+        throw run.explain(error, account: account)
       }
       if interrupted { break }
     }
-    let status =
-      interrupted
-      ? ExitStatus.interrupted
-      : reports.map(\.status).max { SendReport.rank($0) < SendReport.rank($1) }
-        ?? ExitStatus.success
+    // The worst outcome; cut short by SIGINT or SIGTERM, 130 unless a message needs more
+    // (it may have been sent, or it came back).
+    var status =
+      reports.map(\.status).max { SendReport.rank($0) < SendReport.rank($1) }
+      ?? ExitStatus.success
+    if interrupted && SendReport.rank(status) < SendReport.rank(ExitStatus.interrupted) {
+      status = ExitStatus.interrupted
+    }
     if context.json {
       context.printDocument(Document(messages: reports.map(\.json), interrupted: interrupted))
       return status
     }
-    if reports.isEmpty {
+    if reports.isEmpty && !interrupted {
       context.printLine("Nothing to send.")
     }
     for report in reports { report.print(context) }
     if interrupted {
-      context.note("Interrupted: what was not sent stays in the outbox; the next sync sends it.")
+      context.note(
+        "Interrupted: the lines above say what became of each message tried; the outboxes not "
+          + "tried yet stay as they were (`\(AppIdentity.name) outbox list`).")
     }
     return status
   }
@@ -482,7 +514,7 @@ struct DraftsListCommand: RunnableCommand {
     for account in accounts {
       var infos: [JSONOutput.DraftInfo] = []
       for draft in try await engine.drafts(of: account.id) {
-        infos.append(try await JSONOutput.DraftInfo(draft, engine))
+        infos.append(JSONOutput.DraftInfo(draft))
       }
       groups.append(AccountDrafts(account: JSONOutput.AccountInfo(account), drafts: infos))
     }
@@ -545,14 +577,15 @@ struct DraftsShowCommand: RunnableCommand {
     let (draft, account) = try await run.existingDraft(id)
     let info: JSONOutput.DraftInfo
     do {
-      info = try await JSONOutput.DraftInfo(draft, run.engine, withText: true)
+      info = try await JSONOutput.DraftInfo(showing: draft, run.engine)
     } catch {
       throw run.explain(error, account: account)
     }
+    let status = info.messageUnreadable == true ? ExitStatus.failure : ExitStatus.success
     if context.json {
       context.printDocument(
         Document(account: account.id.description, email: account.emailAddress, draft: info))
-      return ExitStatus.success
+      return status
     }
     context.printLine("Draft:    \(info.id) (\(info.kind)) of \(account.emailAddress)")
     for (label, list) in [("To:      ", info.to), ("Cc:      ", info.cc), ("Bcc:     ", info.bcc)]
@@ -572,10 +605,18 @@ struct DraftsShowCommand: RunnableCommand {
         context.printLine("Refused:  \(address)", style: .red)
       }
     }
-    for attachment in info.attachments {
+    for attachment in info.attachments ?? [] {
       context.printLine(
         "Attached: \(attachment.name) (\(attachment.mediaType), "
           + "\(BodyText.size(attachment.size)))")
+    }
+    if info.messageUnreadable == true {
+      context.printLine()
+      context.printLine(
+        "The message as it was written cannot be read: its text and attachments are not shown, "
+          + "and it cannot be sent again. Discard it with "
+          + "`\(AppIdentity.name) drafts discard \(info.id)` and send anew.", style: .red)
+      return status
     }
     context.printLine()
     context.printLine("\(lines: info.text ?? "")")
@@ -610,12 +651,8 @@ struct DraftsSendCommand: RunnableCommand {
   func execute(_ context: CommandContext) async throws -> Int32 {
     guard let id = draftID(id) else { throw CLIError.usage("No id.") }
     let run = try await ComposeRun.prepare(context)
-    let (_, account) = try await run.existingDraft(id)
-    let engine = run.engine
-    let (result, interrupted) = try await run.sending(account, context) {
-      try await engine.sendDraft(id)
-    }
-    return run.report(result, of: account, interrupted: interrupted, context)
+    let (draft, account) = try await run.existingDraft(id)
+    return try await run.sendingDraft(draft, of: account, context)
   }
 }
 
@@ -827,12 +864,14 @@ enum OutboxText {
 }
 
 extension SendReport {
-  /// How bad an exit status is, to report the worst of several.
+  /// How bad an exit status is, to report the worst of several: a message cut short and not
+  /// sent counts less than one that needs the user (held, may have been sent) or came back.
   static func rank(_ status: Int32) -> Int {
     switch status {
     case ExitStatus.success: 0
-    case ExitStatus.needsAttention: 1
-    default: 2
+    case ExitStatus.interrupted: 1
+    case ExitStatus.needsAttention: 2
+    default: 3
     }
   }
 }
@@ -956,33 +995,34 @@ extension JSONOutput {
     var to: [Address]
     var cc: [Address]
     var bcc: [Address]
-    var attachments: [DraftAttachmentInfo]
+    /// Left out for a message that came back unsent, except with `drafts show`: its
+    /// attachments are in the message as it was written, which only `drafts show` reads.
+    var attachments: [DraftAttachmentInfo]?
     var createdAt: Date
     var savedAt: Date
     var returned: Returned?
     /// With `drafts show`: the text.
     var text: String?
+    /// With `drafts show`: `true` when the message that came back cannot be read (its text and
+    /// attachments are not shown).
+    var messageUnreadable: Bool?
 
-    init(_ draft: Draft, _ engine: MailEngine, withText: Bool = false) async throws {
-      var content = draft.content
-      var attachments = draft.attachments.map {
-        DraftAttachmentInfo(name: $0.name, mediaType: $0.mediaType, size: $0.file.size)
-      }
-      if draft.returned?.file != nil,
-        let held = try await engine.returnedMessageContent(of: draft.id)
-      {
-        content = held.content
-        attachments = held.attachments.map {
-          DraftAttachmentInfo(name: $0.name, mediaType: $0.mediaType, size: $0.size)
-        }
-      }
+    /// A draft as the store lists it, without reading the message of one that came back
+    /// (`drafts list`, `status`): a message that cannot be read never hides its draft.
+    init(_ draft: Draft) {
+      let content = draft.content
       id = draft.id.description
       kind = content.kind.rawValue
       subject = content.subject
       to = content.to.map(Address.init)
       cc = content.cc.map(Address.init)
       bcc = content.bcc.map(Address.init)
-      self.attachments = attachments
+      attachments =
+        draft.returned?.file != nil
+        ? nil
+        : draft.attachments.map {
+          DraftAttachmentInfo(name: $0.name, mediaType: $0.mediaType, size: $0.file.size)
+        }
       createdAt = draft.createdAt
       savedAt = draft.updatedAt
       returned = draft.returned.map {
@@ -990,7 +1030,34 @@ extension JSONOutput {
           error: ErrorInfo(OutboxText.error($0.reason)), refusedAddress: $0.reason.address,
           returnedAt: $0.returnedAt)
       }
-      text = withText ? content.text : nil
+    }
+
+    /// A draft with its text and attachments (`drafts show`): those of a message that came
+    /// back are read from the message as it was written. When it cannot be read, the draft
+    /// is still shown as the store lists it, with ``messageUnreadable`` set.
+    init(showing draft: Draft, _ engine: MailEngine) async throws {
+      self.init(draft)
+      guard draft.returned?.file != nil else {
+        text = draft.content.text
+        return
+      }
+      do {
+        guard let held = try await engine.returnedMessageContent(of: draft.id) else {
+          text = draft.content.text
+          return
+        }
+        let content = held.content
+        subject = content.subject
+        to = content.to.map(Address.init)
+        cc = content.cc.map(Address.init)
+        bcc = content.bcc.map(Address.init)
+        attachments = held.attachments.map {
+          DraftAttachmentInfo(name: $0.name, mediaType: $0.mediaType, size: $0.size)
+        }
+        text = content.text
+      } catch ComposeError.returnedMessageUnreadable {
+        messageUnreadable = true
+      }
     }
   }
 }

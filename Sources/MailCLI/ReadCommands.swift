@@ -82,11 +82,9 @@ struct StatusCommand: RunnableCommand {
       mayHaveBeenSent = states[OutboxState.mayHaveBeenSent.rawValue] ?? []
       sentCopiesWaiting = states[OutboxState.sentCopyWaiting.rawValue]?.count ?? 0
       keptSentCopies = outbox.keptSentCopies
-      var returned: [JSONOutput.DraftInfo] = []
-      for draft in try await engine.drafts(of: account.id) where draft.returned != nil {
-        returned.append(try await JSONOutput.DraftInfo(draft, engine))
-      }
-      self.returned = returned
+      // As the store lists them: the messages that came back are not read here.
+      returned = try await engine.drafts(of: account.id).filter { $0.returned != nil }.map(
+        JSONOutput.DraftInfo.init)
     }
 
     var isEmpty: Bool {
