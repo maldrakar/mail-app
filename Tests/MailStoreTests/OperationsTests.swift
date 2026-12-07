@@ -233,6 +233,62 @@ import Testing
     #expect(try await s.store.pendingOperations(of: s.account.id).count == 3)
   }
 
+  /// After every sync write the pending flag operations are applied again: the query reads the
+  /// queue and looks each message up by its key, so a write to a large mailbox with nothing
+  /// pending costs nothing per message of the mailbox.
+  @Test func reapplyingPendingFlagsReadsTheQueueNotTheMailbox() async throws {
+    let s = try await Self.setUp()
+    let plan = try await s.store.writer.read { db in
+      try Row.fetchAll(
+        db, sql: "EXPLAIN QUERY PLAN \(MailDatabase.pendingFlagsQuery)",
+        arguments: [s.inbox.id.rawValue, s.inbox.id.rawValue]
+      ).map { $0["detail"] as String }
+    }
+    // The queue is the outer loop; each message is found by its key, never by its mailbox.
+    let pendingOperation = try #require(plan.firstIndex { $0.contains("pendingOperation") })
+    let message = try #require(plan.firstIndex { $0.contains(" message ") })
+    #expect(pendingOperation < message, "\(plan)")
+    #expect(plan[message].contains("INTEGER PRIMARY KEY"), "\(plan)")
+    #expect(!plan.contains { $0.contains("message_") }, "\(plan)")
+
+    // With nothing pending, a sync write leaves the server's flags as they are.
+    try await s.store.writeMessages(
+      [Fixtures.header(uid: 1, flags: .seen), Fixtures.header(uid: 2)], to: s.inbox.id,
+      syncState: MailboxSyncState(uidValidity: 7, uidNext: 5))
+    #expect(try await Self.stored(s.store, s.id(1))?.flags == .seen)
+    #expect(try await Self.stored(s.store, s.id(2))?.flags == [])
+  }
+
+  /// A sync write applies again the pending flags of its mailbox's messages and of the ones a
+  /// pending move took out of it, and only those: another mailbox's are applied again by that
+  /// mailbox's writes.
+  @Test func reapplyingPendingFlagsTakesTheMailboxsMessagesOnly() async throws {
+    let s = try await Self.setUp()
+    let archived = try #require(try await Self.shown(s.store, in: s.archive.id).first)
+    try await s.store.record(.setFlag(.seen, true), on: [s.id(1)])
+    try await s.store.record(.move(to: s.archive.id), on: [s.id(2)])
+    try await s.store.record(.setFlag(.flagged, true), on: [s.id(2)])
+    try await s.store.record(.setFlag(.seen, true), on: [archived])
+    // Rows changed under the queue, as a stale write could leave them.
+    try await s.store.writer.write { db in
+      try db.execute(
+        sql: "UPDATE message SET isSeen = 0, isFlagged = 0 WHERE id IN (?, ?, ?)",
+        arguments: [s.id(1).rawValue, s.id(2).rawValue, archived.rawValue])
+    }
+
+    try await s.store.writeMessages(
+      [Fixtures.header(uid: 3)], to: s.inbox.id,
+      syncState: MailboxSyncState(uidValidity: 7, uidNext: 5))
+    #expect(try await Self.stored(s.store, s.id(1))?.flags == .seen)
+    #expect(try await Self.stored(s.store, s.id(2))?.flags == .flagged)
+    #expect(try await Self.stored(s.store, archived)?.flags == [])
+
+    try await s.store.applyFlagChanges(
+      [FlagChange(uids: [1], operation: .add, flags: .answered)], in: s.archive.id)
+    #expect(try await Self.stored(s.store, archived)?.flags == .seen)
+    #expect(try await s.store.pendingOperations(of: s.account.id).count == 4)
+  }
+
   @Test func removalsKeepPendingChangesOrSettleThem() async throws {
     let s = try await Self.setUp()
     try await s.store.record(.move(to: s.archive.id), on: [s.id(2)])

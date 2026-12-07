@@ -38,7 +38,7 @@ extension MailDatabase {
   /// been delivered.
   func observeOutbox(
     of account: AccountID, scheduling scheduler: some ValueObservationScheduler
-  ) -> AsyncValueObservation<[OutboxEntry]> {
+  ) -> StoreObservation<[OutboxEntry]> {
     observe(scheduling: scheduler) { db in try Self.outboxEntries(of: account, db) }
   }
 
