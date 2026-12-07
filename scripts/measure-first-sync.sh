@@ -19,6 +19,7 @@
 #
 # Options (without any, the steps and printed lines are those above, so runs stay comparable
 # with the recorded baseline):
+#   COUNT and N are decimal numbers; leading zeros are ignored (08 is 8).
 #   --mailboxes N  Spread the COUNT messages over N mailboxes (1-50, default 1) of uneven size:
 #                  INBOX gets half of them, the other N-1 (Sent, then Archive, Lists, ...) share
 #                  the rest in the ratio N-1 : N-2 : ... : 1. Same message shapes, dates spread
@@ -32,13 +33,13 @@
 #                  for on demand or failed).
 #   --json PATH    Also append one JSON object per measured number to PATH (default: the
 #                  environment variable MAIL_MEASURE_OUTPUT; none when both are unset), for
-#                  example {"name":"sync.first.wall","value":5.9,"unit":"s"}; units are s, MB,
-#                  per_s and count. Written only when the whole run succeeded. Names start with
-#                  `sync.`, then `mailboxes.` when N > 1 (those numbers are not comparable with one
-#                  INBOX), then the step: server.messages, server.mailboxes, server.maildir,
-#                  first.wall, first.rate, first.peak_memory, second.wall, second.peak_memory,
-#                  database.size, stored.messages and, with --bodies, bodies.wall, bodies.rate
-#                  (bodies per second), bodies.mb_rate (MB per second, unit per_s),
+#                  example {"name":"sync.c50000.m1.first.wall","value":5.9,"unit":"s"}; units are
+#                  s, MB, MB_per_s, per_s and count. Written only when the whole run succeeded.
+#                  Names are sync.c<COUNT>.m<N>.<step> (runs of another COUNT or N are not
+#                  comparable), the step one of server.messages, server.mailboxes,
+#                  server.maildir, first.wall, first.rate, first.peak_memory, second.wall,
+#                  second.peak_memory, database.size, stored.messages and, with --bodies,
+#                  bodies.wall, bodies.rate (bodies per second), bodies.mb_rate (MB_per_s),
 #                  bodies.peak_memory, bodies.downloaded, bodies.downloaded_size (raw messages, as
 #                  `status` reports them) and bodies.directory (disk use of the bodies directory).
 #                  --bodies changes no header-sync number, so it adds no name part.
@@ -46,6 +47,8 @@
 # Not measured: TLS. The client trusts only the system's certificate authorities and has no way
 # to be told to trust the test server's per-run certificate (see docs/performance.md).
 set -euo pipefail
+# /usr/bin/time and awk follow the locale: decimals with a comma would break the JSON lines.
+export LC_ALL=C
 
 usage() {
   echo "usage: $0 [COUNT] [--mailboxes N] [--bodies] [--json PATH]" >&2
@@ -83,6 +86,8 @@ esac
 case "$MAILBOXES" in
 '' | *[!0-9]*) usage ;;
 esac
+COUNT=$((10#$COUNT))
+MAILBOXES=$((10#$MAILBOXES))
 if [ "$MAILBOXES" -lt 1 ] || [ "$MAILBOXES" -gt 50 ]; then
   echo "$0: --mailboxes must be 1 to 50" >&2
   exit 64
@@ -101,8 +106,7 @@ if [ -n "$JSON_PATH" ]; then
     exit 64
   }
 fi
-PROFILE=sync
-[ "$MAILBOXES" -eq 1 ] || PROFILE=sync.mailboxes
+PROFILE="sync.c$COUNT.m$MAILBOXES"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -253,11 +257,19 @@ printf '%s\n' "$MAIL_TEST_PASSWORD1" | "$CLI" account add --data-dir "$DATA" \
 timed_sync() {
   local label=$1
   shift
+  # A signal between the start and SYNC_PID=$! is held until SYNC_PID is set, so the cleanup
+  # always knows the sync it must stop.
+  INTERRUPTED=""
+  trap 'INTERRUPTED=130' INT
+  trap 'INTERRUPTED=143' TERM
   case "$(uname)" in
   Darwin) /usr/bin/time -l "$CLI" sync --data-dir "$DATA" "$@" >"$WORK/$label.out" 2>"$WORK/$label.time" & ;;
   *) /usr/bin/time -v "$CLI" sync --data-dir "$DATA" "$@" >"$WORK/$label.out" 2>"$WORK/$label.time" & ;;
   esac
   SYNC_PID=$!
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [ -z "$INTERRUPTED" ] || exit "$INTERRUPTED"
   wait "$SYNC_PID" || {
     cat "$WORK/$label.out" "$WORK/$label.time" >&2
     exit 1
@@ -353,7 +365,7 @@ PY
   BODIES_DIR_BYTES=$(($(du -sk "$DATA/MailBodies.noindex" | cut -f1) * 1024))
   metric bodies.wall "$BODIES_SECONDS" s
   metric bodies.rate "$(per_s "$BODIES_STORED" "$BODIES_SECONDS")" per_s
-  metric bodies.mb_rate "$(awk -v b="$BODIES_BYTES" -v s="$BODIES_SECONDS" 'BEGIN {printf "%.2f", (s > 0 ? b / 1048576 / s : 0)}')" per_s
+  metric bodies.mb_rate "$(awk -v b="$BODIES_BYTES" -v s="$BODIES_SECONDS" 'BEGIN {printf "%.2f", (s > 0 ? b / 1048576 / s : 0)}')" MB_per_s
   metric bodies.peak_memory "$(in_mb "$BODIES_PEAK")" MB
   metric bodies.downloaded "$BODIES_STORED" count
   metric bodies.downloaded_size "$(in_mb "$BODIES_BYTES")" MB
