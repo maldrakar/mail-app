@@ -663,10 +663,18 @@ struct MeasurementReport {
     }
   }
 
+  /// The output file could not be created.
+  struct OutputFailed: Error {
+    var path: String
+  }
+
   func append(toFile path: String) throws {
     let data = Data(jsonLines.map { $0 + "\n" }.joined().utf8)
-    if !FileManager.default.fileExists(atPath: path) {
-      FileManager.default.createFile(atPath: path, contents: nil)
+    // `createFile` is not `@discardableResult` in swift-corelibs-foundation.
+    if !FileManager.default.fileExists(atPath: path),
+      !FileManager.default.createFile(atPath: path, contents: nil)
+    {
+      throw OutputFailed(path: path)
     }
     let handle = try FileHandle(forWritingTo: URL(filePath: path))
     defer { try? handle.close() }
