@@ -19,13 +19,31 @@ Run on 2026-12-07 on the same Apple M4 Pro (macOS 27.2.1, 48 GB), Dovecot 2.4.3 
 
 | | Wall time | Rate | Peak memory |
 |---|---|---|---|
-| First sync | 6.9 s | 7,300 messages/s | 54 MB |
+| First sync, before | 6.9 s | 7,300 messages/s | 54 MB |
+| First sync, after | 7.38 s | 6,775 messages/s | 55 MB |
 | Second sync, no changes | 0.16 s | | 31 MB |
-| `sync --bodies`, retention `all` | 2,423 s | 21 bodies/s, 0.02 MB/s | 40 MB |
+| `sync --bodies`, retention `all`, before (2026-12-07) | 2,423 s | 21 bodies/s, 0.02 MB/s | 40 MB |
+| `sync --bodies`, retention `all`, after (2026-12-07) | 152 s | 329 bodies/s, 0.34 MB/s | 41 MB |
 
-Database after the first sync: 51 MB. `verify --deep` matched every mailbox. All 50,000 bodies stored: 52 MB of raw messages, 205 MB of disk in the bodies directory (one small file per body).
+"Before" is the run before the change to the body download described below, "after" the same run with it; the second sync's row is from the run before (after: 0.14 s, 31 MB). Database after the first sync: 51 MB before, 52.4 MB after. The change adds an index of the queued bodies, which gains an entry for every synced header: about 4.6 µs per message in a synthetic measurement, about 3% of a first sync, less than single runs of the first sync vary. `verify --deep` matched every mailbox. All 50,000 bodies stored: 52 MB of raw messages, 205 MB of disk in the bodies directory (one small file per body).
 
-The body download slows down as the mailbox grows: the same profile took 24 s for 5,000 messages (209 bodies/s) and 94 s for 10,000 (107 bodies/s), so its time grows with about the square of the number of bodies. Two causes were measured on stores of synced headers, both still to be confirmed by a profile of a real run: choosing each next body sorts every body still queued (its query's order cannot use an index), about 2.0 ms per body at 5,000 messages and 11.2 ms at 20,000; and recording each stored body reads every message of its mailbox, about 0.84 ms at 5,000 and 6.0 ms at 20,000, a cost that does not shrink as the queue empties. Together they explain roughly 900 s of the 2,423 s; the rest is not explained yet.
+The same profile with fewer messages, `sync --bodies` only (all on 2026-12-07, every run verified):
+
+| Messages | Before | After |
+|---|---|---|
+| 5,000 | 24 s, 209 bodies/s | 5.6 s, 898 bodies/s |
+| 10,000 | 94 s, 107 bodies/s | |
+| 20,000 | 378 s, 53 bodies/s | 46 s, 436 bodies/s (a second run: 39 s, 515 bodies/s) |
+
+Before, the time grew with about the square of the number of bodies. A profile of a real run (20,000 messages) confirmed three causes, each paid once per body and growing with the mailbox or the queue:
+
+- Choosing the next body sorted every body still queued, as the query's order could not use an index. It now reads the newest few queued bodies of each mailbox through an index of the queued bodies, and sorts only those.
+- Recording a stored body read every message of its mailbox to release refused bodies. It now reads only that mailbox's refused bodies, through an index of its own.
+- The unexplained part was the server: the client opened the mailbox again (EXAMINE) before every body, and Dovecot answers that by scanning the whole Maildir directory, a cost that grows with the mailbox. In an isolated test EXAMINE and the fetch took 12 to 14 ms per body in a mailbox of 12,000 messages appended over IMAP, and about 300 ms with 12,000 messages written straight into the Maildir; a second test measured EXAMINE at 171 ms on a freshly written Maildir of 10,000 messages. A body fetch in the mailbox already open now refreshes it with NOOP, which costs Dovecot nothing measurable (0.1 ms per fetch after NOOP in the first test, 0.09 ms for NOOP in the second).
+
+After the change the client's own cost per body stays the same through a run (its query, its record and its file). What still grows is the server's cost of switching mailboxes. The order takes the inbox first and then the newest body of all the other mailboxes, so outside the inbox about 70% of the bodies (with the generated data) are in another mailbox than the one before, and each switch costs Dovecot a scan of that mailbox (about 2 ms per body at 20,000 messages). In the 20,000-message run the inbox's 10,000 bodies came at about 1,400 per second and the other 10,000 at about 350. A trial that took each group's mailboxes one after another instead stored the 20,000 bodies in 13.8 s (1,455 bodies/s); it changes the order, so it was not kept.
+
+Bodies over the size limit and bodies set aside for a retry stay in the index of the queued bodies, so each read of the queue passes over them (23 ms per read with 20,000 such rows among 200,000 messages); with the default limit of 25 MB they are few.
 
 ## How to repeat it
 

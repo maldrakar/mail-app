@@ -22,7 +22,25 @@ enum Schema {
     migrator.registerMigration("v7", migrate: v7)
     migrator.registerMigration("v8", migrate: v8)
     migrator.registerMigration("v9", migrate: v9)
+    migrator.registerMigration("v10", migrate: v10)
     return migrator
+  }
+
+  /// Indexes that keep the cost of each body the background download stores independent of the
+  /// number of messages (0015). Additive: no table or row changes, so existing stores keep
+  /// working, and observations see the same tables.
+  /// - `message_body_queue`: the bodies still wanted of each mailbox, by date: the queue reads
+  ///   the newest of each mailbox from it instead of sorting every queued body.
+  /// - `message_body_refused`: the few bodies set aside after a refusal (`bodyRefused` 1), by
+  ///   mailbox: recording a stored body releases those of its mailbox without reading every
+  ///   message of the mailbox.
+  private static func v10(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        CREATE INDEX message_body_queue ON message(mailboxId, receivedDate)
+          WHERE bodyState = 'notDownloaded' AND bodyFailure IS NULL;
+        CREATE INDEX message_body_refused ON message(mailboxId) WHERE bodyRefused = 1;
+        """)
   }
 
   /// The evidence for a message that may have been sent (0026): what the last look in its

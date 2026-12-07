@@ -248,6 +248,28 @@ extension IMAPConnection {
     return selected
   }
 
+  /// Sends NOOP: the server reports what changed in the selected mailbox since the last command
+  /// (new messages, expunges), so that the session's view of it is current, as after a new
+  /// ``examine(_:)``, without opening it again (which can cost the server a full scan of the
+  /// mailbox).
+  ///
+  /// The selection is forgotten (``selectedMailbox`` `nil`) when the server says the mailbox
+  /// was closed (`CLOSED`) or announces another UIDVALIDITY for it.
+  public func noop() async throws {
+    let validity = selectedMailbox?.uidValidity
+    var lost = false
+    func handle(_ response: Response) {
+      guard case .untagged(.conditionalState(.ok(let text))) = response else { return }
+      switch text.code {
+      case .closed?: lost = true
+      case .uidValidity(let value)? where UInt32(value) != validity: lost = true
+      default: break
+      }
+    }
+    try await run(.noop, name: "NOOP", handle)
+    if lost { selectedMailbox = nil }
+  }
+
   func mailboxName(_ path: String) -> MailboxName {
     if path == "INBOX" { return .inbox }
     if let raw = rawMailboxNames[path] { return MailboxName(raw) }

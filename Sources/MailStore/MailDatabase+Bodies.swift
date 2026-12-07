@@ -157,42 +157,69 @@ extension MailDatabase {
   /// downloaded, not refused, not set aside, inside `window`, not in `excludedMessages`, with
   /// a UID and not removed for good by the user, in a mailbox that was synchronised and is not
   /// in `excludedMailboxes`.
+  ///
+  /// Its cost does not grow with the number of messages (see ``bodyQueueQuery``).
   package func bodyQueue(
     of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
     excludingMessages excludedMessages: Set<MessageID> = [], limit: Int
   ) async throws -> [BodyTarget] {
-    try await writer.read { db in
-      var arguments: StatementArguments = [
-        account.rawValue.uuidString, window.lowerBound, window.sizeLimit, window.nowMillis,
-      ]
-      var exclusion = ""
-      if !excludedMailboxes.isEmpty {
-        exclusion =
-          "AND message.mailboxId NOT IN (\(Array(repeating: "?", count: excludedMailboxes.count).joined(separator: ", ")))"
-        arguments += StatementArguments(excludedMailboxes.map(\.rawValue))
-      }
-      if !excludedMessages.isEmpty {
-        exclusion +=
-          " AND message.id NOT IN (\(Array(repeating: "?", count: excludedMessages.count).joined(separator: ", ")))"
-        arguments += StatementArguments(excludedMessages.map(\.rawValue))
-      }
-      arguments += [max(limit, 0)]
-      return try Row.fetchAll(
-        db,
-        sql: """
-          \(Self.targetSelection)
-          WHERE mailbox.accountId = ? AND message.bodyState = 'notDownloaded'
-            AND message.bodyFailure IS NULL AND message.receivedDate >= ?
-            AND (message.size IS NULL OR message.size <= ?)
-            AND (message.bodyRetryAfter IS NULL OR message.bodyRetryAfter <= ?)
-            AND message.uid IS NOT NULL AND message.isRemoved = 0
-            AND mailbox.uidValidity IS NOT NULL \(exclusion)
-          ORDER BY \(Self.queueOrder)
-          LIMIT ?
-          """,
-        arguments: arguments
-      ).map(Self.target)
+    let query = Self.bodyQueueQuery(
+      of: account, window: window, excludingMailboxes: excludedMailboxes,
+      excludingMessages: excludedMessages, limit: limit)
+    return try await writer.read { db in
+      try Row.fetchAll(db, sql: query.sql, arguments: query.arguments).map(Self.target)
     }
+  }
+
+  /// The statement of ``bodyQueue(of:window:excludingMailboxes:excludingMessages:limit:)``.
+  ///
+  /// The order puts each mailbox's group first, so no index can give it across mailboxes, and
+  /// sorting every queued body made each call cost as much as the queue. Instead, for each
+  /// mailbox of the account (few), the newest `limit` wanted bodies are read from
+  /// `message_body_queue` (the mailbox's bodies still wanted, by date), and only those are
+  /// sorted: the first `limit` of the whole queue are among them. Only rows of that index that
+  /// the window or the set-aside rules skip (a body over the size limit, set aside, without a
+  /// UID, removed) are read in vain, and they are few.
+  static func bodyQueueQuery(
+    of account: AccountID, window: BodyWindow, excludingMailboxes excludedMailboxes: Set<MailboxID>,
+    excludingMessages excludedMessages: Set<MessageID>, limit: Int
+  ) -> (sql: String, arguments: StatementArguments) {
+    func placeholders(_ count: Int) -> String {
+      Array(repeating: "?", count: count).joined(separator: ", ")
+    }
+    let limit = max(limit, 0)
+    var arguments: StatementArguments = [account.rawValue.uuidString]
+    var mailboxExclusion = ""
+    if !excludedMailboxes.isEmpty {
+      mailboxExclusion = "AND mailbox.id NOT IN (\(placeholders(excludedMailboxes.count)))"
+      arguments += StatementArguments(excludedMailboxes.map(\.rawValue))
+    }
+    arguments += [window.lowerBound, window.sizeLimit, window.nowMillis]
+    var messageExclusion = ""
+    if !excludedMessages.isEmpty {
+      messageExclusion = "AND queued.id NOT IN (\(placeholders(excludedMessages.count)))"
+      arguments += StatementArguments(excludedMessages.map(\.rawValue))
+    }
+    arguments += [limit, limit]
+    // `CROSS JOIN` keeps the mailboxes as the outer loop, so each mailbox's subquery runs once.
+    let sql = """
+      SELECT message.id, message.mailboxId, message.uid, message.size, message.receivedDate,
+        message.uidValidity, mailbox.path, mailbox.accountId
+      FROM mailbox CROSS JOIN message
+      WHERE mailbox.accountId = ? AND mailbox.uidValidity IS NOT NULL \(mailboxExclusion)
+        AND message.id IN (
+          SELECT queued.id FROM message AS queued
+          WHERE queued.mailboxId = mailbox.id AND queued.bodyState = 'notDownloaded'
+            AND queued.bodyFailure IS NULL AND queued.receivedDate >= ?
+            AND (queued.size IS NULL OR queued.size <= ?)
+            AND (queued.bodyRetryAfter IS NULL OR queued.bodyRetryAfter <= ?)
+            AND queued.uid IS NOT NULL AND queued.isRemoved = 0 \(messageExclusion)
+          ORDER BY queued.receivedDate DESC, queued.id DESC
+          LIMIT ?)
+      ORDER BY \(Self.queueOrder)
+      LIMIT ?
+      """
+    return (sql, arguments)
   }
 
   /// Counts an account's bodies for the status (see ``BodyCounts``).
@@ -258,16 +285,19 @@ extension MailDatabase {
           """,
         arguments: [size, Rows.millis(downloadedAt), openedAt.map(Rows.millis), message.rawValue])
       guard db.changesCount > 0 else { return false }
-      try db.execute(
-        sql: """
-          UPDATE message SET bodyRefused = 2, bodyRetryAfter = NULL
-          WHERE bodyRefused = 1 AND bodyState = 'notDownloaded'
-            AND mailboxId = (SELECT mailboxId FROM message WHERE id = ?)
-          """,
-        arguments: [message.rawValue])
+      try db.execute(sql: Self.releaseRefusedBodies, arguments: [message.rawValue])
       return true
     }
   }
+
+  /// Releases the refused bodies of the mailbox of the message given as argument (see
+  /// ``recordBodyStored(_:size:downloadedAt:openedAt:)``). It reads only those bodies, through
+  /// `message_body_refused`, not every message of the mailbox.
+  static let releaseRefusedBodies = """
+    UPDATE message SET bodyRefused = 2, bodyRetryAfter = NULL
+    WHERE bodyRefused = 1 AND bodyState = 'notDownloaded'
+      AND mailboxId = (SELECT mailboxId FROM message WHERE id = ?)
+    """
 
   /// Records that the server refused a body on a session that went on. When the body's mailbox
   /// served another body since an earlier refusal of it, the body is given up for good (the
