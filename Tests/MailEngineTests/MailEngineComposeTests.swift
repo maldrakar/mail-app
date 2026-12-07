@@ -80,11 +80,13 @@ struct MailEngineComposeTests {
 
     /// A new engine on the directory, with a database connection of its own.
     func engine() throws -> MailEngine {
-      MailEngine(
+      // No wait for another holder of the directory's lock: it would wait on the manual clock.
+      var policy = SyncPolicy(batchSize: 10)
+      policy.sendLockWait = .zero
+      return MailEngine(
         database: try MailDatabase.open(at: database), credentialStore: credentials,
         providerFactory: accounts.factory(credentials), clock: clock, random: { 0 },
-        policy: SyncPolicy(batchSize: 10), reportBug: { Issue.record("bug: \($0)") },
-        bodiesDirectory: url)
+        policy: policy, reportBug: { Issue.record("bug: \($0)") }, bodiesDirectory: url)
     }
 
     /// Puts the fixtures in both INBOXes, received `age` days ago, and syncs both accounts
@@ -180,7 +182,7 @@ struct MailEngineComposeTests {
   static func entry(_ outcome: SendOutcome) -> OutboxEntry? {
     switch outcome {
     case .inOutbox(let entry), .leftForSyncingProcess(let entry): entry
-    case .sent, .returned: nil
+    case .sent, .returned, .noLongerInOutbox: nil
     }
   }
 
@@ -587,8 +589,8 @@ struct MailEngineComposeTests {
       ])
   }
 
-  /// A returned message sent without being opened first is restored by the send.
-  @Test func aReturnedMessageIsRestoredWhenSentAsItIs() async throws {
+  /// A returned message sent without being opened first is sent as it holds it.
+  @Test func aReturnedMessageIsSentAsItHoldsIt() async throws {
     let rig = Rig()
     defer { rig.remove() }
     try await rig.setUp()
@@ -700,7 +702,7 @@ struct MailEngineComposeTests {
     #expect(back.content.text == "Later.\n")
     #expect(back.content.subject == "Wait")
     #expect(back.attachments.map(\.name) == ["w.bin"])
-    #expect(back.returned?.reason.reason == .noAnswer)
+    #expect(back.returned?.reason.reason == .takenBack)
     #expect(try await engine.outbox(of: rig.bob.id).isEmpty)
     #expect(rig.outgoingFiles(of: rig.bob).count == 1)
   }

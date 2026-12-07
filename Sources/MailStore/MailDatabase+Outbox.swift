@@ -90,18 +90,24 @@ extension MailDatabase {
   /// - Parameters:
   ///   - file: The message as it is sent (no Bcc header).
   ///   - sentCopyFile: The message for the Sent copy, when it differs (a Bcc header).
+  ///   - expected: The draft as it was read to write the message: when the stored one differs
+  ///     (its content, attachments or returned message; saved since by this process or another),
+  ///     nothing is queued or deleted.
   /// - Throws: ``MailStoreError/accountNotFound(_:)``; ``MailStoreError/invalidAction(_:)`` for
   ///   a message without recipients, or a draft or original message of another account;
   ///   ``MailModel/OutgoingMailError/draftNotFound(_:)``;
+  ///   ``MailModel/OutgoingMailError/draftChanged(_:)`` when the draft is not `expected` any more;
   ///   ``MailModel/OutgoingMailError/outgoingFileOfAnotherAccount(name:)`` for a file written
   ///   for another account.
   @discardableResult
   package func queueOutgoing(
     _ message: OutboxMessage, file: OutgoingFile, sentCopyFile: OutgoingFile? = nil,
-    of account: AccountID, replacing draft: DraftID? = nil, at date: Date
+    of account: AccountID, replacing draft: DraftID? = nil, expecting expected: Draft? = nil,
+    at date: Date
   ) async throws -> OutboxEntryID {
+    if let before = queueTestHook.withLock({ $0 }) { try await before() }
     let hook = outboxTestHook.withLock { $0 }
-    return try await writer.write { db in
+    let id = try await writer.write { db in
       let key = account.rawValue.uuidString
       try Self.checkAccount(account, db)
       for file in [file, sentCopyFile].compactMap(\.self) {
@@ -118,6 +124,9 @@ extension MailDatabase {
         else { throw OutgoingMailError.draftNotFound(draft) }
         guard owner == key else {
           throw MailStoreError.invalidAction("a draft is sent from its own account")
+        }
+        if let expected {
+          try Self.checkUnchanged(draft, expected, db)
         }
         try db.execute(sql: "DELETE FROM draft WHERE id = ?", arguments: [draft.rawValue])
       }
@@ -144,6 +153,8 @@ extension MailDatabase {
       try hook?(.queue)
       return id
     }
+    if let committed = outboxCommittedTestHook.withLock({ $0 }) { try await committed(.queue) }
+    return id
   }
 
   /// Begins an attempt: ``MailModel/OutboxState/sending``, saved before anything that could
@@ -306,7 +317,32 @@ extension MailDatabase {
   package func recordSent(_ id: OutboxEntryID, at date: Date, copy: SentCopyDisposition)
     async throws -> MessageID?
   {
-    try await transition(id, .recordSent, from: [.awaitingAnswer, .mayHaveBeenSent]) { db, row in
+    try await recordSent(id, from: [.awaitingAnswer, .mayHaveBeenSent], at: date, copy: copy)
+  }
+
+  /// The user marks a message that may have been sent as sent (it arrived): as
+  /// ``recordSent(_:at:copy:)``, from ``MailModel/OutboxState/mayHaveBeenSent`` only, checked in
+  /// the transaction. Never while an attempt is in flight (``MailModel/OutboxState/sending``,
+  /// ``MailModel/OutboxState/awaitingAnswer``): that attempt's own answer decides.
+  @discardableResult
+  package func markAsSent(_ id: OutboxEntryID, at date: Date, copy: SentCopyDisposition)
+    async throws -> MessageID?
+  {
+    try await recordSent(id, from: [.mayHaveBeenSent], at: date, copy: copy)
+  }
+
+  /// Whether this process recorded the outbox entry as sent (``recordSent(_:at:copy:)``,
+  /// ``markAsSent(_:at:copy:)``): for telling a message sent here from one that left the outbox
+  /// otherwise (discarded, or sent by another process).
+  package func wasSentInThisProcess(_ id: OutboxEntryID) -> Bool {
+    entriesSentHere.withLock { $0.contains(id.rawValue) }
+  }
+
+  private func recordSent(
+    _ id: OutboxEntryID, from allowed: Set<OutboxState>, at date: Date,
+    copy: SentCopyDisposition
+  ) async throws -> MessageID? {
+    let message = try await transition(id, .recordSent, from: allowed) { db, row in
       if copy == .waitForMailbox {
         try db.execute(
           sql: """
@@ -314,10 +350,12 @@ extension MailDatabase {
             WHERE id = ?
             """,
           arguments: [Rows.millis(date), id.rawValue])
-        return nil
+        return MessageID?.none
       }
       return try Self.fileCopy(row, copy, acceptedAt: date, db)
     }
+    entriesSentHere.withLock { _ = $0.insert(id.rawValue) }
+    return message
   }
 
   /// Files the Sent copy of a sent message that waited for a Sent mailbox
@@ -360,31 +398,63 @@ extension MailDatabase {
       id, .returnToDrafts, from: [.queued, .waiting, .sending, .awaitingAnswer]
     ) { db, row in
       try Self.checkEndOfDataRefused(id, row, reason)
-      let fileName: String = row["sentCopyFileName"] ?? row["fileName"]
-      let fileSize: Int64 = row["sentCopyFileSize"] ?? row["fileSize"]
-      try db.execute(
-        sql: """
-          INSERT INTO draft (accountId, kind, originalMessageId, inReplyTo, referencesHeader,
-            toAddresses, ccAddresses, bccAddresses, subject, body, createdAt, updatedAt,
-            returnReason, returnedAt, returnedFileName, returnedFileSize, returnedMessageIdHeader)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
-          """,
-        arguments: [
-          row["accountId"] as String, row["kind"] as String, row["originalMessageId"] as Int64?,
-          row["inReplyTo"] as String?, row["referencesHeader"] as String?,
-          row["toAddresses"] as String?, row["ccAddresses"] as String?,
-          row["bccAddresses"] as String?, row["subject"] as String?, Rows.millis(date),
-          Rows.millis(date), try Rows.encodeFailure(reason), Rows.millis(date), fileName,
-          fileSize, row["messageIdHeader"] as String,
-        ])
-      let draft = DraftID(rawValue: db.lastInsertedRowID)
-      try db.execute(sql: "DELETE FROM outboxEntry WHERE id = ?", arguments: [id.rawValue])
-      return draft
+      return try Self.returnedDraft(id, row, reason, at: date, db)
     }
   }
 
+  /// The user takes a message back from the outbox before it was sent: as
+  /// ``returnToDrafts(_:reason:at:)``, with ``MailModel/SendFailure/Reason/takenBack`` for
+  /// reason, from ``MailModel/OutboxState/queued``, ``MailModel/OutboxState/waiting`` or
+  /// ``MailModel/OutboxState/sending`` only, checked in the transaction. From
+  /// ``MailModel/OutboxState/sending`` the attempt in flight then fails at
+  /// ``markEndOfData(_:)``, before its end of data is written: the message is not sent. Never
+  /// from ``MailModel/OutboxState/awaitingAnswer`` (the end of data may be out: the server may
+  /// accept it) nor ``MailModel/OutboxState/mayHaveBeenSent`` (it may have arrived).
+  ///
+  /// - Returns: The new draft.
+  /// - Throws: ``MailModel/OutgoingMailError/transitionNotAllowed(_:from:_:)`` in any other
+  ///   state; nothing changed.
+  @discardableResult
+  public func takeBackToDrafts(_ id: OutboxEntryID, at date: Date) async throws -> DraftID {
+    try await transition(id, .returnToDrafts, from: [.queued, .waiting, .sending]) { db, row in
+      try Self.returnedDraft(id, row, Self.takenBack, at: date, db)
+    }
+  }
+
+  static let takenBack = SendFailure(
+    reason: .takenBack, message: "Taken back from the outbox before it was sent.")
+
+  /// Makes the draft a returned entry becomes, and deletes the entry.
+  private static func returnedDraft(
+    _ id: OutboxEntryID, _ row: Row, _ reason: SendFailure, at date: Date, _ db: Database
+  ) throws -> DraftID {
+    let fileName: String = row["sentCopyFileName"] ?? row["fileName"]
+    let fileSize: Int64 = row["sentCopyFileSize"] ?? row["fileSize"]
+    try db.execute(
+      sql: """
+        INSERT INTO draft (accountId, kind, originalMessageId, inReplyTo, referencesHeader,
+          toAddresses, ccAddresses, bccAddresses, subject, body, createdAt, updatedAt,
+          returnReason, returnedAt, returnedFileName, returnedFileSize, returnedMessageIdHeader)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
+        """,
+      arguments: [
+        row["accountId"] as String, row["kind"] as String, row["originalMessageId"] as Int64?,
+        row["inReplyTo"] as String?, row["referencesHeader"] as String?,
+        row["toAddresses"] as String?, row["ccAddresses"] as String?,
+        row["bccAddresses"] as String?, row["subject"] as String?, Rows.millis(date),
+        Rows.millis(date), try Rows.encodeFailure(reason), Rows.millis(date), fileName,
+        fileSize, row["messageIdHeader"] as String,
+      ])
+    let draft = DraftID(rawValue: db.lastInsertedRowID)
+    try db.execute(sql: "DELETE FROM outboxEntry WHERE id = ?", arguments: [id.rawValue])
+    return draft
+  }
+
   /// The user discards a message from the outbox: it leaves it, unsent. Not while an attempt
-  /// is in flight. Its files are let go.
+  /// is in flight (``MailModel/OutboxState/sending``, ``MailModel/OutboxState/awaitingAnswer``),
+  /// checked in the transaction; from ``MailModel/OutboxState/queued`` or
+  /// ``MailModel/OutboxState/waiting`` an attempt about to begin then finds no entry and sends
+  /// nothing. Its files are let go.
   public func discardOutboxEntry(_ id: OutboxEntryID) async throws {
     try await transition(
       id, .discard, from: [.queued, .waiting, .mayHaveBeenSent, .sentCopyWaiting]
@@ -449,7 +519,7 @@ extension MailDatabase {
     _ change: @escaping @Sendable (Database, Row) throws -> T
   ) async throws -> T {
     let hook = outboxTestHook.withLock { $0 }
-    return try await writer.write { db in
+    let result = try await writer.write { db in
       guard
         let row = try Row.fetchOne(
           db, sql: "SELECT * FROM outboxEntry WHERE id = ?", arguments: [id.rawValue])
@@ -462,6 +532,8 @@ extension MailDatabase {
       try hook?(transition)
       return result
     }
+    if let committed = outboxCommittedTestHook.withLock({ $0 }) { try await committed(transition) }
+    return result
   }
 
   /// From ``MailModel/OutboxState/awaitingAnswer``, only a refusal of the end of data proves

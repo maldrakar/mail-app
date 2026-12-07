@@ -54,35 +54,57 @@ public enum ComposeError: Error, Hashable, Sendable, CustomStringConvertible {
 
 /// What became of a message right after it was queued (or sent again).
 public enum SendOutcome: Hashable, Sendable {
-  /// The server accepted it. Its Sent copy follows the account's mode
-  /// (``MailEngine/sentCopyMode(of:)``); see the Sent copies kept on this device for one that
-  /// could not be filed.
+  /// The server accepted it (recorded by this engine's store). Its Sent copy follows the
+  /// account's mode (``MailEngine/sentCopyMode(of:)``); see the Sent copies kept on this device
+  /// for one that could not be filed.
   case sent
   /// It came back as a draft, with why (``MailModel/Draft/returned``): an address the server
-  /// refused (``MailModel/SendFailure/address``), the recipient limit, a permanent refusal.
+  /// refused (``MailModel/SendFailure/address``), the recipient limit, a permanent refusal, or
+  /// the user took it back meanwhile (``MailModel/SendFailure/Reason/takenBack``).
   case returned(Draft)
-  /// It is in the outbox, not sent yet: queued for the account's sync in this process
-  /// (``MailModel/OutboxState/queued``), waiting for its next attempt with the last failure
-  /// (``MailModel/OutboxEntry/lastError``, ``MailModel/OutboxEntry/retryAfter``), held with
-  /// the account's sending for the user (``MailModel/OutboxEntry/accountHold``), or one that
-  /// may have been sent (``MailModel/OutboxState/mayHaveBeenSent``), which waits for the user.
+  /// It is in the outbox, not sent yet. The entry tells which case it is:
+  ///
+  /// - Queued for its first attempt (or one about to begin): ``MailModel/OutboxEntry/state``
+  ///   is ``MailModel/OutboxState/queued``, with no ``MailModel/OutboxEntry/lastError``; in a
+  ///   process that syncs the account, its sync sends it now.
+  /// - Waiting for its next attempt after a failure: ``MailModel/OutboxState/waiting``, with
+  ///   ``MailModel/OutboxEntry/lastError`` (why) and ``MailModel/OutboxEntry/retryAfter``
+  ///   (when it is tried again by itself).
+  /// - Held with the account's sending until the user acts (a rejected password, say):
+  ///   ``MailModel/OutboxEntry/accountHold`` is set, whatever the state (``MailModel/SendingHold``
+  ///   says why); ``MailEngine/retrySending(of:)`` releases it.
+  /// - May have been sent: ``MailModel/OutboxState/mayHaveBeenSent``, with the failure in
+  ///   ``MailModel/OutboxEntry/lastError``; never sent again or returned by itself: it waits
+  ///   for ``MailEngine/sendAgain(_:)``, ``MailEngine/markAsSent(_:)`` or
+  ///   ``MailEngine/discardFromOutbox(_:)``.
+  /// - Being sent by another caller's attempt: ``MailModel/OutboxState/sending`` or
+  ///   ``MailModel/OutboxState/awaitingAnswer``; observe ``MailEngine/outboxUpdates(of:)``.
   case inOutbox(OutboxEntry)
   /// Queued only: another process (or another engine of this process) holds the data
   /// directory's lock, so this one may not send. A process that syncs the account sends it
   /// with its next look at the outbox; otherwise the next send or sync of the store does.
   case leftForSyncingProcess(OutboxEntry)
+  /// It left the outbox, but not through this engine's store recording it sent nor as a
+  /// returned draft: another caller discarded it meanwhile (``MailEngine/discardFromOutbox(_:)``),
+  /// or another process sent it. Whether it was sent cannot be told here; the account's Sent
+  /// mailbox shows it if it was (``SendResult/messageID``).
+  case noLongerInOutbox
 }
 
 /// A message queued (or sent again), and what became of it.
 public struct SendResult: Hashable, Sendable {
   /// Its entry in the outbox (gone from it once sent or returned).
   public var entry: OutboxEntryID
+  /// Its Message-ID, as its header holds it (with the angle brackets): how it is found in the
+  /// Sent mailbox and in replies, whatever the outcome.
+  public var messageID: String
   /// What became of it.
   public var outcome: SendOutcome
 
   /// Creates a value.
-  public init(entry: OutboxEntryID, outcome: SendOutcome) {
+  public init(entry: OutboxEntryID, messageID: String, outcome: SendOutcome) {
     self.entry = entry
+    self.messageID = messageID
     self.outcome = outcome
   }
 }
@@ -105,10 +127,14 @@ public struct SendResult: Hashable, Sendable {
 ///    (``ComposeError/tooLarge(size:limit:)`` names both). No limit known: no check here; the
 ///    server's refusal then returns the message as a draft.
 /// 4. Queues it in one transaction of the store with deleting the draft it came from
-///    (``MailStore/MailDatabase/queueOutgoing(_:file:sentCopyFile:of:replacing:at:)``, whose
-///    `replacing` does both): there is never a moment with both the draft and the queued
-///    message, nor with neither. A reply's entry keeps its original and kind, so that the
-///    original is marked answered once it is sent.
+///    (``MailStore/MailDatabase/queueOutgoing(_:file:sentCopyFile:of:replacing:expecting:at:)``,
+///    whose `replacing` does both): there is never a moment with both the draft and the queued
+///    message, nor with neither. The same transaction checks that the draft is still as it was
+///    read in step 1; when it was saved meanwhile (in this process or another), nothing is
+///    queued, and the call starts again from step 1 with the draft as saved (up to three
+///    times, then ``MailModel/OutgoingMailError/draftChanged(_:)``): an edit is never lost
+///    under a send. A reply's entry keeps its original and kind, so that the original is
+///    marked answered once it is sent.
 /// 5. Sends, as the user's actions do (see `MailEngine+Actions.swift`): in a process that syncs
 ///    the account, its sync is asked to send the outbox now
 ///    (``SendOutcome/inOutbox(_:)``, `queued`; observe ``outboxUpdates(of:)``). In a process
@@ -127,29 +153,53 @@ public struct SendResult: Hashable, Sendable {
 extension MailEngine {
   // MARK: Sending
 
-  /// Sends a draft as stored when the call begins (see the extension's documentation). On
-  /// success, the draft is gone: the outbox holds the message. A message the outbox returned
-  /// is restored first (``restoreReturnedMessage(_:)``) and sent as a new message (a new
-  /// Message-ID).
+  /// Sends a draft as stored (see the extension's documentation). On success, the draft is
+  /// gone: the outbox holds the message. A message the outbox returned is sent as it holds it
+  /// (the text and attachments of ``returnedMessageContent(of:)``), as a new message (a new
+  /// Message-ID), without restoring it first.
   ///
   /// - Throws: ``ComposeError/noRecipients``, ``ComposeError/tooLarge(size:limit:)``,
   ///   ``MailContent/MessageWriterError`` (an address that cannot be written, an attachment that
-  ///   cannot be read), ``MailModel/OutgoingMailError/draftNotFound(_:)``; the draft is kept,
-  ///   unchanged. ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the data
-  ///   directory's lock file cannot be used. The store's errors.
+  ///   cannot be read), ``ComposeError/returnedMessageUnreadable(_:)``,
+  ///   ``MailModel/OutgoingMailError/draftNotFound(_:)``,
+  ///   ``MailModel/OutgoingMailError/draftChanged(_:)`` (it kept being saved while it was
+  ///   sent; call again); the draft is kept, unchanged by this call (a returned message stays
+  ///   unrestored). ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the
+  ///   data directory's lock file cannot be used. The store's errors.
   public nonisolated func sendDraft(_ id: DraftID) async throws -> SendResult {
     let storage = try outgoingStorage()
-    var draft = try await existingDraft(id)
-    if draft.returned?.file != nil { draft = try await restoreReturnedMessage(id) }
-    let account = try await storedAccount(draft.accountID)
-    let attachments = draft.attachments.map { attachment in
-      let (type, charset) = Self.splitMediaType(attachment.mediaType)
-      return OutgoingAttachment(
-        source: .file(storage.outgoingFileURL(attachment.file)), fileName: attachment.name,
-        mediaType: type, charset: charset)
+    for attempt in 1...Self.draftReadAttempts {
+      let draft = try await existingDraft(id)
+      let account = try await storedAccount(draft.accountID)
+      let scratch = try ScratchDirectory(in: storage)
+      defer { scratch.remove() }
+      let content: DraftContent
+      let stored: [StoredAttachment]
+      if let file = draft.returned?.file {
+        let returned = try readReturnedMessage(draft, file: file, storage)
+        content = returned.content
+        stored = try returned.decodedAttachments(into: scratch)
+      } else {
+        content = draft.content
+        stored = draft.attachments.map {
+          StoredAttachment(
+            url: storage.outgoingFileURL($0.file), name: $0.name, mediaType: $0.mediaType)
+        }
+      }
+      let attachments = stored.map { attachment in
+        let (type, charset) = Self.splitMediaType(attachment.mediaType)
+        return OutgoingAttachment(
+          source: .file(attachment.url), fileName: attachment.name, mediaType: type,
+          charset: charset)
+      }
+      do {
+        return try await compose(
+          content, attachments: attachments, account: account, replacing: draft, storage)
+      } catch OutgoingMailError.draftChanged(id) where attempt < Self.draftReadAttempts {
+        continue
+      }
     }
-    return try await compose(
-      draft.content, attachments: attachments, account: account, replacing: id, storage)
+    throw OutgoingMailError.draftChanged(id)
   }
 
   /// Composes a new message and sends it as ``sendDraft(_:)`` does, without a draft: for a
@@ -173,10 +223,11 @@ extension MailEngine {
       content, attachments: attachments, account: stored, replacing: nil, storage)
   }
 
-  /// Writes, checks and queues a message, then sends it (the extension's steps).
+  /// Writes, checks and queues a message, then sends it (the extension's steps). With
+  /// `replacing`, the draft as read: queued in place of it only while it is stored as read.
   private nonisolated func compose(
     _ content: DraftContent, attachments: [OutgoingAttachment], account: Account,
-    replacing draft: DraftID?, _ storage: BodyStore
+    replacing draft: Draft?, _ storage: BodyStore
   ) async throws -> SendResult {
     func cleaned(_ list: [EmailAddress]) -> [EmailAddress] {
       list.map {
@@ -200,7 +251,7 @@ extension MailEngine {
       from: identity, to: to, cc: cc, bcc: bcc, subject: content.subject ?? "", date: now,
       inReplyTo: content.inReplyTo.map { [$0] } ?? [], references: content.references,
       text: content.text, attachments: attachments)
-    let scratch = try ScratchDirectory()
+    let scratch = try ScratchDirectory(in: storage)
     defer { scratch.remove() }
     let sentFile = scratch.file("message")
     let written = try MessageWriter().write(message, toFile: sentFile)
@@ -227,7 +278,7 @@ extension MailEngine {
 
   /// Queues a written message (copying its files into the store) and sends it.
   private func queue(
-    _ message: OutboxMessage, files: [URL], of account: AccountID, replacing draft: DraftID?,
+    _ message: OutboxMessage, files: [URL], of account: AccountID, replacing draft: Draft?,
     _ storage: BodyStore
   ) async throws -> SendResult {
     try await lifecycle.run {
@@ -239,7 +290,7 @@ extension MailEngine {
           stored in
           try await database.queueOutgoing(
             message, file: stored[0], sentCopyFile: stored.count > 1 ? stored[1] : nil,
-            of: account, replacing: draft, at: now)
+            of: account, replacing: draft?.id, expecting: draft, at: now)
         }
         return []
       }
@@ -247,14 +298,16 @@ extension MailEngine {
       try? await storage.collectOutgoingFiles(account: account)
       guard let queued else { throw CancellationError() }
       return SendResult(
-        entry: queued,
+        entry: queued, messageID: message.messageIDHeader,
         outcome: try await outcome(
           of: queued, messageID: message.messageIDHeader, account: account,
           delivery: delivery[account]))
     }
   }
 
-  /// What became of an outbox entry, as the store has it now.
+  /// What became of an outbox entry, as the store has it now. An entry gone is
+  /// ``SendOutcome/sent`` only when this engine's store recorded it sent; its draft when it was
+  /// returned; otherwise ``SendOutcome/noLongerInOutbox``.
   private nonisolated func outcome(
     of entry: OutboxEntryID, messageID: String, account: AccountID, delivery: ActionDelivery?
   ) async throws -> SendOutcome {
@@ -263,12 +316,13 @@ extension MailEngine {
       if delivery == .leftForSyncingProcess { return .leftForSyncingProcess(found) }
       return .inOutbox(found)
     }
+    if database.wasSentInThisProcess(entry) { return .sent }
     if let returned = try await database.drafts(of: account).first(where: {
       $0.returned?.messageIDHeader == messageID
     }) {
       return .returned(returned)
     }
-    return .sent
+    return .noLongerInOutbox
   }
 
   /// The envelope's recipients: each address once (``MailContent/MessageResponses/sameAddress(_:_:)``),
@@ -304,6 +358,12 @@ extension MailEngine {
     database.observeOutbox(of: account)
   }
 
+  /// One message of the outbox, as ``outbox(of:)`` lists it, or `nil` when it is not stored
+  /// (sent, returned or discarded).
+  public nonisolated func outboxEntry(_ id: OutboxEntryID) async throws -> OutboxEntry? {
+    try await database.outboxEntry(id)
+  }
+
   /// Sends a message of the outbox again, at the user's request: one that may have been sent
   /// (``MailModel/OutboxState/mayHaveBeenSent``; the user accepts that it may arrive twice) is
   /// queued afresh, its failures forgotten; one that waits for its next attempt is due at
@@ -320,7 +380,7 @@ extension MailEngine {
         return []
       }
       return SendResult(
-        entry: id,
+        entry: id, messageID: entry.message.messageIDHeader,
         outcome: try await outcome(
           of: id, messageID: entry.message.messageIDHeader, account: account,
           delivery: delivery[account]))
@@ -333,10 +393,14 @@ extension MailEngine {
   /// off), and a reply's original is marked answered. The append and the flag go through the
   /// queue of the user's actions and are sent as an action is.
   ///
+  /// Only from ``MailModel/OutboxState/mayHaveBeenSent``, checked in the store's transaction:
+  /// never while an attempt is in flight (``MailModel/OutboxState/sending``,
+  /// ``MailModel/OutboxState/awaitingAnswer``), whose own answer decides.
+  ///
   /// - Returns: What became of the queue's operations (the append, the flag).
   /// - Throws: ``MailModel/OutgoingMailError/outboxEntryNotFound(_:)``;
   ///   ``MailModel/OutgoingMailError/transitionNotAllowed(_:from:_:)`` for a message that is
-  ///   not ``MailModel/OutboxState/mayHaveBeenSent``.
+  ///   not ``MailModel/OutboxState/mayHaveBeenSent``; nothing changed.
   @discardableResult
   public func markAsSent(_ id: OutboxEntryID) async throws -> ActionDelivery {
     let entry = try await existingEntry(id)
@@ -350,7 +414,7 @@ extension MailEngine {
         case .append: copy = settings.sentMailbox.map { .append(to: $0) } ?? .waitForMailbox
         case .providerFiles, .none: copy = .none
         }
-        _ = try await database.recordSent(id, at: clock.now, copy: copy)
+        _ = try await database.markAsSent(id, at: clock.now, copy: copy)
         guard entry.message.kind == .reply || entry.message.kind == .replyAll,
           let original = entry.message.originalMessage
         else { return [] }
@@ -363,11 +427,16 @@ extension MailEngine {
   }
 
   /// Discards a message from the outbox, unsent (or, for one that waits for a Sent mailbox,
-  /// without its Sent copy). Not while it is being sent.
+  /// without its Sent copy). Not while it is being sent: from
+  /// ``MailModel/OutboxState/sending`` and ``MailModel/OutboxState/awaitingAnswer`` the store's
+  /// transaction refuses it, and the attempt's own answer decides (sent, waiting, returned, or
+  /// may have been sent, which can then be discarded). From ``MailModel/OutboxState/queued``
+  /// or ``MailModel/OutboxState/waiting`` the entry is gone at once, and an attempt about to
+  /// begin finds nothing to send.
   ///
   /// - Throws: ``MailModel/OutgoingMailError/outboxEntryNotFound(_:)``;
   ///   ``MailModel/OutgoingMailError/transitionNotAllowed(_:from:_:)`` while an attempt is in
-  ///   flight.
+  ///   flight; nothing changed.
   public nonisolated func discardFromOutbox(_ id: OutboxEntryID) async throws {
     let storage = try outgoingStorage()
     let entry = try await existingEntry(id)
@@ -377,23 +446,23 @@ extension MailEngine {
 
   /// Takes a message back from the outbox into the drafts, unsent, with its text and
   /// attachments (``restoreReturnedMessage(_:)``), for the user to change and send again. Its
-  /// reason is its last failure, or, when it has none, that the user took it back
-  /// (``MailModel/SendFailure/Reason/permanent``, the store having no reason of its own for
-  /// this).
+  /// reason is ``MailModel/SendFailure/Reason/takenBack``.
+  ///
+  /// Only while it is certainly unsent, checked in the store's transaction: queued, waiting,
+  /// or in an attempt that has not begun its end of data (``MailModel/OutboxState/sending``;
+  /// that attempt then stops before the end of data, so the message does not go out). Never
+  /// once the end of data may be out (``MailModel/OutboxState/awaitingAnswer``,
+  /// ``MailModel/OutboxState/mayHaveBeenSent``): the server may have accepted it, and taking
+  /// it back could send it twice.
   ///
   /// - Returns: The new draft.
   /// - Throws: ``MailModel/OutgoingMailError/outboxEntryNotFound(_:)``;
-  ///   ``MailModel/OutgoingMailError/transitionNotAllowed(_:from:_:)`` for a message that may
-  ///   have been sent, or was; ``MailModel/OutgoingMailError/endOfDataNotRefused(_:_:)`` while
-  ///   the server's answer to it is awaited.
+  ///   ``MailModel/OutgoingMailError/transitionNotAllowed(_:from:_:)`` in any other state;
+  ///   nothing changed.
   public nonisolated func returnToDrafts(_ id: OutboxEntryID) async throws -> Draft {
     let storage = try outgoingStorage()
     let entry = try await existingEntry(id)
-    let reason =
-      entry.lastError
-      ?? SendFailure(
-        reason: .permanent, message: "Taken back from the outbox before it was sent.")
-    let draft = try await database.returnToDrafts(id, reason: reason, at: clock.now)
+    let draft = try await database.takeBackToDrafts(id, at: clock.now)
     try? await storage.collectOutgoingFiles(account: entry.accountID)
     return try await restoreReturnedMessage(draft)
   }

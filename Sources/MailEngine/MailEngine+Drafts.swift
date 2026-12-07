@@ -18,8 +18,9 @@ import MailSync
 /// A message the outbox returned (0026) is a draft too (``MailModel/Draft/returned``): its text
 /// and attachments are still in the message as it was written until
 /// ``restoreReturnedMessage(_:)`` puts them back into the draft. Open such a draft with that
-/// call before showing it for editing; editing it, adding an attachment to it, and sending it
-/// restore it first by themselves.
+/// call before showing it for editing, or show it unchanged with
+/// ``returnedMessageContent(of:)``; editing it, adding an attachment to it and moving it to
+/// another account restore it first by themselves, and sending it sends what it holds.
 ///
 /// Every call here needs the bodies directory the engine was made with (the outgoing files
 /// live there); without one it fails with ``ComposeError/noMessageStorage``. They need no
@@ -115,8 +116,8 @@ extension MailEngine {
   /// images its HTML showed in place included) copied into the draft as attachments.
   ///
   /// The attachments are decoded a piece at a time into files, never held in memory whole.
-  /// The draft appears with all of them or not at all: when one cannot be copied, the call
-  /// fails and leaves no draft.
+  /// The draft appears with all of them or not at all (one transaction of the store): when one
+  /// cannot be copied, the call fails and leaves no draft.
   ///
   /// - Throws: ``MailSync/BodyFetchError`` when the original's body is neither stored nor can
   ///   be fetched now (offline: ``MailSync/BodyFetchError/Kind/notAvailableOffline``); no draft
@@ -129,7 +130,7 @@ extension MailEngine {
     let opened = try await readMessage(message, remoteImages: .blocked, options: style.reading)
     let account = try await storedAccount(opened.accountID)
     let now = clock.now
-    let scratch = try ScratchDirectory()
+    let scratch = try ScratchDirectory(in: storage)
     defer { scratch.remove() }
     var index = 0
     let forward = try MessageResponses.forward(
@@ -187,20 +188,25 @@ extension MailEngine {
   ///     (`text/plain; charset=iso-8859-1`), written with the attachment.
   /// - Returns: The attachment, as the draft lists it.
   /// - Throws: ``ComposeError/attachmentNotAFile(path:)`` for a path that is not a readable
-  ///   regular file (after following symbolic links).
+  ///   regular file (after following symbolic links). ``MailContent/MessageWriterError`` for a
+  ///   media type or name the message could not be written with
+  ///   (``MailContent/MessageWriterError/invalidMediaType(_:)``,
+  ///   ``MailContent/MessageWriterError/unsupportedAttachmentType(_:)``, a line break); checked
+  ///   before anything is stored, so the draft never holds an attachment that cannot be sent.
   @discardableResult
   public nonisolated func addAttachment(
     _ file: URL, name: String? = nil, mediaType: String? = nil, to draft: DraftID
   ) async throws -> DraftAttachment {
     let storage = try outgoingStorage()
     var stored = try await existingDraft(draft)
-    if stored.returned?.file != nil { stored = try await restoreReturnedMessage(draft) }
     let source = file.resolvingSymlinksInPath()
     guard Self.isRegularFile(source) else {
       throw ComposeError.attachmentNotAFile(path: file.path)
     }
     let attachmentName = name ?? file.lastPathComponent
     let type = mediaType ?? MediaTypes.type(forFileName: attachmentName)
+    try Self.checkAttachment(name: attachmentName, mediaType: type)
+    if stored.returned?.file != nil { stored = try await restoreReturnedMessage(draft) }
     let now = clock.now
     let database = self.database
     let id = try await storage.storeOutgoingFiles([.copy(of: source)], of: stored.accountID) {
@@ -243,6 +249,10 @@ extension MailEngine {
   /// The reason it came back stays in ``MailModel/Draft/returned``. A draft that holds no such
   /// message (a draft the user started, or one restored before) is returned as it is.
   ///
+  /// The draft takes the text and attachments in one transaction of the store, and only while
+  /// it still holds the message: calls made at once (in this process or another) restore it
+  /// once, and the others return it as the first left it.
+  ///
   /// - Returns: The stored draft.
   /// - Throws: ``ComposeError/returnedMessageUnreadable(_:)`` when the message's file cannot
   ///   be read.
@@ -251,46 +261,103 @@ extension MailEngine {
     let storage = try outgoingStorage()
     let draft = try await existingDraft(id)
     guard let file = draft.returned?.file else { return draft }
-    let data: Data
-    do {
-      data = try Data(contentsOf: storage.outgoingFileURL(file), options: .mappedIfSafe)
-    } catch {
-      throw ComposeError.returnedMessageUnreadable(id)
-    }
-    let parsed = MessageParser().parse(data)
-    let scratch = try ScratchDirectory()
+    let returned = try readReturnedMessage(draft, file: file, storage)
+    let scratch = try ScratchDirectory(in: storage)
     defer { scratch.remove() }
-    var attachments: [StoredAttachment] = []
-    for (offset, part) in parsed.attachments.enumerated() {
-      let url = scratch.file("attachment-\(offset + 1)")
-      try AttachmentFile.create(at: url, from: { part.decodedChunks() })
-      attachments.append(
-        StoredAttachment(
-          url: url,
-          name: AttachmentFileName.safe(
-            part.fileName, index: offset + 1, mediaType: part.mediaType),
-          mediaType: Self.storedMediaType(
-            part.mediaType, charset: part.mediaType.hasPrefix("text/") ? part.charset : nil)))
-    }
-    var restored = draft.content
-    restored.text = parsed.plainText ?? ""
-    let content = restored
-    let copies = attachments
+    let copies = try returned.decodedAttachments(into: scratch)
+    let content = returned.content
     let now = clock.now
     let database = self.database
-    // Attachments of an earlier restore that a crash cut short are replaced.
-    let earlier = draft.attachments.map(\.id)
     try await storage.storeOutgoingFiles(copies.map { .copy(of: $0.url) }, of: draft.accountID) {
       files in
-      for attachment in earlier { try await database.removeDraftAttachment(attachment, at: now) }
-      for (file, attachment) in zip(files, copies) {
-        try await database.addDraftAttachment(
-          file, name: attachment.name, mediaType: attachment.mediaType, to: id, at: now)
-      }
-      try await database.updateDraft(id, content, at: now, releasingReturnedFile: true)
+      try await database.restoreReturnedDraft(
+        id, content, attachments: Self.newAttachments(files, copies), releasing: file, at: now)
     }
+    // The returned message's file, or the copies of a restore that came second.
     try? await storage.collectOutgoingFiles(account: draft.accountID)
     return try await existingDraft(id)
+  }
+
+  /// What a message the outbox returned holds (its text, recipients, subject and attachments),
+  /// read from its file without changing the draft or storing anything: for showing it before
+  /// the user edits it. `nil` for a draft that holds no such message (its content is the
+  /// draft's own).
+  ///
+  /// - Throws: ``ComposeError/returnedMessageUnreadable(_:)`` when the message's file cannot
+  ///   be read.
+  public nonisolated func returnedMessageContent(of id: DraftID) async throws
+    -> ReturnedMessageContent?
+  {
+    let storage = try outgoingStorage()
+    let draft = try await existingDraft(id)
+    guard let file = draft.returned?.file else { return nil }
+    let returned = try readReturnedMessage(draft, file: file, storage)
+    return ReturnedMessageContent(
+      content: returned.content,
+      attachments: returned.attachments.map { attachment in
+        var size: Int64 = 0
+        for chunk in attachment.part.decodedChunks() { size += Int64(chunk.count) }
+        return ReturnedAttachment(
+          name: attachment.name, mediaType: attachment.mediaType, size: size)
+      })
+  }
+
+  /// The file holding a draft attachment's copy, for showing or opening it. Read it only: the
+  /// store owns it, and deletes it when the attachment is removed or its draft is sent or
+  /// discarded.
+  public nonisolated func attachmentFileURL(_ attachment: DraftAttachment) throws -> URL {
+    try outgoingStorage().outgoingFileURL(attachment.file)
+  }
+
+  /// Moves a draft to another account (the user chose another From; 0011): it keeps its
+  /// identifier, recipients, subject, text and returned reason, and its attachments are copied
+  /// into the new account's files (each gets a new identifier; the old copies are deleted). A
+  /// returned message is restored first (``restoreReturnedMessage(_:)``). A reply or forward
+  /// keeps its kind and thread headers but no longer points at its original, which is the old
+  /// account's: the original is not marked answered once the reply is sent.
+  ///
+  /// The move is one transaction of the store; the files are copied before it. A draft saved
+  /// meanwhile is read again and moved as saved (up to three times). A draft already in
+  /// `account` is returned as it is.
+  ///
+  /// - Returns: The stored draft.
+  /// - Throws: ``MailModel/OutgoingMailError/draftChanged(_:)`` when the draft kept changing
+  ///   while it was moved; a file error when an attachment's copy cannot be read or written
+  ///   (an attachment removed meanwhile, say). The draft then stays in its account, unchanged
+  ///   by this call; copies already made are deleted.
+  @discardableResult
+  public nonisolated func moveDraft(_ id: DraftID, to account: AccountID) async throws -> Draft {
+    let storage = try outgoingStorage()
+    _ = try await storedAccount(account)
+    let database = self.database
+    for attempt in 1...Self.draftReadAttempts {
+      var draft = try await existingDraft(id)
+      if draft.returned?.file != nil { draft = try await restoreReturnedMessage(id) }
+      guard draft.accountID != account else { return draft }
+      let expected = draft
+      let copies = draft.attachments.map {
+        StoredAttachment(
+          url: storage.outgoingFileURL($0.file), name: $0.name, mediaType: $0.mediaType)
+      }
+      let now = clock.now
+      do {
+        try await storage.storeOutgoingFiles(copies.map { .copy(of: $0.url) }, of: account) {
+          files in
+          try await database.moveDraft(
+            id, expecting: expected, to: account,
+            attachments: Self.newAttachments(files, copies), at: now)
+        }
+      } catch OutgoingMailError.draftChanged(id) where attempt < Self.draftReadAttempts {
+        try? await storage.collectOutgoingFiles(account: account)
+        continue
+      } catch {
+        try? await storage.collectOutgoingFiles(account: account)
+        throw error
+      }
+      try? await storage.collectOutgoingFiles(account: expected.accountID)
+      return try await existingDraft(id)
+    }
+    throw OutgoingMailError.draftChanged(id)
   }
 
   // MARK: Support
@@ -350,8 +417,11 @@ extension MailEngine {
     }
   }
 
-  /// Stores a new draft with its attachments: the draft appears with all of them, or the call
-  /// fails and leaves none.
+  /// How many times a call that read a draft reads it again when it changed meanwhile.
+  static let draftReadAttempts = 3
+
+  /// Stores a new draft with its attachments in one transaction: the draft appears with all of
+  /// them, or the call fails and leaves none.
   private nonisolated func storeNewDraft(
     _ content: DraftContent, attachments: [StoredAttachment], account: AccountID, at now: Date,
     _ storage: BodyStore
@@ -360,18 +430,79 @@ extension MailEngine {
     return try await storage.storeOutgoingFiles(
       attachments.map { .copy(of: $0.url) }, of: account
     ) { files in
-      let draft = try await database.createDraft(content, for: account, at: now)
-      do {
-        for (file, attachment) in zip(files, attachments) {
-          try await database.addDraftAttachment(
-            file, name: attachment.name, mediaType: attachment.mediaType, to: draft, at: now)
-        }
-      } catch {
-        try? await database.deleteDraft(draft)
-        throw error
-      }
-      return draft
+      try await database.createDraft(
+        content, attachments: Self.newAttachments(files, attachments), for: account, at: now)
     }
+  }
+
+  static func newAttachments(_ files: [OutgoingFile], _ attachments: [StoredAttachment])
+    -> [NewDraftAttachment]
+  {
+    zip(files, attachments).map {
+      NewDraftAttachment(file: $0, name: $1.name, mediaType: $1.mediaType)
+    }
+  }
+
+  /// A returned message as read from its file: the draft's content with the message's text,
+  /// and its attachments, not yet decoded.
+  struct ReturnedParts {
+    struct Attachment {
+      var name: String
+      var mediaType: String
+      var part: MessagePart
+    }
+
+    var content: DraftContent
+    var attachments: [Attachment]
+
+    /// Decodes the attachments into files of `scratch`, a piece at a time.
+    func decodedAttachments(into scratch: ScratchDirectory) throws -> [StoredAttachment] {
+      try attachments.enumerated().map { offset, attachment in
+        let url = scratch.file("attachment-\(offset + 1)")
+        try AttachmentFile.create(at: url, from: { attachment.part.decodedChunks() })
+        return StoredAttachment(url: url, name: attachment.name, mediaType: attachment.mediaType)
+      }
+    }
+  }
+
+  /// Reads a returned message's file; changes nothing.
+  nonisolated func readReturnedMessage(
+    _ draft: Draft, file: OutgoingFile, _ storage: BodyStore
+  ) throws -> ReturnedParts {
+    let data: Data
+    do {
+      data = try Data(contentsOf: storage.outgoingFileURL(file), options: .mappedIfSafe)
+    } catch {
+      throw ComposeError.returnedMessageUnreadable(draft.id)
+    }
+    let parsed = MessageParser().parse(data)
+    var content = draft.content
+    content.text = parsed.plainText ?? ""
+    return ReturnedParts(
+      content: content,
+      attachments: parsed.attachments.enumerated().map { offset, part in
+        ReturnedParts.Attachment(
+          name: AttachmentFileName.safe(
+            part.fileName, index: offset + 1, mediaType: part.mediaType),
+          mediaType: Self.storedMediaType(
+            part.mediaType, charset: part.mediaType.hasPrefix("text/") ? part.charset : nil),
+          part: part)
+      })
+  }
+
+  /// Throws what writing a message with an attachment of this name and media type would
+  /// throw (``MailContent/MessageWriterError``); writes nothing.
+  static func checkAttachment(name: String, mediaType: String) throws {
+    let (type, charset) = splitMediaType(mediaType)
+    let probe = EmailAddress(address: "probe@example.invalid")
+    let message = OutgoingMessage(
+      from: probe, to: [probe], date: Date(timeIntervalSince1970: 0),
+      attachments: [
+        OutgoingAttachment(source: .data(Data()), fileName: name, mediaType: type, charset: charset)
+      ])
+    var sink = DataMessageSink()
+    var random = SystemRandomNumberGenerator()
+    _ = try MessageWriter().write(message, to: &sink, random: &random)
   }
 
   /// A media type as a draft stores it: with its charset as a parameter, when it has one.
@@ -434,18 +565,82 @@ public struct ResponseStyle: Sendable {
   }
 }
 
-/// A temporary folder, owner-only, for files on their way into the store.
+/// A temporary folder, owner-only, for files on their way into the store (a message being
+/// written, attachments being decoded). It lives in the data directory's
+/// ``ScratchDirectory/folderName`` folder, never in the system's temporary directory: mail
+/// content stays where the store keeps it. Each call removes its own folder when it ends;
+/// what a crash leaves is removed by a later call and by ``MailEngine/start()``, once untouched
+/// for ``ScratchDirectory/leftoverAge`` (so never a folder a running call of another process
+/// still writes).
 struct ScratchDirectory {
+  /// The folder in the bodies directory that holds the scratch folders.
+  static let folderName = ".compose-scratch"
+  /// How long a scratch folder stays untouched before it counts as left by a crash.
+  static let leftoverAge: TimeInterval = 86_400
+
   let url: URL
 
-  init() throws {
-    url = FileManager.default.temporaryDirectory.appendingPathComponent(
-      "mail-compose-\(UUID().uuidString)", isDirectory: true)
+  init(in storage: BodyStore) throws {
+    let root = Self.root(of: storage.directory)
     try FileManager.default.createDirectory(
-      at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    Self.removeLeftovers(in: storage.directory)
+    url = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
   }
 
   func file(_ name: String) -> URL { url.appendingPathComponent(name, isDirectory: false) }
 
   func remove() { try? FileManager.default.removeItem(at: url) }
+
+  static func root(of directory: URL) -> URL {
+    directory.appendingPathComponent(folderName, isDirectory: true)
+  }
+
+  /// Removes the scratch folders untouched for ``leftoverAge`` as of `now`.
+  static func removeLeftovers(in directory: URL, now: Date = Date()) {
+    let root = root(of: directory)
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+    for name in names {
+      let folder = root.appendingPathComponent(name, isDirectory: true)
+      guard let attributes = try? FileManager.default.attributesOfItem(atPath: folder.path),
+        let modified = attributes[.modificationDate] as? Date,
+        now.timeIntervalSince(modified) >= leftoverAge
+      else { continue }
+      try? FileManager.default.removeItem(at: folder)
+    }
+  }
+}
+
+/// What a message the outbox returned holds, read from its file
+/// (``MailEngine/returnedMessageContent(of:)``).
+public struct ReturnedMessageContent: Hashable, Sendable {
+  /// The draft's recipients, subject and thread headers, with the message's text.
+  public var content: DraftContent
+  /// The message's attachments, in order.
+  public var attachments: [ReturnedAttachment]
+
+  /// Creates a value.
+  public init(content: DraftContent, attachments: [ReturnedAttachment]) {
+    self.content = content
+    self.attachments = attachments
+  }
+}
+
+/// An attachment of a returned message, as it comes back when the message is restored.
+public struct ReturnedAttachment: Hashable, Sendable {
+  /// The file name it is restored with.
+  public var name: String
+  /// Its media type, with a `charset` parameter for text.
+  public var mediaType: String
+  /// Its decoded size in bytes.
+  public var size: Int64
+
+  /// Creates a value.
+  public init(name: String, mediaType: String, size: Int64) {
+    self.name = name
+    self.mediaType = mediaType
+    self.size = size
+  }
 }

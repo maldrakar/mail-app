@@ -252,6 +252,8 @@ public actor MailEngine {
         for account in try await database.accounts() where !known.contains(account.id) {
           await sync.add(account)
         }
+        // What composing left in the data directory when a process died in it.
+        if let lockedDirectory { ScratchDirectory.removeLeftovers(in: lockedDirectory) }
         await sync.start()
       }
     }

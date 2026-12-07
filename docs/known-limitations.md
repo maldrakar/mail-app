@@ -41,7 +41,8 @@ What the sync core, the command-line client and the macOS app knowingly leave op
 - **A message's size is checked only against the limit the server last reported.** Sending refuses a message larger than the outgoing server's size limit before queueing it, but the limit is known only once a submission to that server has read it. Before that there is no check; a server that then refuses the message for its size returns it to the drafts.
 - **Composed messages are plain text.** Drafts, replies and forwards are written as plain text with attachments; a reply or forward carries the original's plain text, not its HTML.
 - **A reply or forward needs the original's body.** When the body is not on this device it is downloaded first; offline, making the reply or forward fails with nothing made, rather than making a forward without its attachments.
-- **A forward interrupted while it is made can lack attachments.** The forward's draft and each of its attachments are stored in steps of their own; if the process stops between them, the draft is kept with the attachments stored so far.
+- **A draft moved to another account loses its link to the original.** Choosing another account for a reply keeps its subject, quote and thread headers, but the original belongs to the first account: once the reply is sent, the original is not marked answered.
+- **A message taken back from the outbox is unreadable to an older build.** Its draft records the reason "taken back", which builds made before that reason existed do not know: such a build fails to list that account's drafts until the draft is sent or discarded.
 
 ## Message bodies
 

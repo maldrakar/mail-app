@@ -133,9 +133,11 @@ public struct OutboxMessage: Hashable, Sendable {
 /// | ``sending``, ``awaitingAnswer`` | ``queued``, ``waiting``, ``mayHaveBeenSent`` | ``OutboxTransition/settleInterrupted``: after a crash, ``sending`` goes back to ``queued`` (or ``waiting`` when it has a last error), ``awaitingAnswer`` to ``mayHaveBeenSent`` |
 /// | ``mayHaveBeenSent`` | ``queued`` | ``OutboxTransition/sendAgain``: the user's choice; failures are forgotten |
 /// | ``waiting`` | ``waiting`` | ``OutboxTransition/sendAgain``: due at once, failures kept |
-/// | ``awaitingAnswer``, ``mayHaveBeenSent`` | (gone) or ``sentCopyWaiting`` | ``OutboxTransition/recordSent``: accepted, or marked as sent by the user |
+/// | ``awaitingAnswer`` | (gone) or ``sentCopyWaiting`` | ``OutboxTransition/recordSent``: accepted |
+/// | ``mayHaveBeenSent`` | (gone) or ``sentCopyWaiting`` | ``OutboxTransition/recordSent``: marked as sent by the user (never while an attempt is in flight) |
 /// | ``sentCopyWaiting`` | (gone) | ``OutboxTransition/fileSentCopy`` |
-/// | ``queued``, ``waiting``, ``sending``, ``awaitingAnswer`` | (a draft) | ``OutboxTransition/returnToDrafts`` (from ``awaitingAnswer`` only with the server's refusal of the end of data) |
+/// | ``queued``, ``waiting``, ``sending``, ``awaitingAnswer`` | (a draft) | ``OutboxTransition/returnToDrafts``: by the sender, after a failure (from ``awaitingAnswer`` only with the server's refusal of the end of data) |
+/// | ``queued``, ``waiting``, ``sending`` | (a draft) | ``OutboxTransition/returnToDrafts``: taken back by the user (``SendFailure/Reason/takenBack``); from ``sending``, the attempt in flight then fails before its end of data |
 /// | ``queued``, ``waiting``, ``mayHaveBeenSent``, ``sentCopyWaiting`` | (gone) | ``OutboxTransition/discard`` |
 ///
 /// From ``awaitingAnswer``, a failure without the server's answer to the end of data (no answer,
@@ -202,6 +204,9 @@ public struct SendFailure: Hashable, Sendable, Codable {
     case answerLost
     /// The message's file is missing or damaged on this device.
     case fileMissing
+    /// The user took the message back from the outbox before it was sent: no failure of the
+    /// server's.
+    case takenBack
   }
 
   /// What kind of failure it was.
@@ -234,7 +239,7 @@ public struct SendFailure: Hashable, Sendable, Codable {
     switch reason {
     case .temporary, .recipientRefusedForNow, .recipientLimit: true
     case .noAnswer, .authenticationRejected, .recipientRefused, .tooLarge, .permanent,
-      .answerLost, .fileMissing:
+      .answerLost, .fileMissing, .takenBack:
       false
     }
   }
@@ -246,7 +251,7 @@ public struct SendFailure: Hashable, Sendable, Codable {
     switch reason {
     case .temporary, .tooLarge, .permanent: true
     case .noAnswer, .recipientRefusedForNow, .recipientLimit, .authenticationRejected,
-      .recipientRefused, .answerLost, .fileMissing:
+      .recipientRefused, .answerLost, .fileMissing, .takenBack:
       false
     }
   }
@@ -486,4 +491,7 @@ public enum OutgoingMailError: Error, Hashable, Sendable {
   /// The outgoing file was written for another account than the one it is used in. Nothing
   /// changed.
   case outgoingFileOfAnotherAccount(name: String)
+  /// The draft changed (in this process or another) after it was read for this call: nothing
+  /// changed. Read it again and repeat the call.
+  case draftChanged(DraftID)
 }

@@ -34,6 +34,106 @@ extension MailDatabase {
     }
   }
 
+  /// Stores a new draft with its attachments, in one transaction: the draft appears with all of
+  /// them or not at all. Call it from the `record` of
+  /// ``BodyStore/storeOutgoingFiles(_:of:record:)``, which made the files in `account`.
+  ///
+  /// - Throws: As ``createDraft(_:for:at:)``;
+  ///   ``MailModel/OutgoingMailError/outgoingFileOfAnotherAccount(name:)`` for a file written for
+  ///   another account.
+  @discardableResult
+  package func createDraft(
+    _ content: DraftContent, attachments: [NewDraftAttachment], for account: AccountID,
+    at date: Date
+  ) async throws -> DraftID {
+    try await writer.write { db in
+      try Self.checkAccount(account, db)
+      try Self.checkOriginal(content.originalMessage, of: account, db)
+      try db.execute(
+        sql: """
+          INSERT INTO draft (accountId, kind, originalMessageId, inReplyTo, referencesHeader,
+            toAddresses, ccAddresses, bccAddresses, subject, body, createdAt, updatedAt)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          """,
+        arguments: StatementArguments(
+          [account.rawValue.uuidString] + (try Self.contentArguments(content, JSONEncoder()))
+            + [Rows.millis(date), Rows.millis(date)]))
+      let draft = DraftID(rawValue: db.lastInsertedRowID)
+      try Self.insertAttachments(attachments, of: draft, account: account, db)
+      return draft
+    }
+  }
+
+  /// Puts the text and attachments read from a returned message back into its draft, in one
+  /// transaction: the draft takes `content` and exactly `attachments` (any it had are removed),
+  /// and lets go of the returned message's file. Does nothing, and returns `false`, when the
+  /// draft no longer holds `file` (restored meanwhile, by this process or another). Call it from
+  /// the `record` of ``BodyStore/storeOutgoingFiles(_:of:record:)``.
+  ///
+  /// - Returns: Whether the draft was restored by this call.
+  /// - Throws: ``MailModel/OutgoingMailError/draftNotFound(_:)``; as
+  ///   ``createDraft(_:attachments:for:at:)``.
+  @discardableResult
+  package func restoreReturnedDraft(
+    _ id: DraftID, _ content: DraftContent, attachments: [NewDraftAttachment],
+    releasing file: OutgoingFile, at date: Date
+  ) async throws -> Bool {
+    try await writer.write { db in
+      let account = try Self.draftAccount(id, db)
+      guard
+        try String.fetchOne(
+          db, sql: "SELECT returnedFileName FROM draft WHERE id = ?", arguments: [id.rawValue])
+          == file.name
+      else { return false }
+      try Self.checkOriginal(content.originalMessage, of: account, db)
+      try db.execute(sql: "DELETE FROM draftAttachment WHERE draftId = ?", arguments: [id.rawValue])
+      try Self.insertAttachments(attachments, of: id, account: account, db)
+      var arguments = StatementArguments(try Self.contentArguments(content, JSONEncoder()))
+      arguments += [Rows.millis(date), id.rawValue]
+      try db.execute(
+        sql: """
+          UPDATE draft SET kind = ?, originalMessageId = ?, inReplyTo = ?, referencesHeader = ?,
+            toAddresses = ?, ccAddresses = ?, bccAddresses = ?, subject = ?, body = ?,
+            updatedAt = ?, returnedFileName = NULL, returnedFileSize = NULL
+          WHERE id = ?
+          """,
+        arguments: arguments)
+      return true
+    }
+  }
+
+  /// Moves a draft to another account (the user chose another From), in one transaction: it
+  /// keeps its identifier, content and returned reason; its attachments become `attachments`,
+  /// files written for `account` (their old files are let go); its original message, which is
+  /// the old account's, is dropped (a reply keeps its kind and thread headers, but its original
+  /// is not marked answered once sent). Call it from the `record` of
+  /// ``BodyStore/storeOutgoingFiles(_:of:record:)``.
+  ///
+  /// - Parameter expected: The draft as read to copy its attachments: when the stored one
+  ///   differs, nothing changes.
+  /// - Throws: ``MailModel/OutgoingMailError/draftNotFound(_:)``;
+  ///   ``MailModel/OutgoingMailError/draftChanged(_:)``; ``MailStoreError/accountNotFound(_:)``;
+  ///   ``MailStoreError/invalidAction(_:)`` for a draft that still holds a returned message's
+  ///   file (restore it first).
+  package func moveDraft(
+    _ id: DraftID, expecting expected: Draft, to account: AccountID,
+    attachments: [NewDraftAttachment], at date: Date
+  ) async throws {
+    try await writer.write { db in
+      _ = try Self.draftAccount(id, db)
+      try Self.checkAccount(account, db)
+      try Self.checkUnchanged(id, expected, db)
+      guard expected.returned?.file == nil else {
+        throw MailStoreError.invalidAction("a returned message is restored before it is moved")
+      }
+      try db.execute(sql: "DELETE FROM draftAttachment WHERE draftId = ?", arguments: [id.rawValue])
+      try db.execute(
+        sql: "UPDATE draft SET accountId = ?, originalMessageId = NULL, updatedAt = ? WHERE id = ?",
+        arguments: [account.rawValue.uuidString, Rows.millis(date), id.rawValue])
+      try Self.insertAttachments(attachments, of: id, account: account, db)
+    }
+  }
+
   /// Saves a draft's content. With `releasingReturnedFile`, a returned message lets go of the
   /// message it was written as (its text and attachments are in the draft now); its reason is
   /// kept.
@@ -142,6 +242,34 @@ extension MailDatabase {
 
   // MARK: - Helpers
 
+  /// Throws ``MailModel/OutgoingMailError/draftChanged(_:)`` unless the stored draft has the
+  /// account, content, attachments and returned message of `expected`.
+  static func checkUnchanged(_ id: DraftID, _ expected: Draft, _ db: Database) throws {
+    guard let current = try drafts(db, where: "id = ?", [id.rawValue]).first else {
+      throw OutgoingMailError.draftNotFound(id)
+    }
+    guard current.accountID == expected.accountID, current.content == expected.content,
+      current.attachments == expected.attachments, current.returned == expected.returned
+    else { throw OutgoingMailError.draftChanged(id) }
+  }
+
+  private static func insertAttachments(
+    _ attachments: [NewDraftAttachment], of draft: DraftID, account: AccountID, _ db: Database
+  ) throws {
+    for attachment in attachments {
+      try checkFile(attachment.file, of: account)
+      try db.execute(
+        sql: """
+          INSERT INTO draftAttachment (draftId, name, mediaType, fileName, fileSize)
+          VALUES (?, ?, ?, ?, ?)
+          """,
+        arguments: [
+          draft.rawValue, attachment.name, attachment.mediaType, attachment.file.name,
+          attachment.file.size,
+        ])
+    }
+  }
+
   private static func draftAccount(_ id: DraftID, _ db: Database) throws -> AccountID {
     guard
       let text = try String.fetchOne(
@@ -227,5 +355,19 @@ extension MailDatabase {
         createdAt: Rows.date(millis: row["createdAt"]),
         updatedAt: Rows.date(millis: row["updatedAt"]), returned: returned)
     }
+  }
+}
+
+/// An attachment to store with a draft: a file written for the draft's account, the name the
+/// recipient sees, and its media type.
+package struct NewDraftAttachment: Sendable {
+  package var file: OutgoingFile
+  package var name: String
+  package var mediaType: String
+
+  package init(file: OutgoingFile, name: String, mediaType: String) {
+    self.file = file
+    self.name = name
+    self.mediaType = mediaType
   }
 }
