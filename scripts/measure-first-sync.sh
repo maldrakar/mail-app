@@ -115,6 +115,8 @@ MAIL_TEST_SERVER_DIR=""
 SYNC_PID=""
 cleanup() {
   local status=$?
+  # A second Ctrl-C or TERM during the cleanup must not cut it short and leave Dovecot running.
+  trap '' INT TERM
   trap - EXIT
   # A timed sync still running (the script alone was signalled): stop the client (time(1)
   # itself waits for it), then wait for both.
