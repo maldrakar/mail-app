@@ -139,18 +139,25 @@ extension MailDatabase {
   /// junk, trash and all-mail mailboxes last; within each group one mailbox after the other,
   /// newest first within each mailbox.
   ///
-  /// The mailboxes come in the order a sync pass takes them (`AccountSyncer.syncOrder`): by
-  /// role (inbox; sent, drafts, archive, flagged, the others; junk, trash, all mail), then by
-  /// path (compared code point by code point). The first rank of each group is the group itself,
-  /// so the groups and their order are unchanged. Role and path are unique within the account
-  /// and the same in every run and every process, so the order is too, and they are columns of
-  /// the mailbox row: sorting by them costs nothing more than the sort the query already does.
+  /// The mailboxes come by role with the ranks of a sync pass (`AccountSyncer.syncOrder`:
+  /// inbox; sent, drafts, archive, flagged, the others; junk, trash, all mail), then by path in
+  /// byte order (SQLite compares the text byte by byte). A pass compares paths as Swift strings,
+  /// by Unicode canonical equivalence, so the two orders differ for paths not in NFC form
+  /// (`"e\u{301}x"` comes before `"f"` here and after it in a pass); nothing depends on their
+  /// agreeing. The first rank of each group is the group itself, so the groups and their order
+  /// are unchanged. Role and path are unique within the account and the same in every run and
+  /// every process, so the order is too, and they are columns of the mailbox row: sorting by
+  /// them costs nothing more than the sort the query already does.
+  ///
   /// Finishing one mailbox before the next spares the server most mailbox switches (each one a
-  /// new selection: a round trip, and a scan of the mailbox on some servers); a slightly older
-  /// body of one mailbox may come before a newer one of the next. Taking first the mailbox with
-  /// the newest queued body was not chosen: once its newest bodies are stored another mailbox's
-  /// are newer, so without state of its own the download would switch back and forth as before;
-  /// and a mailbox's newest message changes as mail arrives, so that order would not be stable.
+  /// new selection: a round trip, and a scan of the mailbox on some servers). Dates are compared
+  /// only within a mailbox: every queued body of one mailbox comes before any of the next
+  /// mailbox of its group, however much older (as far back as the retention period reaches), so
+  /// all those of sent, drafts, archive and flagged come before any of the user's own folders.
+  /// Taking first the mailbox with the newest queued body was not chosen: once its newest
+  /// bodies are stored another mailbox's are newer, so without state of its own the download
+  /// would switch back and forth as before; and a mailbox's newest message changes as mail
+  /// arrives, so that order would not be stable.
   private static let queueOrder = """
     CASE WHEN mailbox.path = 'INBOX' OR mailbox.role = 'inbox' THEN 0
       WHEN mailbox.role = 'sent' THEN 1 WHEN mailbox.role = 'drafts' THEN 2

@@ -66,8 +66,8 @@ struct BodyQueueTests {
   }
 
   /// The inbox first, newest first; then the other mailboxes one after the other, each newest
-  /// first (a slightly older body of one mailbox comes before newer ones of the next); then junk
-  /// and trash. Within each group the mailboxes come in the order a pass syncs them.
+  /// first (every body of one mailbox comes before any of the next, however much older: Sent's
+  /// two-day-old body before the newer ones of Drafts and Archive); then junk and trash. Within each group the mailboxes come in the order a pass syncs them.
   @Test func bodiesComeInboxFirstThenOneMailboxAfterAnother() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
@@ -94,7 +94,7 @@ struct BodyQueueTests {
   }
 
   /// The mailboxes, of every role and several without one, come in the order of a pass: the
-  /// store's order and the pass's agree.
+  /// store's order and the pass's agree on the ranks and on these (ASCII) paths.
   @Test func theMailboxesComeInTheOrderOfAPass() async throws {
     let folder = BodiesFolder()
     defer { folder.remove() }
