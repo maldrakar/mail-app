@@ -154,6 +154,28 @@ actor AccountSyncer {
   /// For tests: called when a run of the queue has ended, before the run notes the queue it
   /// left (``lastQueueSignature``); another process may record actions at that moment.
   var queueRunHook: (@Sendable () async -> Void)?
+  /// Whether an append of a Sent copy was completed since the copies' files were last collected
+  /// (``collectSettledCopies()``).
+  var appendsSettled = false
+
+  // Sending the outbox (see `AccountSyncer+Outbox.swift`).
+  /// Whether the outbox is to be sent soon: a message was queued, the user acted, or the check
+  /// found a message to send.
+  var outboxRequested = false
+  /// Whether a run of the outbox is in flight: never two at once.
+  var outboxRunning = false
+  /// When the outbox is due next: the first waiting message's time, or a retry after the store
+  /// failed; `nil` when nothing waits for time.
+  var outboxWakeAt: Date?
+  /// Runs of the outbox that failed in the local store in a row.
+  var outboxRetryAttempt = 0
+  /// Set when the user acted for the account (see ``userActedForOutbox()``).
+  var outboxUserActed = false
+  /// Orders the publications of the outbox (see ``publishOutbox()``).
+  var outboxPublishGeneration: UInt64 = 0
+  /// For tests: called after each saved step of an attempt to send; a
+  /// ``MailStore/SimulatedCrash`` it throws ends the run there as if the process had died.
+  var outboxHook: (@Sendable (OutboxStep) throws -> Void)?
 
   init(account: Account, context: SyncContext) {
     self.id = account.id
@@ -222,6 +244,7 @@ actor AccountSyncer {
     if retrying {
       heldIssue = nil
       namedRequests += 1
+      userActedForOutbox()
       trigger(explicit: true)
     }
   }
@@ -235,6 +258,7 @@ actor AccountSyncer {
     if named {
       heldIssue = nil
       namedRequests += 1
+      userActedForOutbox()
     }
     trigger(explicit: true)
   }
@@ -290,10 +314,14 @@ actor AccountSyncer {
     passState = PassState()
     do {
       try await maintainBodies()
+      try await sendOutbox()
       try await sendPendingOperations()
       try await pass()
-      // Moves the pass resolved may have a step left (removing a copied source).
+      try await fileWaitingSentCopies()
+      // Moves the pass resolved may have a step left (removing a copied source), and Sent
+      // copies filed since may be appended.
       if operationsDue(at: context.clock.now) { try await sendPendingOperations() }
+      await collectSettledCopies()
     } catch {
       await closeSession()
       throw Self.providerError(error)
@@ -315,6 +343,8 @@ actor AccountSyncer {
     // A start is an explicit sync, except for a held failure.
     var explicit = true
     bodiesReconciled = false
+    // The outbox is looked at once in any state of the account (a held sign-in included).
+    outboxRequested = true
     loop: while !Task.isCancelled {
       if explicit {
         stoppedMailboxes = [:]
@@ -338,9 +368,15 @@ actor AccountSyncer {
       let namedBeforePass = namedRequests
       do {
         passState = PassState()
-        // The user's changes first (0020): a pass then shows them as the server has them.
+        // Mail first (0026), then the user's changes (0020): a pass then shows them as the
+        // server has them, Sent copies included.
+        try await sendOutbox()
         try await sendPendingOperations()
         try await pass()
+        // The pass may have found a Sent mailbox for copies that waited for one (a failure of
+        // the store leaves them to the next look).
+        try? await fileWaitingSentCopies()
+        await collectSettledCopies()
       } catch {
         response = respond(to: error)
         // Progress through unreadable headers: the backoff does not grow (the base delay),
@@ -423,26 +459,37 @@ actor AccountSyncer {
   /// that refuses), the queue is not tried again until it changes (a new action) or the account
   /// is updated. It holds no connection while it waits.
   private func runSendingOnly(_ generation: UInt64) async {
+    outboxRequested = true
     while !Task.isCancelled {
       if consumeTrigger() {
         // Updated with new settings or credentials: what waits is tried at once.
         operationRetryAttempt = 0
         operationRetryAt = nil
         operationsRequested = true
+        outboxRequested = true
       }
       let now = context.clock.now
+      // The outbox needs no incoming session: sent whatever holds the queue.
+      if outboxDue(at: now) {
+        await sendOutboxBetweenPasses(syncingSent: false)
+        continue
+      }
       if heldIssue == nil && operationsDue(at: now) {
         _ = await sendBetweenPasses()
         await closeSession()
         continue
       }
-      let checkAt = heldIssue == nil ? queueCheck(after: now) : nil
-      var wake = checkAt
+      let checkAt = queueCheck(after: now)
+      var wake = heldIssue == nil ? checkAt : nil
       if heldIssue == nil, operationsRequested, let retryAt = operationRetryAt {
         wake = min(wake ?? retryAt, retryAt)
       }
+      if let outboxAt = outboxWakeAt { wake = min(wake ?? outboxAt, outboxAt) }
       await sleep(until: wake)
-      if let checkAt, !triggered, context.clock.now >= checkAt { await checkForNewOperations() }
+      if let checkAt, !triggered, context.clock.now >= checkAt {
+        if heldIssue == nil { await checkForNewOperations() }
+        await checkOutbox()
+      }
     }
     await closeSession()
     // Ended (stopped): a later start begins a new task. A task started after a stop is not this
@@ -547,6 +594,12 @@ actor AccountSyncer {
     while !Task.isCancelled && !triggered {
       let now = context.clock.now
       if let deadline, now >= deadline { break }
+      // Mail is sent in any state of the account: it needs only the outgoing server.
+      if outboxDue(at: now) {
+        tidyAt = nil
+        await sendOutboxBetweenPasses(syncingSent: sending)
+        continue
+      }
       if sending && operationsDue(at: now) {
         tidyAt = nil
         if await sendBetweenPasses() {
@@ -588,15 +641,21 @@ actor AccountSyncer {
         tidyAt = at
         wake = min(wake ?? at, at)
       }
-      let checkAt = sending ? queueCheck(after: now) : nil
+      // The queue of the user's changes is looked at only after a successful pass; the outbox
+      // in any state (a message queued by another process goes without waiting for a pass).
+      let checkAt = sending || context.bodies != nil ? queueCheck(after: now) : nil
       if let checkAt { wake = min(wake ?? checkAt, checkAt) }
       if sending, operationsRequested, let retryAt = operationRetryAt {
         wake = min(wake ?? retryAt, retryAt)
       }
+      if let outboxAt = outboxWakeAt { wake = min(wake ?? outboxAt, outboxAt) }
       await sleep(until: wake)
       let woken = context.clock.now
       let checked = checkAt.map { woken >= $0 } ?? false
-      if checked && !triggered { await checkForNewOperations() }
+      if checked && !triggered {
+        if sending { await checkForNewOperations() }
+        await checkOutbox()
+      }
       if let at = tidyAt, !triggered, woken >= at, deadline.map({ woken < $0 }) ?? true {
         await tidyBodies()
         tidyAt = nil
@@ -661,6 +720,7 @@ actor AccountSyncer {
   /// successful pass (unless sending waits for its backoff), otherwise before the next pass.
   func sendSoon() {
     operationsRequested = true
+    outboxRequested = true
     nudge()
   }
 

@@ -117,6 +117,10 @@ extension AccountSyncer {
       case single
       /// A copy, then a removal from the source (``MailProvider/WriteSupport/Move/copyThenRemove``).
       case copy
+      /// Not a move: the append of a Sent copy (``MailStore/PendingOperation/Kind/append``), with
+      /// the same bound and proof (see `AccountSyncer+Outbox.swift`). It has no source; the
+      /// local copy stands for it (``inSource`` is always `true`).
+      case append
     }
 
     /// Where the move stands.
@@ -375,6 +379,7 @@ extension AccountSyncer {
       }
     }
     await queueRunHook?()
+    await collectSettledCopies()
     // After a failure, the send is asked for again anyway (see `backOff(_:)`).
     if let left {
       lastQueueSignature = left
@@ -382,6 +387,8 @@ extension AccountSyncer {
       lastQueueSignature = try? await queueSignature()
     }
     await publishOperations()
+    // Appends of Sent copies change what is kept on this device.
+    await publishOutbox()
   }
 
   /// Sends the queue once outside the loop, on a session of its own that is closed after (see
@@ -395,7 +402,9 @@ extension AccountSyncer {
     operationRetryAttempt = 0
     operationRetryAt = nil
     do {
+      try await sendOutbox()
       try await sendPendingOperations()
+      await collectSettledCopies()
     } catch let failure as AccountFailure {
       operationIssue = SyncIssue(failure.error, reason: failure.reason)
       await publishOperations()
@@ -519,6 +528,11 @@ extension AccountSyncer {
   private func send(_ operation: PendingOperation, _ mailboxes: [MailboxID: Mailbox])
     async throws -> SendOutcome
   {
+    // A Sent copy's append has no UID until the server holds the copy.
+    if case .append = operation.kind {
+      guard let sent = mailboxes[operation.mailboxID] else { return .waiting }
+      return try await sendAppend(operation, to: sent)
+    }
     // Without a UID it waits behind the move that put the message there.
     guard let uid = operation.uid, let source = mailboxes[operation.mailboxID] else {
       return .waiting
@@ -526,6 +540,10 @@ extension AccountSyncer {
     let validity = MailboxValidity(uidValidity: uid.uidValidity)
     let uids = MessageUIDSet(uids: [uid.uid])
     switch operation.kind {
+    case .append:
+      // Has no UID until proven: sent above.
+      return .waiting
+
     case .setFlag(let flag, let value, _):
       // An addition or a removal of the one flag, as the user last set it.
       let edit = value ? FlagEdit(addFlags: flag) : FlagEdit(removeFlags: flag)
@@ -549,8 +567,6 @@ extension AccountSyncer {
       }
       try await database.completeOperation(operation.id, revision: operation.revision)
       return .progressed
-
-    case .append: return .waiting
 
     case .remove:
       // A message already gone is as the user wanted: the removal is done.
@@ -740,6 +756,10 @@ extension AccountSyncer {
       }
       try await save(progress.with(step: .awaiting, inSource: inSource), of: operation)
       return .waiting
+
+    case .append:
+      // Not a move (see `sendAppend`).
+      return .waiting
     }
   }
 
@@ -922,9 +942,24 @@ extension AccountSyncer {
   {
     var candidates: [MoveCandidate] = []
     for operation in try await database.pendingOperations(of: id) {
-      guard case .move(let target) = operation.kind, target == mailbox.id,
-        let progress = MoveProgress(operation.progress), progress.step != .restart
+      let into: MailboxID
+      switch operation.kind {
+      case .move(let target): into = target
+      case .append: into = operation.mailboxID
+      case .setFlag, .remove: continue
+      }
+      guard into == mailbox.id, var progress = MoveProgress(operation.progress),
+        progress.step != .restart
       else { continue }
+      if progress.mode == .append && progress.targetValidity != validity {
+        // Sent was rebuilt while the append's outcome was not known: a copy it made, if any, is
+        // somewhere in the mailbox now, so the whole mailbox is the bound. Never appended again
+        // unseen.
+        progress.targetValidity = validity
+        progress.targetNext = 1
+        if progress.step == .sent { progress.step = .awaiting }
+        try await save(progress, of: operation)
+      }
       if progress.step == .copied {
         // At another validity the sender drops the move (see `resumeRemoval`).
         guard progress.targetValidity == validity, let newUID = progress.newUID else { continue }
@@ -1027,6 +1062,17 @@ extension AccountSyncer {
       let candidate = candidates.remove(at: index)
       let operation = candidate.operation
       switch (candidate.progress.mode, candidate.progress.step) {
+      case (.append, _):
+        // The Sent copy, above the bound read before the append: the local copy takes its UID.
+        if try await complete(
+          operation,
+          StoredUID(uid: header.uid, uidValidity: candidate.progress.targetValidity))
+          == .progressed
+        {
+          appendsSettled = true
+        }
+        kept.append(header)
+        operationsRequested = true
       case (.single, .sent):
         // The move's outcome is not known, so this may be another message: the source decides
         // (0020). Until then the message is held back; it is fetched again either way (from

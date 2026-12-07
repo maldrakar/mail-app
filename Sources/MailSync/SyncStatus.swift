@@ -138,13 +138,16 @@ public struct AccountSyncStatus: Hashable, Sendable {
   public var bodies: BodyDownloadStatus
   /// Where sending the user's changes stands (0020).
   public var operations: PendingOperationsStatus
+  /// Where sending the account's mail stands (0026).
+  public var outbox: OutboxStatus
 
   /// Creates a status value.
   public init(
     activity: Activity = .stopped, lastSuccessfulSync: Date? = nil, nextSync: Date? = nil,
     finishedPasses: Int = 0, mailboxes: [MailboxSyncStatus] = [],
     bodies: BodyDownloadStatus = BodyDownloadStatus(),
-    operations: PendingOperationsStatus = PendingOperationsStatus()
+    operations: PendingOperationsStatus = PendingOperationsStatus(),
+    outbox: OutboxStatus = OutboxStatus()
   ) {
     self.activity = activity
     self.lastSuccessfulSync = lastSuccessfulSync
@@ -153,6 +156,7 @@ public struct AccountSyncStatus: Hashable, Sendable {
     self.mailboxes = mailboxes
     self.bodies = bodies
     self.operations = operations
+    self.outbox = outbox
   }
 
   /// The status of the mailbox at `path`, if it is listed.
@@ -236,6 +240,88 @@ public struct PendingOperationsStatus: Hashable, Sendable {
     self.pendingCount = pendingCount
     self.issue = issue
     self.nextAttempt = nextAttempt
+  }
+}
+
+/// Where sending one account's mail stands (0026), as the syncing process last read it from the
+/// store: when it went through the outbox, and after each message it tried. Another process's
+/// changes (a message queued, sent again or discarded) show from its next look.
+///
+/// Every way a message leaves an attempt is one of these lists: still to send (``queued``),
+/// waiting to be tried again (``waiting``, with the last error), waiting for the user
+/// (``mayHaveBeenSent``, or every message while ``hold`` is set), returned as a draft
+/// (``returned``), or sent, with its Sent copy waiting for a Sent mailbox
+/// (``copiesWaitingForSentMailbox``) or kept on this device only (``keptSentCopies``). A message
+/// that was sent and whose copy is filed is in none of them.
+public struct OutboxStatus: Hashable, Sendable {
+  /// The account's outbox, oldest first: the order it is sent in.
+  public var entries: [OutboxEntry]
+  /// Messages returned to the user as drafts, with why (``MailModel/ReturnedMessage``), oldest
+  /// first. A returned message stays here until it is sent again or deleted.
+  public var returned: [ReturnedDraft]
+  /// Sent copies the server does not hold and will not get by itself, kept on this device only
+  /// (a copy refused for good, or one whose Sent mailbox went away).
+  public var keptSentCopies: [KeptSentCopy]
+  /// The hold on the account's sending (a rejected password, missing credentials, a server
+  /// that does not offer what the account's settings need): nothing is sent until the user
+  /// acts, by updating the account (new credentials or settings) or syncing it by name.
+  public var hold: SendingHold?
+
+  /// Messages to send, oldest first: not tried yet, or being sent right now.
+  public var queued: [OutboxEntry] {
+    entries.filter { [.queued, .sending, .awaitingAnswer].contains($0.state) }
+  }
+
+  /// Messages proven unsent by their last attempt, tried again from
+  /// ``MailModel/OutboxEntry/retryAfter`` on (while no ``hold`` is set), with the last error
+  /// (``MailModel/OutboxEntry/lastError``).
+  public var waiting: [OutboxEntry] { entries.filter { $0.state == .waiting } }
+
+  /// Messages whose end of data may have reached the server without an answer: never sent
+  /// again by themselves; the user chooses to send again or to mark them as sent.
+  public var mayHaveBeenSent: [OutboxEntry] { entries.filter { $0.state == .mayHaveBeenSent } }
+
+  /// Messages sent whose Sent copy waits for the account to have a Sent mailbox (none marked by
+  /// the server, none chosen). They are no unsent mail.
+  public var copiesWaitingForSentMailbox: [OutboxEntry] {
+    entries.filter { $0.state == .sentCopyWaiting }
+  }
+
+  /// Creates a status value.
+  public init(
+    entries: [OutboxEntry] = [], returned: [ReturnedDraft] = [],
+    keptSentCopies: [KeptSentCopy] = [], hold: SendingHold? = nil
+  ) {
+    self.entries = entries
+    self.returned = returned
+    self.keptSentCopies = keptSentCopies
+    self.hold = hold
+  }
+}
+
+/// A message the outbox returned to the user as a draft (0026), for the status.
+public struct ReturnedDraft: Hashable, Sendable {
+  /// The draft.
+  public var draftID: DraftID
+  /// Its subject.
+  public var subject: String?
+  /// Its `To` addresses.
+  public var to: [EmailAddress]
+  /// Why it was returned: the last failure.
+  public var reason: SendFailure
+  /// When.
+  public var returnedAt: Date
+
+  /// Creates a value.
+  public init(
+    draftID: DraftID, subject: String?, to: [EmailAddress], reason: SendFailure,
+    returnedAt: Date
+  ) {
+    self.draftID = draftID
+    self.subject = subject
+    self.to = to
+    self.reason = reason
+    self.returnedAt = returnedAt
   }
 }
 
