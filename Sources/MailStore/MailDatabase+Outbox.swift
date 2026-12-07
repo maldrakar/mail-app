@@ -394,12 +394,14 @@ extension MailDatabase {
   public func returnToDrafts(_ id: OutboxEntryID, reason: SendFailure, at date: Date)
     async throws -> DraftID
   {
-    try await transition(
+    let draft = try await transition(
       id, .returnToDrafts, from: [.queued, .waiting, .sending, .awaitingAnswer]
     ) { db, row in
       try Self.checkEndOfDataRefused(id, row, reason)
       return try Self.returnedDraft(id, row, reason, at: date, db)
     }
+    entriesReturnedHere.withLock { $0[id.rawValue] = draft }
+    return draft
   }
 
   /// The user takes a message back from the outbox before it was sent: as
@@ -416,9 +418,19 @@ extension MailDatabase {
   ///   state; nothing changed.
   @discardableResult
   public func takeBackToDrafts(_ id: OutboxEntryID, at date: Date) async throws -> DraftID {
-    try await transition(id, .returnToDrafts, from: [.queued, .waiting, .sending]) { db, row in
+    let draft = try await transition(id, .returnToDrafts, from: [.queued, .waiting, .sending]) {
+      db, row in
       try Self.returnedDraft(id, row, Self.takenBack, at: date, db)
     }
+    entriesReturnedHere.withLock { $0[id.rawValue] = draft }
+    return draft
+  }
+
+  /// The draft this process returned the outbox entry as (``returnToDrafts(_:reason:at:)``,
+  /// ``takeBackToDrafts(_:at:)``), by the entry itself: for telling what became of an entry
+  /// that left the outbox. `nil` when this process did not return it.
+  package func draftReturnedInThisProcess(_ id: OutboxEntryID) -> DraftID? {
+    entriesReturnedHere.withLock { $0[id.rawValue] }
   }
 
   static let takenBack = SendFailure(

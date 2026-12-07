@@ -33,6 +33,10 @@ struct StandardInput: TextInput {
     String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
   }
 
+  func readAllBytes() -> Data {
+    FileHandle.standardInput.readDataToEndOfFile()
+  }
+
   func readLine() -> String? {
     Swift.readLine(strippingNewline: true)
   }

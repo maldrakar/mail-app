@@ -100,15 +100,18 @@ struct RootCommand: ParsableCommand {
       "A mail client for the terminal: sync IMAP accounts, list and read their mail, and act on it.",
     discussion: """
       Every command takes --json (machine-readable output) and --data-dir. Exit status: \
-      0 success (an action recorded and queued included), 1 failure (an action the server \
-      could not apply included), 2 needs attention (for example a rejected password), 3 verify \
-      found a mismatch, 64 usage error, 130 interrupted.
+      0 success (an action recorded and queued included, and a message in the outbox that \
+      waits to be sent), 1 failure (an action the server could not apply included, and a \
+      message the server refused for good), 2 needs attention (for example a rejected \
+      password, or a message that may have been sent), 3 verify found a mismatch, 64 usage \
+      error, 130 interrupted.
       """,
     version: AppIdentity.versionLine,
     subcommands: [
       AccountCommand.self, SyncCommand.self, StatusCommand.self, MailboxesCommand.self,
       MessagesCommand.self, ShowCommand.self, AttachmentCommand.self, MarkCommand.self,
-      MoveCommand.self, DeleteCommand.self, VerifyCommand.self,
+      MoveCommand.self, DeleteCommand.self, VerifyCommand.self, SendCommand.self,
+      ReplyCommand.self, ForwardCommand.self, OutboxCommand.self, DraftsCommand.self,
     ])
 }
 

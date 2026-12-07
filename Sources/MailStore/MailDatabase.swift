@@ -33,6 +33,8 @@ public final class MailDatabase: Sendable {
   let observedRegionTestHook = Mutex<(@Sendable (DatabaseRegion) -> Void)?>(nil)
   /// The outbox entries this process recorded as sent (identifiers are never reused).
   let entriesSentHere = Mutex<Set<Int64>>([])
+  /// The outbox entries this process returned as drafts, with the draft each became.
+  let entriesReturnedHere = Mutex<[Int64: DraftID]>([:])
 
   private init(writer: any DatabaseWriter) throws {
     self.writer = writer

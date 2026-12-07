@@ -86,7 +86,8 @@ public enum SendOutcome: Hashable, Sendable {
   case leftForSyncingProcess(OutboxEntry)
   /// It left the outbox, but not through this engine's store recording it sent nor as a
   /// returned draft: another caller discarded it meanwhile (``MailEngine/discardFromOutbox(_:)``),
-  /// or another process sent it. Whether it was sent cannot be told here; the account's Sent
+  /// or another process sent it (or, for ``MailEngine/sendOutcome(of:)``, returned it). Whether
+  /// it was sent cannot be told here; the account's Sent
   /// mailbox shows it if it was (``SendResult/messageID``).
   case noLongerInOutbox
 }
@@ -106,6 +107,27 @@ public struct SendResult: Hashable, Sendable {
     self.entry = entry
     self.messageID = messageID
     self.outcome = outcome
+  }
+}
+
+/// A message just put in the outbox: what ``MailEngine/sendDraft(_:onQueued:)`` and
+/// ``MailEngine/send(from:to:cc:bcc:subject:text:attachments:onQueued:)`` tell their caller the
+/// moment it is queued, before it is sent, so that a caller whose send is cut short (a task
+/// cancelled, a process interrupted) knows which message is its own and can ask what became
+/// of it (``MailEngine/sendOutcome(of:)``).
+public struct QueuedMessage: Hashable, Sendable {
+  /// Its entry in the outbox. Entry identifiers are never reused.
+  public var entry: OutboxEntryID
+  /// Its Message-ID, as its header holds it (with the angle brackets).
+  public var messageID: String
+  /// The account it is sent from.
+  public var account: AccountID
+
+  /// Creates a value.
+  public init(entry: OutboxEntryID, messageID: String, account: AccountID) {
+    self.entry = entry
+    self.messageID = messageID
+    self.account = account
   }
 }
 
@@ -148,6 +170,15 @@ public struct SendResult: Hashable, Sendable {
 /// Before step 4 nothing is stored, and a draft stays as it was. After it, the message is in
 /// the outbox whatever else fails.
 ///
+/// ## A send cut short
+/// A caller that may cut a send short (a command-line client stopped by SIGINT, say) passes
+/// `onQueued` (``sendDraft(_:onQueued:)``,
+/// ``send(from:to:cc:bcc:subject:text:attachments:onQueued:)``): it is called once, right
+/// after the transaction of step 4 commits, with the entry and the Message-ID
+/// (``QueuedMessage``); never when nothing was queued. When the call then throws (cancelled in
+/// step 5, say), the caller asks ``sendOutcome(of:)`` with that entry what became of its
+/// message: never another message's fate, whatever else was queued meanwhile.
+///
 /// The accounts send independently (0011): one account's failure, hold or wait never delays
 /// another's message.
 extension MailEngine {
@@ -167,6 +198,17 @@ extension MailEngine {
   ///   unrestored). ``MailStore/DataDirectoryLockError/unusable(directory:code:)`` when the
   ///   data directory's lock file cannot be used. The store's errors.
   public nonisolated func sendDraft(_ id: DraftID) async throws -> SendResult {
+    try await sendDraft(id, onQueued: nil)
+  }
+
+  /// Sends a draft as ``sendDraft(_:)`` does, and calls `onQueued` once its message is queued,
+  /// before it is sent (see "A send cut short" in the extension's documentation).
+  ///
+  /// - Parameter onQueued: Called once, right after the message is queued (not when the call
+  ///   fails before), with its entry and Message-ID; it must return at once.
+  public nonisolated func sendDraft(
+    _ id: DraftID, onQueued: (@Sendable (QueuedMessage) -> Void)?
+  ) async throws -> SendResult {
     let storage = try outgoingStorage()
     for attempt in 1...Self.draftReadAttempts {
       let draft = try await existingDraft(id)
@@ -194,7 +236,8 @@ extension MailEngine {
       }
       do {
         return try await compose(
-          content, attachments: attachments, account: account, replacing: draft, storage)
+          content, attachments: attachments, account: account, replacing: draft, storage,
+          onQueued: onQueued)
       } catch OutgoingMailError.draftChanged(id) where attempt < Self.draftReadAttempts {
         continue
       }
@@ -216,18 +259,36 @@ extension MailEngine {
     bcc: [EmailAddress] = [], subject: String? = nil, text: String,
     attachments: [OutgoingAttachment] = []
   ) async throws -> SendResult {
+    try await send(
+      from: account, to: to, cc: cc, bcc: bcc, subject: subject, text: text,
+      attachments: attachments, onQueued: nil)
+  }
+
+  /// Composes and sends a message as ``send(from:to:cc:bcc:subject:text:attachments:)`` does,
+  /// and calls `onQueued` once it is queued, before it is sent (see "A send cut short" in the
+  /// extension's documentation).
+  ///
+  /// - Parameter onQueued: Called once, right after the message is queued (not when the call
+  ///   fails before), with its entry and Message-ID; it must return at once.
+  public nonisolated func send(
+    from account: AccountID, to: [EmailAddress], cc: [EmailAddress] = [],
+    bcc: [EmailAddress] = [], subject: String? = nil, text: String,
+    attachments: [OutgoingAttachment] = [], onQueued: (@Sendable (QueuedMessage) -> Void)?
+  ) async throws -> SendResult {
     let storage = try outgoingStorage()
     let stored = try await storedAccount(account)
     let content = DraftContent(to: to, cc: cc, bcc: bcc, subject: subject, text: text)
     return try await compose(
-      content, attachments: attachments, account: stored, replacing: nil, storage)
+      content, attachments: attachments, account: stored, replacing: nil, storage,
+      onQueued: onQueued)
   }
 
   /// Writes, checks and queues a message, then sends it (the extension's steps). With
   /// `replacing`, the draft as read: queued in place of it only while it is stored as read.
   private nonisolated func compose(
     _ content: DraftContent, attachments: [OutgoingAttachment], account: Account,
-    replacing draft: Draft?, _ storage: BodyStore
+    replacing draft: Draft?, _ storage: BodyStore,
+    onQueued: (@Sendable (QueuedMessage) -> Void)?
   ) async throws -> SendResult {
     func cleaned(_ list: [EmailAddress]) -> [EmailAddress] {
       list.map {
@@ -273,13 +334,15 @@ extension MailEngine {
       from: [identity], to: to, cc: cc, bcc: bcc, subject: content.subject,
       inReplyTo: content.inReplyTo, references: content.references,
       originalMessage: content.originalMessage)
-    return try await queue(entry, files: files, of: account.id, replacing: draft, storage)
+    return try await queue(
+      entry, files: files, of: account.id, replacing: draft, storage, onQueued: onQueued)
   }
 
-  /// Queues a written message (copying its files into the store) and sends it.
+  /// Queues a written message (copying its files into the store), tells `onQueued` once the
+  /// queue's transaction committed, and sends it.
   private func queue(
     _ message: OutboxMessage, files: [URL], of account: AccountID, replacing draft: Draft?,
-    _ storage: BodyStore
+    _ storage: BodyStore, onQueued: (@Sendable (QueuedMessage) -> Void)?
   ) async throws -> SendResult {
     try await lifecycle.run {
       let database = self.database
@@ -288,9 +351,12 @@ extension MailEngine {
       let (_, delivery) = try await recordAndSend([account], askingSyncing: true) {
         queued = try await storage.storeOutgoingFiles(files.map { .copy(of: $0) }, of: account) {
           stored in
-          try await database.queueOutgoing(
+          let entry = try await database.queueOutgoing(
             message, file: stored[0], sentCopyFile: stored.count > 1 ? stored[1] : nil,
             of: account, replacing: draft?.id, expecting: draft, at: now)
+          onQueued?(
+            QueuedMessage(entry: entry, messageID: message.messageIDHeader, account: account))
+          return entry
         }
         return []
       }
@@ -305,11 +371,36 @@ extension MailEngine {
     }
   }
 
-  /// What became of an outbox entry, as the store has it now. An entry gone is
-  /// ``SendOutcome/sent`` only when this engine's store recorded it sent; its draft when it was
-  /// returned; otherwise ``SendOutcome/noLongerInOutbox``.
+  /// What became of a message of the outbox, for a caller that holds only its entry: one
+  /// whose send was cut short (``QueuedMessage``; "A send cut short" in the extension's
+  /// documentation), or one sent again or retried (``sendAgain(_:)``, ``retrySending(of:)``)
+  /// whose call threw. As the store holds it now, found by this entry only, never by what the
+  /// message holds (another message may have the same subject and recipients):
+  ///
+  /// - Still in the outbox: ``SendOutcome/inOutbox(_:)`` with its state (queued, waiting,
+  ///   held, being sent, may have been sent); ``SendOutcome/sent`` when it was sent and only
+  ///   its Sent copy waits for a Sent mailbox (``MailModel/OutboxState/sentCopyWaiting``).
+  /// - Gone, and this engine's store recorded it sent: ``SendOutcome/sent``.
+  /// - Gone, and this engine's store returned it as a draft (the server refused it for good,
+  ///   or the user took it back): ``SendOutcome/returned(_:)`` with the draft made from this
+  ///   entry, while that draft is stored.
+  /// - Otherwise ``SendOutcome/noLongerInOutbox``: another process sent, discarded or returned
+  ///   it, or its returned draft is gone meanwhile; which of these cannot be told here.
+  ///
+  /// Never ``SendOutcome/leftForSyncingProcess(_:)``: whether another process held the lock is
+  /// the send's to tell; a message left to it is ``SendOutcome/inOutbox(_:)``, `queued`.
+  ///
+  /// - Throws: The store's errors.
+  public nonisolated func sendOutcome(of entry: OutboxEntryID) async throws -> SendOutcome {
+    try await outcome(of: entry, messageID: nil, account: nil, delivery: nil)
+  }
+
+  /// What became of an outbox entry, as the store has it now (see ``sendOutcome(of:)``). With
+  /// its Message-ID and account, also a draft another process returned it as: found by that
+  /// Message-ID, which is written new for every message queued (a returned message sent again
+  /// gets a new one), so it is this entry's draft and no other message's.
   private nonisolated func outcome(
-    of entry: OutboxEntryID, messageID: String, account: AccountID, delivery: ActionDelivery?
+    of entry: OutboxEntryID, messageID: String?, account: AccountID?, delivery: ActionDelivery?
   ) async throws -> SendOutcome {
     if let found = try await database.outboxEntry(entry) {
       if found.state == .sentCopyWaiting { return .sent }
@@ -317,9 +408,14 @@ extension MailEngine {
       return .inOutbox(found)
     }
     if database.wasSentInThisProcess(entry) { return .sent }
-    if let returned = try await database.drafts(of: account).first(where: {
-      $0.returned?.messageIDHeader == messageID
-    }) {
+    if let draft = database.draftReturnedInThisProcess(entry) {
+      return try await database.draft(draft).map { .returned($0) } ?? .noLongerInOutbox
+    }
+    if let messageID, let account,
+      let returned = try await database.drafts(of: account).first(where: {
+        $0.returned?.messageIDHeader == messageID
+      })
+    {
       return .returned(returned)
     }
     return .noLongerInOutbox

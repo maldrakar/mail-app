@@ -44,8 +44,14 @@ struct ReadCommandTests {
     #expect(
       Set(alice.keys) == [
         "account", "state", "mailboxes", "syncedMailboxes", "incompleteMailboxes", "messages",
-        "unread", "bodies", "operations",
+        "unread", "bodies", "operations", "outbox",
       ])
+    let outbox = try #require(alice["outbox"] as? [String: Any])
+    #expect(
+      Set(outbox.keys) == [
+        "queued", "waiting", "mayHaveBeenSent", "returned", "keptSentCopies", "sentCopiesWaiting",
+      ])
+    #expect(outbox["sentCopiesWaiting"] as? Int == 0)
     let operations = try #require(alice["operations"] as? [String: Any])
     #expect(Set(operations.keys) == ["pending", "undone"])
     #expect(operations["pending"] as? Int == 0)
