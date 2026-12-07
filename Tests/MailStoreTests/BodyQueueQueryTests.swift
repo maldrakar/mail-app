@@ -92,6 +92,7 @@ import Testing
         switch roll {
         case 0..<10: base + 50_000  // set aside until after "now"
         case 10..<15: base + 10_000  // set aside until before "now"
+        case 15..<20: base + 30_000  // set aside until exactly the first two windows' "now"
         default: nil
         }
       try db.execute(
