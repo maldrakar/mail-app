@@ -190,6 +190,10 @@ extension AccountSyncer {
       }
       return outcome
 
+    case .append:
+      // Never batched (an append has no UID).
+      return BatchOutcome()
+
     case .copy:
       let newUIDs: NewUIDs
       do {

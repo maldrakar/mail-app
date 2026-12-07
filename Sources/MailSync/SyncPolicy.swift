@@ -105,6 +105,15 @@ public struct SyncPolicy: Hashable, Sendable {
   /// action is then sent by this process. Waited for on the engine's clock. 2 seconds by
   /// default; zero leaves the action at once.
   public var sendLockWait: Duration = .seconds(2)
+  /// The bound that returns a message to the user as a draft (0026): how many temporary
+  /// refusals the server answered (``MailModel/SendFailure/countsTowardsBound``) it must have
+  /// counted, together with ``returnAfterRefusalAge``. Failures without an answer (being
+  /// offline) never count. Values below 1 count as 1. 6 by default.
+  public var returnAfterRefusals = 6
+  /// The other half of the bound (see ``returnAfterRefusals``): how long ago, on the engine's
+  /// clock, the first counted refusal must be. A message is returned at the first counted
+  /// refusal that meets both. 24 hours by default.
+  public var returnAfterRefusalAge: Duration = .seconds(24 * 60 * 60)
 
   /// Creates a policy.
   public init(
