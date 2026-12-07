@@ -5,7 +5,7 @@
 
 ## Context
 
-Stage 3 sends mail. 0005 makes IMAP and SMTP the first backend; 0016 builds the IMAP client on SwiftNIO with a client layer we own; 0017 keeps the core portable to Linux with SwiftNIO and swift-nio-ssl on every platform. Nothing in the core speaks SMTP yet. Four Swift SMTP libraries and an own client were checked against the same list (licence, platforms, custom trust, timeouts, cancellation, streaming, authentication, extensions, error classes); the evidence is in [docs/plans/stage-3-smtp-evaluation.md](../plans/stage-3-smtp-evaluation.md).
+Stage 3 sends mail. 0005 makes IMAP and SMTP the first backend; 0016 builds the IMAP client on SwiftNIO with a client layer we own; 0017 keeps the core portable to Linux with SwiftNIO and swift-nio-ssl on every platform. Nothing in the core speaks SMTP yet. Four Swift SMTP libraries and an own client were checked against the same list (licence, platforms, custom trust, timeouts, cancellation, streaming, authentication, extensions, error classes); the evidence is in [docs/plans/stage-3-smtp-evaluation.md](https://github.com/maldrakar/mail-app/blob/d8c25a060d8ebb2ab15a3136b998017abcfe26f5/docs/plans/stage-3-smtp-evaluation.md).
 
 ## Decision
 

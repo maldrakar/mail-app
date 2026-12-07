@@ -149,22 +149,37 @@ extension AppModel {
   /// autosave delay, and tells whether the app may quit; for the app's termination, which
   /// waits for it.
   ///
-  /// The app may not quit when a save failed, or when the saves did not all end within
+  /// The app may not quit when a save failed, or when a window's save had not ended within
   /// ``quitSaveLimit`` on the app's clock (a save that never returns would otherwise keep the
-  /// app from quitting at all): what was typed since the last save would be lost. Each window
-  /// concerned stays open and says why in ``ComposeModel/failure``; a save still running goes
-  /// on, and quitting again tries again.
+  /// app from quitting at all): what was typed since the last save would be lost, or a draft
+  /// being made (for a file being attached, say) would be left half done. Each window
+  /// concerned stays open and says why in ``ComposeModel/failure``: every window whose save had
+  /// not ended when the time was up, whatever it holds, and every window whose save failed. A
+  /// save still running goes on, and quitting again tries again; once it ends, the window's
+  /// notice that it was still running goes (when it failed, the window shows the save's
+  /// failure, ``ComposeModel/saveFailure``).
   public func saveComposersBeforeQuitting() async -> Bool {
     let open = Array(composers.values)
     guard !open.isEmpty else { return true }
     let clock = environment.clock
     let deadline = clock.now.addingTimeInterval(Self.quitSaveLimit)
-    // Saved in time (`true`) or not (`false`): whichever comes first.
+    // Every save ended (`true`) or the time is up (`false`): whichever comes first.
     let (outcomes, outcome) = AsyncStream<Bool>.makeStream()
+    // The windows whose save has not ended yet. On the main actor, as the saves' tasks are:
+    // read below with no suspension between the read and the notice it decides.
+    let unfinished = QuitSaves(open.map(\.id))
     // All at once, and not cancelled when time is up: a save still running goes on.
-    let saves = open.map { composer in Task { await composer.saveNow() } }
+    let saves = open.map { composer in
+      Task {
+        await composer.saveNow()
+        unfinished.ids.remove(composer.id)
+        // A notice that it was still running goes now (when the save failed, the window shows
+        // why).
+        composer.quitSaveEnded()
+      }
+    }
     Task {
-      for save in saves { _ = await save.value }
+      for save in saves { await save.value }
       outcome.yield(true)
     }
     let timer = Task {
@@ -175,26 +190,34 @@ extension AppModel {
       }
       outcome.yield(false)
     }
-    var savedInTime = false
-    for await value in outcomes {
-      savedInTime = value
-      break
-    }
+    for await _ in outcomes { break }
     timer.cancel()
 
-    var mayQuit = savedInTime
+    // Refused only with a window that says why: a save that ended just after the time was up
+    // (before this line) is judged as if it had ended in time.
+    var mayQuit = true
     for composer in open where composer.state != .finished {
-      if let saveFailure = composer.saveFailure {
+      if unfinished.ids.contains(composer.id) {
+        composer.quitRefusedWhileSaving(
+          "The draft was still being saved after \(Int(Self.quitSaveLimit)) seconds, so the "
+            + "app did not quit. Quit again once it is saved, or copy what you wrote.")
+        mayQuit = false
+      } else if let saveFailure = composer.saveFailure {
         composer.quitRefused(
           "\(saveFailure) The app did not quit, so that nothing you wrote is lost.")
         mayQuit = false
-      } else if !savedInTime, composer.hasUnsavedChanges {
-        composer.quitRefused(
-          "The draft was still being saved after \(Int(Self.quitSaveLimit)) seconds, so the "
-            + "app did not quit. Quit again once it is saved, or copy what you wrote.")
       }
     }
     return mayQuit
+  }
+
+  /// The compose windows whose save, started by quitting, has not ended yet.
+  @MainActor private final class QuitSaves {
+    var ids: Set<UUID>
+
+    init(_ ids: [UUID]) {
+      self.ids = Set(ids)
+    }
   }
 
   /// Whether a compose window is open.

@@ -51,6 +51,22 @@
       .sheet(item: $settingsAccount) { account in
         AccountSettingsView(model: model, account: account)
       }
+      // Here, not in the reading view: it stays up whatever is selected meanwhile, and the
+      // Message menu counts it (AppModel.presentsOverMainWindow).
+      .alert(
+        "Attachment", isPresented: attachmentFailureShown,
+        presenting: model.reader.attachmentFailure
+      ) { _ in
+        Button("OK") { model.reader.dismissAttachmentFailure() }
+      } message: { failure in
+        Text(failure.message)
+      }
+    }
+
+    private var attachmentFailureShown: Binding<Bool> {
+      Binding(
+        get: { model.reader.attachmentFailure != nil },
+        set: { if !$0 { model.reader.dismissAttachmentFailure() } })
     }
 
     @ViewBuilder private var content: some View {

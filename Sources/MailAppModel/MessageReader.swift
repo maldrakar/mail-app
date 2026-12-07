@@ -40,6 +40,9 @@ public final class MessageReader {
   public private(set) var state = State.empty
   /// Why the last change of a sender's remote-image setting failed, if it did.
   public private(set) var settingFailure: String?
+  /// Why opening or saving an attachment failed, until dismissed: an alert over the main
+  /// window, which the Message menu counts (``AppModel/presentsOverMainWindow``).
+  public private(set) var attachmentFailure: AttachmentFailure?
   /// How many reads have not ended yet, stale ones included. For tests.
   private(set) var readsUnderWay = 0
   /// How many progress reports have arrived, stale ones included. For tests.
@@ -153,6 +156,16 @@ public final class MessageReader {
     guard let engine else { throw AttachmentFailure("The mail store is not open.") }
     try await AttachmentSaving.save(
       item, to: file, replacing: replacing, with: engine.saveAttachment)
+  }
+
+  /// Shows why opening or saving an attachment failed (``attachmentFailure``).
+  public func attachmentFailed(_ failure: AttachmentFailure) {
+    attachmentFailure = failure
+  }
+
+  /// Clears ``attachmentFailure``.
+  public func dismissAttachmentFailure() {
+    attachmentFailure = nil
   }
 
   /// Removes every temporary copy of an opened attachment (when the app quits).

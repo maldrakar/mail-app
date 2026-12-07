@@ -305,6 +305,8 @@ final class Flag: Sendable {
 final class WriteHolder: Sendable {
   /// Waited for on the other connection's writer queue only.
   private let finish: DispatchSemaphore
+  /// A statement run in the transaction before it is committed; none: rolled back.
+  private let committing = FinalStatement()
   /// The task holding the write; it ends once the transaction has ended.
   private let holding: Task<Void, Never>
 
@@ -314,6 +316,7 @@ final class WriteHolder: Sendable {
     let other = try DatabasePool(path: url.path, configuration: configuration)
     let finish = DispatchSemaphore(value: 0)
     self.finish = finish
+    let committing = self.committing
     let (began, beginning) = AsyncStream<Bool>.makeStream()
     holding = Task {
       let began = Flag()
@@ -325,7 +328,12 @@ final class WriteHolder: Sendable {
         began.set()
         beginning.yield(true)
         finish.wait()
-        try db.execute(sql: "ROLLBACK")
+        if let statement = committing.statement.withLock({ $0 }) {
+          try db.execute(sql: statement)
+          try db.execute(sql: "COMMIT")
+        } else {
+          try db.execute(sql: "ROLLBACK")
+        }
       }
       if !began.isSet { beginning.yield(false) }
     }
@@ -341,6 +349,17 @@ final class WriteHolder: Sendable {
   func release() async {
     finish.signal()
     await holding.value
+  }
+
+  /// Runs `statement` in the other connection's transaction and commits it, as another
+  /// process's write would; returns once the transaction has ended.
+  func release(committing statement: String) async {
+    committing.statement.withLock { $0 = statement }
+    await release()
+  }
+
+  private final class FinalStatement: Sendable {
+    let statement = Mutex<String?>(nil)
   }
 }
 

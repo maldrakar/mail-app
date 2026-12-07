@@ -403,6 +403,46 @@ struct ComposeTests {
     #expect(sent.envelope.sender == "alice1@example.test")
   }
 
+  /// A message that came back keeps its notice when moved to another account only when the
+  /// reason is about the message: a refusal by the first account's server is forgotten.
+  @Test func aReturnedMessageMovedToAnotherAccountKeepsOnlyAReasonAboutTheMessage() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    let refusals = [
+      // The server refused the sender or the message for good: about the account's server.
+      (
+        OutgoingFailure(
+          .refused(temporary: false), serverText: "554 5.7.1 sender not allowed",
+          detail: "the server refused the message"), false
+      ),
+      // A recipient refused for good: about the message, wherever it is sent from.
+      (
+        OutgoingFailure(
+          .recipientRefused(address: "nobody@example.test", temporary: false),
+          serverText: "550 5.1.1 no such user", detail: "the server refused a recipient"), true
+      ),
+    ]
+    for (refusal, keepsNotice) in refusals {
+      fixture.servers[0].scriptSubmissionNext(.notSent(refusal))
+      let composer = try #require(model.composeNewMessage(from: first))
+      composer.to = "nobody@example.test"
+      composer.subject = "Returned"
+      await composer.send()
+      #expect(composer.state == .editing)
+      let notice = try #require(composer.returnedNotice)
+      #expect(notice.contains(try #require(refusal.serverText)))
+
+      await composer.changeAccount(to: second)
+      #expect(composer.failure == nil)
+      #expect(composer.accountID == second)
+      #expect((composer.returnedNotice != nil) == keepsNotice)
+      #expect((composer.returned != nil) == keepsNotice)
+      await composer.discard()
+    }
+  }
+
   // MARK: Replies and forwards
 
   @Test func replyAndForwardStartFromTheOriginalOrOpenNothing() async throws {
@@ -745,13 +785,82 @@ struct ComposeTests {
     #expect(composer.state == .editing)
     #expect(model.composer(composer.id) === composer)
 
-    // The save goes on, and ends once the other connection lets go.
+    // The save goes on, and ends once the other connection lets go; the notice goes with it.
     await holder.release()
     await saved(composer)
+    await until { composer.failure == nil }
     await until {
       model.drafts[account]?.first?.content.text == "Typed just before quitting"
     }
     #expect(await model.saveComposersBeforeQuitting())
+  }
+
+  /// A file attached to an empty new message makes its draft at once, with nothing typed (no
+  /// unsaved change): when another connection holds that save past the limit, the window still
+  /// says why the app did not quit.
+  @Test func aDraftBeingMadeForAFileWhenQuittingSaysWhyTheAppStaysOpen() async throws {
+    let fixture = try await fixture(configure: { $0.busyTimeout = 600 })
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let attachment = try file("a.txt", size: 300, in: fixture.directory)
+    let composer = try #require(model.composeNewMessage())
+    let file = fixture.directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+    let holder = try await WriteHolder(file)
+    let attaching = Task { await composer.addAttachments([attachment]) }
+    await until { composer.attachmentsBeingAdded == 1 }
+    #expect(!composer.hasUnsavedChanges)
+
+    let clock = servers.clock
+    let limit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let quitting = Task { await model.saveComposersBeforeQuitting() }
+    while !clock.sleeperDeadlines.contains(limit) { await Task.yield() }
+    clock.advance(to: limit)
+    #expect(await quitting.value == false)
+    let failure = try #require(composer.failure)
+    #expect(failure.contains("still being saved after \(Int(AppModel.quitSaveLimit)) seconds"))
+    #expect(composer.draftID == nil)
+    #expect(model.composer(composer.id) === composer)
+
+    // The draft is made, and the file attached, once the other connection lets go.
+    await holder.release()
+    await attaching.value
+    #expect(composer.attachments.map(\.name) == ["a.txt"])
+    await until { composer.failure == nil }
+    await until { model.drafts[account]?.first?.attachments.count == 1 }
+    #expect(await model.saveComposersBeforeQuitting())
+  }
+
+  /// The save the quit waited for fails after the limit: the window then says why it failed,
+  /// not that it is still being saved.
+  @Test func aSaveThatFailsAfterTheQuitLimitShowsItsFailureInPlaceOfTheNotice() async throws {
+    let fixture = try await fixture(configure: { $0.busyTimeout = 600 })
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+    let draft = try #require(composer.draftID)
+    composer.text = "Typed just before quitting"
+    let file = fixture.directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+    let holder = try await WriteHolder(file)
+
+    let clock = servers.clock
+    let limit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let quitting = Task { await model.saveComposersBeforeQuitting() }
+    while !clock.sleeperDeadlines.contains(limit) { await Task.yield() }
+    clock.advance(to: limit)
+    #expect(await quitting.value == false)
+    #expect(composer.failure?.contains("still being saved") == true)
+    #expect(composer.saveFailure == nil)
+
+    // The other connection deletes the draft behind the window's back, so the save fails.
+    await holder.release(committing: "DELETE FROM draft WHERE id = \(draft.rawValue)")
+    await until { composer.saveFailure != nil && composer.failure == nil }
+    #expect(composer.saveFailure?.contains("could not be saved") == true)
+    #expect(composer.state == .editing)
+    #expect(composer.text == "Typed just before quitting")
+    #expect(model.composer(composer.id) === composer)
   }
 
   @Test func theFromAccountCannotChangeWhileFilesAreBeingAttached() async throws {
@@ -860,6 +969,11 @@ struct ComposeTests {
     model.accountFailure = "The account could not be removed."
     #expect(model.presentsOverMainWindow)
     model.dismissAccountFailure()
+    #expect(!model.presentsOverMainWindow)
+    // Why an attachment could not be opened or saved, over the reading view.
+    model.reader.attachmentFailed(AttachmentFailure("a.txt could not be saved."))
+    #expect(model.presentsOverMainWindow)
+    model.reader.dismissAttachmentFailure()
     #expect(!model.presentsOverMainWindow)
   }
 

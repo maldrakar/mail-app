@@ -439,6 +439,10 @@ struct PreparedMessage {
   ) throws {
     var encoded = [UInt8](repeating: 0, count: Base64Writer.encodedPieceLength)
     var first = true
+    // The attachment's bytes read from its file, and its bytes written out (encoded and handed
+    // to the output), counted where each happens: their difference is what is held ahead.
+    var bytesRead = 0
+    var bytesWritten = 0
     func emit(_ piece: UnsafeRawBufferPointer) throws {
       measure.largestPiece = max(measure.largestPiece, piece.count)
       let count = encoded.withUnsafeMutableBytes {
@@ -449,6 +453,7 @@ struct PreparedMessage {
       try encoded.withUnsafeBytes {
         try output.append(UnsafeRawBufferPointer(rebasing: $0[0..<count]))
       }
+      bytesWritten += piece.count
     }
     switch source {
     case .data(let data):
@@ -464,17 +469,14 @@ struct PreparedMessage {
       let file = try AttachmentFile(url, index: index)
       defer { file.close() }
       var piece = [UInt8](repeating: 0, count: Base64Writer.bytesPerPiece)
-      // Bytes read from the file and not encoded yet.
-      var readAhead = 0
       while true {
         let count = try piece.withUnsafeMutableBytes { try file.fill($0) }
         measure.largestFileRead = max(measure.largestFileRead, count)
         measure.fileBytesRead += Int64(count)
-        readAhead += count
-        measure.largestReadAhead = max(measure.largestReadAhead, readAhead)
+        bytesRead += count
+        measure.largestReadAhead = max(measure.largestReadAhead, bytesRead - bytesWritten)
         if count == 0 { break }
         try piece.withUnsafeBytes { try emit(UnsafeRawBufferPointer(rebasing: $0[0..<count])) }
-        readAhead -= count
         if count < piece.count { break }
       }
     }
@@ -487,8 +489,10 @@ struct WriteMeasure {
   /// The most bytes one read from an attachment's file gave (one fill of the read buffer,
   /// which may take several reads of the system).
   var largestFileRead = 0
-  /// The most bytes read from an attachment's file and not encoded yet, at any time: what
-  /// the encoder holds ahead, however the reads add up.
+  /// The most bytes read from an attachment's file and not written out yet (encoded and
+  /// handed to the output), just after each read: what the writer holds ahead of its output.
+  /// Counted where the bytes are read and where they are written out, so a writer that read
+  /// the whole file before writing it out would show the whole file here.
   var largestReadAhead = 0
   /// The bytes read from attachments' files in all.
   var fileBytesRead: Int64 = 0
