@@ -30,8 +30,10 @@ import Testing
 /// opening the store as the app does, the reads of the message list, the sidebar and the unified
 /// inbox, and sync-like writes while a ``MessageList`` of the large inbox has 1, 10 or 50 pages
 /// loaded and the sidebar's observations run, from the write until the list and the sidebar show
-/// its result. When `MAIL_MEASURE_OUTPUT` names a file, every number is appended to it as one
-/// JSON object per line (`{"name":"store.first_page.p95","value":1.9,"unit":"ms"}`).
+/// its result, with the processor time of the whole process per write (``ProcessorTime``) and
+/// how many times a batch made the first page's query start again. When `MAIL_MEASURE_OUTPUT`
+/// names a file, every number is appended to it as one JSON object per line
+/// (`{"name":"store.first_page.p95","value":1.9,"unit":"ms"}`).
 /// `MAIL_STORE_MEASURE_KEEP=1` keeps the store and prints where it is, to look at its queries.
 @MainActor
 @Suite(
@@ -298,13 +300,14 @@ struct StoreMeasurementTests {
     let inboxSummary = { sidebars.first?.summaries?.first { $0.id == inbox.id } }
 
     // One new header at a time, the newest of the mailbox. The list keeps it as the app's list
-    // does: the first write makes its first page hold more than its limit, which doubles, so
-    // from then on the first page reads twice a page's rows at each write.
+    // does: the first write makes its first page hold more than a page, so from then on the
+    // first page reads its whole range (a page and the headers added) at each write.
     let firstAdded = layout.nextUID
     let list = setup.pages > 0 ? try await openList(store, inbox, pages: setup.pages) : nil
     let headerFailure = { sidebarFailure() ?? list?.failure }
     var commits: [Duration] = []
     var settles: [Duration] = []
+    var processor = try await ProcessorTime.start()
     for _ in 0..<writeRepetitions {
       let uid = layout.nextUID
       let header = factory.header(uid: uid, date: layout.nextDate, owner: owner)
@@ -322,6 +325,9 @@ struct StoreMeasurementTests {
       commits.append(write.duration)
       settles.append(write.start.duration(to: .now))
     }
+    report.value(
+      "\(prefix).header.\(setup.name).processor",
+      try await processor.end(per: writeRepetitions), unit: "ms")
     report.timing("\(prefix).header.\(setup.name).commit", commits)
     report.timing("\(prefix).header.\(setup.name).settled", settles)
     list?.close()
@@ -344,6 +350,7 @@ struct StoreMeasurementTests {
     var seen = target.header.flags.contains(.seen)
     commits = []
     settles = []
+    processor = try await ProcessorTime.start()
     for _ in 0..<writeRepetitions {
       let change = FlagChange(uids: [targetUID], operation: seen ? .remove : .add, flags: .seen)
       seen.toggle()
@@ -358,6 +365,9 @@ struct StoreMeasurementTests {
       commits.append(write.duration)
       settles.append(write.start.duration(to: .now))
     }
+    report.value(
+      "\(prefix).flag.\(setup.name).processor",
+      try await processor.end(per: writeRepetitions), unit: "ms")
     report.timing("\(prefix).flag.\(setup.name).commit", commits)
     report.timing("\(prefix).flag.\(setup.name).settled", settles)
     flagList?.close()
@@ -366,6 +376,8 @@ struct StoreMeasurementTests {
     // which grows with the new mail above it, starts each batch with one page's rows.
     commits = []
     settles = []
+    // The most times a batch made the first page's query start again.
+    var restarts = 0
     for _ in 0..<batchRepetitions {
       let batchList = setup.pages > 0 ? try await openList(store, inbox, pages: setup.pages) : nil
       let batchFailure = { sidebarFailure() ?? batchList?.failure }
@@ -401,6 +413,7 @@ struct StoreMeasurementTests {
       }
       commits.append(write.duration)
       settles.append(write.start.duration(to: .now))
+      if let batchList { restarts = max(restarts, batchList.queryStarts[0] - 1) }
       batchList?.close()
       try await store.removeMessages(uidRanges: [first...last], in: inbox.id)
       try await waitUntil(failure: sidebarFailure) {
@@ -411,6 +424,9 @@ struct StoreMeasurementTests {
     report.timing("\(name).commit", commits)
     report.timing("\(name).settled", settles)
     report.value("\(name).rate", Double(batchSize) / median(settles).seconds, unit: "per_s")
+    if setup.pages > 0 {
+      report.value("\(name).first_page_restarts", Double(restarts), unit: "count")
+    }
   }
 
   /// The charsets the app's lists decode with: the system's on Apple platforms, as the app
@@ -540,6 +556,37 @@ struct StoreMeasurementTests {
       getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
       return Int(usage.ru_maxrss) * 1_024
     #endif
+  }
+}
+
+/// The processor time of the whole process (user and system, all threads) over some writes,
+/// with half a second's pause before and after them, so that the work of earlier writes is
+/// done before it starts and the work the writes leave (fetches of observations whose values
+/// did not change what the waits look at) is in it.
+struct ProcessorTime {
+  static let pause: Duration = .milliseconds(500)
+  private var start: Double
+
+  static func start() async throws -> ProcessorTime {
+    try await Task.sleep(for: pause)
+    return ProcessorTime(start: seconds)
+  }
+
+  /// Milliseconds of processor time per write, for `count` writes.
+  func end(per count: Int) async throws -> Double {
+    try await Task.sleep(for: Self.pause)
+    return (Self.seconds - start) * 1_000 / Double(count)
+  }
+
+  static var seconds: Double {
+    var usage = rusage()
+    #if canImport(Darwin)
+      getrusage(RUSAGE_SELF, &usage)
+    #else
+      getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
+    #endif
+    func value(_ time: timeval) -> Double { Double(time.tv_sec) + Double(time.tv_usec) / 1e6 }
+    return value(usage.ru_utime) + value(usage.ru_stime)
   }
 }
 

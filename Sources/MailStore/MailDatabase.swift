@@ -37,6 +37,9 @@ public final class MailDatabase: Sendable {
   /// thread doing it (a reader's, or the queue of ``StoreObservations``); it may block that
   /// thread to hold the observation there. For tests.
   let observationTestHook = Mutex<(@Sendable (ObservationTestEvent) -> Void)?>(nil)
+  /// Called with the value of every fetch of an observation of the store, on the reader
+  /// connection's thread, before it is compared with the value before. For tests.
+  let fetchTestHook = Mutex<(@Sendable (any Sendable) -> Void)?>(nil)
   /// The outbox entries this process recorded as sent (identifiers are never reused).
   let entriesSentHere = Mutex<Set<Int64>>([])
   /// The outbox entries this process returned as drafts, with the draft each became.
@@ -342,7 +345,19 @@ public final class MailDatabase: Sendable {
     scheduling scheduler: some ValueObservationScheduler,
     _ fetch: @escaping @Sendable (Database) throws -> Value
   ) -> StoreObservation<Value> {
-    StoreObservation(database: self, scheduler: scheduler, fetch: fetch)
+    StoreObservation(
+      database: self, scheduler: scheduler, narrows: false, fetch: { db in (try fetch(db), nil) })
+  }
+
+  /// Observes a value like ``observe(scheduling:_:)``, whose fetch also says which rows of
+  /// `message` the value depends on: a committed change of `message` makes it fetch again only
+  /// when it changed one of those rows or put a row in their range (``MessageRowInterest``).
+  /// Changes of the other tables `fetch` reads count as in ``observe(scheduling:_:)``.
+  func observeNarrowed<Value: Equatable & Sendable>(
+    scheduling scheduler: some ValueObservationScheduler,
+    _ fetch: @escaping @Sendable (Database) throws -> (Value, MessageRowInterest?)
+  ) -> StoreObservation<Value> {
+    StoreObservation(database: self, scheduler: scheduler, narrows: true, fetch: fetch)
   }
 
   /// An observation recorded the region it reads (``observe(scheduling:_:)``), and follows it
@@ -791,8 +806,32 @@ public final class MailDatabase: Sendable {
     in mailbox: MailboxID, after cursor: MessageCursor?, limit: Int,
     scheduling scheduler: some ValueObservationScheduler
   ) -> StoreObservation<MessagePage> {
-    observe(scheduling: scheduler) { db in
-      try Self.page(db, filter: .mailbox(mailbox), after: cursor, limit: limit)
+    observeNarrowed(scheduling: scheduler) { db in
+      try Self.pageAndInterest(db, filter: .mailbox(mailbox), after: cursor, limit: limit)
+    }
+  }
+
+  /// Observes the messages of one mailbox after `cursor` (all of them for `nil`) down to `end`
+  /// included, newest first, in the order described in ``messages(in:after:limit:)``: every
+  /// message the page that `end` was made from showed, from `cursor` on, and every message
+  /// stored among them since, however many. The page's ``MessagePage/nextCursor`` is `end`
+  /// when the mailbox holds a message older than it, `nil` otherwise.
+  ///
+  /// Like ``observeMessages(in:after:limit:)``, it emits the current page, then a new page
+  /// after each committed change that alters it, and keeps only the newest unread page.
+  public func observeMessages(
+    in mailbox: MailboxID, after cursor: MessageCursor?, through end: MessageCursor
+  ) -> some AsyncSequence<MessagePage, any Error> & Sendable {
+    observeMessages(in: mailbox, after: cursor, through: end, scheduling: .task)
+  }
+
+  /// ``observeMessages(in:after:through:)`` with a chosen scheduler.
+  func observeMessages(
+    in mailbox: MailboxID, after cursor: MessageCursor?, through end: MessageCursor,
+    scheduling scheduler: some ValueObservationScheduler
+  ) -> StoreObservation<MessagePage> {
+    observeNarrowed(scheduling: scheduler) { db in
+      try Self.range(db, mailbox: mailbox, after: cursor, through: end)
     }
   }
 
@@ -847,6 +886,16 @@ public final class MailDatabase: Sendable {
   private static func page(
     _ db: Database, filter: PageFilter, after cursor: MessageCursor?, limit: Int
   ) throws -> MessagePage {
+    try pageAndInterest(db, filter: filter, after: cursor, limit: limit).0
+  }
+
+  /// A page, and for a mailbox's page the rows of `message` it depends on: the rows of the
+  /// mailbox from `cursor` on, down to the oldest row it shows when another row follows (that
+  /// row only by identifier: whether it exists is all the page shows of it); every row when none
+  /// follows, as a row stored older than the page's last then becomes part of it.
+  private static func pageAndInterest(
+    _ db: Database, filter: PageFilter, after cursor: MessageCursor?, limit: Int
+  ) throws -> (MessagePage, MessageRowInterest?) {
     // A message the user removed for good is hidden until the server confirms.
     var conditions = ["message.isRemoved = 0"]
     var arguments: StatementArguments = []
@@ -880,7 +929,64 @@ public final class MailDatabase: Sendable {
     if rows.count > pageRows.count, let last = pageRows.last {
       nextCursor = MessageCursor(receivedDate: last["receivedDate"], id: last["id"])
     }
-    return MessagePage(
+    let page = MessagePage(
       messages: try pageRows.map { try Rows.message($0, decoder) }, nextCursor: nextCursor)
+    guard case .mailbox(let mailbox) = filter else { return (page, nil) }
+    var notBefore: MessageKey?
+    if nextCursor != nil, let last = pageRows.last {
+      notBefore = MessageKey(date: last["receivedDate"], id: last["id"])
+    }
+    let interest = MessageRowInterest(
+      mailbox: mailbox.rawValue, before: cursor.map(MessageKey.init), notBefore: notBefore,
+      rows: Set(rows.map { $0["id"] as Int64 }))
+    return (page, interest)
+  }
+
+  /// The messages of a mailbox after `cursor` down to `end` included
+  /// (``observeMessages(in:after:through:)``), and the rows of `message` they depend on: those
+  /// of the mailbox from `cursor` down to `end`, and the first row older than `end` only by
+  /// identifier (whether one exists is all the page shows of it); every older row when none
+  /// exists.
+  private static func range(
+    _ db: Database, mailbox: MailboxID, after cursor: MessageCursor?, through end: MessageCursor
+  ) throws -> (MessagePage, MessageRowInterest?) {
+    // A message the user removed for good is hidden until the server confirms.
+    var conditions = [
+      "message.isRemoved = 0", "message.mailboxId = ?",
+      "(message.receivedDate, message.id) >= (?, ?)",
+    ]
+    var arguments: StatementArguments = [mailbox.rawValue, end.receivedDate, end.id]
+    if let cursor {
+      conditions.append("(message.receivedDate, message.id) < (?, ?)")
+      arguments += [cursor.receivedDate, cursor.id]
+    }
+    let rows = try Row.fetchAll(
+      db,
+      sql: """
+        SELECT \(Rows.messageSelection)
+        FROM message JOIN mailbox ON mailbox.id = message.mailboxId
+        WHERE \(conditions.joined(separator: " AND "))
+        ORDER BY message.receivedDate DESC, message.id DESC
+        """,
+      arguments: arguments)
+    let older = try Int64.fetchOne(
+      db,
+      sql: """
+        SELECT id FROM message
+        WHERE isRemoved = 0 AND mailboxId = ? AND (receivedDate, id) < (?, ?)
+        ORDER BY receivedDate DESC, id DESC
+        LIMIT 1
+        """,
+      arguments: [mailbox.rawValue, end.receivedDate, end.id])
+    let decoder = JSONDecoder()
+    let page = MessagePage(
+      messages: try rows.map { try Rows.message($0, decoder) },
+      nextCursor: older == nil ? nil : end)
+    var ids = Set(rows.map { $0["id"] as Int64 })
+    if let older { ids.insert(older) }
+    let interest = MessageRowInterest(
+      mailbox: mailbox.rawValue, before: cursor.map(MessageKey.init),
+      notBefore: older == nil ? nil : MessageKey(end), rows: ids)
+    return (page, interest)
   }
 }

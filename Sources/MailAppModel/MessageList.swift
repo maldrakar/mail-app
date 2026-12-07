@@ -15,13 +15,15 @@ import Observation
 /// from where the page before it ends, to the oldest message the page showed once the mailbox
 /// held more than the page (until then, the last page is open at the mailbox's end). Ranges
 /// follow each other without gap or overlap, so whatever sync writes lands in
-/// exactly one page: new mail at the top grows the first page (which asks for more rows when
-/// its range holds more than it asked for) instead of pushing messages out of the list, and a
-/// message removed on the server leaves its page.
+/// exactly one page: new mail at the top grows the first page (which, once its range holds
+/// more than a page, asks for its whole range instead, in one step) instead of pushing
+/// messages out of the list, and a message removed on the server leaves its page.
 ///
-/// Every write of the store makes each page's query run again, away from the main actor;
-/// only a page whose rows changed hands them over, and only then is ``messages`` rebuilt (on
-/// the main actor, in time linear in the messages loaded).
+/// A page's query runs again, away from the main actor, only after a write that can change
+/// what it shows (a row it read changed, or a row of the mailbox now sorts in its range; for
+/// a large write, or one to the mailboxes themselves, every page's query runs again); only a
+/// page whose rows changed hands them over, and only then is ``messages`` rebuilt (on the main
+/// actor, in time linear in the messages loaded).
 ///
 /// ## Stored headers
 /// Sync keeps encoded-words in charsets the built-in tables lack as written. Given additional
@@ -76,8 +78,9 @@ public final class MessageList {
     var end: Key?
     /// Where the next page starts: just after ``end``.
     var next: MessageCursor?
-    /// How many rows the page's query asks for.
-    var limit: Int
+    /// Whether the page's query asks for its whole range (down to ``next``) rather than for a
+    /// page of rows: from when its range held more than a page.
+    var readsRange = false
     /// The rows in the page's range, newest first.
     var rows: [Message] = []
     /// Whether the store holds messages older than the page's range.
@@ -109,6 +112,8 @@ public final class MessageList {
   @ObservationIgnored private var pages: [Page] = []
   @ObservationIgnored private var tasks: [Task<Void, Never>?] = []
   @ObservationIgnored private var generations = 0
+  /// How many times each page's query was started (restarts included). For tests.
+  @ObservationIgnored private(set) var queryStarts: [Int] = []
 
   init(
     database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize,
@@ -153,18 +158,35 @@ public final class MessageList {
   }
 
   private func addPage(start: MessageCursor?) {
-    pages.append(Page(start: start, limit: pageSize))
+    pages.append(Page(start: start))
     tasks.append(nil)
+    queryStarts.append(0)
     observe(page: pages.count - 1)
   }
 
-  /// Starts (or restarts, with the page's current limit) the query of a page.
+  /// Starts (or restarts) the query of a page: a page of rows, or the page's whole range.
   private func observe(page index: Int) {
     generations += 1
     let generation = generations
     pages[index].generation = generation
-    let values = database.observeMessages(
-      in: mailbox.id, after: pages[index].start, limit: pages[index].limit)
+    queryStarts[index] += 1
+    let page = pages[index]
+    if page.readsRange, let next = page.next {
+      follow(
+        database.observeMessages(in: mailbox.id, after: page.start, through: next),
+        page: index, generation: generation)
+    } else {
+      follow(
+        database.observeMessages(in: mailbox.id, after: page.start, limit: pageSize),
+        page: index, generation: generation)
+    }
+  }
+
+  /// Hands the values of a page's query to the page.
+  private func follow(
+    _ values: some AsyncSequence<MessagePage, any Error> & Sendable, page index: Int,
+    generation: Int
+  ) {
     tasks[index]?.cancel()
     let additionalCharsets = additionalCharsets
     tasks[index] = Task { [weak self] in
@@ -194,17 +216,20 @@ public final class MessageList {
       page.end = Key(last)
       page.next = MessageCursor(after: last)
     }
-    if let end = page.end {
+    if page.readsRange {
+      // The query asks for the range itself: its rows are the range's, all of them.
+      page.hasOlder = value.nextCursor != nil
+    } else if let end = page.end {
       let inRange = rows.prefix { Key($0) >= end }
       // The query reached past the range, or the mailbox's end, or the range's last message:
-      // the range is complete. Otherwise it holds more than the query asks for (new mail):
-      // the page asks for twice as many and shows what it showed until those arrive, so that
-      // no message leaves the list meanwhile.
+      // the range is complete. Otherwise it holds more than a page (new mail): the page asks
+      // for its whole range from now on, and shows what it showed until those rows arrive, so
+      // that no message leaves the list meanwhile.
       let complete =
         inRange.count < rows.count || value.nextCursor == nil
         || inRange.last.map { Key($0) == end } == true
       guard complete else {
-        page.limit += max(page.limit, pageSize)
+        page.readsRange = true
         pages[index] = page
         observe(page: index)
         return
