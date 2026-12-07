@@ -227,6 +227,9 @@ struct ResumeTests {
     case .moveMessages: .moveMessages
     case .copyMessages: .copyMessages
     case .removeMessages: .removeMessages
+    case .appendMessage: .appendMessage
+    case .submit: .submit
+    case .checkOutgoingServer: .checkOutgoingServer
     case .close: nil
     }
   }

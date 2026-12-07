@@ -21,6 +21,61 @@ public protocol MailProvider: Sendable {
   ///   ``MailProviderError/Kind/secureConnectionFailed``, ``MailProviderError/Kind/unsupported``,
   ///   ``MailProviderError/Kind/permanent``, ``MailProviderError/Kind/cancelled``).
   func openSession() async throws -> any MailProviderSession
+
+  // MARK: Sending (0026)
+
+  /// Submits `message` to `envelope`'s recipients through the account's outgoing server,
+  /// signing in with the account's outgoing credential (its separate outgoing secret when one
+  /// is set, else the account's secret). Each call makes its own connection and ends it; it
+  /// needs no session, and calls for different accounts run side by side.
+  ///
+  /// `beforeCommitting` is called once, when the whole message has been handed over and only
+  /// the final confirmation remains (0026: the moment to save progress before the end of the
+  /// message is sent). Every failure before it returns is ``SubmissionOutcome/notSent(_:)``;
+  /// after it returns, a failure may mean the message was accepted
+  /// (``SubmissionOutcome/mayHaveBeenAccepted(_:)``). It is not called when the submission
+  /// fails before that point (no connection, credentials, a refused recipient, a message too
+  /// large, ...). When it throws, the submission stops without the message's end: the outcome
+  /// is ``SubmissionOutcome/notSent(_:)`` with
+  /// ``OutgoingFailure/Reason/stoppedBeforeCommitting`` (category
+  /// ``OutgoingFailure/Category/waits``). No timeout runs while it is awaited; the server may
+  /// drop the connection meanwhile, which is then a failure before the end, not sent.
+  ///
+  /// Never throws: every outcome, cancellation included, is in the result (see
+  /// ``SubmissionOutcome`` for the line between "not sent" and "may have been accepted").
+  func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult
+
+  /// Checks the account's outgoing server without sending anything: connects, secures the
+  /// connection, signs in with the outgoing credential as
+  /// ``submit(_:envelope:beforeCommitting:)`` does, and
+  /// leaves.
+  ///
+  /// - Returns: What the server offers.
+  /// - Throws: The failure, classified as for a submission (``OutgoingFailure/Reason``; never
+  ///   ``OutgoingFailure/Reason/recipientRefused(address:temporary:)``,
+  ///   ``OutgoingFailure/Reason/recipientLimit(accepted:limit:)`` or
+  ///   ``OutgoingFailure/Reason/tooLarge(limit:)``).
+  func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo
+
+  /// Whether the provider files a copy of each submitted message in the account's Sent mailbox
+  /// itself, so the caller must not add one (0026). A default from the account's provider kind,
+  /// not detected: Gmail, Microsoft and Fastmail file their own; every other kind does not.
+  var filesSentMessagesItself: Bool { get }
+}
+
+extension MailProvider {
+  /// Submits `message` without acting at the moment before the final confirmation: the same as
+  /// ``submit(_:envelope:beforeCommitting:)`` with a `beforeCommitting` that does nothing (a
+  /// protocol requirement cannot have a default argument). For callers that save no progress
+  /// during a submission; the outbox (0026) uses the requirement.
+  public func submit(_ message: OutgoingMessageFile, envelope: SubmissionEnvelope) async
+    -> SubmissionResult
+  {
+    await submit(message, envelope: envelope, beforeCommitting: {})
+  }
 }
 
 /// One signed-in session with an account's server.
@@ -305,6 +360,29 @@ public protocol MailProviderSession: Sendable {
   ///   ``MailProviderError/Kind/permanent`` when the server refuses; others as for every call.
   func removeMessages(in mailbox: String, validity: MailboxValidity, uids: MessageUIDSet)
     async throws
+
+  // MARK: Adding a message
+
+  /// Adds the message in `file` to `mailbox` (for example the copy of a sent message in Sent,
+  /// 0026), with `flags` and, when given, `receivedDate` as its received date (the server's
+  /// date for it, to the second); without one the backend uses the time it adds it. The file is
+  /// read while it is sent, never held whole, and must not change until the call returns.
+  ///
+  /// Nothing is checked or opened first: the mailbox does not need a validity, and adding the
+  /// same file twice adds two messages.
+  ///
+  /// - Returns: The new message's UID with the mailbox's validity, when the backend names it
+  ///   (``NewUID/reported(validity:uid:)``), else ``NewUID/notReported``.
+  /// - Throws: ``MailProviderError/Kind/invalidRequest`` (nothing sent) for an empty or
+  ///   unreadable file or a date the backend cannot carry;
+  ///   ``MailProviderError/Kind/mailboxNotFound`` (naming the mailbox) when it does not exist;
+  ///   ``MailProviderError/Kind/permanent`` when the server refuses (over quota, a mailbox that
+  ///   holds no messages); others as for every call. A refusal that comes while the message is
+  ///   being sent ends the session (``MailProviderError/sessionEnded``), as IMAP cannot go on in
+  ///   the middle of a message. After an error with the session ended and no refusal, the message
+  ///   may or may not have been added.
+  func appendMessage(from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?)
+    async throws -> NewUID
 
   /// Ends the session: signs out politely when possible, otherwise closes at once (aborting a
   /// running operation). Never throws; calling it twice is harmless.

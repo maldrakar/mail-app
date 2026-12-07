@@ -215,6 +215,22 @@ final class ScriptedConnection {
     }
   }
 
+  /// Reads a literal of `count` bytes made of whole lines, and the CRLF that ends its command;
+  /// returns the literal.
+  func readLiteral(_ count: Int) async throws -> [UInt8] {
+    var received: [UInt8] = []
+    while received.count < count {
+      guard let line = try await readLine() else {
+        throw ScriptFailure(description: "connection ended inside a literal")
+      }
+      received += Array(line.utf8) + [13, 10]
+    }
+    guard try await readLine() == "" else {
+      throw ScriptFailure(description: "no CRLF after the literal")
+    }
+    return received
+  }
+
   /// The next command's tag and text, or `nil` when the client closed the connection.
   func nextCommand() async -> (tag: String, text: String)? {
     guard let line = try? await readLine(), let space = line.firstIndex(of: " ") else {
