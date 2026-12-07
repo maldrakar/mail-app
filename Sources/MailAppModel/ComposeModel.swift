@@ -65,6 +65,9 @@ public final class ComposeModel: Identifiable {
   public private(set) var attachments: [DraftAttachment] = []
   /// What the message is: new, a reply, a forward.
   public private(set) var kind = DraftKind.new
+  /// Whether the draft is linked to its original (a reply or forward whose original is stored,
+  /// in the draft's account).
+  private var hasOriginal = false
   /// The draft behind the window, once saved.
   public private(set) var draftID: DraftID?
   /// Why the message came back unsent, when it did.
@@ -180,13 +183,19 @@ public final class ComposeModel: Identifiable {
   }
 
   /// Why the From account never changes for this message, or `nil` for a new message: a reply
-  /// or forward is sent from the account that holds the original (0026).
+  /// or forward is sent from the account that holds the original (0026). One whose original is
+  /// no longer linked (deleted from the store, or the reply was moved by an earlier build, so
+  /// that it may sit in another account) is said to stay in the account it is in.
   public var fixedAccountReason: String? {
+    let what: String
     switch kind {
-    case .new: nil
-    case .reply, .replyAll: "A reply is sent from the account that holds the original message."
-    case .forward: "A forward is sent from the account that holds the original message."
+    case .new: return nil
+    case .reply, .replyAll: what = "A reply"
+    case .forward: what = "A forward"
     }
+    return hasOriginal
+      ? "\(what) is sent from the account that holds the original message."
+      : "\(what) cannot change account: it is sent from the account it is in."
   }
 
   /// Clears ``failure``.
@@ -201,6 +210,7 @@ public final class ComposeModel: Identifiable {
     draftID = draft.id
     accountID = draft.accountID
     kind = draft.content.kind
+    hasOriginal = draft.content.originalMessage != nil
     to = AddressText.text(draft.content.to)
     cc = AddressText.text(draft.content.cc)
     bcc = AddressText.text(draft.content.bcc)
@@ -298,6 +308,7 @@ public final class ComposeModel: Identifiable {
     draftGone = false
     draftID = nil
     kind = .new
+    hasOriginal = false
     attachments = []
     returned = nil
     failure = nil

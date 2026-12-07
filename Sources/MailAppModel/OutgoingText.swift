@@ -111,6 +111,9 @@ public enum OutgoingText {
     case OutgoingMailError.outgoingFileOfAnotherAccount(let name):
       return "“\(name)” belongs to the message's other account (it was being attached while the "
         + "message moved). Try again."
+    case OutgoingMailError.responseCannotChangeAccount(_, let kind):
+      return "\(kind == .forward ? "A forward" : "A reply") cannot change account: it is sent "
+        + "from the account it is in."
     default:
       return AddAccountFailure(storing: error).message
     }

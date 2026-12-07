@@ -425,8 +425,10 @@ struct ComposeTests {
   }
 
   /// A reply or forward stays in the account that holds the original (0026): its window offers
-  /// no other account and says why, and asking to move it changes nothing. A new message can
-  /// change account.
+  /// no other account and says why, and asking to move it changes nothing. These drafts are not
+  /// linked to an original (as one an earlier build moved to another account, or whose original
+  /// was deleted): the window says only that they stay where they are. A new message can change
+  /// account.
   @Test func aReplyOrForwardKeepsTheAccountOfTheOriginal() async throws {
     let fixture = try await fixture(Self.hosts)
     defer { fixture.directory.remove() }
@@ -440,8 +442,14 @@ struct ComposeTests {
       let composer = try #require(await model.openDraft(id))
       #expect(composer.kind == kind)
       #expect(!composer.canChangeAccount)
-      let reason = try #require(composer.fixedAccountReason)
-      #expect(reason.contains("from the account that holds the original message"))
+      let what = kind == .forward ? "A forward" : "A reply"
+      #expect(
+        composer.fixedAccountReason
+          == "\(what) cannot change account: it is sent from the account it is in.")
+      // The engine's refusal, which the window never asks for, is said in words too.
+      #expect(
+        OutgoingText.composeFailure(OutgoingMailError.responseCannotChangeAccount(id, kind: kind))
+          == "\(what) cannot change account: it is sent from the account it is in.")
 
       await composer.changeAccount(to: second)
 
@@ -536,6 +544,9 @@ struct ComposeTests {
     #expect(reply.text.contains("> Text of Recent."))
     #expect(reply.draftID != nil)
     #expect(model.composeFailure == nil)
+    #expect(
+      reply.fixedAccountReason
+        == "A reply is sent from the account that holds the original message.")
 
     // The old message's body is on the server only, which cannot be reached: nothing opens.
     servers.setAnswering(false, at: host)
