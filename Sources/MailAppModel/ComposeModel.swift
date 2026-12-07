@@ -96,8 +96,11 @@ public final class ComposeModel: Identifiable {
   @ObservationIgnored private var loading = false
   @ObservationIgnored private var autosave: Task<Void, Never>?
   @ObservationIgnored private var saving: Task<Void, Never>?
-  /// The notice in ``failure`` that quitting found this window's save still running.
-  @ObservationIgnored private var stillSavingNotice: String?
+  /// The notice in ``failure`` that quitting found this window's save still running, and the
+  /// quit it is about (each quit's save ends on its own).
+  @ObservationIgnored private var stillSavingNotice: (text: String, quit: UUID)?
+  /// Tests only: awaited by each save once it has read the fields, before it writes them.
+  @ObservationIgnored var beforeEachSave: (@MainActor () async -> Void)?
 
   init(account: AccountID, engine: MailEngine, clock: any SyncClock, owner: AppModel) {
     accountID = account
@@ -256,6 +259,7 @@ public final class ComposeModel: Identifiable {
       bcc: AddressText(bcc).addresses,
       subject: subject.isEmpty ? nil : subject, text: text
     )
+    await beforeEachSave?()
     do {
       if let draftID {
         try await engine.updateDraft(
@@ -486,20 +490,20 @@ public final class ComposeModel: Identifiable {
     failure = reason
   }
 
-  /// The app did not quit because this window's save had not ended in time: ``failure`` says
-  /// so until that save ends (``quitSaveEnded()``).
-  func quitRefusedWhileSaving(_ reason: String) {
+  /// The app did not quit (`quit`) because this window's save had not ended in time:
+  /// ``failure`` says so until that quit's save ends (``quitSaveEnded(quit:)``).
+  func quitRefusedWhileSaving(_ reason: String, quit: UUID) {
     failure = reason
-    stillSavingNotice = reason
+    stillSavingNotice = (reason, quit)
   }
 
-  /// The save that quitting started for this window ended: the notice that it was still
-  /// running goes, unless something else was said since. When the save failed, the window then
-  /// shows ``saveFailure``.
-  func quitSaveEnded() {
-    guard let notice = stillSavingNotice else { return }
+  /// The save that `quit` started for this window ended: the notice that it was still running
+  /// goes, unless something else was said since, or a later quit's save, still running, said
+  /// it again. When the save failed, the window then shows ``saveFailure``.
+  func quitSaveEnded(quit: UUID) {
+    guard let notice = stillSavingNotice, notice.quit == quit else { return }
     stillSavingNotice = nil
-    if failure == notice { failure = nil }
+    if failure == notice.text { failure = nil }
   }
 
   /// Discards the draft with its attachments and closes the window.

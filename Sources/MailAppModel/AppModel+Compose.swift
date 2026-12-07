@@ -164,6 +164,8 @@ extension AppModel {
     guard !open.isEmpty else { return true }
     let clock = environment.clock
     let deadline = clock.now.addingTimeInterval(Self.quitSaveLimit)
+    // A window's notice that its save is still running is about this quit's save only.
+    let quit = UUID()
     // Every save ended (`true`) or the time is up (`false`): whichever comes first.
     let (outcomes, outcome) = AsyncStream<Bool>.makeStream()
     // The windows whose save has not ended yet. On the main actor, as the saves' tasks are:
@@ -176,7 +178,7 @@ extension AppModel {
         unfinished.ids.remove(composer.id)
         // A notice that it was still running goes now (when the save failed, the window shows
         // why).
-        composer.quitSaveEnded()
+        composer.quitSaveEnded(quit: quit)
       }
     }
     Task {
@@ -201,7 +203,8 @@ extension AppModel {
       if unfinished.ids.contains(composer.id) {
         composer.quitRefusedWhileSaving(
           "The draft was still being saved after \(Int(Self.quitSaveLimit)) seconds, so the "
-            + "app did not quit. Quit again once it is saved, or copy what you wrote.")
+            + "app did not quit. Quit again once it is saved, or copy what you wrote.",
+          quit: quit)
         mayQuit = false
       } else if let saveFailure = composer.saveFailure {
         composer.quitRefused(

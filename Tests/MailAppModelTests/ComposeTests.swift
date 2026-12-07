@@ -5,6 +5,7 @@ import MailProvider
 import MailProviderTestSupport
 import MailStore
 import MailSync
+import Observation
 import Testing
 
 @testable import MailAppModel
@@ -948,6 +949,57 @@ struct ComposeTests {
     #expect(await model.saveComposersBeforeQuitting())
   }
 
+  /// Two quits each find the window's save still running. The save of the first ends while
+  /// the second's still runs: the window keeps saying the draft is still being saved, until
+  /// the second's ends too.
+  @Test func anEarlierQuitsSaveDoesNotClearALaterQuitsNotice() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+    let gate = SaveGate()
+    composer.beforeEachSave = { await gate.enter() }
+    let clock = servers.clock
+
+    // The first quit: its save waits at the gate past the limit.
+    composer.text = "Typed before the first quit"
+    let firstLimit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let first = Task { await model.saveComposersBeforeQuitting() }
+    while !clock.sleeperDeadlines.contains(firstLimit) { await Task.yield() }
+    await until { gate.entered == 1 }
+    clock.advance(to: firstLimit)
+    #expect(await first.value == false)
+    #expect(composer.failure?.contains("still being saved") == true)
+
+    // The second quit: its save waits behind the first's, past its own limit.
+    composer.text = "Typed before the second quit"
+    let secondLimit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let second = Task { await model.saveComposersBeforeQuitting() }
+    while !clock.sleeperDeadlines.contains(secondLimit) { await Task.yield() }
+    clock.advance(to: secondLimit)
+    #expect(await second.value == false)
+    let notice = try #require(composer.failure)
+    #expect(notice.contains("still being saved"))
+
+    // The first quit's save ends; the second's starts and waits at the gate.
+    gate.openNext()
+    await until { gate.entered == 2 }
+    for _ in 0..<1_000 { await Task.yield() }
+    #expect(composer.failure == notice)
+
+    // The second quit's save ends: the notice goes.
+    gate.openNext()
+    await until { composer.failure == nil }
+    await saved(composer)
+    await until {
+      model.drafts[account]?.first?.content.text == "Typed before the second quit"
+    }
+    #expect(await model.saveComposersBeforeQuitting())
+  }
+
   /// A file attached to an empty new message makes its draft at once, with nothing typed (no
   /// unsaved change): when another connection holds that save past the limit, the window still
   /// says why the app did not quit.
@@ -1139,5 +1191,25 @@ struct ComposeTests {
     #expect(OutboxModel.hold(settings: SentSettings(hold: hold), entryHolds: [nil]) == hold)
     // Before the settings are read, the entries tell.
     #expect(OutboxModel.hold(settings: nil, entryHolds: [nil, hold]) == hold)
+  }
+}
+
+/// Holds each save of a compose window at its start (``ComposeModel/beforeEachSave``) until the
+/// test lets it go, one at a time, in order.
+@MainActor
+@Observable
+private final class SaveGate {
+  /// How many saves reached the gate.
+  private(set) var entered = 0
+  @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
+
+  func enter() async {
+    entered += 1
+    await withCheckedContinuation { waiting.append($0) }
+  }
+
+  /// Lets the save that reached the gate first, of those waiting, go on.
+  func openNext() {
+    waiting.removeFirst().resume()
   }
 }
