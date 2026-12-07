@@ -838,7 +838,7 @@ enum OutboxText {
   ) -> HumanText {
     let when = context.formatDate(check.checkedAt)
     return check.found
-      ? "A copy with its Message-ID is in the account's Sent mailbox (seen \(when)): it most "
+      ? "A copy with its Message-ID was in the account's Sent mailbox (seen \(when)): it most "
         + "likely went out."
       : "No copy with its Message-ID was in the account's Sent mailbox when last checked "
         + "(\(when)). That does not show it was not sent: the provider may file it later."

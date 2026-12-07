@@ -1277,4 +1277,80 @@ struct SentCopyEvidenceTests {
     }
     #expect(try await rig.entry(alices, of: alice).sentCopyEvidence == .notFound(checkedAt: now))
   }
+
+  /// (f) A sync of Sent that began before the message may have been sent proves nothing about
+  /// it: that sync records no "not found" (the entry stays not looked for); the next one does.
+  @Test func aSyncOfSentThatBeganBeforeTheMessageMayHaveBeenSentRecordsNothing() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    server.setFilesSentMessagesItself(true)
+    let alice = try await rig.account("alice", server)
+    let entry = try await rig.queue(alice, "meanwhile")
+    let sent = try #require(
+      try await rig.database.mailboxes(of: alice.id).first { $0.mailbox.path == "Sent" }
+    ).id
+    let began = rig.clock.now
+    rig.clock.advance(by: .seconds(60))
+    server.scriptSubmissionNext(lostAnswer)
+    try await rig.syncer(alice).sendOutbox()
+    let before = try await rig.entry(entry, of: alice)
+    #expect(before.state == .mayHaveBeenSent && before.sentCopyEvidence == nil)
+
+    // The sync of Sent that began before the lost answer ends after it.
+    let changed = try await rig.database.recordSentCopyLook(
+      of: alice.id, in: sent, syncStartedAt: began)
+    #expect(changed.isEmpty)
+    #expect(try await rig.entry(entry, of: alice) == before)
+
+    rig.clock.advance(by: .seconds(300))
+    try await rig.harness.syncOnce(alice)
+    let after = try await rig.entry(entry, of: alice)
+    #expect(after.sentCopyEvidence == .notFound(checkedAt: rig.clock.now))
+    #expect(withoutEvidence(after) == before)
+  }
+
+  /// (g) A copy in Sent whose header is too large to fetch is stored without its Message-ID: it
+  /// may be the copy of any message that may have been sent since a day before it arrived, so
+  /// the look records nothing for those (not known, never "not found"; an earlier "not found"
+  /// keeps its time). Such a message from long before does not count.
+  @Test func aCopyStoredWithoutItsMessageIDLeavesItNotKnown() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    server.setFilesSentMessagesItself(true)
+    let alice = try await rig.account("alice", server)
+    var old = FakeMailServer.sampleHeader(91)
+    old.receivedDate = rig.clock.now.addingTimeInterval(-2 * 86_400)
+    server.makeHeaderTooLarge(uid: server.append(old, to: "Sent"), in: "Sent")
+    let first = try await rig.queue(alice, "first")
+    server.scriptSubmissionNext(lostAnswer)
+    try await rig.syncer(alice).sendOutbox()
+    try await rig.harness.syncOnce(alice)
+    let looked = rig.clock.now
+    #expect(try await rig.stored(alice, "Sent").map(\.header.messageIDHeader) == [nil])
+    #expect(
+      try await rig.entry(first, of: alice).sentCopyEvidence == .notFound(checkedAt: looked))
+
+    rig.clock.advance(by: .seconds(300))
+    let second = try await rig.queue(alice, "second")
+    var copy = FakeMailServer.sampleHeader(92)
+    copy.messageIDHeader = Outboxes.messageID("second")
+    copy.receivedDate = rig.clock.now
+    server.scriptSubmissionNext(lostAnswer)
+    server.performDuring(.submit) { [copy] in
+      server.makeHeaderTooLarge(uid: server.append(copy, to: "Sent"), in: "Sent")
+    }
+    try await rig.syncer(alice).sendOutbox()
+    let before = try await rig.entry(second, of: alice)
+    rig.clock.advance(by: .seconds(300))
+    try await rig.harness.syncOnce(alice)
+
+    #expect(try await rig.stored(alice, "Sent").map(\.header.messageIDHeader) == [nil, nil])
+    #expect(try await rig.entry(second, of: alice) == before)
+    #expect(try await rig.entry(second, of: alice).sentCopyEvidence == nil)
+    #expect(
+      try await rig.entry(first, of: alice).sentCopyEvidence == .notFound(checkedAt: looked))
+    #expect(server.submissions.count == 2)
+  }
 }

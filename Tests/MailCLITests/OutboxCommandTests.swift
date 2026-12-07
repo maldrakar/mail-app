@@ -164,7 +164,7 @@ struct OutboxCommandTests {
     let foundText = await rig.run(["outbox", "list"])
     #expect(
       foundText.output.contains(
-        "A copy with its Message-ID is in the account's Sent mailbox (seen "),
+        "A copy with its Message-ID was in the account's Sent mailbox (seen "),
       "\(foundText.output)")
     #expect(foundText.output.contains("it most likely went out."))
     #expect(rig.alice.submissions.count == 1)

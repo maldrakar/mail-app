@@ -489,8 +489,13 @@ extension MailDatabase {
   /// `Message-ID` (the match a Sent copy's append is proven by) is recorded as found, with that
   /// sync's start; with none, the entry is recorded as not found at that start, but only when it
   /// may have been sent since before the sync began (else that sync proves nothing about it, and
-  /// it stays as it was). Nothing else of the entry changes: never its state, its attempts, its
-  /// failures or its files. Nothing is looked for when the account has no such entry.
+  /// it stays as it was), and when `mailbox` holds no message stored without its `Message-ID`
+  /// (a header too large to fetch, stored with minimal detail) that arrived since a day before
+  /// the entry was queued: such a message may be its copy, so whether there is one is not known,
+  /// and nothing is recorded. Nothing else of the entry changes: never its state, its attempts,
+  /// its failures or its files. Nothing is looked for when the account has no such entry. The
+  /// copies of every entry are looked for at once (one query per 500 entries), so a look reads
+  /// the Sent mailbox's rows once, however many entries it is for.
   ///
   /// - Returns: The entries whose evidence changed, oldest first.
   /// - Throws: ``MailStoreError/mailboxNotFound(_:)``; ``MailStoreError/invalidAction(_:)``
@@ -504,7 +509,7 @@ extension MailDatabase {
       let entries = try Row.fetchAll(
         db,
         sql: """
-          SELECT id, messageIdHeader, lastErrorAt, sentCopyCheckedAt FROM outboxEntry
+          SELECT id, messageIdHeader, queuedAt, lastErrorAt, sentCopyCheckedAt FROM outboxEntry
           WHERE accountId = ? AND state = 'mayHaveBeenSent' AND sentCopyFoundAt IS NULL
           ORDER BY id
           """,
@@ -518,22 +523,23 @@ extension MailDatabase {
         throw MailStoreError.invalidAction("a Sent copy is looked for in its own account")
       }
       let start = Rows.millis(syncStart)
+      let copies = try Self.firstCopies(
+        of: entries.map { $0["messageIdHeader"] as String }, in: mailbox, db)
+      // The newest message stored without its Message-ID that may be one of these entries' copy.
+      let earliest = entries.map { $0["queuedAt"] as Int64 }.min() ?? start
+      let headerless = try Int64.fetchOne(
+        db,
+        sql: """
+          SELECT MAX(receivedDate) FROM message
+          WHERE mailboxId = ? AND uid IS NOT NULL AND messageIdHeader IS NULL
+            AND receivedDate >= ?
+          """,
+        arguments: [mailbox.rawValue, earliest - Self.headerlessCopyMargin])
       var changed: [OutboxEntryID] = []
       for entry in entries {
         let id: Int64 = entry["id"]
         let header: String = entry["messageIdHeader"]
-        let copy: Int64? =
-          header.isEmpty
-          ? nil
-          : try Int64.fetchOne(
-            db,
-            sql: """
-              SELECT id FROM message
-              WHERE mailboxId = ? AND uid IS NOT NULL AND messageIdHeader = ?
-              ORDER BY uid LIMIT 1
-              """,
-            arguments: [mailbox.rawValue, header])
-        if let copy {
+        if let copy = copies[header] {
           try db.execute(
             sql: """
               UPDATE outboxEntry
@@ -544,6 +550,11 @@ extension MailDatabase {
         } else {
           // A sync that began before the message may have been sent says nothing about it.
           guard let since = entry["lastErrorAt"] as Int64?, since <= start else { continue }
+          // A message stored without its Message-ID may be its copy: not known.
+          let queuedAt: Int64 = entry["queuedAt"]
+          if let headerless, headerless >= queuedAt - Self.headerlessCopyMargin {
+            continue
+          }
           if let checked = entry["sentCopyCheckedAt"] as Int64?, checked >= start { continue }
           try db.execute(
             sql: "UPDATE outboxEntry SET sentCopyCheckedAt = ? WHERE id = ?",
@@ -553,6 +564,40 @@ extension MailDatabase {
       }
       return changed
     }
+  }
+
+  /// How long before an entry was queued a message of Sent stored without its `Message-ID` may
+  /// have arrived and still be its copy (``recordSentCopyLook(of:in:syncStartedAt:)``): the
+  /// server's clock may be behind this device's. In milliseconds.
+  static let headerlessCopyMargin: Int64 = 24 * 3600 * 1000
+
+  /// The first message (the lowest UID) of `mailbox` that the server holds with each of
+  /// `headers` as its `Message-ID`, by header; an empty header matches nothing. One query per
+  /// 500 headers.
+  private static func firstCopies(
+    of headers: [String], in mailbox: MailboxID, _ db: Database
+  ) throws -> [String: Int64] {
+    let wanted = Array(Set(headers.filter { !$0.isEmpty })).sorted()
+    var copies: [String: Int64] = [:]
+    for chunkStart in stride(from: 0, to: wanted.count, by: 500) {
+      let chunk = Array(wanted[chunkStart..<min(chunkStart + 500, wanted.count)])
+      let list = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+      var arguments: StatementArguments = [mailbox.rawValue]
+      arguments += StatementArguments(chunk)
+      let rows = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT id, messageIdHeader FROM message
+          WHERE mailboxId = ? AND uid IS NOT NULL AND messageIdHeader IN (\(list))
+          ORDER BY uid
+          """,
+        arguments: arguments)
+      for row in rows {
+        let header: String = row["messageIdHeader"]
+        if copies[header] == nil { copies[header] = row["id"] }
+      }
+    }
+    return copies
   }
 
   // MARK: - Files
