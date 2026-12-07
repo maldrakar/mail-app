@@ -3,12 +3,12 @@ import MailCredentials
 import MailModel
 import MailProvider
 import MailProviderTestSupport
-import MailStore
 import MailSync
 import Synchronization
 import Testing
 
 @testable import MailEngine
+@testable import MailStore
 
 /// Outgoing servers by host, each taking one password, and every check they were asked for.
 /// A host that is not added refuses connections; a check signs in with the outgoing secret of
@@ -156,6 +156,9 @@ final class WatchedCredentialStore: CredentialStore {
 /// password and outgoing server.
 private struct OutgoingFixture {
   let database: MailDatabase
+  /// Every account the sync made a provider for, the last one per account being the settings
+  /// its sync uses.
+  let synced: SyncedAccounts
   let credentials = WatchedCredentialStore()
   let servers = FakeOutgoingServers()
   let engine: MailEngine
@@ -164,9 +167,14 @@ private struct OutgoingFixture {
 
   init() async throws {
     database = try MailDatabase.inMemory()
+    let synced = SyncedAccounts()
+    self.synced = synced
     engine = MailEngine(
       database: database, credentialStore: credentials,
-      providerFactory: { _ in FakeMailProvider(server: FakeMailServer()) },
+      providerFactory: { account in
+        synced.record(account)
+        return FakeMailProvider(server: FakeMailServer())
+      },
       clock: ManualSyncClock(), reportBug: { Issue.record("bug: \($0)") })
     a = Self.account("a")
     b = Self.account("b")
@@ -194,6 +202,16 @@ private struct OutgoingFixture {
     try await engine.setOutgoingServer(
       server, password: password, for: id, checkingWith: servers.factory)
   }
+}
+
+/// The accounts a sync made providers for.
+private final class SyncedAccounts: Sendable {
+  private let accounts = Mutex<[Account]>([])
+
+  func record(_ account: Account) { accounts.withLock { $0.append(account) } }
+
+  /// The settings the sync of account `id` uses now.
+  func last(_ id: AccountID) -> Account? { accounts.withLock { $0.last { $0.id == id } } }
 }
 
 private func server(_ host: String, port: Int = 587, security: ConnectionSecurity = .startTLS)
@@ -394,6 +412,50 @@ struct MailEngineOutgoingTests {
       try await fixture.set(server("smtp.incoming-password.test"), .sameAsIncoming, for: id)
     }
     #expect(try await fixture.stored(id) == fixture.a)
+  }
+
+  /// When a write after the password's fails, the error is thrown and the account's sync is
+  /// told what the store holds then: never the old server once the new password is stored.
+  @Test func aLateFailureLeavesTheSyncWithWhatTheStoreHolds() async throws {
+    let fixture = try await OutgoingFixture()
+    let id = fixture.a.id
+    fixture.servers.add("smtp.fail.test", password: "out-new")
+    fixture.servers.add("smtp.limit.test", password: "out-newer")
+    try await fixture.database.writer.write { db in
+      try db.execute(
+        sql: """
+          CREATE TRIGGER failingServer BEFORE UPDATE ON account
+          WHEN NEW.outgoingHost = 'smtp.fail.test'
+          BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;
+          CREATE TRIGGER failingLimit BEFORE UPDATE ON accountSending
+          WHEN NEW.outgoingSizeLimit IS NOT OLD.outgoingSizeLimit
+          BEGIN SELECT RAISE(ABORT, 'refused for the test'); END
+          """)
+    }
+    #expect(fixture.synced.last(id) == fixture.a)
+
+    // Step 3 fails: the old server was unset and the new password stored.
+    await #expect(throws: (any Error).self) {
+      try await fixture.set(server("smtp.fail.test"), .separate(.password("out-new")), for: id)
+    }
+    var stored = try await fixture.stored(id)
+    #expect(stored.outgoing == ProviderPreset.notSet(username: "a"))
+    #expect(try await fixture.credentials.separateOutgoingSecret(for: id) == .password("out-new"))
+    #expect(fixture.synced.last(id) == stored)
+
+    // Step 4 fails: the new settings and password are stored.
+    await #expect(throws: (any Error).self) {
+      try await fixture.set(
+        server("smtp.limit.test"), .separate(.password("out-newer")), for: id)
+    }
+    stored = try await fixture.stored(id)
+    #expect(stored.outgoing == server("smtp.limit.test"))
+    #expect(
+      try await fixture.credentials.separateOutgoingSecret(for: id) == .password("out-newer"))
+    #expect(try await fixture.database.sentSettings(of: id).outgoingSizeLimit == nil)
+    #expect(fixture.synced.last(id) == stored)
+    // The other account's sync was not touched.
+    #expect(fixture.synced.last(fixture.b.id) == fixture.b)
   }
 
   @Test func aPassedCheckReleasesTheSendingHoldAndRecordsAMissingLimit() async throws {

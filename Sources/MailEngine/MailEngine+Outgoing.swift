@@ -52,10 +52,18 @@ extension MailEngine {
   /// turned off) between the writes leaves, at worst, the account without an outgoing server
   /// ("not set", nothing can be sent until it is set again), with the old or the new outgoing
   /// password stored; never the new server with the old password, or the old server with the
-  /// new one. When step 2 fails, the settings are restored and the error is thrown (if even the
-  /// restore fails, the outgoing server stays unset). When step 3 or 4 fails, the error is
-  /// thrown; the password is then already the new one (with the outgoing server unset, or
-  /// unchanged where step 1 was not needed).
+  /// new one. When a step fails, the error is thrown, and what the store then holds is:
+  ///
+  /// - step 1: everything as it was.
+  /// - step 2: the settings restored and the old password (if even the restore fails, the
+  ///   outgoing server stays unset).
+  /// - step 3: the new password, with the outgoing server unset (or as it was where step 1 was
+  ///   not needed: the password did not change, or the server is the same).
+  /// - step 4: the new settings and the new password; the size limit recorded for the old
+  ///   server stays, and so does a sending hold.
+  ///
+  /// The account's sync is then told the settings the store holds (when they changed), so it
+  /// never sends with settings the store no longer has.
   ///
   /// Like the other operations on accounts, it takes effect as if it ran alone: ``start()``,
   /// ``stop()`` and the other account operations wait while the server is checked.
@@ -95,26 +103,36 @@ extension MailEngine {
       }
       let unsetFirst =
         changesPassword && !current.outgoing.host.isEmpty && current.outgoing != server
-      if unsetFirst {
-        var unset = current
-        unset.outgoing = ProviderPreset.notSet(username: current.outgoing.username)
-        try await database.updateAccount(unset)
-      }
+      // The account as the store holds it after each write.
+      var stored = current
       do {
-        switch password {
-        case .unchanged: break
-        case .sameAsIncoming: try await credentials.deleteSeparateOutgoingSecret(for: account)
-        case .separate(let secret):
-          try await credentials.setSeparateOutgoingSecret(secret, for: account)
+        if unsetFirst {
+          var unset = current
+          unset.outgoing = ProviderPreset.notSet(username: current.outgoing.username)
+          try await database.updateAccount(unset)
+          stored = unset
         }
+        do {
+          switch password {
+          case .unchanged: break
+          case .sameAsIncoming: try await credentials.deleteSeparateOutgoingSecret(for: account)
+          case .separate(let secret):
+            try await credentials.setSeparateOutgoingSecret(secret, for: account)
+          }
+        } catch {
+          if unsetFirst, (try? await database.updateAccount(current)) != nil { stored = current }
+          throw error
+        }
+        try await database.updateAccount(updated)
+        stored = updated
+        try await database.setOutgoingSizeLimit(
+          info.sizeLimit.flatMap { $0 > 0 ? Int64($0) : nil }, for: account)
+        try await database.releaseSendingHold(of: account)
       } catch {
-        if unsetFirst { try? await database.updateAccount(current) }
+        // The sync goes on with what the store holds, never with settings it no longer has.
+        if stored != current { await sync.update(stored, retrying: false) }
         throw error
       }
-      try await database.updateAccount(updated)
-      try await database.setOutgoingSizeLimit(
-        info.sizeLimit.flatMap { $0 > 0 ? Int64($0) : nil }, for: account)
-      try await database.releaseSendingHold(of: account)
       await sync.update(updated, retrying: false)
       return info
     }
