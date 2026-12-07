@@ -393,6 +393,11 @@ let headerTail =
     }
     let clock = ManualClock()
     let connection = try await openInbox(server, clock: clock, inactivity: .seconds(30))
+    // The last command's watch ends on the event loop after the command returned. A check
+    // queued there after that end returns once it has ended: only then is the clock moved.
+    // Moved before, the watch's timer, scheduled for 30 seconds of real time, could still find
+    // the hour passed if a loaded run took that long, and fail the connection.
+    await connection.checkTimeout()
     clock.advance(by: .seconds(3_600))
     await connection.checkTimeout()
     _ = try await connection.examine("INBOX")
