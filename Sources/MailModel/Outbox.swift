@@ -494,4 +494,7 @@ public enum OutgoingMailError: Error, Hashable, Sendable {
   /// The draft changed (in this process or another) after it was read for this call: nothing
   /// changed. Read it again and repeat the call.
   case draftChanged(DraftID)
+  /// The draft is a reply, a reply to all or a forward (`kind`): it is sent from the account
+  /// that holds the original (0026), so it cannot move to another account. Nothing changed.
+  case responseCannotChangeAccount(DraftID, kind: DraftKind)
 }

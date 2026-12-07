@@ -403,6 +403,37 @@ struct ComposeTests {
     #expect(sent.envelope.sender == "alice1@example.test")
   }
 
+  /// A reply or forward stays in the account that holds the original (0026): its window offers
+  /// no other account and says why, and asking to move it changes nothing. A new message can
+  /// change account.
+  @Test func aReplyOrForwardKeepsTheAccountOfTheOriginal() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let engine = try #require(model.engine)
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    for kind in [DraftKind.reply, .replyAll, .forward] {
+      let id = try await engine.database.createDraft(
+        DraftContent(kind: kind, to: [EmailAddress(address: "bob@example.test")], text: "Hi."),
+        for: first, at: servers.clock.now)
+      let composer = try #require(await model.openDraft(id))
+      #expect(composer.kind == kind)
+      #expect(!composer.canChangeAccount)
+      let reason = try #require(composer.fixedAccountReason)
+      #expect(reason.contains("from the account that holds the original message"))
+
+      await composer.changeAccount(to: second)
+
+      #expect(composer.accountID == first)
+      #expect(composer.failure == nil)
+      #expect(try await engine.draft(id)?.accountID == first)
+      #expect(await composer.close())
+    }
+    let new = try #require(model.composeNewMessage(from: first))
+    #expect(new.canChangeAccount)
+    #expect(new.fixedAccountReason == nil)
+  }
+
   /// A message that came back keeps its notice when moved to another account only when the
   /// reason is about the message: a refusal by the first account's server is forgotten.
   @Test func aReturnedMessageMovedToAnotherAccountKeepsOnlyAReasonAboutTheMessage() async throws {

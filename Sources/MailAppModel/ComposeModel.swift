@@ -151,9 +151,21 @@ public final class ComposeModel: Identifiable {
   /// Whether Send can be pressed now.
   public var canSend: Bool { isEditable && attachmentsBeingAdded == 0 }
 
-  /// Whether the From account can change now: not while files are being attached (they are
-  /// copied for the account the draft is in).
-  public var canChangeAccount: Bool { isEditable && attachmentsBeingAdded == 0 }
+  /// Whether the From account can change now: only for a new message (``fixedAccountReason``),
+  /// and not while files are being attached (they are copied for the account the draft is in).
+  public var canChangeAccount: Bool {
+    fixedAccountReason == nil && isEditable && attachmentsBeingAdded == 0
+  }
+
+  /// Why the From account never changes for this message, or `nil` for a new message: a reply
+  /// or forward is sent from the account that holds the original (0026).
+  public var fixedAccountReason: String? {
+    switch kind {
+    case .new: nil
+    case .reply, .replyAll: "A reply is sent from the account that holds the original message."
+    case .forward: "A forward is sent from the account that holds the original message."
+    }
+  }
 
   /// Clears ``failure``.
   public func dismissFailure() { failure = nil }
@@ -256,7 +268,7 @@ public final class ComposeModel: Identifiable {
   /// Sends the message from another account: the draft is saved and moved there (0011), its
   /// attachments copied. A message that came back keeps ``returnedNotice`` only when the reason
   /// is about the message itself (a refused address, its size), not about the first account's
-  /// server. Refused while ``canChangeAccount`` is false.
+  /// server. Refused while ``canChangeAccount`` is false, and so always for a reply or forward.
   public func changeAccount(to account: AccountID) async {
     guard account != accountID, canChangeAccount else { return }
     isChangingAccount = true

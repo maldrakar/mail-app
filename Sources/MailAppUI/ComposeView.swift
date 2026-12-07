@@ -225,8 +225,19 @@
       }
     }
 
+    /// A picker for a new message when there are several accounts; otherwise the account, with
+    /// why it cannot change for a reply or forward (0026).
     @ViewBuilder private var from: some View {
-      if composer.accounts.count > 1 {
+      if let reason = composer.fixedAccountReason {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(composer.account.map(Self.label) ?? "")
+            .accessibilityLabel("From")
+          if composer.accounts.count > 1 {
+            Text(reason).font(.caption).foregroundStyle(.secondary)
+          }
+        }
+        .help(reason)
+      } else if composer.accounts.count > 1 {
         Picker("From", selection: fromBinding) {
           ForEach(composer.accounts) { account in
             Text(Self.label(account)).tag(account.id)

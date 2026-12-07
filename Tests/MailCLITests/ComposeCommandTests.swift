@@ -648,6 +648,32 @@ struct ComposeCommandTests {
     #expect(try await rig.drafts(bob).isEmpty)
   }
 
+  /// A reply or forward is sent from the account that holds the original (0026): `--from`,
+  /// even naming that account, is a usage error that says so, and nothing is recorded or sent.
+  @Test(arguments: [
+    ["reply"], ["reply", "--all"], ["forward", "--to", "carol@example.test"],
+  ])
+  func aReplyOrForwardTakesNoOtherAccount(command: [String]) async throws {
+    let rig = try await SendingRig()
+    let id = try await rig.messageID(alice)
+    for from in [bob, alice] {
+      let result = await rig.run(command + [id, "--from", from, "--json"], stdin: "Hi.\n")
+      #expect(result.status == 64, "\(result.output)\(result.errors)")
+      #expect(try errorCode(result) == "usage")
+      #expect(
+        result.errors.contains("is sent from the account that holds the original message"),
+        "\(result.errors)")
+    }
+    let human = await rig.run(command + [id, "--from", bob], stdin: "Hi.\n")
+    #expect(human.status == 64)
+    #expect(human.errors.contains("--from cannot be given"), "\(human.errors)")
+    #expect(rig.alice.submissions.isEmpty && rig.bob.submissions.isEmpty)
+    for email in [alice, bob] {
+      #expect(try await rig.drafts(email).isEmpty)
+      #expect(try await rig.outboxMessages(email).isEmpty)
+    }
+  }
+
   @Test func anUnknownMessageIsNotFound() async throws {
     let rig = try await SendingRig()
     let reply = await rig.run(["reply", "999999", "--json"], stdin: "x\n")

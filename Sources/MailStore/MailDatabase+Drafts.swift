@@ -105,9 +105,9 @@ extension MailDatabase {
   /// Moves a draft to another account (the user chose another From), in one transaction: it
   /// keeps its identifier and content; its attachments become `attachments`, files written for
   /// `account` (their old files are let go); its original message, which is the old account's,
-  /// is dropped (a reply keeps its kind and thread headers, but its original is not marked
-  /// answered once sent). A returned message keeps the reason it came back for only when that
-  /// reason is about the message, wherever it is sent from
+  /// is dropped. The engine moves only a new message's draft: a reply or forward stays in its
+  /// original's account (0026). A returned message keeps the reason it came back for only when
+  /// that reason is about the message, wherever it is sent from
   /// (``returnReasonFollowsTheMessage(_:)``); a refusal of the old account's server is
   /// forgotten, so the draft is no longer returned. Call it from the `record` of
   /// ``BodyStore/storeOutgoingFiles(_:of:record:)``.
