@@ -46,6 +46,18 @@ struct CLIError: Error, Hashable, Sendable {
     case noTrash
     /// `delete` of a message already in the Trash, without `--for-good`.
     case confirmationNeeded
+    /// A message to send has no recipient (a reply to a sender that cannot be written as an
+    /// address, without `--to`).
+    case noRecipients
+    /// A message larger than the account's outgoing server accepts, or refused as too large.
+    case tooLarge
+    /// The server refused a recipient for good; the message came back as a draft.
+    case recipientRefused
+    /// `account remove` of an account with unsent mail, without `--discard-unsent`.
+    case unsentMail
+    /// An outbox action the message's state does not allow (sending again a message that is
+    /// being sent, say).
+    case notAllowed
   }
 
   var code: Code
@@ -66,13 +78,14 @@ struct CLIError: Error, Hashable, Sendable {
 
   private static func defaultStatus(_ code: Code) -> Int32 {
     switch code {
-    case .usage: ExitStatus.usage
+    case .usage, .noRecipients: ExitStatus.usage
     case .authenticationRejected, .credentialsMissing, .certificate, .unsupported,
       .credentialStore:
       ExitStatus.needsAttention
     case .interrupted: ExitStatus.interrupted
     case .notFound, .ambiguous, .alreadyExists, .network, .server, .platformUnsupported, .store,
-      .outOfSpace, .busy, .failed, .noTrash, .confirmationNeeded:
+      .outOfSpace, .busy, .failed, .noTrash, .confirmationNeeded, .tooLarge, .recipientRefused,
+      .unsentMail, .notAllowed:
       ExitStatus.failure
     }
   }

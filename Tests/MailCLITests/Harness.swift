@@ -69,6 +69,8 @@ final class CapturedOutput: TextOutput, ByteOutput {
 final class ScriptedInput: TextInput {
   private struct State {
     var all: String
+    /// Raw bytes for ``readAllBytes()``, in place of `all`.
+    var bytes: Data?
     var lines: [String]
     var secret: String?
   }
@@ -78,9 +80,10 @@ final class ScriptedInput: TextInput {
   private let prompts: CapturedOutput?
 
   init(
-    all: String = "", lines: [String] = [], secret: String? = nil, prompts: CapturedOutput? = nil
+    all: String = "", bytes: Data? = nil, lines: [String] = [], secret: String? = nil,
+    prompts: CapturedOutput? = nil
   ) {
-    state = Mutex(State(all: all, lines: lines, secret: secret))
+    state = Mutex(State(all: all, bytes: bytes, lines: lines, secret: secret))
     self.prompts = prompts
   }
 
@@ -88,6 +91,16 @@ final class ScriptedInput: TextInput {
     state.withLock { state in
       defer { state.all = "" }
       return state.all
+    }
+  }
+
+  func readAllBytes() -> Data {
+    state.withLock { state in
+      defer {
+        state.all = ""
+        state.bytes = nil
+      }
+      return state.bytes ?? Data(state.all.utf8)
     }
   }
 
@@ -378,12 +391,14 @@ final class Harness: Sendable {
 
   /// Runs the client with `arguments` and `--data-dir` pointing at the test's directory.
   func run(
-    _ arguments: [String], stdin: String = "", terminal: TerminalInfo = .none,
-    input: (any TextInput)? = nil, output: CapturedOutput = CapturedOutput(),
+    _ arguments: [String], stdin: String = "", stdinBytes: Data? = nil,
+    terminal: TerminalInfo = .none, input: (any TextInput)? = nil,
+    output: CapturedOutput = CapturedOutput(),
     errors: CapturedOutput = CapturedOutput(), dataDirectoryOption: Bool = true
   ) async -> Result {
     let environment = environment(
-      terminal: terminal, input: input ?? ScriptedInput(all: stdin), output: output,
+      terminal: terminal, input: input ?? ScriptedInput(all: stdin, bytes: stdinBytes),
+      output: output,
       errors: errors)
     if dataDirectoryOption, keepsDatabaseOpen, keptDatabase.withLock({ $0 }) == nil {
       // Before the first command, so no other connection is open (or closing) yet.

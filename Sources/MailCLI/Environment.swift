@@ -25,6 +25,9 @@ public protocol ByteOutput: Sendable {
 public protocol TextInput: Sendable {
   /// Reads everything up to the end of the input.
   func readAll() -> String
+  /// Reads everything up to the end of the input, as bytes: for text that must be checked
+  /// to be UTF-8 rather than read with replacement characters.
+  func readAllBytes() -> Data
   /// Reads one line without its line ending, or `nil` at the end of the input.
   func readLine() -> String?
   /// Prints `prompt` and reads one line without echoing it (a password), or `nil` when that is

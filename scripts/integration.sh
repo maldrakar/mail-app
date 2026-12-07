@@ -230,6 +230,25 @@ grep -q '^✔ Test accountSetOutgoingIsCheckedAgainstTheSubmissionService() pass
   fail "the account set-outgoing check against the submission service did not pass"
 log "ok: account set-outgoing checked against the submission service (right password saved," \
   "wrong one refused as authenticationRejected, nothing saved)"
+# The client's sending commands through the submission service: `send` with its text from
+# standard input, `reply --all` and `forward` with an attachment, each found once in bob's INBOX
+# (the reply to all also in alice's) and once in alice's Sent; a recipient the server refuses for
+# good (550 5.1.1 at RCPT) returns the message as a draft, listed by `drafts list`, then discarded.
+grep -q '^✔ Test aMessageFromStandardInputIsSentThroughTheServer() passed' \
+  "$WORK/swift-cli.log" ||
+  fail "the client's send from standard input through the submission service did not pass"
+log "ok: send with its text from standard input arrived in bob's INBOX once and was filed in" \
+  "alice's Sent once"
+grep -q '^✔ Test aReplyToAllAndAForwardWithAnAttachmentArriveOnce() passed' \
+  "$WORK/swift-cli.log" ||
+  fail "the client's reply --all and forward with an attachment did not pass"
+log "ok: reply --all and forward with an attachment arrived in bob's INBOX once each and were" \
+  "filed in alice's Sent once each"
+grep -q '^✔ Test aRecipientRefusedForGoodReturnsTheMessageAsADraft() passed' \
+  "$WORK/swift-cli.log" ||
+  fail "the client's send to a recipient refused for good did not pass"
+log "ok: a send to nosuchuser@example.test (550 5.1.1 at RCPT) came back as a draft, listed by" \
+  "drafts list, then discarded"
 
 # The SMTP client, after every suite that reads bob's INBOX: it delivers messages there. Their
 # subjects start with MAIL_TEST_SMTP_MARKER; the Python check below finds which arrived.
