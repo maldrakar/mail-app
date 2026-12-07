@@ -218,7 +218,10 @@ extension MailEngine {
       let content: DraftContent
       let stored: [StoredAttachment]
       if let file = draft.returned?.file {
-        let returned = try readReturnedMessage(draft, file: file, storage)
+        // Restored meanwhile: read again, and send the draft as restored.
+        guard
+          let returned = try await readReturnedMessageUnlessRestored(draft, file: file, storage)
+        else { continue }
         content = returned.content
         stored = try returned.decodedAttachments(into: scratch)
       } else {

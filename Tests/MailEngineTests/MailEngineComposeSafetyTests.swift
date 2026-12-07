@@ -195,6 +195,77 @@ extension MailEngineComposeTests {
     #expect(rig.outgoingFiles(of: rig.alice).isEmpty)
   }
 
+  /// A call that read the draft before another call's restore committed, and reads the
+  /// returned message's file only after that restore deleted it, gets the draft as restored
+  /// (or, for a send, sends it as restored): never "cannot be read". The other call runs, to its
+  /// end, in the hook between the first call's read of the draft and its read of the file.
+  @Test func aCallThatFindsTheFileOfARestoreBeforeItGetsTheRestoredDraft() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+
+    /// Runs `call` on a returned draft, with a whole restore made in the hook the first time.
+    func racing<T: Sendable>(
+      _ call: @Sendable (Draft) async throws -> T
+    ) async throws -> (draft: Draft, restored: Draft?, result: T) {
+      let returned = try await Self.returnedDraft(rig, engine)
+      let first = ComposeRecorder(true)
+      let restored = ComposeRecorder<Draft?>(nil)
+      let files = ComposeRecorder<Int?>(nil)
+      engine.returnedFileReadTestHook.withLock {
+        $0 = { id in
+          guard id == returned.id,
+            first.update({ value in
+              defer { value = false }
+              return value
+            })
+          else { return }
+          let done = try await engine.restoreReturnedMessage(id)
+          restored.update { $0 = done }
+          files.update { $0 = rig.outgoingFiles(of: rig.alice).count }
+        }
+      }
+      defer { engine.returnedFileReadTestHook.withLock { $0 = nil } }
+      let result = try await call(returned)
+      // The other restore ran in between, and its file was gone: only the attachment is left.
+      #expect(restored.value?.returned?.file == nil)
+      #expect(files.value == 1)
+      return (returned, restored.value, result)
+    }
+
+    // A restore.
+    let restore = try await racing { try await engine.restoreReturnedMessage($0.id) }
+    #expect(restore.result == restore.restored)
+    #expect(restore.result.attachments.map(\.name) == ["r.bin"])
+    #expect(restore.result.content.text == "Come back.\n")
+    try await engine.discardDraft(restore.draft.id)
+
+    // An edit, which restores first: the edit is kept, with the attachment once.
+    let edit = try await racing {
+      try await engine.updateDraft(
+        $0.id, to: [EmailAddress(address: "somebody@example.org")], cc: [], bcc: [],
+        subject: "Back", text: "Edited.")
+    }
+    #expect(edit.result.content.text == "Edited.")
+    #expect(edit.result.attachments.map(\.name) == ["r.bin"])
+    #expect(rig.outgoingFiles(of: rig.alice).count == 1)
+    try await engine.discardDraft(edit.draft.id)
+
+    // Showing it: it is the draft's own content now.
+    let shown = try await racing { try await engine.returnedMessageContent(of: $0.id) }
+    #expect(shown.result == nil)
+    try await engine.discardDraft(shown.draft.id)
+
+    // Sending it: the draft as restored is sent.
+    let accepted = rig.aliceServer.acceptedSubmissions.count
+    let sent = try await racing { try await engine.sendDraft($0.id) }
+    #expect(sent.result.outcome == .sent)
+    #expect(rig.aliceServer.acceptedSubmissions.count == accepted + 1)
+    #expect(try await engine.draft(sent.draft.id) == nil)
+    #expect(try await engine.drafts(of: rig.alice.id).isEmpty)
+  }
+
   // MARK: A crash around queueing
 
   /// A crash in the step that queues a draft (its transaction rolled back), or right after it

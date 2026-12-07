@@ -251,17 +251,20 @@ extension MailEngine {
   ///
   /// The draft takes the text and attachments in one transaction of the store, and only while
   /// it still holds the message: calls made at once (in this process or another) restore it
-  /// once, and the others return it as the first left it.
+  /// once, and the others return it as the first left it. A call that finds the message's file
+  /// already deleted by the restore that came first returns the draft as that restore left it,
+  /// never ``ComposeError/returnedMessageUnreadable(_:)``.
   ///
   /// - Returns: The stored draft.
   /// - Throws: ``ComposeError/returnedMessageUnreadable(_:)`` when the message's file cannot
-  ///   be read.
+  ///   be read while the draft still holds it.
   @discardableResult
   public nonisolated func restoreReturnedMessage(_ id: DraftID) async throws -> Draft {
     let storage = try outgoingStorage()
     let draft = try await existingDraft(id)
     guard let file = draft.returned?.file else { return draft }
-    let returned = try readReturnedMessage(draft, file: file, storage)
+    guard let returned = try await readReturnedMessageUnlessRestored(draft, file: file, storage)
+    else { return try await existingDraft(id) }
     let scratch = try ScratchDirectory(in: storage)
     defer { scratch.remove() }
     let copies = try returned.decodedAttachments(into: scratch)
@@ -291,7 +294,9 @@ extension MailEngine {
     let storage = try outgoingStorage()
     let draft = try await existingDraft(id)
     guard let file = draft.returned?.file else { return nil }
-    let returned = try readReturnedMessage(draft, file: file, storage)
+    // Restored meanwhile: its content is the draft's own now.
+    guard let returned = try await readReturnedMessageUnlessRestored(draft, file: file, storage)
+    else { return nil }
     return ReturnedMessageContent(
       content: returned.content,
       attachments: returned.attachments.map { attachment in
@@ -462,6 +467,31 @@ extension MailEngine {
         try AttachmentFile.create(at: url, from: { attachment.part.decodedChunks() })
         return StoredAttachment(url: url, name: attachment.name, mediaType: attachment.mediaType)
       }
+    }
+  }
+
+  /// Reads the returned message of `draft` (as read from the store, holding `file`), or `nil`
+  /// when the draft no longer holds that file: another call restored it (or the draft was
+  /// discarded) since it was read, and the file, let go of, was deleted. Changes nothing.
+  ///
+  /// A call made at the same time as a restore (``restoreReturnedMessage(_:)``, or an edit or
+  /// a move, which restore first) can read the draft before the restore commits and its file
+  /// after the restore deleted it; it then reads the draft again here instead of reporting the
+  /// message unreadable.
+  ///
+  /// - Throws: ``ComposeError/returnedMessageUnreadable(_:)`` when the draft still holds the
+  ///   file and it cannot be read.
+  nonisolated func readReturnedMessageUnlessRestored(
+    _ draft: Draft, file: OutgoingFile, _ storage: BodyStore
+  ) async throws -> ReturnedParts? {
+    if let hook = returnedFileReadTestHook.withLock({ $0 }) { try await hook(draft.id) }
+    do {
+      return try readReturnedMessage(draft, file: file, storage)
+    } catch ComposeError.returnedMessageUnreadable(let id) where id == draft.id {
+      guard try await database.draft(draft.id)?.returned?.file != file else {
+        throw ComposeError.returnedMessageUnreadable(id)
+      }
+      return nil
     }
   }
 
