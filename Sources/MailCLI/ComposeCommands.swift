@@ -635,11 +635,12 @@ struct ComposeRun: Sendable {
           ? "Interrupted before the draft was queued: nothing was sent, and the draft is kept."
           : "Interrupted before the message was queued: nothing was sent.")
     }
-    // The draft is gone (or the store could not say), but the engine did not name the message
-    // it became: what became of it cannot be told.
+    // The draft is gone (or the store could not say whether it is), but the engine did not
+    // name the message it became: what became of it cannot be told.
     return report(
       SendReport(
-        interrupted: nil, messageID: nil, outcome: nil, account: account, accounts: accounts),
+        interrupted: nil, messageID: nil, outcome: nil, account: account, accounts: accounts,
+        queued: progress.draftQueued == true),
       context)
   }
 
@@ -850,18 +851,23 @@ struct SendReport: Sendable {
   let draft: Draft?
   /// Whether SIGINT or SIGTERM cut the send short.
   let interrupted: Bool
+  /// Whether the message is known to have been queued: `false` only when an interrupted send
+  /// could not tell whether its draft was queued at all (``Result/unknown``).
+  let queued: Bool
 
   /// - Parameters:
   ///   - outcome: What became of it; `nil` when it cannot be told.
   ///   - account: The message's account, when the caller knows it; else it is read from the
   ///     outbox entry or the draft.
+  ///   - queued: Whether the message is known to have been queued.
   init(
     entry entryID: OutboxEntryID?, messageID: String?, outcome: SendOutcome?,
-    account known: Account?, accounts: [Account], interrupted: Bool
+    account known: Account?, accounts: [Account], interrupted: Bool, queued: Bool = true
   ) {
     self.entryID = entryID
     self.messageID = messageID
     self.interrupted = interrupted
+    self.queued = queued
     var entry: OutboxEntry?
     var draft: Draft?
     switch outcome {
@@ -895,14 +901,14 @@ struct SendReport: Sendable {
 
   /// What a send cut short left (``ComposeRun/afterInterrupt(of:_:_:keepsDraft:)``): its
   /// message's entry and Message-ID when it was queued, and what became of it (`nil` when it
-  /// cannot be told).
+  /// cannot be told); `queued` is `false` when not even whether it was queued can be told.
   init(
     interrupted entry: OutboxEntryID?, messageID: String?, outcome: SendOutcome?,
-    account: Account?, accounts: [Account]
+    account: Account?, accounts: [Account], queued: Bool = true
   ) {
     self.init(
       entry: entry, messageID: messageID, outcome: outcome, account: account,
-      accounts: accounts, interrupted: true)
+      accounts: accounts, interrupted: true, queued: queued)
   }
 
   /// 0 when the message was sent or will be (it waits for the network or another process),
@@ -925,7 +931,10 @@ struct SendReport: Sendable {
     if let failure = draft?.returned?.reason { return OutboxText.error(failure) }
     if result == .unknown {
       return CLIError(
-        .interrupted, "Interrupted after it was queued; whether it was sent cannot be told here.")
+        .interrupted,
+        queued
+          ? "Interrupted after it was queued; whether it was sent cannot be told here."
+          : "Interrupted; whether it was queued, and so whether it was sent, cannot be told here.")
     }
     guard let entry else { return nil }
     if let hold = entry.accountHold { return OutboxText.error(hold.failure) }
@@ -986,6 +995,14 @@ struct SendReport: Sendable {
       context.printLine(
         who + ": outbox message \(id) is being sent by another \(name) process; "
           + "`\(name) outbox list` shows what becomes of it.")
+    case .unknown where !queued:
+      context.printLine(
+        who + ": interrupted, and whether the message was queued, and so whether it was sent, "
+          + "cannot be told here. Run `\(name) drafts list`: if its draft is still listed there, "
+          + "it was not queued and nothing was sent. If not, run `\(name) outbox list`: a message "
+          + "still listed there is not sent yet; one no longer listed was sent (after the next "
+          + "`\(name) sync` it is in the Sent mailbox), or another \(name) process discarded it. "
+          + "Check before sending it again.", style: .red)
     case .unknown:
       let queued: HumanText = entryID.map { " as outbox message \($0.description)" } ?? ""
       context.printLine(

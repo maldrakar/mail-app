@@ -390,6 +390,47 @@ struct ComposeCommandTests {
     #expect(rig.alice.submissions.isEmpty)
   }
 
+  /// An interrupted send whose store could not tell whether its draft was queued says only
+  /// that: not that the message was queued, and how to find out from the drafts first.
+  @Test func anInterruptWhoseQueueingCannotBeToldSaysSo() async throws {
+    let rig = try await SendingRig()
+    let (run, _) = try await composeRun(rig)
+    let account = try #require(run.accounts.first { $0.emailAddress == alice })
+    let draft = try await run.engine.createDraft(
+      for: account.id, to: [EmailAddress(address: bob)], cc: [], bcc: [], subject: "Cut",
+      text: "Cut short.")
+
+    for (queued, asJSON) in [(nil, false), (nil, true), (true, false), (true, true)]
+      as [(Bool?, Bool)]
+    {
+      let progress = SendProgress()
+      progress.made(draft)
+      progress.settled(queued: queued)
+      let output = CapturedOutput()
+      var arguments = ["--data-dir", rig.harness.dataDirectory.path]
+      if asJSON { arguments.append("--json") }
+      let context = CommandContext(
+        environment: rig.harness.environment(output: output, errors: CapturedOutput()),
+        global: try GlobalOptions.parse(arguments))
+
+      let status = try await run.afterInterrupt(of: account, progress, context, keepsDraft: true)
+
+      #expect(status == 130)
+      if asJSON {
+        let document = try json(output.text)
+        #expect(document["result"] as? String == "unknown")
+        let message = try #require((document["error"] as? [String: Any])?["message"] as? String)
+        #expect(message.contains("after it was queued") == (queued == true), "\(message)")
+        #expect(message.contains("whether it was queued") == (queued == nil), "\(message)")
+      } else {
+        let text = output.text
+        #expect(text.contains("interrupted after the message was queued") == (queued == true))
+        #expect(text.contains("whether the message was queued") == (queued == nil), "\(text)")
+        #expect(text.contains("drafts list"), "\(text)")
+      }
+    }
+  }
+
   @Test func anInterruptedSendLeavesTheMessageInTheOutbox() async throws {
     let rig = try await SendingRig()
     rig.alice.hangNext(.submit)
