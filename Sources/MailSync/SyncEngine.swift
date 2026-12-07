@@ -212,7 +212,9 @@ public actor SyncEngine {
   /// waiting for its retry time or one that may have been sent, a queue left as it was by the
   /// last send (waiting for a server, or a move's turn), and an account held for the user (a
   /// rejected password, for its sending or its sync), are not touched. Cancelling the call ends
-  /// these sends; what they did not send stays queued.
+  /// these sends: an operation, or a message not tried yet, stays queued; a message whose
+  /// submission was cut short stays as being sent until the next run settles it (sent again
+  /// or, once its end of data was marked, as one that may have been sent).
   ///
   /// The caller keeps it from sending while another process may send (it holds the data
   /// directory's lock).

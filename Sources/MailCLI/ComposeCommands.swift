@@ -1065,6 +1065,14 @@ struct SendReport: Sendable {
         who + ": not sent, returned as draft \(number): " + why + " See it with "
           + "`\(name) drafts show \(number)`; discard it with `\(name) drafts discard \(number)` "
           + "and send anew.", style: .red)
+    case .leftForSyncingProcess where entry?.accountHold != nil:
+      // No sync sends it while the account's sending is held: only the user's act does.
+      let email = account?.emailAddress ?? ""
+      context.printLine(
+        who + ": in the outbox as message \(id), not sent: another \(name) process holds this "
+          + "data directory now, and sending from this account waits for you. " + why + " Fix "
+          + "it (`\(name) account set-outgoing \(email)`), then send with `\(name) outbox retry "
+          + "--account \(email)`.", style: .yellow)
     case .leftForSyncingProcess:
       context.printLine(
         who + ": in the outbox as message \(id), not sent yet: another \(name) process holds "

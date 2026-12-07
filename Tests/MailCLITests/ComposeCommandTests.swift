@@ -246,6 +246,29 @@ struct ComposeCommandTests {
     #expect(try await rig.outboxMessages(alice).isEmpty)
   }
 
+  /// A message left for another process while its account's sending is held: no sync sends it
+  /// until the user acts, and the line says so and how, rather than that a sync will.
+  @Test func aMessageLeftForAnotherProcessWhileItsAccountIsHeldSaysWhatToDo() async throws {
+    let rig = try await SendingRig()
+    rig.alice.scriptSubmissionNext(.notSent(SendingRig.rejected))
+    #expect(await rig.send().status == 2)
+    let lock = try DataDirectoryLock(directory: rig.harness.dataDirectory)
+    let running = Task {
+      await rig.run(["send", "--from", alice, "--to", bob, "--subject", "Two"], stdin: "x\n")
+    }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let result = await running.value
+    lock.release()
+
+    #expect(result.status == 0, "\(result.errors)")
+    #expect(result.output.contains("not sent: another"), "\(result.output)")
+    #expect(result.output.contains("sending from this account waits for you"))
+    #expect(result.output.contains("outbox retry --account alice@example.test"))
+    #expect(!result.output.contains("A sync that is running sends it"))
+    #expect(rig.alice.submissions.count == 1)
+  }
+
   @Test func recipientsAreReadStrictlyAndEachNamedOneGetsTheMessage() async throws {
     let rig = try await SendingRig()
     let refused = await rig.run(
