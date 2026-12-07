@@ -97,7 +97,7 @@ extension MailDatabase {
   /// a value has been delivered.
   func observeSentCopiesKeptOnDevice(
     of account: AccountID, scheduling scheduler: some ValueObservationScheduler
-  ) -> AsyncValueObservation<[KeptSentCopy]> {
+  ) -> StoreObservation<[KeptSentCopy]> {
     observe(scheduling: scheduler) { db in try Self.keptSentCopies(of: account, db) }
   }
 

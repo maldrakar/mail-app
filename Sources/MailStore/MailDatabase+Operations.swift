@@ -1003,20 +1003,28 @@ extension MailDatabase {
     return moved
   }
 
+  /// The pending flag operations of the messages in a mailbox (both arguments) and of those a
+  /// pending move took out of it. `CROSS JOIN` keeps the queue as the outer loop, each message
+  /// found by its key: with a plain join, SQLite reads the mailbox's whole date index for the
+  /// `OR` (`OperationsTests.reapplyingPendingFlagsReadsTheQueueNotTheMailbox`).
+  static let pendingFlagsQuery = """
+    SELECT pendingOperation.messageId, pendingOperation.flag, pendingOperation.value
+    FROM pendingOperation CROSS JOIN message ON message.id = pendingOperation.messageId
+    WHERE pendingOperation.kind = 'flag'
+      AND (message.mailboxId = ? OR message.id IN (
+        SELECT messageId FROM pendingOperation
+        WHERE kind = 'move' AND mailboxId = ? AND uid IS NOT NULL))
+    """
+
   /// Applies again the pending flag operations of the messages in `mailbox` and of those a
   /// pending move took out of it, after a sync write stored the server's flags for them.
+  ///
+  /// It runs after every sync write, so it reads the pending flag operations (the queue, short)
+  /// and looks up each one's message by its key, never the mailbox's messages: without pending
+  /// flag operations it costs nothing however large the mailbox.
   static func reapplyPendingFlags(in mailbox: MailboxID, _ db: Database) throws {
     let rows = try Row.fetchAll(
-      db,
-      sql: """
-        SELECT pendingOperation.messageId, pendingOperation.flag, pendingOperation.value
-        FROM pendingOperation JOIN message ON message.id = pendingOperation.messageId
-        WHERE pendingOperation.kind = 'flag'
-          AND (message.mailboxId = ? OR message.id IN (
-            SELECT messageId FROM pendingOperation
-            WHERE kind = 'move' AND mailboxId = ? AND uid IS NOT NULL))
-        """,
-      arguments: [mailbox.rawValue, mailbox.rawValue])
+      db, sql: pendingFlagsQuery, arguments: [mailbox.rawValue, mailbox.rawValue])
     for row in rows {
       let flag: String = row["flag"]
       _ = try Rows.actionFlag(column: flag)

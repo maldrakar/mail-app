@@ -264,7 +264,7 @@ extension MailDatabase {
   /// ``observeDrafts(of:)`` with a chosen scheduler, so that tests can tell when a value has
   /// been delivered.
   func observeDrafts(of account: AccountID, scheduling scheduler: some ValueObservationScheduler)
-    -> AsyncValueObservation<[Draft]>
+    -> StoreObservation<[Draft]>
   {
     observe(scheduling: scheduler) { db in try Self.drafts(of: account, db) }
   }
@@ -330,7 +330,8 @@ extension MailDatabase {
     let rows = try Row.fetchAll(
       db, sql: "SELECT * FROM draft WHERE \(filter) ORDER BY updatedAt DESC, id DESC",
       arguments: arguments)
-    guard !rows.isEmpty else { return [] }
+    // The attachments are read even without drafts: an observation of the drafts tracks what
+    // its first read reads (``observe(scheduling:_:)``).
     var attachments: [Int64: [DraftAttachment]] = [:]
     for row in try Row.fetchAll(
       db,

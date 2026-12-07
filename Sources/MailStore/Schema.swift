@@ -5,8 +5,9 @@ import GRDB
 /// A migration is immutable once merged: never edit one, add a new one instead. Migrations are
 /// written in plain SQL so that what they do cannot change with a library upgrade.
 ///
-/// A table that an observation reads (`ValueObservation`) must have a rowid: SQLite reports no
-/// change to a `WITHOUT ROWID` table, so an observation would never see its changes. The
+/// A table that an observation reads must have a rowid: observations learn of changes through
+/// the transaction observer of `StoreObservations`, and SQLite reports no change to a
+/// `WITHOUT ROWID` table, so an observation would never see its changes. The
 /// `WITHOUT ROWID` tables (`remoteImageSender`, `refetchRequest`) are read by no observation;
 /// `ObservedTablesTests` fails when that changes or another one is added.
 enum Schema {

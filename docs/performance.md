@@ -90,7 +90,7 @@ The test builds a store of 100,000 generated messages through the write sync use
 | Sidebar of the large account (6 mailboxes, 85,600 messages) | 2.4 ms | 2.5 ms |
 | First page of the unified inbox | 2.5 ms | 2.7 ms |
 
-Sync-like writes to the large inbox, median, commit / settled:
+Sync-like writes to the large inbox, median, commit / settled, before the store's observations stopped running inside writes (the run above):
 
 | Open while writing | One new header | One flag change | Batch of 1,000 new headers | Batch rate (settled) |
 |---|---|---|---|---|
@@ -102,14 +102,29 @@ Sync-like writes to the large inbox, median, commit / settled:
 
 Peak memory of the process: 58 MB after building and reading the store, 160 MB at the end (the lists of 10,000 loaded messages and their first pages grown by the batches).
 
+After the store's observations stopped running inside writes, run on 2026-12-07 on the same Mac (load average about 4 to 6), after a run of the code before the change, the same evening, that gave numbers 3 to 12% below the table above. Reads did not change (2.2 to 2.4 ms each). Median, commit / settled:
+
+| Open while writing | One new header | One flag change | Batch of 1,000 new headers | Batch rate (settled) |
+|---|---|---|---|---|
+| Nothing | 0.09 / 0.10 ms | 0.07 / 0.07 ms | 9.7 / 9.7 ms | 103,000 /s |
+| Both sidebars | 0.12 / 2.8 ms | 0.09 / 2.7 ms | 10.2 / 13.0 ms | 77,000 /s |
+| Sidebars and 1 page | 0.16 / 5.1 ms | 0.10 / 2.9 ms | 10.6 / 40 ms | 25,000 /s |
+| Sidebars and 10 pages | 0.22 / 12.9 ms | 0.20 / 9.2 ms | 11.3 / 56 ms | 17,700 /s |
+| Sidebars and 50 pages | 0.27 / 46 ms | 0.19 / 49 ms | 10.8 / 132 ms | 7,600 /s |
+
+Three earlier runs of the same change, before a fix to the order in which observations hand over their values, gave 0.21 to 0.24 ms for a new header's commit with 50 pages (0.085 to 0.09 ms with nothing open), 42 ms settled, and 7,400 to 8,300 /s for the batch rate with 50 pages. Peak memory at the end: 174 MB.
+
+The processor time of the whole process per new header, averaged over the 30 writes and measured apart with the process's resource usage (with half a second's pause before and after them): 0.6 ms with nothing open, 5.3 ms with the sidebars, 11 ms with 1 page, 55 ms with 10 pages and 258 ms with 50 pages, nearly all of it outside the write. The same run with the pool limited to one reader connection (instead of five) gave 131 ms with 50 pages and 33 ms with 10 pages, about what the same fetches cost on the writing connection before, but the list then settled after 127 ms with 50 pages instead of 51 ms.
+
 ## What these show and what they do not
 
 - Reads are fast and do not depend on how deep the page is: a page costs about 2.3 ms, of which SQLite's query is about 0.2 ms (its plan follows the inbox's date index, also for a cursor deep in the mailbox) and the rest is turning 200 rows into messages, about 10 µs each.
-- Every observation of the store runs again inside every write: the store's observations are GRDB value observations whose tracked region may change, and GRDB fetches those again on the writing connection before the write returns. A write therefore costs about 2.4 ms more for each loaded page of the list (2.5 ms per page between 10 and 50 pages, in the flag changes) and about as much for the large account's sidebar, whether or not the write touched what they show (the observations track whole tables, so writes to another mailbox or account run them too; that case was not timed separately). With 50 pages loaded, every write of sync and every action of the user waits about 130 ms, and sync stores headers 25 times slower than with nothing open.
-- New mail above an open list makes its first page cost twice: the first new header makes the first page hold more than its limit, which doubles (restarting the page's query), and from then on that page reads 400 rows at each write. This is why one page adds 4.7 ms to a new header's write but 2.4 ms to a flag change in a list just opened.
-- Between the commit and the settled list, the list decodes the stored headers' charsets in the new rows away from the main actor, then the main actor takes the rows and rebuilds the list's messages: about 0.3 ms with one page, and with 50 pages (10,000 messages) loaded about 1.6 to 4 ms for a new header and 6 to 11 ms for a flag change (this gap varies between runs).
-- Even with nothing open, a write to the 60,000-message inbox costs about 3 ms, against 0.3 ms in a 3,000-message inbox: after each write the store applies the pending flag operations again, and its query reads the mailbox's whole date index, even when no operation is pending.
-- The sidebar's counts read the account's indexes in full (about 2.4 ms for 85,600 messages) and run again at every write.
-- A batch of 1,000 new messages above an open list grows its first page to 1,200 rows, its limit doubling three times: most of the batch's time between the commit and the settled list.
+- Writes no longer wait for the store's observations, and their cost no longer depends on what is open. Before, GRDB fetched every observation again on the writing connection before the write returned (about 2.4 ms per loaded page and as much for the sidebar), and asked each observation about each statement of the write, so that with 50 pages every write waited about 130 ms and sync stored headers 25 times slower than with nothing open. Now one transaction observer notes what each write changed, and each observation whose tables it touched fetches again on a reader connection once the write committed. A write's commit is the same however many pages are open when the machine is otherwise quiet (a new header committed in 0.29 to 0.31 ms with nothing, the sidebars, or 1, 10 or 50 pages open, with 150 ms between writes); back to back, as measured above, the commit with 50 pages costs two to three times as much as with nothing open, because the previous write's 52 fetches still run beside it.
+- Each observation still fetches again at every write that touches its tables, whether or not the write changed what it shows: with 50 pages loaded, a new header costs about 5 ms of processor time per page and the list settles after about 46 ms. That is about twice what the same fetch cost on the writing connection, and the measured cause is running up to five fetches at once: with one reader connection the processor time per write comes back to about the old cost (each reader still starts each write's fetches with an empty page cache, so that is not the cause), and the list settles as late as before. Limiting the readers is therefore a trade of latency for processor time, not a fix; telling a page from the rows a write changed whether it can have changed would remove most of the work.
+- New mail above an open list makes its first page cost twice: the first new header makes the first page hold more than its limit, which doubles (restarting the page's query), and from then on that page reads 400 rows at each write. This is why one page adds about 2 ms to a new header's settled time but nothing to a flag change in a list just opened.
+- Between the fetch and the settled list, the list decodes the stored headers' charsets in the new rows away from the main actor, then the main actor takes the rows and rebuilds the list's messages: about 0.3 ms with one page, and with 50 pages (10,000 messages) loaded a few milliseconds (in the run before the change, 1.6 to 4 ms for a new header and 6 to 11 ms for a flag change).
+- Before, even with nothing open, a write to the 60,000-message inbox cost about 3 ms, against 0.3 ms in a 3,000-message inbox: after each write the store applies the pending flag operations again, and its query read the mailbox's whole date index even when no operation was pending. It now reads the pending operations and looks up each one's message, which costs nothing without pending operations.
+- The sidebar's counts read the account's indexes in full (about 2.4 ms for 85,600 messages) at every write to the account's messages; they no longer hold up the write, but they are most of the settled time with nothing else open.
+- A batch of 1,000 new messages above an open list grows its first page to 1,200 rows, its limit doubling three times: most of the batch's time between the commit and the settled list, with 1 page loaded, and the reason the batch rate with a list open stays far below the rate with nothing open.
 - Not measured: drawing the list and the sidebar in the app's views, the reading view, bodies, search, a mailbox shown while its first sync runs, a debug build, a slower Mac or disk, more than 100,000 messages, and stores grown over time (deleted rows, fragmentation).
 - The generated mail has no pending user actions; with many pending, the writes cost more.
