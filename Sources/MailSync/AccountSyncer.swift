@@ -641,7 +641,9 @@ actor AccountSyncer {
         tidyAt = at
         wake = min(wake ?? at, at)
       }
-      let checkAt = sending ? queueCheck(after: now) : nil
+      // The queue of the user's changes is looked at only after a successful pass; the outbox
+      // in any state (a message queued by another process goes without waiting for a pass).
+      let checkAt = sending || context.bodies != nil ? queueCheck(after: now) : nil
       if let checkAt { wake = min(wake ?? checkAt, checkAt) }
       if sending, operationsRequested, let retryAt = operationRetryAt {
         wake = min(wake ?? retryAt, retryAt)
@@ -651,7 +653,7 @@ actor AccountSyncer {
       let woken = context.clock.now
       let checked = checkAt.map { woken >= $0 } ?? false
       if checked && !triggered {
-        await checkForNewOperations()
+        if sending { await checkForNewOperations() }
         await checkOutbox()
       }
       if let at = tidyAt, !triggered, woken >= at, deadline.map({ woken < $0 }) ?? true {

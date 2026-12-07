@@ -209,6 +209,55 @@ struct OutboxTests {
     await rig.harness.engine.stop()
   }
 
+  /// Rule 1: a message another process queues while the account's incoming side waits (for
+  /// the user, or to retry a failed pass) is sent at the next check of the queue, without a
+  /// pass: the incoming side stays as it was.
+  @Test(arguments: [true, false])
+  func aMessageQueuedElsewhereIsSentWhileTheIncomingSideWaits(heldForTheUser: Bool)
+    async throws
+  {
+    var policy = SyncPolicy.testing
+    policy.pendingOperationCheckInterval = .seconds(5)
+    policy.retryBaseDelay = .seconds(600)
+    policy.retryMaximumDelay = .seconds(600)
+    let rig = try Outboxes(policy: policy)
+    defer { rig.remove() }
+    let (serverA, serverB) = (outboxServer(), outboxServer())
+    serverA.failNext(
+      .openSession,
+      with: heldForTheUser
+        ? MailProviderError(.authenticationRejected, "bad password", sessionEnded: true)
+        : MailProviderError(.transient, "connection refused", sessionEnded: true))
+    let alice = try await rig.harness.addAccount("alice", server: serverA)
+    let bob = try await rig.harness.addAccount("bob", server: serverB)
+    await rig.harness.engine.start()
+    let waiting = await rig.harness.waitUntil { status in
+      switch status.accounts[alice.id]?.activity {
+      case .needsAttention: heldForTheUser
+      case .waitingToRetry: !heldForTheUser
+      default: false
+      }
+    }.accounts[alice.id]?.activity
+    await rig.harness.waitForPasses(bob, 1)
+    let sessions = serverA.calls.filter { $0 == .openSession }.count
+
+    try await rig.queue(alice, "elsewhere")
+    try await rig.queue(bob, "elsewhere too")
+    await rig.clock.waitForSleepers(2)
+    // The check wakes both accounts; each sends, then sleeps again.
+    rig.clock.advance(by: .seconds(5))
+    await rig.clock.waitForSleepers(2)
+    let status = rig.harness.engine.status
+    #expect(subjects(serverA.acceptedSubmissions) == ["elsewhere"])
+    // Its Sent mailbox is not known yet (no pass ever succeeded): the copy waits for it.
+    #expect(status.accounts[alice.id]?.outbox.entries.map(\.state) == [.sentCopyWaiting])
+    #expect(status.accounts[bob.id]?.outbox.entries.isEmpty == true)
+    #expect(subjects(serverB.acceptedSubmissions) == ["elsewhere too"])
+    #expect(status.accounts[alice.id]?.activity == waiting)
+    #expect(serverA.calls.filter { $0 == .openSession }.count == sessions)
+    await rig.harness.engine.stop()
+  }
+
   /// Rule 2: three days without an answer from the outgoing server (refused connections,
   /// timeouts, a secure connection that fails before any answer) return nothing and count
   /// nothing; the message waits, with sync's backoff and the last error shown; the other
@@ -325,6 +374,32 @@ struct OutboxTests {
     #expect(subjects(serverB.acceptedSubmissions) == ["fine"])
   }
 
+  /// Rule 3: a day and more of refusals for now returns nothing while fewer than six were
+  /// counted.
+  @Test func fewerThanSixRefusalsReturnNothingHoweverOld() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let (serverA, serverB) = (outboxServer(), outboxServer())
+    let alice = try await rig.account("alice", serverA)
+    let bob = try await rig.account("bob", serverB)
+    let syncerA = try await rig.syncer(alice)
+    let id = try await rig.queue(alice, "slow")
+    try await rig.queue(bob, "fine")
+    try await rig.harness.syncOnce(bob)
+
+    for count in 1...5 {
+      serverA.scriptSubmissionNext(refusedForNow("450 4.2.0 Mailbox busy"))
+      try await syncerA.sendOutbox()
+      let entry = try await rig.entry(id, of: alice)
+      #expect(entry.state == .waiting)
+      #expect(entry.failureCount == count)
+      rig.clock.advance(by: .seconds(24 * 3600))
+    }
+    #expect(try await rig.returned(alice, "slow") == nil)
+    #expect(rig.outbox(alice).waiting.map(\.id) == [id])
+    #expect(subjects(serverB.acceptedSubmissions) == ["fine"])
+  }
+
   /// Rule 3: a server that takes two recipients and refuses the third counts as a refusal for
   /// now, and returns the message at the bound saying so (and its limit, when it said one).
   @Test(arguments: [nil, 2] as [Int?])
@@ -401,6 +476,7 @@ struct OutboxTests {
   @Test(arguments: [
     OutgoingFailure.Reason.authenticationRejected, .credentialsMissing,
     .notOffered(.secureConnectionUpgrade), .notOffered(.signInMethod(offered: ["CRAM-MD5"])),
+    .notConfigured,
   ])
   func aFailureThatNeedsTheUserHoldsTheWholeAccount(reason: OutgoingFailure.Reason)
     async throws
@@ -423,6 +499,7 @@ struct OutboxTests {
     #expect(try await rig.database.sentSettings(of: alice.id).hold != nil)
     #expect(rig.outbox(alice).hold != nil)
     #expect(rig.outbox(alice).waiting.map(\.id) == [first])
+    #expect(try await rig.database.drafts(of: alice.id).isEmpty)
     #expect(subjects(serverB.acceptedSubmissions) == ["bob's"])
 
     // A day later, a pass and another run send nothing.
@@ -669,6 +746,39 @@ struct OutboxTests {
     let sent = try await rig.stored(alice, "Sent")
     #expect(sent.filter { $0.header.messageIDHeader == Outboxes.messageID("copy") }.count == 1)
     #expect(sent.allSatisfy { $0.uid != nil })
+    #expect(try await rig.database.pendingOperations(of: alice.id).isEmpty)
+    #expect(try await rig.database.sentCopiesKeptOnDevice(of: alice.id).isEmpty)
+    #expect(copies("bob's", in: "Sent", on: serverB) == 1)
+  }
+
+  /// Rule 8: the answer to an append is lost, then Sent is rebuilt (a new UIDVALIDITY) before
+  /// its sync: the copy is still found by its Message-ID, never appended again.
+  @Test func aLostAppendAnswerThenARebuiltSentAppendsOnce() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let (serverA, serverB) = (outboxServer(), outboxServer())
+    serverA.appendMessages(3, to: "Sent")
+    let alice = try await rig.account("alice", serverA)
+    let bob = try await rig.account("bob", serverB)
+    try await rig.queue(alice, "rebuilt")
+    try await rig.queue(bob, "bob's")
+    let syncer = try await rig.syncer(alice)
+    serverA.loseAnswerNext(.appendMessage)
+    try await syncer.sendOutbox()
+    try? await syncer.sendPendingOperations()
+    #expect(appends(serverA) == 1)
+    serverA.resetValidity(of: "Sent")
+
+    for _ in 0..<3 {
+      rig.clock.advance(by: .seconds(60))
+      try await rig.harness.syncOnce(alice)
+    }
+    try await rig.harness.syncOnce(bob)
+
+    #expect(copies("rebuilt", in: "Sent", on: serverA) == 1)
+    #expect(appends(serverA) == 1)
+    let sent = try await rig.stored(alice, "Sent")
+    #expect(sent.filter { $0.header.messageIDHeader == Outboxes.messageID("rebuilt") }.count == 1)
     #expect(try await rig.database.pendingOperations(of: alice.id).isEmpty)
     #expect(try await rig.database.sentCopiesKeptOnDevice(of: alice.id).isEmpty)
     #expect(copies("bob's", in: "Sent", on: serverB) == 1)
