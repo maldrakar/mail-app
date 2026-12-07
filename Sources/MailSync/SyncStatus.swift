@@ -275,11 +275,25 @@ public struct MailboxSyncStatus: Hashable, Sendable {
 }
 
 /// Holds the current ``SyncStatus`` and hands every change to its subscribers.
+///
+/// Changes are yielded under the lock, so that every subscriber sees them in order. Yielding
+/// resumes a waiting subscriber's task, which needs that task's own lock; cancelling the task
+/// holds that lock while it ends the subscriber's stream. So nothing that runs when a stream
+/// ends may take this lock: a subscriber whose stream ended is dropped when a yield to it
+/// finds it ended, not by a termination handler (one that took the lock deadlocked a
+/// cancelling thread, the app's main thread say, with a thread publishing a change).
 final class SyncStatusHub: Sendable {
   private struct State {
     var status = SyncStatus()
     var subscribers: [UInt64: AsyncStream<SyncStatus>.Continuation] = [:]
     var nextID: UInt64 = 0
+
+    /// Hands the current status to every subscriber, and drops those whose stream ended.
+    mutating func publish() {
+      for (id, subscriber) in subscribers {
+        if case .terminated = subscriber.yield(status) { subscribers[id] = nil }
+      }
+    }
   }
 
   private let state = Mutex(State())
@@ -293,8 +307,7 @@ final class SyncStatusHub: Sendable {
       change(&status)
       guard state.status.accounts[account] != status else { return }
       state.status.accounts[account] = status
-      // Yielded under the lock so that every subscriber sees the changes in order.
-      for subscriber in state.subscribers.values { subscriber.yield(state.status) }
+      state.publish()
     }
   }
 
@@ -312,7 +325,7 @@ final class SyncStatusHub: Sendable {
   func remove(_ account: AccountID) {
     state.withLock { state in
       guard state.status.accounts.removeValue(forKey: account) != nil else { return }
-      for subscriber in state.subscribers.values { subscriber.yield(state.status) }
+      state.publish()
     }
   }
 
@@ -322,17 +335,17 @@ final class SyncStatusHub: Sendable {
   {
     let (stream, continuation) = AsyncStream<SyncStatus>.makeStream(
       bufferingPolicy: bufferingPolicy)
-    let id = state.withLock { state in
+    // No termination handler: see the type's documentation.
+    state.withLock { state in
       state.nextID += 1
       state.subscribers[state.nextID] = continuation
       continuation.yield(state.status)
-      return state.nextID
-    }
-    continuation.onTermination = { [weak self] _ in
-      self?.state.withLock { _ = $0.subscribers.removeValue(forKey: id) }
     }
     return stream
   }
+
+  /// The number of subscribers held. For tests.
+  var subscriberCount: Int { state.withLock { $0.subscribers.count } }
 
   /// Ends every subscriber's stream.
   func finishAll() {
