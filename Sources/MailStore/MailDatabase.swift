@@ -21,6 +21,15 @@ public final class MailDatabase: Sendable {
   /// Called at the end of every outbox transition's transaction; what it throws rolls the
   /// transition back. For tests.
   let outboxTestHook = Mutex<(@Sendable (OutboxTransition) throws -> Void)?>(nil)
+  /// Called right after an outbox transition's transaction committed (a test acts there, as
+  /// another caller could, while an attempt is in flight); what it throws reaches
+  /// the caller as if the process had stopped there (the change stays). For tests.
+  let outboxCommittedTestHook = Mutex<(@Sendable (OutboxTransition) async throws -> Void)?>(nil)
+  /// Called by ``queueOutgoing(_:file:sentCopyFile:of:replacing:expecting:at:)`` before its
+  /// transaction begins: a test changes the draft there, as another caller could. For tests.
+  let queueTestHook = Mutex<(@Sendable () async throws -> Void)?>(nil)
+  /// The outbox entries this process recorded as sent (identifiers are never reused).
+  let entriesSentHere = Mutex<Set<Int64>>([])
 
   private init(writer: any DatabaseWriter) throws {
     self.writer = writer
