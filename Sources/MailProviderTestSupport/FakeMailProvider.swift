@@ -27,6 +27,69 @@ public struct FakeMailProvider: MailProvider {
     }
     return FakeMailSession(server: server, writeSupport: server.writeSupport)
   }
+
+  public var filesSentMessagesItself: Bool { server.filesSentMessagesItself }
+
+  /// Answers from the server's script
+  /// (``FakeMailServer/scriptSubmissionNext(_:server:handedOver:)``), or accepts the message;
+  /// records it in ``FakeMailServer/submissions`` either way.
+  ///
+  /// `beforeCommitting` is called once for the outcomes that get as far as handing over the
+  /// whole message: an acceptance (scripted or not), a scripted
+  /// ``MailProvider/SubmissionOutcome/mayHaveBeenAccepted(_:)``, and a scripted refusal of the
+  /// whole message (``MailProvider/OutgoingFailure/Reason/refused(temporary:)``, the final
+  /// answer), unless the script says otherwise. It is not called for any other scripted failure
+  /// (no answer, a credential, a rejected sign-in, a refused recipient, the recipient limit, a
+  /// message too large, a missing capability, ...), nor for a file that cannot be read or an
+  /// envelope without recipients. When it throws, the submission answers
+  /// ``MailProvider/SubmissionOutcome/notSent(_:)`` with
+  /// ``MailProvider/OutgoingFailure/Reason/stoppedBeforeCommitting`` instead of the scripted
+  /// outcome (which is used up), and is recorded so.
+  public func submit(
+    _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
+    beforeCommitting: @Sendable () async throws -> Void
+  ) async -> SubmissionResult {
+    if let event = server.record(.submit(envelope), .submit) {
+      switch event.action {
+      case .fail(let error):
+        preconditionFailure(
+          "FakeMailServer: script submissions with scriptSubmissionNext, not \(error)")
+      case .hang:
+        do {
+          try await server.hang()
+        } catch {
+          let failure = OutgoingFailure(
+            .noAnswer(.cancelled), detail: "the submission was cancelled")
+          return SubmissionResult(outcome: .notSent(failure), server: nil)
+        }
+      case .perform(let action):
+        action()
+      }
+    }
+    return await server.submit(
+      message.file, envelope: envelope, beforeCommitting: beforeCommitting)
+  }
+
+  /// Answers from the server's script (``FakeMailServer/failOutgoingCheckNext(_:)``), or
+  /// reports what the server offers.
+  public func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    if let event = server.record(.checkOutgoingServer, .checkOutgoingServer) {
+      switch event.action {
+      case .fail(let error):
+        preconditionFailure(
+          "FakeMailServer: script checks with failOutgoingCheckNext, not \(error)")
+      case .hang:
+        do {
+          try await server.hang()
+        } catch {
+          throw OutgoingFailure(.noAnswer(.cancelled), detail: "the check was cancelled")
+        }
+      case .perform(let action):
+        action()
+      }
+    }
+    return try server.checkOutgoing()
+  }
 }
 
 /// A session on a ``FakeMailServer``. Streams read the server lazily, element by element, so a
@@ -260,6 +323,19 @@ final class FakeMailSession: MailProviderSession {
       }
       try server.expungeDeleted(in: mailbox, validity: validity, uids: uids)
       try await stepDone()
+    }
+  }
+
+  func appendMessage(
+    from file: URL, to mailbox: String, flags: MessageFlags, receivedDate: Date?
+  ) async throws -> NewUID {
+    let support = writeSupport
+    return try await performWrite(.appendMessage(mailbox, flags: flags), .appendMessage) {
+      stepDone in
+      let added = try server.appendMessage(
+        from: file, to: mailbox, flags: flags, date: receivedDate, support: support)
+      try await stepDone()
+      return added
     }
   }
 

@@ -232,7 +232,7 @@ final class SMTPSession {
     case .refused, .authenticationRejected, .recipientRefused, .recipientLimit,
       .messageTooLarge, .notOffered:
       await quit()
-    case .noAnswer, .protocolViolation, .invalidRequest:
+    case .noAnswer, .protocolViolation, .invalidRequest, .stoppedByCaller:
       close()
     }
   }

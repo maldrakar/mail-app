@@ -28,7 +28,12 @@ public final class FakeMailServer: Sendable {
     case moveMessages(String, uids: MessageUIDSet, to: String)
     case copyMessages(String, uids: MessageUIDSet, to: String)
     case removeMessages(String, uids: MessageUIDSet)
+    case appendMessage(String, flags: MessageFlags)
     case close
+    /// A submission (provider-level: no session).
+    case submit(SubmissionEnvelope)
+    /// A check of the outgoing server (provider-level: no session).
+    case checkOutgoingServer
   }
 
   /// An operation a scripted failure applies to.
@@ -44,6 +49,15 @@ public final class FakeMailServer: Sendable {
     case moveMessages
     case copyMessages
     case removeMessages
+    /// ``MailProvider/MailProviderSession/appendMessage(from:to:flags:receivedDate:)``: one
+    /// step, adding the message (see ``loseAnswerNext(_:with:skippingCalls:)``).
+    case appendMessage
+    /// ``FakeMailProvider/submit(_:envelope:beforeCommitting:)``: only hangs and actions apply
+    /// (outcomes are scripted with ``scriptSubmissionNext(_:server:handedOver:)``).
+    case submit
+    /// ``FakeMailProvider/checkOutgoingServer()``: only hangs and actions apply (failures are
+    /// scripted with ``failOutgoingCheckNext(_:)``).
+    case checkOutgoingServer
   }
 
   struct StoredMessage: Sendable {
@@ -127,6 +141,7 @@ public final class FakeMailServer: Sendable {
     var listingOverride: [ProviderMailbox]?
     var writeSupport = WriteSupport(move: .singleStep, removesChosenMessages: true)
     var reportsNewUIDs = true
+    var sending = SendingState()
 
     var supportsChangeCursors: Bool { changeDetection != .comparison }
   }

@@ -186,7 +186,9 @@ let package = Package(
     // The IMAP implementation of the provider interface, on top of MailIMAP.
     .target(
       name: "MailProviderIMAP",
-      dependencies: ["MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailTransport"],
+      dependencies: [
+        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailSMTP", "MailTransport",
+      ],
       swiftSettings: strictSettings
     ),
     // A scripted fake provider for tests of code that uses the provider interface.
@@ -351,7 +353,7 @@ let package = Package(
     .testTarget(
       name: "MailProviderIMAPTests",
       dependencies: [
-        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP",
+        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP", "MailSMTP",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "NIOPosix", package: "swift-nio"),
       ],
@@ -361,7 +363,8 @@ let package = Package(
     .testTarget(
       name: "MailProviderIntegrationTests",
       dependencies: [
-        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP", "MailStore",
+        "MailCredentials", "MailIMAP", "MailModel", "MailProvider", "MailProviderIMAP", "MailSMTP",
+        "MailStore",
       ],
       swiftSettings: strictSettings
     ),
