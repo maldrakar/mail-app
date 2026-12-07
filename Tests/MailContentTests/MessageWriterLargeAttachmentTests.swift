@@ -94,6 +94,9 @@ import Testing
     // encoded and no encoding buffer over their fixed sizes; no chunk over the output buffer.
     #expect(measure.fileBytesRead == Int64(size))
     #expect(measure.largestFileRead == Base64Writer.bytesPerPiece)
+    // What was read and not encoded yet never passes a piece, whatever the reads add up to.
+    #expect(measure.largestReadAhead > 0)
+    #expect(measure.largestReadAhead <= Base64Writer.bytesPerPiece)
     #expect(measure.largestPiece <= Base64Writer.bytesPerPiece)
     #expect(measure.largestEncodeBuffer <= Base64Writer.encodedPieceLength)
     #expect(sink.largest <= MessageWriter.chunkSize)

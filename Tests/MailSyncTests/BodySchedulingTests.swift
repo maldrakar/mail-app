@@ -10,6 +10,10 @@ import Testing
 
 /// How the body download shares the account with the header sync and with on-demand fetches,
 /// and how it handles each kind of failure.
+// The time limit is a hang guard, not a measure of these tests: they run on a manual clock.
+// Swift Testing counts it from the test's start, including the time spent waiting for a
+// thread, so it also measures the load of the whole run; that is why the Linux CI job runs one
+// test target per process.
 @Suite(.timeLimit(.minutes(1)))
 struct BodySchedulingTests {
   private func server(now: Date, count: Int = 6) -> FakeMailServer {

@@ -49,7 +49,7 @@ jobs:
         run: scripts/check.sh
 
   integration:
-    name: Integration (local IMAP server)
+    name: Integration (local mail server)
     runs-on: xcode-27
     # integration.sh now builds and runs the Swift integration tests: a cold debug build of the
     # package took about 9 minutes on a 14-core Mac, so a smaller runner needs more than 30.
@@ -177,7 +177,9 @@ jobs:
       # simulations (MailSync's manual-clock days, interruption points) came nearer their time
       # limit, and passed it. Per target, a test shares the pool with its own target's tests
       # only. The targets come from the test list, so a new one is never left out.
+      # A hang guard, well under the job's limit, so that a hung test fails this step by name.
       - name: Test
+        timeout-minutes: 20
         shell: bash
         run: |
           swift build --build-tests

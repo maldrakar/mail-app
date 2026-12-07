@@ -6,9 +6,10 @@ import MailSync
 
 /// The user's actions on messages (0020): mark read or unread, flag or unflag, move, delete.
 ///
-/// Each action changes the store at once, in the engine, so the message list (a live query of
-/// the store) shows it at once, and queues it; the app's sync sends it (another process's sync,
-/// while another one holds the data directory). What the server refuses, or what cannot be
+/// Each action changes the store at once, in the engine, and queues it; the message list, a
+/// live query of the store, shows the change a moment later, once the store's observation has
+/// read it and handed it over. The app's sync sends it (another process's sync, while another
+/// one holds the data directory). What the server refuses, or what cannot be
 /// sent because its message or mailbox is gone, is undone in the store and reported in
 /// ``undoneActions`` until dismissed. An action that cannot be recorded at all (its message is
 /// gone meanwhile) changes nothing and says why in ``actionFailure``.

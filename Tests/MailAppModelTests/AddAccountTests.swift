@@ -433,7 +433,7 @@ struct AddAccountTests {
 
     // A second open waits for the same one.
     let second = Task { await model.open() }
-    holder.release()
+    await holder.release()
     await opening.value
     await second.value
     #expect(model.storeState == .open)

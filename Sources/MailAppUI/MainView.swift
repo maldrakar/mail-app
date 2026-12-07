@@ -33,6 +33,9 @@
       .modifier(ActionPrompts(model: model))
       .modifier(OutgoingPrompts(model: model))
       .focusedSceneValue(\.mailAppModel, model)
+      // Published with the model: a sheet's window belongs to this scene, so the model may
+      // still be the focused one while a sheet's text field has the keys.
+      .focusedSceneValue(\.mainWindowHasSheet, hasSheet)
       .toolbar {
         ToolbarItem {
           Button("Add Account", systemImage: "plus", action: addAccount)
@@ -83,6 +86,13 @@
       }
     }
 
+    /// Whether a sheet, dialog or alert is up over this window: its own sheets, or the model's
+    /// questions and failures.
+    private var hasSheet: Bool {
+      addAccountForm != nil || passwordForm != nil || settingsAccount != nil
+        || model.presentsOverMainWindow
+    }
+
     private func hasAccount(_ id: AccountID) -> Bool {
       model.accounts.contains { $0.id == id }
     }
@@ -129,7 +139,10 @@
         ContentUnavailableView {
           Label("The Mail Store Could Not Be Opened", systemImage: "exclamationmark.triangle")
         } description: {
-          Text(message)
+          // Why File > New Message is disabled meanwhile.
+          Text(
+            [message, model.newMessageUnavailableReason].compactMap(\.self)
+              .joined(separator: "\n\n"))
         } actions: {
           Button("Try Again") { Task { await model.open() } }
         }
