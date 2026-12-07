@@ -274,7 +274,7 @@ extension MailEngine {
   /// Once `record` has recorded, cancelling the call does not make it throw
   /// `CancellationError`: the sends under way end, the store is still read, and the result
   /// says what became of the operations (those not sent stay queued).
-  private func recordAndSend(
+  func recordAndSend(
     _ accounts: [AccountID], askingSyncing: Bool,
     _ record: () async throws -> [PendingOperationID]
   ) async throws -> (operations: [PendingOperationID], delivery: [AccountID: ActionDelivery]) {

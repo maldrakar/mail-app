@@ -193,6 +193,13 @@ grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-engine.log" | gre
 if grep -q 'skipped' "$WORK/swift-engine.log"; then
   fail "MailEngineIntegrationTests were skipped although the server is running"
 fi
+# A reply composed and sent through the engine, over the submission service: it arrives in bob's
+# INBOX with its In-Reply-To and References, and is filed in alice's Sent exactly once.
+grep -q '^✔ Test aReplySentThroughTheServerArrivesInItsThreadAndIsFiledOnce() passed' \
+  "$WORK/swift-engine.log" ||
+  fail "the engine's reply through the submission service did not pass"
+log "ok: a reply sent through the engine arrived in bob's INBOX in its thread (In-Reply-To," \
+  "References) and was filed in alice's Sent once"
 
 # The command-line client as a subprocess, after the engine suite. It runs a build of the
 # executable made with -DMAIL_APP_TEST_CREDENTIALS, in a build path of its own: normal builds,

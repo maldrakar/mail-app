@@ -26,7 +26,7 @@ import MailSync
 ///
 /// The operations on accounts and ``start()`` and ``stop()`` take effect one at a time, in the
 /// order they were called, each as if it ran alone: the last call wins, and once
-/// ``removeAccount(_:)`` has returned, no task, status or row of that account is left, whatever
+/// ``removeAccount(_:discardingUnsentMail:)`` has returned, no task, status or row of that account is left, whatever
 /// ran at the same time.
 public actor MailEngine {
   /// The version of the engine, in semantic versioning form (`major.minor.patch`).
@@ -37,8 +37,15 @@ public actor MailEngine {
   let credentials: any CredentialStore
   let sync: SyncEngine
   let lifecycle = LifecycleQueue()
-  /// Deletes an account's rows from the store; replaced by tests to make the deletion fail.
-  var deleteAccountRows: @Sendable (AccountID) async throws -> Void
+  /// Deletes an account's rows from the store, discarding its unsent mail when told to;
+  /// replaced by tests to make the deletion fail.
+  var deleteAccountRows: @Sendable (AccountID, _ discardingUnsentMail: Bool) async throws -> Void
+  /// Makes each account's provider: the sync's, asked here only what the provider does by
+  /// itself (whether it files sent messages in Sent).
+  let providerFactory: SyncEngine.ProviderFactory
+  /// The outgoing files (drafts' attachments, the outbox's messages), in the bodies directory;
+  /// `nil` without one (see `MailEngine+Drafts.swift`).
+  let outgoingFiles: BodyStore?
   /// The directory whose ``MailStore/DataDirectoryLock`` a start takes: the bodies directory.
   private let lockedDirectory: URL?
   /// The data directory's lock, held from a start to the next stop.
@@ -81,7 +88,7 @@ public actor MailEngine {
   /// accounts deleted elsewhere) and downloads bodies in the background. Another process on the
   /// same store and bodies directory may read bodies and fetch them on demand with
   /// ``body(of:progress:)`` without starting its engine; it then deletes no body file, except
-  /// those of an account it removes with ``removeAccount(_:)``. An on-demand fetch in such a
+  /// those of an account it removes with ``removeAccount(_:discardingUnsentMail:)``. An on-demand fetch in such a
   /// process never damages what the syncing process stores, and the syncing process never
   /// deletes such a fetch while it is written. See
   /// `BodyStore` for exactly what this guarantees and the one race that remains (a body fetched
@@ -98,7 +105,11 @@ public actor MailEngine {
   ) {
     self.database = database
     self.credentials = credentialStore
-    self.deleteAccountRows = { [database] id in try await database.deleteAccount(id) }
+    self.deleteAccountRows = { [database] id, discarding in
+      try await database.deleteAccount(id, discardingUnsentMail: discarding)
+    }
+    self.providerFactory = providerFactory
+    self.outgoingFiles = bodiesDirectory.map { BodyStore(directory: $0, database: database) }
     self.lockedDirectory = bodiesDirectory
     self.clock = clock
     self.policy = policy
@@ -191,24 +202,40 @@ public actor MailEngine {
   }
 
   /// Removes an account: stops its sync (returning once it has stopped), then deletes its
-  /// mailboxes, messages and settings from the store, then its secret from the credential
-  /// store.
+  /// mailboxes, messages, drafts, outbox and settings from the store, then its secret from the
+  /// credential store. Its files go with it: the bodies, the drafts' attachments and the
+  /// outbox's messages (the account's directory in the bodies directory).
+  ///
+  /// An account with unsent mail in its outbox (any message not yet accepted by the server,
+  /// ``MailModel/OutboxState/isUnsent``: queued, waiting, being sent, or that may have been
+  /// sent) is removed only with `discardingUnsentMail`, the user's consent to lose those
+  /// messages (0026). Without it the call fails with
+  /// ``MailModel/OutgoingMailError/unsentMail(_:count:)``, giving how many there are, before
+  /// anything is stopped or deleted: the caller asks the user, then calls again with
+  /// `discardingUnsentMail: true`. The store checks again in the transaction that deletes, so
+  /// a message queued meanwhile (by another process) is never discarded without the consent.
+  /// Messages that were sent and only wait for their Sent copy go without asking.
   ///
   /// When deleting the rows fails, the account is kept as it was (a failure that waits for
   /// the user keeps waiting) and syncs as before, and the error is thrown. When deleting the
   /// secret fails, the account is gone (no task, status or row) and the error is thrown;
   /// removing it again deletes the secret.
-  public func removeAccount(_ id: AccountID) async throws {
+  public func removeAccount(_ id: AccountID, discardingUnsentMail: Bool = false) async throws {
     try await lifecycle.run {
+      if !discardingUnsentMail {
+        let unsent = try await database.unsentMailCount(of: id)
+        if unsent > 0 { throw OutgoingMailError.unsentMail(id, count: unsent) }
+      }
       let deleteRows = deleteAccountRows
-      try await sync.remove(id, deletingWhileStopped: { try await deleteRows(id) })
+      try await sync.remove(
+        id, deletingWhileStopped: { try await deleteRows(id, discardingUnsentMail) })
       try await credentials.deleteSecret(for: id)
     }
   }
 
   /// Replaces how an account's rows are deleted, for tests.
   func setDeleteAccountRows(_ delete: @escaping @Sendable (AccountID) async throws -> Void) {
-    deleteAccountRows = delete
+    deleteAccountRows = { id, _ in try await delete(id) }
   }
 
   // MARK: Sync
