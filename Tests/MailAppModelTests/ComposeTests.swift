@@ -403,6 +403,46 @@ struct ComposeTests {
     #expect(sent.envelope.sender == "alice1@example.test")
   }
 
+  /// A message that came back keeps its notice when moved to another account only when the
+  /// reason is about the message: a refusal by the first account's server is forgotten.
+  @Test func aReturnedMessageMovedToAnotherAccountKeepsOnlyAReasonAboutTheMessage() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    let refusals = [
+      // The server refused the sender or the message for good: about the account's server.
+      (
+        OutgoingFailure(
+          .refused(temporary: false), serverText: "554 5.7.1 sender not allowed",
+          detail: "the server refused the message"), false
+      ),
+      // A recipient refused for good: about the message, wherever it is sent from.
+      (
+        OutgoingFailure(
+          .recipientRefused(address: "nobody@example.test", temporary: false),
+          serverText: "550 5.1.1 no such user", detail: "the server refused a recipient"), true
+      ),
+    ]
+    for (refusal, keepsNotice) in refusals {
+      fixture.servers[0].scriptSubmissionNext(.notSent(refusal))
+      let composer = try #require(model.composeNewMessage(from: first))
+      composer.to = "nobody@example.test"
+      composer.subject = "Returned"
+      await composer.send()
+      #expect(composer.state == .editing)
+      let notice = try #require(composer.returnedNotice)
+      #expect(notice.contains(try #require(refusal.serverText)))
+
+      await composer.changeAccount(to: second)
+      #expect(composer.failure == nil)
+      #expect(composer.accountID == second)
+      #expect((composer.returnedNotice != nil) == keepsNotice)
+      #expect((composer.returned != nil) == keepsNotice)
+      await composer.discard()
+    }
+  }
+
   // MARK: Replies and forwards
 
   @Test func replyAndForwardStartFromTheOriginalOrOpenNothing() async throws {

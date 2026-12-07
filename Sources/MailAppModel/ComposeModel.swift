@@ -254,7 +254,9 @@ public final class ComposeModel: Identifiable {
   // MARK: Changing the message
 
   /// Sends the message from another account: the draft is saved and moved there (0011), its
-  /// attachments copied. Refused while ``canChangeAccount`` is false.
+  /// attachments copied. A message that came back keeps ``returnedNotice`` only when the reason
+  /// is about the message itself (a refused address, its size), not about the first account's
+  /// server. Refused while ``canChangeAccount`` is false.
   public func changeAccount(to account: AccountID) async {
     guard account != accountID, canChangeAccount else { return }
     isChangingAccount = true
@@ -270,6 +272,8 @@ public final class ComposeModel: Identifiable {
       let moved = try await engine.moveDraft(draftID, to: account)
       accountID = moved.accountID
       attachments = moved.attachments
+      // A reason about the first account's server is forgotten with the move.
+      returned = moved.returned
     } catch {
       failure =
         "The message could not be moved to that account. \(OutgoingText.composeFailure(error))"
