@@ -786,6 +786,7 @@ struct ComposeTests {
     let notice = try #require(composer.draftGoneNotice)
     #expect(notice.contains("sent or deleted elsewhere"))
     #expect(notice.contains("Keep it as a new draft, or close it without saving."))
+    #expect(!notice.contains("attachments"))
     #expect(await composer.close() == false)
     #expect(model.composer(composer.id) === composer)
     // Nothing more is saved, nor sent.
@@ -833,6 +834,39 @@ struct ComposeTests {
     #expect(composer.state == .finished)
     #expect(model.composer(composer.id) == nil)
     #expect(try await engine.drafts(of: account).isEmpty)
+  }
+
+  /// A window with an attachment whose draft is discarded elsewhere says that its attachments
+  /// were not kept (their files went with the draft); kept as a new draft, it has none.
+  @Test func aWindowWhoseDraftWentElsewhereSaysItsAttachmentsWereNotKept() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let engine = try #require(model.engine)
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await composer.addAttachments([try file("notes.txt", size: 300, in: fixture.directory)])
+    #expect(composer.attachments.map(\.name) == ["notes.txt"])
+    await saved(composer)
+    try await engine.discardDraft(try #require(composer.draftID))
+    composer.text = "Typed after it was discarded"
+
+    #expect(await composer.close() == false)
+    #expect(composer.draftGone)
+    let notice = try #require(composer.draftGoneNotice)
+    #expect(
+      notice.contains(
+        "so what is written here is no longer saved. Its attachments were not kept. Keep it as "
+          + "a new draft, or close it without saving."), "\(notice)")
+
+    await composer.keepAsNewDraft()
+    #expect(composer.attachments.isEmpty)
+    #expect(composer.draftGoneNotice == nil)
+    await saved(composer)
+    let keptID = try #require(composer.draftID)
+    let kept = try #require(try await engine.draft(keptID))
+    #expect(kept.content.text == "Typed after it was discarded")
+    #expect(kept.attachments.isEmpty)
   }
 
   /// Quitting with a window whose draft is gone elsewhere is refused until the user chooses:
