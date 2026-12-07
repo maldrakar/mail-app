@@ -5,6 +5,7 @@ import MailModel
 import MailProvider
 import MailProviderTestSupport
 import MailSync
+import Synchronization
 import Testing
 
 @testable import MailEngine
@@ -634,6 +635,122 @@ struct MailEngineComposeTests {
     #expect(rig.aliceServer.acceptedSubmissions.count == 1)
     #expect(try await engine.draft(draft.id) == nil)
     await engine.stop()
+  }
+
+  // MARK: 2a. A send cut short
+
+  /// `onQueued` names the message's entry and Message-ID once it is queued, before it is sent:
+  /// a send cancelled while it is sent asks what became of its own message by that entry.
+  @Test func theQueuedMessageIsNamedBeforeItIsSent() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+    let named = Mutex<[QueuedMessage]>([])
+    let to = [EmailAddress(address: "x@example.org")]
+
+    // Sent: named once, as the result names it.
+    let draft = try await engine.createDraft(for: rig.alice.id, to: to, subject: "S", text: "s")
+    let sent = try await engine.sendDraft(
+      draft.id, onQueued: { m in named.withLock { $0.append(m) } })
+    #expect(sent.outcome == .sent)
+    #expect(
+      named.withLock { $0 }
+        == [QueuedMessage(entry: sent.entry, messageID: sent.messageID, account: rig.alice.id)])
+
+    // Nothing queued: not called.
+    named.withLock { $0 = [] }
+    await #expect(throws: ComposeError.noRecipients) {
+      try await engine.send(
+        from: rig.bob.id, to: [], text: "-", onQueued: { m in named.withLock { $0.append(m) } })
+    }
+    #expect(named.withLock { $0 }.isEmpty)
+
+    // Cut short while the server is given the message: the entry is known already.
+    rig.bobServer.hangNext(.submit)
+    let running = Task {
+      try await engine.send(
+        from: rig.bob.id, to: to, subject: "Cut", text: "c",
+        onQueued: { m in named.withLock { $0.append(m) } })
+    }
+    await rig.bobServer.waitForHangingCalls(1)
+    let queued = try #require(named.withLock { $0.first })
+    #expect(queued.account == rig.bob.id)
+    #expect(try await engine.outboxEntry(queued.entry)?.message.messageIDHeader == queued.messageID)
+    running.cancel()
+    _ = try? await running.value
+    #expect(named.withLock { $0.count } == 1)
+    guard case .inOutbox(let entry) = try await engine.sendOutcome(of: queued.entry) else {
+      Issue.record("not in the outbox")
+      return
+    }
+    #expect(entry.id == queued.entry)
+    #expect(entry.state.isUnsent)
+    #expect(rig.bobServer.acceptedSubmissions.isEmpty)
+  }
+
+  /// `sendOutcome(of:)` tells each way an entry can end, by the entry alone: never another
+  /// message's fate, even one with the same subject.
+  @Test func theOutcomeOfAnEntryIsToldByTheEntryAlone() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+    let to = [EmailAddress(address: "x@example.org")]
+    func refusal() -> SubmissionOutcome {
+      .notSent(
+        OutgoingFailure(
+          .refused(temporary: false), serverText: "554 no", detail: "the server refused it"))
+    }
+
+    // Sent by this engine.
+    let sent = try await engine.send(from: rig.alice.id, to: to, subject: "Same", text: "1")
+    #expect(try await engine.sendOutcome(of: sent.entry) == .sent)
+
+    // Still in the outbox, waiting.
+    rig.aliceServer.scriptSubmissionNext(Self.waits(), server: nil)
+    let waiting = try await engine.send(from: rig.alice.id, to: to, subject: "Same", text: "2")
+    guard case .inOutbox(let entry) = try await engine.sendOutcome(of: waiting.entry) else {
+      Issue.record("not in the outbox")
+      return
+    }
+    #expect(entry.id == waiting.entry && entry.state == .waiting)
+
+    // Returned: each entry its own draft, though both have the same subject.
+    rig.bobServer.scriptSubmissionNext(refusal())
+    let first = try await engine.send(from: rig.bob.id, to: to, subject: "Same", text: "3")
+    rig.bobServer.scriptSubmissionNext(refusal())
+    let second = try await engine.send(from: rig.bob.id, to: to, subject: "Same", text: "4")
+    guard case .returned(let firstDraft) = first.outcome,
+      case .returned(let secondDraft) = second.outcome
+    else {
+      Issue.record("not returned: \(first.outcome), \(second.outcome)")
+      return
+    }
+    #expect(firstDraft.id != secondDraft.id)
+    #expect(try await engine.sendOutcome(of: first.entry) == .returned(firstDraft))
+    #expect(try await engine.sendOutcome(of: second.entry) == .returned(secondDraft))
+
+    // Taken back by the user: the draft it became.
+    rig.aliceServer.scriptSubmissionNext(Self.waits(), server: nil)
+    let taken = try await engine.send(from: rig.alice.id, to: to, subject: "Same", text: "5")
+    let back = try await engine.returnToDrafts(taken.entry)
+    guard case .returned(let draft) = try await engine.sendOutcome(of: taken.entry) else {
+      Issue.record("not returned")
+      return
+    }
+    #expect(draft.id == back.id)
+
+    // Gone otherwise: discarded, sent by another engine (another process), or never known.
+    try await engine.discardFromOutbox(waiting.entry)
+    #expect(try await engine.sendOutcome(of: waiting.entry) == .noLongerInOutbox)
+    let other = try rig.engine()
+    let elsewhere = try await other.send(from: rig.alice.id, to: to, subject: "Same", text: "6")
+    #expect(elsewhere.outcome == .sent)
+    #expect(try await other.sendOutcome(of: elsewhere.entry) == .sent)
+    #expect(try await engine.sendOutcome(of: elsewhere.entry) == .noLongerInOutbox)
+    #expect(
+      try await engine.sendOutcome(of: OutboxEntryID(rawValue: 999_999)) == .noLongerInOutbox)
   }
 
   // MARK: 3. The outbox

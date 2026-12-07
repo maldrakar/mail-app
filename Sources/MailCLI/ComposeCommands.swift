@@ -336,9 +336,17 @@ enum Recipients {
             + "\"Name <address>\".")
       }
     }
-    // As the engine reads it before writing the message (a local part that needs quotes gets
-    // them), then as the writer would check it.
-    let address = MessageResponses.writable(EmailAddress(name: name, address: spec))
+    // Taken exactly as typed. The engine puts quotes around a local part that needs them
+    // before writing the message; that would make another address of what the user typed
+    // (`bob@@example.com`, `.bob@example.com`, two addresses in one pair of angle brackets, a
+    // source route `<@host:bob@example.com>`), so such an entry is refused. Then as the writer
+    // would check it.
+    let address = EmailAddress(name: name, address: spec)
+    guard MessageResponses.writable(address).address == spec else {
+      throw refused(
+        "is not one email address as written; a local part that needs them goes in double "
+          + "quotes (\"bob..smith\"@example.com).")
+    }
     guard Self.isWritable(address) else {
       throw refused("is not an email address a message can be sent to.")
     }
@@ -534,13 +542,12 @@ struct ComposeRun: Sendable {
   /// became of the message and returns the exit status. When anything fails before the
   /// message is queued, the draft is discarded: this client cannot edit drafts, so nothing is
   /// left half done. SIGINT or SIGTERM cancels the send; what became of the message is then
-  /// read from the store (``afterInterrupt(of:_:_:_:keepsDraft:)``).
+  /// read from the store (``afterInterrupt(of:_:_:keepsDraft:)``).
   func composing(
     _ account: Account, attaching files: [URL], _ context: CommandContext,
     create: @escaping @Sendable () async throws -> Draft,
     adjust: @escaping @Sendable (Draft) async throws -> Draft = { $0 }
   ) async throws -> Int32 {
-    let before = try await SendSnapshot(self, account: account.id)
     let progress = SendProgress()
     let engine = engine
     do {
@@ -551,15 +558,16 @@ struct ComposeRun: Sendable {
         SendReport(result, account: account, accounts: accounts, interrupted: interrupted),
         context)
     } catch let error as CLIError where error.code == .interrupted {
-      return try await afterInterrupt(of: account, progress, before, context)
+      return try await afterInterrupt(of: account, progress, context)
     } catch {
       throw explain(error, account: account)
     }
   }
 
   /// The steps of ``composing(_:attaching:_:create:adjust:)``: the draft is made, adjusted,
-  /// given its attachments and sent; when any step fails, it is discarded unless its message
-  /// was queued, and `progress` says which.
+  /// given its attachments and sent; `progress` learns the message's entry once it is queued.
+  /// When any step fails, the draft is discarded unless its message was queued, and `progress`
+  /// says which.
   static func compose(
     _ engine: MailEngine, attaching files: [URL], _ progress: SendProgress,
     create: @escaping @Sendable () async throws -> Draft,
@@ -571,7 +579,7 @@ struct ComposeRun: Sendable {
       let draft = try await adjust(created)
       progress.made(draft)
       for file in files { try await engine.addAttachment(file, to: draft.id) }
-      return try await engine.sendDraft(draft.id)
+      return try await engine.sendDraft(draft.id, onQueued: { progress.queued($0) })
     } catch {
       progress.settled(queued: await discardUnlessQueued(created.id, engine))
       throw error
@@ -584,117 +592,65 @@ struct ComposeRun: Sendable {
   func sendingDraft(_ draft: Draft, of account: Account, _ context: CommandContext)
     async throws -> Int32
   {
-    let before = try await SendSnapshot(self, account: account.id)
     let progress = SendProgress()
     progress.made(draft)
     let engine = engine
     let id = draft.id
     do {
       let (result, interrupted) = try await Cancellable.run(context) {
-        try await engine.sendDraft(id)
+        try await engine.sendDraft(id, onQueued: { progress.queued($0) })
       }
       return report(
         SendReport(result, account: account, accounts: accounts, interrupted: interrupted),
         context)
     } catch let error as CLIError where error.code == .interrupted {
       progress.settled(queued: await Self.isQueued(id, engine))
-      return try await afterInterrupt(of: account, progress, before, context, keepsDraft: true)
+      return try await afterInterrupt(of: account, progress, context, keepsDraft: true)
     } catch {
       throw explain(error, account: account)
     }
   }
 
   /// What a send cut short by SIGINT or SIGTERM left, as the store holds it now, said as a
-  /// send's outcome is: nothing queued (the command fails as interrupted); or the message in
-  /// the outbox (with its state), returned as a draft, or sent; or, when the store cannot tell
-  /// which of these it came to, that it cannot be told and how to find out. Never that a
-  /// message will be sent when it may already have been.
+  /// send's outcome is: nothing queued (the command fails as interrupted); or its message (the
+  /// outbox entry the engine said it was queued as) in the outbox with its state, returned as
+  /// a draft, or sent; or, when the store cannot tell which of these it came to, that it
+  /// cannot be told and how to find out. Never that a message will be sent when it may already
+  /// have been, and never another message's fate.
   func afterInterrupt(
-    of account: Account, _ progress: SendProgress, _ before: SendSnapshot,
-    _ context: CommandContext, keepsDraft: Bool = false
+    of account: Account, _ progress: SendProgress, _ context: CommandContext,
+    keepsDraft: Bool = false
   ) async throws -> Int32 {
-    guard let draft = progress.draft, progress.queued != false else {
+    if let queued = progress.message {
+      let outcome = await outcome(ofInterrupted: queued.entry)
+      return report(
+        SendReport(
+          interrupted: queued.entry, messageID: queued.messageID, outcome: outcome,
+          account: account, accounts: accounts), context)
+    }
+    guard progress.draft != nil, progress.draftQueued != false else {
       throw CLIError(
         .interrupted,
         keepsDraft
           ? "Interrupted before the draft was queued: nothing was sent, and the draft is kept."
           : "Interrupted before the message was queued: nothing was sent.")
     }
-    let fate =
-      progress.queued == true
-      ? await fate(ofQueued: draft, since: before, account: account.id) : SendFate()
-    return report(SendReport(fate, account: account, accounts: accounts), context)
+    // The draft is gone (or the store could not say), but the engine did not name the message
+    // it became: what became of it cannot be told.
+    return report(
+      SendReport(
+        interrupted: nil, messageID: nil, outcome: nil, account: account, accounts: accounts),
+      context)
   }
 
-  /// What became of the message a draft was queued as, found by what is new in the store since
-  /// `before`: a message of the outbox with the draft's kind, subject and original; else a
-  /// draft returned with them; else the one outbox message this process recorded sent. When
-  /// none, or more than one, fits, it cannot be told (``SendFate/outcome`` is `nil`).
-  func fate(ofQueued draft: Draft, since before: SendSnapshot, account: AccountID) async
-    -> SendFate
-  {
-    let content = draft.content
-    do {
-      let fresh = try await engine.outbox(of: account).filter {
-        $0.id.rawValue > before.lastEntry && $0.message.kind == content.kind
-          && $0.message.subject == content.subject
-          && $0.message.originalMessage == content.originalMessage
-      }
-      if let entry = fresh.first {
-        guard fresh.count == 1 else { return SendFate() }
-        return SendFate(
-          entry: entry.id, messageID: entry.message.messageIDHeader, outcome: .inOutbox(entry))
-      }
-      let returned = try await engine.drafts(of: account).filter {
-        !before.drafts.contains($0.id) && $0.returned != nil && $0.content.kind == content.kind
-          && $0.content.subject == content.subject
-      }
-      if let back = returned.first {
-        guard returned.count == 1 else { return SendFate() }
-        return SendFate(messageID: back.returned?.messageIDHeader, outcome: .returned(back))
-      }
-    } catch {
-      return SendFate()
+  /// What became of an outbox message whose send was cut short, by its entry
+  /// (``MailEngine/MailEngine/sendOutcome(of:)``); `nil` when it cannot be told: the entry left
+  /// the outbox otherwise than sent or returned here, or the store could not be read.
+  func outcome(ofInterrupted entry: OutboxEntryID) async -> SendOutcome? {
+    switch try? await engine.sendOutcome(of: entry) {
+    case nil, .noLongerInOutbox?: nil
+    case let outcome?: outcome
     }
-    let sent = sentHere(after: before.lastEntry)
-    guard sent.count == 1 else { return SendFate() }
-    return SendFate(entry: sent[0], outcome: .sent)
-  }
-
-  /// What became of an outbox message whose send (again) was cut short: as the outbox holds
-  /// it; sent, when this process recorded it so; the draft it came back as; else not known.
-  func fate(of entry: OutboxEntryID, messageID: String, account: AccountID) async -> SendFate {
-    do {
-      if let found = try await engine.outboxEntry(entry) {
-        return SendFate(entry: entry, messageID: messageID, outcome: .inOutbox(found))
-      }
-      if database.wasSentInThisProcess(entry) {
-        return SendFate(entry: entry, messageID: messageID, outcome: .sent)
-      }
-      if let back = try await engine.drafts(of: account).first(where: {
-        $0.returned?.messageIDHeader == messageID
-      }) {
-        return SendFate(entry: entry, messageID: messageID, outcome: .returned(back))
-      }
-    } catch {}
-    return SendFate(entry: entry, messageID: messageID)
-  }
-
-  /// How far past the highest outbox number known before a send the numbers are searched for
-  /// the one this process recorded sent. The store numbers outbox messages in increasing
-  /// order and never reuses a number; the messages sent and gone since the highest one still
-  /// listed use up numbers in between, so the span is wide.
-  static let sentSearchSpan: Int64 = 1_000_000
-
-  /// The outbox messages numbered after `last` that this process recorded sent: those its
-  /// interrupted send sent (no other process records sends in this process's store).
-  func sentHere(after last: Int64) -> [OutboxEntryID] {
-    var found: [OutboxEntryID] = []
-    for raw in (last + 1)...(last + Self.sentSearchSpan) {
-      let id = OutboxEntryID(rawValue: raw)
-      if database.wasSentInThisProcess(id) { found.append(id) }
-    }
-    return found
   }
 
   /// Discards a draft unless its message was queued (which deletes the draft), also when the
@@ -848,46 +804,24 @@ struct ComposeRun: Sendable {
 final class SendProgress: Sendable {
   private struct State {
     var draft: Draft?
-    var queued: Bool?
+    var message: QueuedMessage?
+    var draftQueued: Bool?
   }
 
   private let state = Mutex(State())
 
   /// The draft made (and adjusted) to be sent, once there is one.
   var draft: Draft? { state.withLock { $0.draft } }
-  /// After a failure: whether the message was queued (its draft gone); `nil` when not known.
-  var queued: Bool? { state.withLock { $0.queued } }
+  /// The message the draft was queued as, as the engine named it once it was queued.
+  var message: QueuedMessage? { state.withLock { $0.message } }
+  /// After a failure: whether the draft was queued (it is gone); `nil` when not known.
+  var draftQueued: Bool? { state.withLock { $0.draftQueued } }
 
   func made(_ draft: Draft) { state.withLock { $0.draft = draft } }
 
-  func settled(queued: Bool?) { state.withLock { $0.queued = queued } }
-}
+  func queued(_ message: QueuedMessage) { state.withLock { $0.message = message } }
 
-/// What the store held before a send, to tell what the send added.
-struct SendSnapshot: Sendable {
-  /// The highest number of an outbox message of any account (0 for none).
-  let lastEntry: Int64
-  /// The account's drafts.
-  let drafts: Set<DraftID>
-
-  init(_ run: ComposeRun, account: AccountID) async throws {
-    var last: Int64 = 0
-    for other in run.accounts {
-      for entry in try await run.engine.outbox(of: other.id) {
-        last = max(last, entry.id.rawValue)
-      }
-    }
-    lastEntry = last
-    drafts = Set(try await run.engine.drafts(of: account).map(\.id))
-  }
-}
-
-/// What became of a message whose send was cut short, as far as the store tells.
-struct SendFate: Sendable {
-  var entry: OutboxEntryID?
-  var messageID: String?
-  /// `nil` when it cannot be told.
-  var outcome: SendOutcome?
+  func settled(queued: Bool?) { state.withLock { $0.draftQueued = queued } }
 }
 
 // MARK: - Reporting a send
@@ -959,10 +893,15 @@ struct SendReport: Sendable {
       accounts: accounts, interrupted: interrupted)
   }
 
-  /// What a send cut short left (``ComposeRun/afterInterrupt(of:_:_:_:keepsDraft:)``).
-  init(_ fate: SendFate, account: Account?, accounts: [Account]) {
+  /// What a send cut short left (``ComposeRun/afterInterrupt(of:_:_:keepsDraft:)``): its
+  /// message's entry and Message-ID when it was queued, and what became of it (`nil` when it
+  /// cannot be told).
+  init(
+    interrupted entry: OutboxEntryID?, messageID: String?, outcome: SendOutcome?,
+    account: Account?, accounts: [Account]
+  ) {
     self.init(
-      entry: fate.entry, messageID: fate.messageID, outcome: fate.outcome, account: account,
+      entry: entry, messageID: messageID, outcome: outcome, account: account,
       accounts: accounts, interrupted: true)
   }
 
@@ -1007,7 +946,9 @@ struct SendReport: Sendable {
     JSONOutput.SendInfo(
       account: accountID?.description, email: account?.emailAddress, messageId: messageID,
       result: result.rawValue,
-      entry: entry.map { $0.id.description }, state: entry?.state.rawValue,
+      // After an interrupt, also once it left the outbox: which message the line is about.
+      entry: (entry?.id ?? (interrupted ? entryID : nil))?.description,
+      state: entry?.state.rawValue,
       draft: draft.map { $0.id.description },
       error: error.map { JSONOutput.ErrorInfo(code: $0.code.rawValue, message: $0.message.raw) },
       refusedAddress: draft?.returned?.reason.address,
@@ -1046,11 +987,13 @@ struct SendReport: Sendable {
         who + ": outbox message \(id) is being sent by another \(name) process; "
           + "`\(name) outbox list` shows what becomes of it.")
     case .unknown:
+      let queued: HumanText = entryID.map { " as outbox message \($0.description)" } ?? ""
       context.printLine(
-        who + ": interrupted after the message was queued, and whether it was sent cannot be "
-          + "told here. Run `\(name) outbox list`: a message still listed there is not sent "
-          + "yet; one no longer listed was sent, and after the next `\(name) sync` it is in the "
-          + "Sent mailbox. Check before sending it again.", style: .red)
+        who + ": interrupted after the message was queued" + queued + ", and whether it was "
+          + "sent cannot be told here. Run `\(name) outbox list`: a message still listed there "
+          + "is not sent yet; one no longer listed was sent (after the next `\(name) sync` it is "
+          + "in the Sent mailbox), or another \(name) process discarded it or returned it as a "
+          + "draft (`\(name) drafts list`). Check before sending it again.", style: .red)
     case .waiting:
       var when: HumanText = "the next `\(name) sync` tries again"
       if let retry = entry?.retryAfter {

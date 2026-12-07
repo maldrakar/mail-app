@@ -132,9 +132,11 @@ struct OutboxSendAgainCommand: RunnableCommand {
     } catch let error as CLIError where error.code == .interrupted {
       // What the store holds for it now: it may have been sent before the interrupt came.
       guard let found, let account else { throw error }
-      let fate = await run.fate(
-        of: id, messageID: found.message.messageIDHeader, account: account.id)
-      return run.report(SendReport(fate, account: account, accounts: run.accounts), context)
+      return run.report(
+        SendReport(
+          interrupted: id, messageID: found.message.messageIDHeader,
+          outcome: await run.outcome(ofInterrupted: id), account: account,
+          accounts: run.accounts), context)
     } catch {
       throw run.explain(error, account: account)
     }
@@ -327,9 +329,11 @@ struct OutboxRetryCommand: RunnableCommand {
         // been sent before the interrupt came.
         interrupted = true
         for entry in entries where entry.state.isUnsent && entry.state != .mayHaveBeenSent {
-          let fate = await run.fate(
-            of: entry.id, messageID: entry.message.messageIDHeader, account: account.id)
-          reports.append(SendReport(fate, account: account, accounts: run.accounts))
+          reports.append(
+            SendReport(
+              interrupted: entry.id, messageID: entry.message.messageIDHeader,
+              outcome: await run.outcome(ofInterrupted: entry.id), account: account,
+              accounts: run.accounts))
         }
       } catch {
         throw run.explain(error, account: account)

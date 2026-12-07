@@ -78,6 +78,11 @@ struct ComposeCommandTests {
     ["--to", "bob@"],
     ["--to", "@example.test"],
     ["--bcc", "bob@exa mple.test", "--to", "bob@example.test"],
+    // Never rewritten into another address (by quoting its local part).
+    ["--to", "bob@@example.test"],
+    ["--to", "<bob@example.test, carol@example.test>"],
+    ["--to", ".bob@example.test"],
+    ["--cc", "Bob <@x:bob@example.test>", "--to", "carol@example.test"],
   ])
   func badRecipientsAndSubjectsAreRefusedBeforeAnythingIsRecorded(arguments: [String])
     async throws
@@ -271,6 +276,33 @@ struct ComposeCommandTests {
     #expect(parsed.map(\.name) == ["Smith, Carol", nil, "Dave"])
     let escaped = try Recipients.parse([#""Dave \"D\" Jones" <dave@example.test>"#], option: "--cc")
     #expect(escaped.first?.name == "Dave \"D\" Jones")
+
+    // Taken exactly as typed.
+    for typed in [
+      #""bob smith"@example.test"#, #""bob..smith"@example.test"#, "bob+tag@example.test",
+      "jörg@bücher.example", "bob@-example.test", "bob@ex_ample.test",
+    ] {
+      #expect(try Recipients.parse([typed], option: "--to").map(\.address) == [typed])
+    }
+    #expect(
+      try Recipients.parse(["<bob@example.test>"], option: "--to").map(\.address)
+        == ["bob@example.test"])
+  }
+
+  /// An address that would have to be rewritten into another to be written is refused, with
+  /// the option and the entry named: never sent to an address the user did not type.
+  @Test(arguments: [
+    "bob@@example.test", "<bob@example.test, carol@example.test>", ".bob@example.test",
+    "Bob <@x:bob@example.test>",
+  ])
+  func anAddressIsNeverRewrittenIntoAnother(typed: String) throws {
+    #expect {
+      try Recipients.parse([typed], option: "--cc")
+    } throws: { error in
+      guard let error = error as? CLIError else { return false }
+      return error.code == .usage && error.message.raw.contains("--cc")
+        && error.message.raw.contains(typed)
+    }
   }
 
   @Test func textThatIsNotUTF8IsRefusedBeforeAnythingIsRecorded() async throws {
@@ -443,6 +475,44 @@ struct ComposeCommandTests {
     #expect(rig.count(rig.alice) == 2)
     #expect(rig.alice.acceptedSubmissions.count == 2)
     #expect(try await rig.outboxMessages(alice).isEmpty)
+  }
+
+  /// Another process queues a message with the same subject while this one's send hangs after
+  /// the server accepted it: the interrupted send reports its own message (sent), never the
+  /// other one (queued).
+  @Test func anInterruptedSendReportsItsOwnMessageNotOneWithTheSameSubject() async throws {
+    let rig = try await SendingRig()
+    rig.alice.hangNext(.appendMessage)
+    let first = Task { await rig.send(to: bob, subject: "Same") }
+    await rig.alice.waitForHangingCalls(1)
+
+    // The other process cannot take the data directory's lock: its message is left queued.
+    let second = Task { await rig.send(to: "carol@example.test", subject: "Same") }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let other = await second.value
+    #expect(other.status == 0, "\(other.output)\(other.errors)")
+    let otherDocument = try json(other.output)
+    #expect(otherDocument["result"] as? String == "leftForSyncingProcess", "\(otherDocument)")
+    let otherEntry = try #require(otherDocument["entry"] as? String)
+    let otherMessageID = try #require(otherDocument["messageId"] as? String)
+
+    rig.harness.interrupt()
+    let result = await first.value
+    #expect(result.status == 0, "\(result.output)\(result.errors)")
+    let document = try json(result.output)
+    #expect(document["result"] as? String == "sent", "\(document)")
+    #expect(document["interrupted"] as? Bool == true)
+    #expect(document["error"] == nil)
+    let entry = try #require(document["entry"] as? String, "\(document)")
+    #expect(entry != otherEntry)
+    let messageID = try #require(document["messageId"] as? String, "\(document)")
+    #expect(messageID != otherMessageID)
+    let accepted = try #require(acceptedTexts(rig.alice).first)
+    #expect(accepted.contains("Message-ID: \(messageID)"), "\(accepted)")
+    #expect(rig.alice.acceptedSubmissions.count == 1)
+    // The other message is still queued, for the next sync.
+    #expect(try await rig.outboxMessages(alice).map { $0["id"] as? String } == [otherEntry])
   }
 
   // MARK: reply and forward
