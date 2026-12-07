@@ -745,9 +745,10 @@ struct ComposeTests {
     #expect(composer.state == .editing)
     #expect(model.composer(composer.id) === composer)
 
-    // The save goes on, and ends once the other connection lets go.
+    // The save goes on, and ends once the other connection lets go; the notice goes with it.
     await holder.release()
     await saved(composer)
+    await until { composer.failure == nil }
     await until {
       model.drafts[account]?.first?.content.text == "Typed just before quitting"
     }
@@ -785,8 +786,41 @@ struct ComposeTests {
     await holder.release()
     await attaching.value
     #expect(composer.attachments.map(\.name) == ["a.txt"])
+    await until { composer.failure == nil }
     await until { model.drafts[account]?.first?.attachments.count == 1 }
     #expect(await model.saveComposersBeforeQuitting())
+  }
+
+  /// The save the quit waited for fails after the limit: the window then says why it failed,
+  /// not that it is still being saved.
+  @Test func aSaveThatFailsAfterTheQuitLimitShowsItsFailureInPlaceOfTheNotice() async throws {
+    let fixture = try await fixture(configure: { $0.busyTimeout = 600 })
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+    let draft = try #require(composer.draftID)
+    composer.text = "Typed just before quitting"
+    let file = fixture.directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+    let holder = try await WriteHolder(file)
+
+    let clock = servers.clock
+    let limit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let quitting = Task { await model.saveComposersBeforeQuitting() }
+    while !clock.sleeperDeadlines.contains(limit) { await Task.yield() }
+    clock.advance(to: limit)
+    #expect(await quitting.value == false)
+    #expect(composer.failure?.contains("still being saved") == true)
+    #expect(composer.saveFailure == nil)
+
+    // The other connection deletes the draft behind the window's back, so the save fails.
+    await holder.release(committing: "DELETE FROM draft WHERE id = \(draft.rawValue)")
+    await until { composer.saveFailure != nil && composer.failure == nil }
+    #expect(composer.saveFailure?.contains("could not be saved") == true)
+    #expect(composer.state == .editing)
+    #expect(composer.text == "Typed just before quitting")
+    #expect(model.composer(composer.id) === composer)
   }
 
   @Test func theFromAccountCannotChangeWhileFilesAreBeingAttached() async throws {

@@ -155,7 +155,9 @@ extension AppModel {
   /// being made (for a file being attached, say) would be left half done. Each window
   /// concerned stays open and says why in ``ComposeModel/failure``: every window whose save had
   /// not ended when the time was up, whatever it holds, and every window whose save failed. A
-  /// save still running goes on, and quitting again tries again.
+  /// save still running goes on, and quitting again tries again; once it ends, the window's
+  /// notice that it was still running goes (when it failed, the window shows the save's
+  /// failure, ``ComposeModel/saveFailure``).
   public func saveComposersBeforeQuitting() async -> Bool {
     let open = Array(composers.values)
     guard !open.isEmpty else { return true }
@@ -171,6 +173,9 @@ extension AppModel {
       Task {
         await composer.saveNow()
         unfinished.ids.remove(composer.id)
+        // A notice that it was still running goes now (when the save failed, the window shows
+        // why).
+        composer.quitSaveEnded()
       }
     }
     Task {
@@ -193,7 +198,7 @@ extension AppModel {
     var mayQuit = true
     for composer in open where composer.state != .finished {
       if unfinished.ids.contains(composer.id) {
-        composer.quitRefused(
+        composer.quitRefusedWhileSaving(
           "The draft was still being saved after \(Int(Self.quitSaveLimit)) seconds, so the "
             + "app did not quit. Quit again once it is saved, or copy what you wrote.")
         mayQuit = false
