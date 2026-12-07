@@ -13,22 +13,43 @@ Run on 2026-12-02 on an Apple M4 Pro (macOS), with a local Dovecot 2.4 reached o
 
 Database after the first sync: 49 MB. `verify --deep` matched every mailbox.
 
+### Several mailboxes, with bodies
+
+Run on 2026-12-07 on the same Apple M4 Pro (macOS 27.2.1, 48 GB), Dovecot 2.4.3 over plaintext on localhost, release build: `scripts/measure-first-sync.sh 50000 --mailboxes 5 --bodies`. The same 50,000 message shapes (205 MB of Maildir) in five mailboxes: INBOX 25,000, Sent 10,000, Archive 7,500, Lists 5,000, Receipts 2,500. Not over TLS: the client cannot be told to trust the test server's certificate (see below). Other builds and tests ran on the machine at the same time, so the times are noisy and are to be measured again on a quiet machine.
+
+| | Wall time | Rate | Peak memory |
+|---|---|---|---|
+| First sync | 6.9 s | 7,300 messages/s | 54 MB |
+| Second sync, no changes | 0.16 s | | 31 MB |
+| `sync --bodies`, retention `all` | 2,423 s | 21 bodies/s, 0.02 MB/s | 40 MB |
+
+Database after the first sync: 51 MB. `verify --deep` matched every mailbox. All 50,000 bodies stored: 52 MB of raw messages, 205 MB of disk in the bodies directory (one small file per body).
+
+The body download slows down as the mailbox grows: the same profile took 24 s for 5,000 messages (209 bodies/s) and 94 s for 10,000 (107 bodies/s), so its time grows with about the square of the number of bodies. Two causes were measured on stores of synced headers, both still to be confirmed by a profile of a real run: choosing each next body sorts every body still queued (its query's order cannot use an index), about 2.0 ms per body at 5,000 messages and 11.2 ms at 20,000; and recording each stored body reads every message of its mailbox, about 0.84 ms at 5,000 and 6.0 ms at 20,000, a cost that does not shrink as the queue empties. Together they explain roughly 900 s of the 2,423 s; the rest is not explained yet.
+
 ## How to repeat it
 
 ```sh
-scripts/measure-first-sync.sh [count]   # default count: 50,000
+scripts/measure-first-sync.sh [count] [--mailboxes N] [--bodies] [--json PATH]   # default count: 50,000
 ```
 
-The script needs Homebrew Dovecot (`brew install dovecot`). It starts a throwaway Dovecot on localhost, writes `count` generated messages into one INBOX, builds the command-line client in release mode, adds the account, times a first and a second (no-change) one-pass `sync`, runs `verify --deep`, prints wall time, rate, peak memory and database size, and removes everything it created. It is heavy: run it on request only, never from `scripts/check.sh` or `scripts/integration.sh` (see [CLAUDE.md](../CLAUDE.md)).
+The script needs Homebrew Dovecot (`brew install dovecot`). It starts a throwaway Dovecot on localhost, writes `count` generated messages into one INBOX, builds the command-line client in release mode, adds the account, times a first and a second (no-change) one-pass `sync`, runs `verify --deep`, prints wall time, rate, peak memory and database size, and removes everything it created, also when it fails or is interrupted. It is heavy: run it on request only, never from `scripts/check.sh` or `scripts/integration.sh` (see [CLAUDE.md](../CLAUDE.md)). Without options it does exactly what it did for the 2026-12-02 baseline.
+
+- `--mailboxes N` spreads the messages over N mailboxes of uneven size: INBOX gets half, the other N-1 (Sent, then Archive, Lists, Receipts, ...) share the rest in the ratio N-1 : N-2 : ... : 1, each with dates over the same three years.
+- `--bodies` then sets the account's body retention to `all` (the generated dates span three years, the default keeps 90 days; no generated message comes near the 25 MB that leaves a body for on demand), times a one-pass `sync --bodies`, and prints bodies per second, MB per second, peak memory, the bodies' raw size and the disk use of the bodies directory. The run fails unless that sync exits 0 and `status` and `mailboxes` show a stored body for every message of every mailbox, with none queued, left for on demand or failed.
+- `--json PATH` (default: the environment variable `MAIL_MEASURE_OUTPUT`) appends one JSON object per line for each number, only when the whole run succeeded: `{"name":"sync.c50000.m1.first.wall","value":5.9,"unit":"s"}`, units `s`, `MB`, `MB_per_s`, `per_s` and `count`. The names are `sync.c<count>.m<N>.` followed by one of `server.messages`, `server.mailboxes`, `server.maildir`, `first.wall`, `first.rate`, `first.peak_memory`, `second.wall`, `second.peak_memory`, `database.size`, `stored.messages`, and with `--bodies` `bodies.wall`, `bodies.rate` (bodies per second), `bodies.mb_rate` (`MB_per_s`), `bodies.peak_memory`, `bodies.downloaded`, `bodies.downloaded_size` (raw, as `status` reports it) and `bodies.directory` (disk use): runs with another message count or number of mailboxes are not comparable, so they never share a name (the run in the table above writes `sync.c50000.m5.first.wall`, `sync.c50000.m5.bodies.rate` and so on). `--bodies` changes none of the header numbers, so it adds no part to their names. The numbers are written with a decimal point whatever the locale.
 
 ## What it shows and what it does not
 
-- It shows how fast the core fetches and stores headers, and how cheap a repeated sync of an unchanged mailbox is, when the server costs almost nothing.
-- The server is local and the connection is plaintext: there is no network latency, no TLS and no provider limits. A real provider over the internet will be slower; no such measurement is recorded here yet.
-- The first sync includes Dovecot building its own index of the mailbox.
+- It shows how fast the core fetches and stores headers, and how cheap a repeated sync of an unchanged mailbox is, when the server costs almost nothing; with `--mailboxes`, the same spread over several mailboxes; with `--bodies`, how fast the background download stores bodies, with how much memory and disk.
+- The server is local and the connection is plaintext: there is no network latency and no provider limits. A real provider over the internet will be slower; no such measurement is recorded here yet.
+- No TLS, even though the test server serves it: the command-line client trusts only the system's certificate authorities and cannot be told to trust the test server's per-run certificate (the integration tests pass it to the library directly), and trusting it in the Keychain would change the machine's settings. A trust setting for the test build of the client would close this gap.
+- The first sync includes Dovecot building its own index of the mailboxes.
 - The client is a release build; a debug build was not measured.
-- Headers only: a one-pass `sync` ends when the headers are stored, so message bodies are not part of the time, also when the script is run today. Bodies download only with `sync --bodies` or `sync --watch`, which the script does not use.
-- One mailbox of generated messages; real mailboxes have many mailboxes and other message shapes.
+- Without `--bodies`, headers only: a one-pass `sync` ends when the headers are stored.
+- The generated bodies are small (about 1 KB of raw message each on average, no attachments), so the body numbers show the cost of each body (its fetch, its file and its record), not the throughput for large messages; large and on-demand bodies are not measured.
+- Generated messages in at most 50 mailboxes; real mailboxes have other message shapes and mailbox counts.
+- The repeated sync finds no change; syncing new messages, flag changes and expunges is not measured.
 
 ## Local store and message list
 
