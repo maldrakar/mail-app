@@ -970,6 +970,11 @@ struct ComposeTests {
     #expect(model.presentsOverMainWindow)
     model.dismissAccountFailure()
     #expect(!model.presentsOverMainWindow)
+    // Why an attachment could not be opened or saved, over the reading view.
+    model.reader.attachmentFailed(AttachmentFailure("a.txt could not be saved."))
+    #expect(model.presentsOverMainWindow)
+    model.reader.dismissAttachmentFailure()
+    #expect(!model.presentsOverMainWindow)
   }
 
   @Test func aKnownHoldIsTheSentSettingsOne() {

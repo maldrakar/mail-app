@@ -68,7 +68,6 @@
     let message: ReadingMessage
     let ruleLists: MailWebView.RuleLists?
     let ruleListFailure: String?
-    @State private var attachmentFailure: AttachmentFailure?
 
     var body: some View {
       VStack(spacing: 0) {
@@ -92,7 +91,8 @@
           }
           if !message.attachments.isEmpty {
             AttachmentsView(reader: reader, attachments: message.attachments) {
-              attachmentFailure = $0
+              // Shown by the main window, over any selection (MainView).
+              reader.attachmentFailed($0)
             }
           }
         }
@@ -104,17 +104,6 @@
         // scrolls), so the message always keeps room of its own.
         document.frame(minHeight: 160)
       }
-      .alert(
-        "Attachment", isPresented: failureShown, presenting: attachmentFailure
-      ) { _ in
-        Button("OK") { attachmentFailure = nil }
-      } message: { failure in
-        Text(failure.message)
-      }
-    }
-
-    private var failureShown: Binding<Bool> {
-      Binding(get: { attachmentFailure != nil }, set: { if !$0 { attachmentFailure = nil } })
     }
 
     @ViewBuilder private var document: some View {

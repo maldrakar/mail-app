@@ -67,11 +67,13 @@ public enum AppCommand: Hashable, Sendable, CaseIterable {
 extension AppModel {
   /// Whether the main window shows one of the model's questions or failures over its content:
   /// a delete's question or its Trash choice, why an action was not done, a question about a
-  /// message that may have been sent, the removal of an account, or why a compose window or a
-  /// removal failed. The Message menu's commands on the selection are not live meanwhile
-  /// (``AppCommand/Window/mainWithSheet``); the main window adds the sheets it holds itself.
+  /// message that may have been sent, the removal of an account, or why a compose window, a
+  /// removal or an attachment's opening or saving failed. The Message menu's commands on the
+  /// selection are not live meanwhile (``AppCommand/Window/mainWithSheet``); the main window
+  /// adds the sheets it holds itself.
   public var presentsOverMainWindow: Bool {
     prompt != nil || actionFailure != nil || accountPrompt != nil || composeFailure != nil
-      || accountFailure != nil || outboxes.values.contains { $0.prompt != nil }
+      || accountFailure != nil || reader.attachmentFailure != nil
+      || outboxes.values.contains { $0.prompt != nil }
   }
 }
