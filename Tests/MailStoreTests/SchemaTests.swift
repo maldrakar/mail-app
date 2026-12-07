@@ -16,7 +16,7 @@ import Testing
         try ["account", "mailbox", "message"].filter { try db.tableExists($0) }
       )
     }
-    #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v6", "v7"])
+    #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
     #expect(completed)
     #expect(tables == ["account", "mailbox", "message"])
   }
@@ -50,7 +50,7 @@ import Testing
     // Opening a pool may create and drop a scratch table to set up WAL files, which bumps
     // `schema_version`; the schema itself and the applied migrations must not change.
     #expect(after.objects == before.objects)
-    #expect(after.migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7"])
+    #expect(after.migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
     #expect(try await reopened.accounts() == [account])
   }
 
@@ -99,7 +99,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -183,7 +183,7 @@ import Testing
     let migrations = try await store.writer.read { db in
       try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
     #expect(try await store.accounts() == [account])
     let summaries = try await store.mailboxes(of: account.id)
     #expect(summaries.map(\.totalCount) == [3])
@@ -266,7 +266,7 @@ import Testing
         }
       )
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
     #expect(foreignKeyFailures == 0)
     #expect(integrity == ["ok"])
     // Everything but the rebuilt table itself is as before, its indexes and triggers included;
@@ -297,7 +297,7 @@ import Testing
         "index sqlite_autoindex_outboxEntry_2", "index sqlite_autoindex_draft_1",
         "index sqlite_autoindex_draftAttachment_1", "index sqlite_autoindex_sentCopy_1",
         "index sqlite_autoindex_sentCopy_2", "index sentCopy_account",
-        "trigger sentCopy_messageGone",
+        "trigger sentCopy_messageGone", "index sqlite_autoindex_accountSending_1",
       ])
     #expect(columns.contains("uid 0") && columns.contains("uidValidity 0"))
     #expect(columns.contains("isRemoved 1") && columns.contains("id 0"))

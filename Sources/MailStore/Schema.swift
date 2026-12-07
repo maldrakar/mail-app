@@ -4,6 +4,11 @@ import GRDB
 ///
 /// A migration is immutable once merged: never edit one, add a new one instead. Migrations are
 /// written in plain SQL so that what they do cannot change with a library upgrade.
+///
+/// A table that an observation reads (`ValueObservation`) must have a rowid: SQLite reports no
+/// change to a `WITHOUT ROWID` table, so an observation would never see its changes. The
+/// `WITHOUT ROWID` tables (`remoteImageSender`, `refetchRequest`) are read by no observation;
+/// `ObservedTablesTests` fails when that changes or another one is added.
 enum Schema {
   static var migrator: DatabaseMigrator {
     var migrator = DatabaseMigrator()
@@ -14,7 +19,33 @@ enum Schema {
     migrator.registerMigration("v5", migrate: v5)
     migrator.registerMigration("v6", migrate: v6)
     migrator.registerMigration("v7", migrate: v7)
+    migrator.registerMigration("v8", migrate: v8)
     return migrator
+  }
+
+  /// `accountSending` is rebuilt as a table with a rowid, so that the observations that read it
+  /// (an account's Sent settings; its outbox, with the hold on its sending) see its changes: v7
+  /// made it `WITHOUT ROWID`, and SQLite reports no change to such a table. Its columns,
+  /// constraints, foreign keys and rows are kept; no other table, index or trigger names it.
+  private static func v8(_ db: Database) throws {
+    try db.execute(
+      sql: """
+        CREATE TABLE accountSending_v8 (
+          accountId TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+          sentMailboxId INTEGER REFERENCES mailbox(id) ON DELETE SET NULL,
+          sentCopyMode TEXT CHECK (sentCopyMode IN ('providerFiles', 'append', 'none')),
+          outgoingSizeLimit INTEGER CHECK (outgoingSizeLimit > 0),
+          holdReason TEXT,
+          holdSince INTEGER,
+          CHECK ((holdReason IS NULL) = (holdSince IS NULL))
+        );
+        INSERT INTO accountSending_v8 (accountId, sentMailboxId, sentCopyMode, outgoingSizeLimit,
+          holdReason, holdSince)
+        SELECT accountId, sentMailboxId, sentCopyMode, outgoingSizeLimit, holdReason, holdSince
+        FROM accountSending;
+        DROP TABLE accountSending;
+        ALTER TABLE accountSending_v8 RENAME TO accountSending;
+        """)
   }
 
   /// Sending (0026) and local drafts (0027).
