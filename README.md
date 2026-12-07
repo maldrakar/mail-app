@@ -8,11 +8,11 @@ The working name is `mail-app`; it may change.
 
 ## Status
 
-Stages 1 and 2 are done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server; the command-line client and an early macOS app read mail and act on it (mark read or unread, flag, move, delete), and the changes are sent to the server. Sending mail is not built yet. See [ROADMAP.md](ROADMAP.md) for the stages.
+Stages 1 to 3 are done: the sync core exists, with a command-line client that syncs IMAP accounts, downloads message bodies and checks its local copy against the server; the command-line client and an early macOS app read mail and act on it (mark read or unread, flag, move, delete), and the changes are sent to the server; both write and send mail (new messages, replies and forwards, in plain text with attachments). See [ROADMAP.md](ROADMAP.md) for the stages.
 
 ## Command-line client
 
-Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, shows a message as text (fetching it when it is not stored), saves its attachments, marks messages read or unread and flagged or unflagged, moves and deletes them (on the server too), and checks that the local copy matches the server. It does not send mail yet. It runs on macOS; passwords are kept in the macOS login keychain only.
+Early: it adds IMAP accounts, syncs them into a local store (headers of every message, and the bodies of the last 90 days by default), lists mailboxes and messages, shows a message as text (fetching it when it is not stored), saves its attachments, marks messages read or unread and flagged or unflagged, moves and deletes them (on the server too), and checks that the local copy matches the server. It also writes and sends plain-text messages, replies and forwards with attachments through each account's outgoing server, keeping what cannot be sent yet in an outbox. It runs on macOS; passwords are kept in the macOS login keychain only.
 
 Gmail currently needs an [app password](https://myaccount.google.com/apppasswords) (2-Step Verification must be on); signing in with your Google account comes in a later stage. iCloud, Yandex, Mail.ru and Fastmail also need app passwords.
 
