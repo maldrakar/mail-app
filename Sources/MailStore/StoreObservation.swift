@@ -25,9 +25,10 @@ final class StoreObservations: Sendable {
   init(writer: any DatabaseWriter) {
     self.writer = writer
     // Weak: the writer keeps the recorder for as long as it is open, and the observations keep
-    // the writer.
+    // the writer. The block on the queue holds it weakly too.
     let recorder = ChangeRecorder { [weak self] changes in
-      self?.queue.async { self?.committed(changes) }
+      guard let self else { return }
+      queue.async { [weak self] in self?.committed(changes) }
     }
     writer.add(transactionObserver: recorder, extent: .databaseLifetime)
   }
@@ -293,9 +294,12 @@ struct StoreObservation<Element: Equatable & Sendable>: AsyncSequence, Sendable 
     /// commit that comes in between only asks for another fetch, which starts here, after.
     /// So values reach the scheduler one at a time, in the order of the fetches, and each
     /// scheduler the store is given (``ValueObservationScheduler/task`` in the app, one that
-    /// runs the action at once in tests) keeps that order. No lock is held while scheduling,
-    /// and the action only yields to the stream, which never calls back into the observation:
-    /// a scheduler that runs it at once can neither deadlock nor re-enter.
+    /// runs the action at once in tests) keeps that order. No lock is held while scheduling.
+    /// The action that yields a value never calls back into the observation. The one that ends
+    /// the stream with an error does: `finish(throwing:)` calls the stream's termination
+    /// handler, which calls ``cancel()``; that returns at once, the subscription being marked
+    /// cancelled already. So a scheduler that runs either at once can neither deadlock nor
+    /// re-enter the observation's work.
     private func finish(_ result: Result<Element, any Error>) {
       let value: Element
       switch result {
