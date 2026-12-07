@@ -1082,11 +1082,14 @@ struct ComposeTests {
     #expect(!composer.canChangeAccount)
     await composer.changeAccount(to: second)
     #expect(composer.accountID == first)
-    #expect(model.drafts[first]?.count == 1)
+    // Read from the store: the app model's list of drafts follows it some turns later.
+    let id = try #require(composer.draftID)
+    #expect(try await model.engine?.draft(id)?.accountID == first)
 
     composer.attachmentsBeingAdded = 0
     await composer.changeAccount(to: second)
     #expect(composer.accountID == second)
+    #expect(try await model.engine?.draft(id)?.accountID == second)
 
     // The store's refusal of a file of another account is said in words.
     let text = OutgoingText.composeFailure(
