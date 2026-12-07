@@ -344,51 +344,43 @@ final class WriteHolder: Sendable {
   }
 }
 
-/// Returns once `condition` holds, waking only when an observed property it reads changes (no
-/// clock, no polling). The suite's time limit cancels a wait that never ends: it then records
-/// an issue and returns.
+/// How many turns of the main actor ``until(idleTurns:sourceLocation:_:)`` waits by default
+/// with nothing its condition reads changing. A turn costs about 8 microseconds on an idle main
+/// actor, so this is some seconds; more on a loaded run, where every turn takes longer, as does
+/// the work being waited for. A wait that should end takes a few hundred turns.
+let untilIdleTurns = 500_000
+
+/// Returns once `condition` holds, checking it again only when an observed property it reads
+/// changes (no clock). While nothing it reads changes, it gives the main actor up a turn at a
+/// time; after `idleTurns` such turns in a row it records an issue at the caller and returns,
+/// as it does when cancelled (the suite's time limit).
 @MainActor
-func until(_ condition: @escaping @MainActor () -> Bool) async {
+func until(
+  idleTurns: Int = untilIdleTurns, sourceLocation: SourceLocation = #_sourceLocation,
+  _ condition: @escaping @MainActor () -> Bool
+) async {
   while !condition() {
-    if Task.isCancelled {
-      Issue.record("the awaited condition never held")
-      return
-    }
-    let wakeUp = WakeUp()
+    let changed = Flag()
     // Called once, at the first change of anything `condition` read.
     withObservationTracking {
       _ = condition()
     } onChange: {
-      wakeUp.wake()
+      changed.set()
     }
-    await withTaskCancellationHandler {
-      await wakeUp.wait()
-    } onCancel: {
-      wakeUp.wake()
-    }
-  }
-}
-
-/// Wakes one waiter once, whether it started waiting before ``wake()`` or after.
-private final class WakeUp: Sendable {
-  private let state = Mutex<(woken: Bool, waiter: CheckedContinuation<Void, Never>?)>((false, nil))
-
-  func wait() async {
-    await withCheckedContinuation { continuation in
-      let woken = state.withLock { state in
-        if !state.woken { state.waiter = continuation }
-        return state.woken
+    var turns = 0
+    while !changed.isSet {
+      if Task.isCancelled {
+        Issue.record("the awaited condition never held (cancelled)", sourceLocation: sourceLocation)
+        return
       }
-      if woken { continuation.resume() }
+      if turns == idleTurns {
+        Issue.record(
+          "the awaited condition did not hold, nothing it reads changing for \(idleTurns) turns",
+          sourceLocation: sourceLocation)
+        return
+      }
+      turns += 1
+      await Task.yield()
     }
-  }
-
-  func wake() {
-    let waiter = state.withLock { state in
-      state.woken = true
-      defer { state.waiter = nil }
-      return state.waiter
-    }
-    waiter?.resume()
   }
 }
