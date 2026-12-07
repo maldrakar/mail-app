@@ -61,6 +61,7 @@ What the sync core, the command-line client and the macOS app knowingly leave op
 - **The app's Drafts are its own.** They are kept on this Mac only (0027), apart from the server's Drafts mailbox, which the sidebar shows as any other mailbox; a draft written in another mail program is not in the app's Drafts.
 - **The question about a message that may have been sent is asked in the main window.** With no main window open it waits; the outbox row keeps its choices meanwhile.
 - **Removing an account can discard more unsent mail than the question named, in a narrow window.** The question names how many messages its outbox holds, and the outbox is counted again when the user confirms: with another count, the question is asked again and nothing is removed. A message queued for that account in the moment between that count and the removal (a Send pressed then, or the command-line client) is discarded with the others when the question named unsent mail; when it named none, the app asks again instead.
+- **Quitting waits at most 10 seconds for the compose windows to save.** Quitting saves every open compose window first. A window whose save has not ended after 10 seconds keeps the app open and says the draft was still being saved; the notice goes when the save ends, and quitting again then quits. A save that failed keeps the app open too, and the window says why, so that nothing written is lost.
 
 ## Message bodies
 
