@@ -29,3 +29,48 @@ The script needs Homebrew Dovecot (`brew install dovecot`). It starts a throwawa
 - The client is a release build; a debug build was not measured.
 - Headers only: a one-pass `sync` ends when the headers are stored, so message bodies are not part of the time, also when the script is run today. Bodies download only with `sync --bodies` or `sync --watch`, which the script does not use.
 - One mailbox of generated messages; real mailboxes have many mailboxes and other message shapes.
+
+## Local store and message list
+
+Run on 2026-12-07 on an Apple M4 Pro (14 cores, 48 GB, macOS 27.2), release build, while other builds ran on the same machine (load average 6 to 8): the numbers are noisy and should be taken again on a quiet machine before budgets are set from them.
+
+```sh
+MAIL_STORE_MEASURE=1 MAIL_MEASURE_OUTPUT=store.jsonl \
+  swift test -c release -Xswiftc -enable-testing --filter StoreMeasurement
+```
+
+The test builds a store of 100,000 generated messages through the write sync uses (batches of 500 headers): two accounts, 60,000 messages in the first account's inbox, the rest in ten mailboxes of 400 to 12,000 messages across both accounts (the unified inbox holds 68,000). Headers are shaped like real mail: 400 senders, subjects of varying length (replies, forwards, some not in English, a few very long), one to three recipients and some copies, thread references, dates over six years, old mail almost all read and recent mail 40% unread, a few flagged and answered, a body structure of 150 to 450 bytes. Then it times each step below with the app's own code: the open the app uses, the store's reads, and, for the writes, the app's message list (`MessageList`) of the large inbox, built as the app builds it on macOS (with the system's charset decoder), with 1, 10 or 50 pages of 200 loaded by scrolling, and both accounts' sidebar observations. "Commit" is until the write returns; "settled" until the list and the sidebar show its result. The new headers are written with one list kept open, as the app keeps it; the flag changes with a list opened afresh; the batch of 1,000 is two writes of 500, as sync stores them, each batch with a list opened afresh. Each number is the median and the 95th percentile of 50 repetitions of each read (20 of opening the store), 30 of each single write and 10 of each batch: the median is the lower median (the ⌈n/2⌉th smallest of n samples) and the 95th percentile the nearest rank (the ⌈0.95 n⌉th smallest, so with 10 samples the largest).
+
+| Step | Median | p95 |
+|---|---|---|
+| Building the store (sync's write path only) | 68,000 messages/s | |
+| Database size | 72 MB | |
+| Opening the store (schema check included) | 1.3 ms | 1.6 ms |
+| First page of the large inbox (200 messages) | 2.3 ms | 2.5 ms |
+| A page 50,000 messages deep | 2.4 ms | 2.5 ms |
+| Sidebar of the large account (6 mailboxes, 85,600 messages) | 2.4 ms | 2.5 ms |
+| First page of the unified inbox | 2.5 ms | 2.7 ms |
+
+Sync-like writes to the large inbox, median, commit / settled:
+
+| Open while writing | One new header | One flag change | Batch of 1,000 new headers | Batch rate (settled) |
+|---|---|---|---|---|
+| Nothing | 3.2 / 3.2 ms | 3.1 / 3.1 ms | 16 / 16 ms | 61,000 /s |
+| Both sidebars | 6.1 / 6.2 ms | 6.0 / 6.1 ms | 27 / 27 ms | 37,000 /s |
+| Sidebars and 1 page | 10.8 / 11.1 ms | 8.4 / 8.8 ms | 33 / 62 ms | 16,000 /s |
+| Sidebars and 10 pages | 32 / 32 ms | 30 / 31 ms | 108 / 128 ms | 7,800 /s |
+| Sidebars and 50 pages | 133 / 137 ms | 128 / 139 ms | 403 / 425 ms | 2,400 /s |
+
+Peak memory of the process: 58 MB after building and reading the store, 160 MB at the end (the lists of 10,000 loaded messages and their first pages grown by the batches).
+
+## What these show and what they do not
+
+- Reads are fast and do not depend on how deep the page is: a page costs about 2.3 ms, of which SQLite's query is about 0.2 ms (its plan follows the inbox's date index, also for a cursor deep in the mailbox) and the rest is turning 200 rows into messages, about 10 µs each.
+- Every observation of the store runs again inside every write: the store's observations are GRDB value observations whose tracked region may change, and GRDB fetches those again on the writing connection before the write returns. A write therefore costs about 2.4 ms more for each loaded page of the list (2.5 ms per page between 10 and 50 pages, in the flag changes) and about as much for the large account's sidebar, whether or not the write touched what they show (the observations track whole tables, so writes to another mailbox or account run them too; that case was not timed separately). With 50 pages loaded, every write of sync and every action of the user waits about 130 ms, and sync stores headers 25 times slower than with nothing open.
+- New mail above an open list makes its first page cost twice: the first new header makes the first page hold more than its limit, which doubles (restarting the page's query), and from then on that page reads 400 rows at each write. This is why one page adds 4.7 ms to a new header's write but 2.4 ms to a flag change in a list just opened.
+- Between the commit and the settled list, the list decodes the stored headers' charsets in the new rows away from the main actor, then the main actor takes the rows and rebuilds the list's messages: about 0.3 ms with one page, and with 50 pages (10,000 messages) loaded about 1.6 to 4 ms for a new header and 6 to 11 ms for a flag change (this gap varies between runs).
+- Even with nothing open, a write to the 60,000-message inbox costs about 3 ms, against 0.3 ms in a 3,000-message inbox: after each write the store applies the pending flag operations again, and its query reads the mailbox's whole date index, even when no operation is pending.
+- The sidebar's counts read the account's indexes in full (about 2.4 ms for 85,600 messages) and run again at every write.
+- A batch of 1,000 new messages above an open list grows its first page to 1,200 rows, its limit doubling three times: most of the batch's time between the commit and the settled list.
+- Not measured: drawing the list and the sidebar in the app's views, the reading view, bodies, search, a mailbox shown while its first sync runs, a debug build, a slower Mac or disk, more than 100,000 messages, and stores grown over time (deleted rows, fragmentation).
+- The generated mail has no pending user actions; with many pending, the writes cost more.
