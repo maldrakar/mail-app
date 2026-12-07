@@ -278,8 +278,8 @@ extension MailDatabase {
   }
 
   /// The user sends again: a message that may have been sent goes back to
-  /// ``MailModel/OutboxState/queued`` with its failures and attempts forgotten (a fresh start;
-  /// the same file, so the same `Message-ID`); a waiting one stays
+  /// ``MailModel/OutboxState/queued`` with its failures, attempts and the evidence of its Sent
+  /// copy forgotten (a fresh start; the same file, so the same `Message-ID`); a waiting one stays
   /// ``MailModel/OutboxState/waiting``, due at once, its failures kept.
   public func sendAgain(_ id: OutboxEntryID) async throws {
     try await transition(id, .sendAgain, from: [.mayHaveBeenSent, .waiting]) { db, row in
@@ -291,7 +291,8 @@ extension MailDatabase {
           sql: """
             UPDATE outboxEntry SET state = 'queued', attemptCount = 0, attemptStartedAt = NULL,
               failureCount = 0, firstFailureAt = NULL, lastError = NULL, lastErrorAt = NULL,
-              retryAfter = NULL
+              retryAfter = NULL, sentCopyCheckedAt = NULL, sentCopyFoundAt = NULL,
+              sentCopyMessageId = NULL
             WHERE id = ?
             """,
           arguments: [id.rawValue])
@@ -472,6 +473,85 @@ extension MailDatabase {
       id, .discard, from: [.queued, .waiting, .mayHaveBeenSent, .sentCopyWaiting]
     ) { db, _ in
       try db.execute(sql: "DELETE FROM outboxEntry WHERE id = ?", arguments: [id.rawValue])
+    }
+  }
+
+  // MARK: - Evidence
+
+  /// Looks in an account's Sent mailbox for the copies of its messages that may have been sent
+  /// (0026), as a sync of that mailbox that began at `syncStart` stored it, and records what it
+  /// found with each (``MailModel/OutboxEntry/sentCopyEvidence``), in one transaction. For the
+  /// syncing process, right after that sync, for an account whose provider files sent mail
+  /// itself.
+  ///
+  /// For each entry ``MailModel/OutboxState/mayHaveBeenSent`` of `account` whose copy was not
+  /// found yet: a message of `mailbox` that the server holds (it has a UID) with the entry's
+  /// `Message-ID` (the match a Sent copy's append is proven by) is recorded as found, with that
+  /// sync's start; with none, the entry is recorded as not found at that start, but only when it
+  /// may have been sent since before the sync began (else that sync proves nothing about it, and
+  /// it stays as it was). Nothing else of the entry changes: never its state, its attempts, its
+  /// failures or its files. Nothing is looked for when the account has no such entry.
+  ///
+  /// - Returns: The entries whose evidence changed, oldest first.
+  /// - Throws: ``MailStoreError/mailboxNotFound(_:)``; ``MailStoreError/invalidAction(_:)``
+  ///   for another account's mailbox.
+  @discardableResult
+  package func recordSentCopyLook(
+    of account: AccountID, in mailbox: MailboxID, syncStartedAt syncStart: Date
+  ) async throws -> [OutboxEntryID] {
+    try await writer.write { db in
+      let key = account.rawValue.uuidString
+      let entries = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT id, messageIdHeader, lastErrorAt, sentCopyCheckedAt FROM outboxEntry
+          WHERE accountId = ? AND state = 'mayHaveBeenSent' AND sentCopyFoundAt IS NULL
+          ORDER BY id
+          """,
+        arguments: [key])
+      guard !entries.isEmpty else { return [] }
+      guard
+        let owner = try String.fetchOne(
+          db, sql: "SELECT accountId FROM mailbox WHERE id = ?", arguments: [mailbox.rawValue])
+      else { throw MailStoreError.mailboxNotFound(mailbox) }
+      guard owner == key else {
+        throw MailStoreError.invalidAction("a Sent copy is looked for in its own account")
+      }
+      let start = Rows.millis(syncStart)
+      var changed: [OutboxEntryID] = []
+      for entry in entries {
+        let id: Int64 = entry["id"]
+        let header: String = entry["messageIdHeader"]
+        let copy: Int64? =
+          header.isEmpty
+          ? nil
+          : try Int64.fetchOne(
+            db,
+            sql: """
+              SELECT id FROM message
+              WHERE mailboxId = ? AND uid IS NOT NULL AND messageIdHeader = ?
+              ORDER BY uid LIMIT 1
+              """,
+            arguments: [mailbox.rawValue, header])
+        if let copy {
+          try db.execute(
+            sql: """
+              UPDATE outboxEntry
+              SET sentCopyCheckedAt = ?, sentCopyFoundAt = ?, sentCopyMessageId = ?
+              WHERE id = ?
+              """,
+            arguments: [start, start, copy, id])
+        } else {
+          // A sync that began before the message may have been sent says nothing about it.
+          guard let since = entry["lastErrorAt"] as Int64?, since <= start else { continue }
+          if let checked = entry["sentCopyCheckedAt"] as Int64?, checked >= start { continue }
+          try db.execute(
+            sql: "UPDATE outboxEntry SET sentCopyCheckedAt = ? WHERE id = ?",
+            arguments: [start, id])
+        }
+        changed.append(OutboxEntryID(rawValue: id))
+      }
+      return changed
     }
   }
 
@@ -703,7 +783,8 @@ extension MailDatabase {
         lastError: try Rows.decodeFailure(row["lastError"]),
         lastErrorAt: Rows.optionalDate(row["lastErrorAt"]),
         retryAfter: Rows.optionalDate(row["retryAfter"]),
-        sentAt: Rows.optionalDate(row["sentAt"]), accountHold: try Rows.hold(row))
+        sentAt: Rows.optionalDate(row["sentAt"]), accountHold: try Rows.hold(row),
+        sentCopyEvidence: Rows.sentCopyEvidence(row))
     }
   }
 }
@@ -711,6 +792,17 @@ extension MailDatabase {
 extension Rows {
   static func optionalDate(_ millis: Int64?) -> Date? {
     millis.map { date(millis: $0) }
+  }
+
+  /// The evidence of an outbox entry's Sent copy (`sentCopyCheckedAt`, `sentCopyFoundAt`,
+  /// `sentCopyMessageId`), if a look was made.
+  static func sentCopyEvidence(_ row: Row) -> SentCopyEvidence? {
+    if let found = row["sentCopyFoundAt"] as Int64? {
+      return .found(
+        foundAt: date(millis: found),
+        message: (row["sentCopyMessageId"] as Int64?).map(MessageID.init(rawValue:)))
+    }
+    return (row["sentCopyCheckedAt"] as Int64?).map { .notFound(checkedAt: date(millis: $0)) }
   }
 
   static func encodeFailure(_ failure: SendFailure) throws -> String {

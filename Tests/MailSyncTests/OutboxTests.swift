@@ -1053,3 +1053,228 @@ struct OutboxTests {
     #expect(try await rig.entry(new, of: alice).state == .queued)
   }
 }
+
+// MARK: - Evidence of a Sent copy
+
+/// Files a message with `subject`'s Message-ID in the mailbox at `path` of `server`, as a
+/// provider that files sent mail itself does.
+private func fileCopy(_ subject: String, in path: String = "Sent", on server: FakeMailServer) {
+  var header = FakeMailServer.sampleHeader(90)
+  header.messageIDHeader = Outboxes.messageID(subject)
+  header.subject = subject
+  server.append(header, to: path)
+}
+
+/// Whether a call changes something on a server or sends: a submission, an append, a change of
+/// flags, a move, a copy or a removal.
+private func changesSomething(_ call: FakeMailServer.Call) -> Bool {
+  switch call {
+  case .submit, .appendMessage, .changeFlags, .moveMessages, .copyMessages, .removeMessages:
+    true
+  default: false
+  }
+}
+
+/// `entry` without the evidence of its Sent copy: what a look must leave as it was.
+private func withoutEvidence(_ entry: OutboxEntry) -> OutboxEntry {
+  var entry = entry
+  entry.sentCopyEvidence = nil
+  return entry
+}
+
+/// Rule 7 (0026): where the provider files sent mail itself, a copy with the Message-ID of a
+/// message that may have been sent, found in Sent, is shown as evidence and never acted on.
+@Suite(.timeLimit(.minutes(1)))
+struct SentCopyEvidenceTests {
+  /// (a) The copy is in Sent when the pass after the lost answer syncs it: found, with the
+  /// stored copy; the entry is otherwise exactly as it was, still in the outbox and waiting for
+  /// the user: nothing is submitted, appended, changed or removed, no action is queued.
+  @Test func aCopyInSentIsFoundAndNothingElseChanges() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    server.setFilesSentMessagesItself(true)
+    let alice = try await rig.account("alice", server)
+    let entry = try await rig.queue(alice, "filed")
+    server.scriptSubmissionNext(lostAnswer)
+    server.performDuring(.submit) { fileCopy("filed", on: server) }
+    try await rig.syncer(alice).sendOutbox()
+    let before = try await rig.entry(entry, of: alice)
+    #expect(before.state == .mayHaveBeenSent && before.sentCopyEvidence == nil)
+    let calls = server.calls.count
+
+    try await rig.harness.syncOnce(alice)
+
+    let after = try await rig.entry(entry, of: alice)
+    let copy = try #require(
+      try await rig.stored(alice, "Sent").first {
+        $0.header.messageIDHeader == Outboxes.messageID("filed")
+      })
+    #expect(after.sentCopyEvidence == .found(foundAt: rig.clock.now, message: copy.id))
+    #expect(withoutEvidence(after) == before)
+    #expect(!server.calls.dropFirst(calls).contains(where: changesSomething))
+    #expect(server.submissions.count == 1)
+    #expect(copies("filed", in: "Sent", on: server) == 1)
+    #expect(try await rig.database.pendingOperations(of: alice.id).isEmpty)
+    #expect(rig.outbox(alice).mayHaveBeenSent.map(\.id) == [entry])
+    #expect(rig.outbox(alice).entries.first?.sentCopyEvidence == after.sentCopyEvidence)
+
+    // Later passes leave it found and the message waiting for the user.
+    rig.clock.advance(by: .seconds(3600))
+    try await rig.harness.syncOnce(alice)
+    #expect(try await rig.entry(entry, of: alice) == after)
+    #expect(server.submissions.count == 1)
+  }
+
+  /// (b) No copy when the message may have been sent: not found, with the time of the sync of
+  /// Sent that looked (a targeted one at once between passes); looked again at each later pass
+  /// while none is there; found once the provider filed it late. Nothing else changes.
+  @Test func noCopyIsNotFoundAndALaterPassFindsOneFiledLate() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    server.setFilesSentMessagesItself(true)
+    let alice = try await rig.account("alice", server)
+    let entry = try await rig.queue(alice, "late")
+    server.scriptSubmissionNext(lostAnswer)
+    let first = rig.clock.now
+
+    try await rig.syncer(alice).sendOutbox(syncingSent: true)
+    let before = try await rig.entry(entry, of: alice)
+    #expect(before.state == .mayHaveBeenSent)
+    #expect(before.sentCopyEvidence == .notFound(checkedAt: first))
+
+    rig.clock.advance(by: .seconds(300))
+    try await rig.harness.syncOnce(alice)
+    let second = try await rig.entry(entry, of: alice)
+    #expect(second.sentCopyEvidence == .notFound(checkedAt: rig.clock.now))
+    #expect(withoutEvidence(second) == withoutEvidence(before))
+
+    fileCopy("late", on: server)
+    rig.clock.advance(by: .seconds(300))
+    let calls = server.calls.count
+    try await rig.harness.syncOnce(alice)
+    let after = try await rig.entry(entry, of: alice)
+    let copy = try #require(
+      try await rig.stored(alice, "Sent").first {
+        $0.header.messageIDHeader == Outboxes.messageID("late")
+      })
+    #expect(after.sentCopyEvidence == .found(foundAt: rig.clock.now, message: copy.id))
+    #expect(withoutEvidence(after) == withoutEvidence(before))
+    #expect(!server.calls.dropFirst(calls).contains(where: changesSomething))
+    #expect(server.submissions.count == 1)
+
+    // Sending it again forgets the evidence with the rest of the attempt.
+    try await rig.database.sendAgain(entry)
+    #expect(try await rig.entry(entry, of: alice).sentCopyEvidence == nil)
+  }
+
+  /// (c) A provider that does not file sent mail itself (a generic account): no look at all,
+  /// even with a copy in Sent, and no sync of Sent for it between passes.
+  @Test func anAccountWhoseProviderFilesNothingIsNeverLookedFor() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    let alice = try await rig.account("alice", server)
+    let entry = try await rig.queue(alice, "generic")
+    server.scriptSubmissionNext(lostAnswer)
+    server.performDuring(.submit) { fileCopy("generic", on: server) }
+    let calls = server.calls.count
+
+    try await rig.syncer(alice).sendOutbox(syncingSent: true)
+    #expect(
+      server.calls.dropFirst(calls).allSatisfy { if case .submit = $0 { true } else { false } })
+    try await rig.harness.syncOnce(alice)
+    rig.clock.advance(by: .seconds(300))
+    try await rig.harness.syncOnce(alice)
+
+    // The copy is stored, yet nothing was recorded: no look was made.
+    #expect(
+      try await rig.stored(alice, "Sent").contains {
+        $0.header.messageIDHeader == Outboxes.messageID("generic")
+      })
+    let after = try await rig.entry(entry, of: alice)
+    #expect(after.state == .mayHaveBeenSent)
+    #expect(after.sentCopyEvidence == nil)
+  }
+
+  /// (d) A look that cannot be made records nothing: offline (no session), or no Sent mailbox
+  /// known. Not known stays not known, never "not found"; a "not found" from before keeps its
+  /// time; the state never changes.
+  @Test func aLookThatCannotBeMadeRecordsNothing() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    server.setFilesSentMessagesItself(true)
+    let noSent = outboxServer(mailboxes: [
+      FakeMailServer.mailbox("INBOX", role: .inbox), FakeMailServer.mailbox("Archive"),
+    ])
+    noSent.setFilesSentMessagesItself(true)
+    let alice = try await rig.account("alice", server)
+    let bob = try await rig.account("bob", noSent)
+    let entry = try await rig.queue(alice, "offline")
+    let bobs = try await rig.queue(bob, "nowhere")
+    server.scriptSubmissionNext(lostAnswer)
+    noSent.scriptSubmissionNext(lostAnswer)
+    let offline = MailProviderError(.transient, "the network is down", sessionEnded: true)
+
+    server.failNext(.openSession, with: offline)
+    await #expect(throws: (any Error).self) { try await rig.harness.syncOnce(alice) }
+    let before = try await rig.entry(entry, of: alice)
+    #expect(before.state == .mayHaveBeenSent && before.sentCopyEvidence == nil)
+
+    try await rig.harness.syncOnce(bob)
+    try await rig.harness.syncOnce(bob)
+    let nowhere = try await rig.entry(bobs, of: bob)
+    #expect(nowhere.state == .mayHaveBeenSent && nowhere.sentCopyEvidence == nil)
+
+    // Looked once; then offline again, with the copy filed meanwhile: as it was.
+    let looked = rig.clock.now
+    try await rig.harness.syncOnce(alice)
+    #expect(
+      try await rig.entry(entry, of: alice).sentCopyEvidence == .notFound(checkedAt: looked))
+    fileCopy("offline", on: server)
+    rig.clock.advance(by: .seconds(300))
+    server.failNext(.openSession, with: offline)
+    await #expect(throws: (any Error).self) { try await rig.harness.syncOnce(alice) }
+    let after = try await rig.entry(entry, of: alice)
+    #expect(after.sentCopyEvidence == .notFound(checkedAt: looked))
+    #expect(withoutEvidence(after) == before)
+    #expect(server.submissions.count == 1 && noSent.submissions.count == 1)
+  }
+
+  /// (e) Two accounts whose Sent mailboxes may hold the same Message-ID string: each looks in
+  /// its own Sent only. Bob's copy is found for bob, never for alice, whose Sent has none.
+  @Test func eachAccountLooksInItsOwnSentOnly() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let (serverA, serverB) = (outboxServer(), outboxServer())
+    serverA.setFilesSentMessagesItself(true)
+    serverB.setFilesSentMessagesItself(true)
+    let alice = try await rig.account("alice", serverA)
+    let bob = try await rig.account("bob", serverB)
+    let alices = try await rig.queue(alice, "same")
+    let bobs = try await rig.queue(bob, "same")
+    serverA.scriptSubmissionNext(lostAnswer)
+    serverB.scriptSubmissionNext(lostAnswer)
+    serverB.performDuring(.submit) { fileCopy("same", on: serverB) }
+
+    try await rig.harness.syncOnce(bob)
+    try await rig.harness.syncOnce(alice)
+
+    let now = rig.clock.now
+    #expect(try await rig.entry(alices, of: alice).sentCopyEvidence == .notFound(checkedAt: now))
+    guard case .found = try await rig.entry(bobs, of: bob).sentCopyEvidence else {
+      Issue.record("bob's copy is not found")
+      return
+    }
+    // The store never looks in another account's mailbox.
+    let bobsSent = try #require(
+      try await rig.database.mailboxes(of: bob.id).first { $0.mailbox.path == "Sent" }
+    ).id
+    await #expect(throws: MailStoreError.self) {
+      try await rig.database.recordSentCopyLook(of: alice.id, in: bobsSent, syncStartedAt: now)
+    }
+    #expect(try await rig.entry(alices, of: alice).sentCopyEvidence == .notFound(checkedAt: now))
+  }
+}
