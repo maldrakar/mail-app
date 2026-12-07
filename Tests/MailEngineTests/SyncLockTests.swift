@@ -234,7 +234,7 @@ struct BackgroundOpenTests {
     MainActor.assertIsolated()
     #expect(!opened.isSet)
 
-    holder.release()
+    await holder.release()
     let database = try await opening.value
     #expect(opened.isSet)
     // The engine over it is made without blocking too, and reads.
@@ -259,7 +259,7 @@ struct BackgroundOpenTests {
       _ = try await MailDatabase.openInBackground(at: url, busyTimeout: 0.02)
     } throws: { MailDatabase.isBusy($0) }
 
-    holder.release()
+    await holder.release()
     let database = try await MailDatabase.openInBackground(at: url)
     #expect(try await database.accounts().isEmpty)
   }
@@ -271,17 +271,17 @@ struct BackgroundOpenTests {
 }
 
 /// Another connection (as another process would hold it) inside a write transaction until
-/// ``release()``, on the writer thread of a store of its own.
+/// ``release()``, on the writer queue of a store of its own: that queue (GRDB's, not a thread of
+/// the tasks' pool) waits while the transaction is held.
 private final class WriteHolder: Sendable {
   private let finish = DispatchSemaphore(value: 0)
-  private let done = DispatchSemaphore(value: 0)
-  private let other: MailDatabase
+  private let ended: Task<Void, Never>
 
   init(_ url: URL) async throws {
-    other = try MailDatabase.open(at: url, busyTimeout: 60)
-    let (finish, done, other) = (finish, done, other)
+    let other = try MailDatabase.open(at: url, busyTimeout: 60)
+    let finish = finish
     let (began, beginning) = AsyncStream<Bool>.makeStream()
-    Task {
+    ended = Task {
       let began = Flag()
       try? await other.writer.writeWithoutTransaction { db in
         // An empty write-ahead log, as after a checkpoint: opening the database then needs the
@@ -294,7 +294,6 @@ private final class WriteHolder: Sendable {
         try db.execute(sql: "ROLLBACK")
       }
       if !began.isSet { beginning.yield(false) }
-      done.signal()
     }
     var result = false
     for await value in began {
@@ -305,8 +304,8 @@ private final class WriteHolder: Sendable {
   }
 
   /// Ends the other connection's transaction, and returns once it has ended.
-  func release() {
+  func release() async {
     finish.signal()
-    done.wait()
+    await ended.value
   }
 }
