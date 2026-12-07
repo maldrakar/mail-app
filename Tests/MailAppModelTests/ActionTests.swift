@@ -246,10 +246,12 @@ struct ActionTests {
     model.selectMessage(id)
     await settled(model)
     await until { flags(list, id)?.contains(.seen) == true }
-    #expect(
-      fixture.recorder.commands == [
-        .setRead(true, [id]), .setRead(false, [id]), .setRead(true, [other]), .setRead(true, [id]),
-      ])
+    // The two marks run as tasks of their own, which reach the engine in either order.
+    let commands = fixture.recorder.commands
+    #expect(commands.prefix(2) == [.setRead(true, [id]), .setRead(false, [id])])
+    #expect(commands.count == 4)
+    let reopened = commands.dropFirst(2)
+    #expect(reopened.contains(.setRead(true, [other])) && reopened.contains(.setRead(true, [id])))
     fixture.recorder.clear()
     model.selectMessage(other)
     await settled(model)
