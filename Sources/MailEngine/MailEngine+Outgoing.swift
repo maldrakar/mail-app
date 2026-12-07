@@ -45,7 +45,7 @@ extension MailEngine {
   ///    from `server`, the stored outgoing server is first unset (no host, the user name kept).
   /// 2. The separate outgoing secret is stored, or removed.
   /// 3. The new settings are stored.
-  /// 4. The size limit is recorded and the sending hold released.
+  /// 4. The size limit is recorded, then the sending hold released (two writes).
   ///
   /// So at no point does the store hold a server together with a password that was not
   /// checked against it, unless it is the same server: an interruption (a crash, the device
@@ -59,8 +59,9 @@ extension MailEngine {
   ///   outgoing server stays unset).
   /// - step 3: the new password, with the outgoing server unset (or as it was where step 1 was
   ///   not needed: the password did not change, or the server is the same).
-  /// - step 4: the new settings and the new password; the size limit recorded for the old
-  ///   server stays, and so does a sending hold.
+  /// - step 4: the new settings and the new password, and a sending hold stays; the size limit
+  ///   recorded for the old server stays when recording the new one failed, while the new
+  ///   server's is recorded when only releasing the hold failed.
   ///
   /// The account's sync is then told the settings the store holds (when they changed), so it
   /// never sends with settings the store no longer has.

@@ -86,6 +86,8 @@ public final class ComposeModel: Identifiable {
   @ObservationIgnored private var loading = false
   @ObservationIgnored private var autosave: Task<Void, Never>?
   @ObservationIgnored private var saving: Task<Void, Never>?
+  /// The notice in ``failure`` that quitting found this window's save still running.
+  @ObservationIgnored private var stillSavingNotice: String?
 
   init(account: AccountID, engine: MailEngine, clock: any SyncClock, owner: AppModel) {
     accountID = account
@@ -252,7 +254,9 @@ public final class ComposeModel: Identifiable {
   // MARK: Changing the message
 
   /// Sends the message from another account: the draft is saved and moved there (0011), its
-  /// attachments copied. Refused while ``canChangeAccount`` is false.
+  /// attachments copied. A message that came back keeps ``returnedNotice`` only when the reason
+  /// is about the message itself (a refused address, its size), not about the first account's
+  /// server. Refused while ``canChangeAccount`` is false.
   public func changeAccount(to account: AccountID) async {
     guard account != accountID, canChangeAccount else { return }
     isChangingAccount = true
@@ -268,6 +272,8 @@ public final class ComposeModel: Identifiable {
       let moved = try await engine.moveDraft(draftID, to: account)
       accountID = moved.accountID
       attachments = moved.attachments
+      // A reason about the first account's server is forgotten with the move.
+      returned = moved.returned
     } catch {
       failure =
         "The message could not be moved to that account. \(OutgoingText.composeFailure(error))"
@@ -404,6 +410,22 @@ public final class ComposeModel: Identifiable {
   /// The app did not quit because of this window's draft: ``failure`` says why.
   func quitRefused(_ reason: String) {
     failure = reason
+  }
+
+  /// The app did not quit because this window's save had not ended in time: ``failure`` says
+  /// so until that save ends (``quitSaveEnded()``).
+  func quitRefusedWhileSaving(_ reason: String) {
+    failure = reason
+    stillSavingNotice = reason
+  }
+
+  /// The save that quitting started for this window ended: the notice that it was still
+  /// running goes, unless something else was said since. When the save failed, the window then
+  /// shows ``saveFailure``.
+  func quitSaveEnded() {
+    guard let notice = stillSavingNotice else { return }
+    stillSavingNotice = nil
+    if failure == notice { failure = nil }
   }
 
   /// Discards the draft with its attachments and closes the window.
