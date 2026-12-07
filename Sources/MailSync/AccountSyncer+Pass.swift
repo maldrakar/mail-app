@@ -50,6 +50,8 @@ extension AccountSyncer {
     var failures = 0
     let failureLimit = max(context.policy.consecutiveMailboxFailureLimit, 1)
     let failuresPerPass = max(context.policy.mailboxFailuresPerPassLimit, 1)
+    // The mailboxes brought up to date, with when their sync began.
+    var synced: [MailboxID: Date] = [:]
     for (index, mailbox) in mailboxes.enumerated() {
       try Task.checkCancellation()
       hub.update(id) { $0.activity = .syncing(completed: index, total: mailboxes.count) }
@@ -63,7 +65,9 @@ extension AccountSyncer {
       passState.mailboxStoredAtStart = storedCounts[mailbox.id] ?? 0
       passState.mailboxWasReset = false
       do {
-        try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id])
+        if let started = try await syncMailbox(mailbox, storedCount: storedCounts[mailbox.id]) {
+          synced[mailbox.id] = started
+        }
         failuresInARow = 0
       } catch {
         guard !Task.isCancelled, let failure = Self.failureEndingOnlyTheMailbox(error) else {
@@ -81,6 +85,8 @@ extension AccountSyncer {
     }
     hub.update(id) { $0.activity = .syncing(completed: mailboxes.count, total: mailboxes.count) }
     passState.headersFinished = context.clock.now
+    // Whatever failed elsewhere: a Sent mailbox brought up to date is looked in.
+    await lookForSentCopies(in: synced)
     if let firstFailure {
       throw IncompletePass(
         error: firstFailure.error, issue: firstFailure.issue,
@@ -189,11 +195,16 @@ extension AccountSyncer {
   /// Brings one mailbox up to date, handling the failures that concern only this mailbox and
   /// that another attempt in the same pass may resolve. Transient failures are thrown to the
   /// pass, failures of the account to the loop.
-  func syncMailbox(_ mailbox: Mailbox, storedCount: Int?) async throws {
+  ///
+  /// - Returns: When the attempt that brought the mailbox up to date began; `nil` when it was
+  ///   not brought up to date (marked failed, stopped, or gone from the server).
+  @discardableResult
+  func syncMailbox(_ mailbox: Mailbox, storedCount: Int?) async throws -> Date? {
     var attempts = 0
     var shortcut = storedCount
     while true {
       attempts += 1
+      let started = context.clock.now
       do {
         try await synchronize(mailbox, storedCount: shortcut)
         progress = nil
@@ -202,7 +213,7 @@ extension AccountSyncer {
           status.activity = .idle
           status.lastSuccessfulSync = now
         }
-        return
+        return started
       } catch {
         progress = nil
         if Task.isCancelled || error is CancellationError { throw error }
@@ -218,36 +229,36 @@ extension AccountSyncer {
           passState.mailboxWasReset = true
           if again { continue }
           markFailed(mailbox, issue)
-          return
+          return nil
         case .mailboxNotFound:
           if !passState.relisted {
             passState.relisted = true
             try await refreshMailboxList()
             // Gone from the server: the listing deleted the local copy.
-            guard passState.listed.contains(mailbox.path) else { return }
+            guard passState.listed.contains(mailbox.path) else { return nil }
             if again { continue }
           }
           markFailed(mailbox, issue)
-          return
+          return nil
         case .messageNotFound:
           if let uid = failure.uid {
             try await database.removeMessages(uids: [uid], in: mailbox.id)
             if again { continue }
           }
           markFailed(mailbox, issue)
-          return
+          return nil
         case .invalidRequest:
           // A bug in the engine: loud in debug builds and tests, and in release the mailbox
           // stops on a fresh session instead of risking a loop.
           context.reportBug("the engine used a session wrongly in \(mailbox.path): \(issue)")
           await closeSession()
           stop(mailbox, issue)
-          return
+          return nil
         case .permanent, .unsupported, .messageTooLarge:
           // Retrying the same request will not help (a too-large header outside the header
           // recipe means the provider broke its contract).
           stop(mailbox, issue)
-          return
+          return nil
         case .transient, .cancelled, .authenticationRejected, .credentialsMissing,
           .secureConnectionFailed:
           throw error

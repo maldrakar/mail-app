@@ -273,6 +273,9 @@ public struct OutboxItem: Identifiable, Hashable, Sendable {
   public let lastError: String?
   /// Whether it may have been sent and waits for the user's answer.
   public let needsAnswer: Bool
+  /// When it may have been sent: what the last look in the account's Sent mailbox found, in a
+  /// sentence; `nil` while none was made (and for every other message).
+  public let sentCopy: String?
   /// What can be done with it now.
   public let actions: [OutboxAction]
 
@@ -284,6 +287,7 @@ public struct OutboxItem: Identifiable, Hashable, Sendable {
       .map { $0.name ?? $0.address }.joined(separator: ", ")
     lastError = entry.lastError.map(OutgoingText.describe)
     needsAnswer = entry.state == .mayHaveBeenSent
+    sentCopy = needsAnswer ? OutgoingText.sentCopy(entry.sentCopyEvidence) : nil
     switch entry.state {
     case .queued:
       status = hold == nil ? "Waiting to be sent" : "Held: the account needs you"
@@ -336,5 +340,6 @@ public struct OutboxPrompt: Hashable, Sendable, Identifiable {
       + "It may have arrived. Send it again (it may then arrive twice), mark it as sent if you "
       + "know it arrived, or discard it."
       + (entry.lastError.map { " \(OutgoingText.describe($0))" } ?? "")
+      + (OutgoingText.sentCopy(entry.sentCopyEvidence).map { " \($0)" } ?? "")
   }
 }
