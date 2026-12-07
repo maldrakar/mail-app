@@ -1071,6 +1071,28 @@ import Testing
         EmailAddress(address: "John Doe@example.net")))
   }
 
+  /// A quoted local part whose text starts with white space and then quotes (` "me"`, as the
+  /// parser gives `" \"me\""@example.com`) is not `me`: the space and the quotes are its own.
+  @Test func spaceAndQuotesInsideAQuotedLocalPartAreKept() throws {
+    let all = Self.reply(
+      """
+      From: Alice Example <alice@example.com>
+      To: " \\"me\\""@example.com, me@example.com
+      Subject: Quotes
+      Date: \(Self.sent)
+
+      Hi.
+      """, all: true)
+    let written = "\" \\\"me\\\"\"@example.com"
+    let parsed = EmailAddress(address: " \"me\"@example.com")
+    #expect(!MessageResponses.sameAddress(Self.me, parsed))
+    #expect(!MessageResponses.sameAddress(Self.me, EmailAddress(address: "  \"me\"@example.com")))
+    #expect(MessageResponses.sameAddress(parsed, EmailAddress(address: written)))
+    #expect(Self.addresses(all.to) == ["alice@example.com", written])
+    let read = try WriterTest.write(all)
+    #expect(Self.addresses(read.parsed.to) == ["alice@example.com", " \"me\"@example.com"])
+  }
+
   /// A comment that is never closed hides nothing: its `(` is read as text.
   @Test func unclosedCommentHidesNoLaterIDs() throws {
     #expect(
