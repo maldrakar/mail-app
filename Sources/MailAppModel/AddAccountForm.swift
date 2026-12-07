@@ -154,13 +154,16 @@ public final class AddAccountForm: Identifiable {
   }
 
   /// Whether the outgoing server is checked and stored after the account is added: the form
-  /// asks for it, and a host was entered (without a preset it may be left for later).
+  /// asks for it, and a host was entered (without a preset it may be left for later). Once the
+  /// account was added and only its outgoing server is left, always.
   public var checksOutgoingServer: Bool {
-    asksForOutgoingServer && (outgoing.hasHost || preset != nil)
+    if addedWithoutOutgoingServer != nil { return true }
+    return asksForOutgoingServer && (outgoing.hasHost || preset != nil)
   }
 
   /// Everything that must change before the form can be submitted. Once the account was added
-  /// and only its outgoing server is left, the outgoing server's problems only.
+  /// and only its outgoing server is left, the outgoing server's problems only (an emptied
+  /// server name among them: "Set Up Later" leaves it for later).
   public var problems: [Problem] {
     let outgoingProblems =
       checksOutgoingServer ? outgoing.problems.map(Problem.outgoing) : []

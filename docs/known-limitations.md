@@ -47,10 +47,10 @@ What the sync core, the command-line client and the macOS app knowingly leave op
 ### Composing in the macOS app
 
 - **Compose windows are not reopened after a relaunch.** Their drafts are kept: each account's Drafts in the sidebar lists them, and opening one opens its window again.
-- **A change is saved 3 seconds after the last one.** The first change of a new message, Send, attaching a file and closing the window save at once; quitting the app less than 3 seconds after a change may lose that change.
+- **A change is saved 3 seconds after the last one.** The first change of a new message, Send, attaching a file, closing the window and quitting the app save at once. A change can still be lost when the app ends without quitting (a crash, a forced quit, the Mac losing power) less than 3 seconds after it.
 - **The app's Drafts are its own.** They are kept on this Mac only (0027), apart from the server's Drafts mailbox, which the sidebar shows as any other mailbox; a draft written in another mail program is not in the app's Drafts.
 - **The question about a message that may have been sent is asked in the main window.** With no main window open it waits; the outbox row keeps its choices meanwhile.
-- **Removing an account can discard more unsent mail than the question named.** The question names how many messages its outbox holds. A message queued for that account between the question and the answer (from another process, such as the command-line client) is discarded with them; when the question named none, the app asks again instead.
+- **Removing an account can discard more unsent mail than the question named, in a narrow window.** The question names how many messages its outbox holds, and the outbox is counted again when the user confirms: with another count, the question is asked again and nothing is removed. A message queued for that account in the moment between that count and the removal (a Send pressed then, or the command-line client) is discarded with the others when the question named unsent mail; when it named none, the app asks again instead.
 
 ## Message bodies
 

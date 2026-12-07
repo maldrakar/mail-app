@@ -110,7 +110,8 @@
         }
       }
       .frame(minWidth: 520, minHeight: 360)
-      .focusedSceneValue(\.mailAppModel, model)
+      // Not the app model: the Message menu's commands on the main window's selection must
+      // not act from here (AppCommand). File > New Message uses the scene's model.
     }
   }
 
@@ -119,6 +120,7 @@
   struct ComposeView: View {
     @Bindable var composer: ComposeModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @State private var importing = false
     @State private var dropTargeted = false
     @State private var asksToDiscard = false
@@ -156,6 +158,7 @@
         dropTargeted = $0 && composer.isEditable
       }
       .navigationTitle(composer.title)
+      .focusedSceneValue(\.composer, composer)
       .toolbar { toolbar }
       .fileImporter(
         isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true
@@ -176,7 +179,13 @@
       .onDisappear {
         // The window closed: keep the draft (a new message with nothing in it is not kept).
         // While it is being sent, sending goes on.
-        if composer.state == .editing { Task { await composer.close() } }
+        // When the draft cannot be saved, the window opens again with the reason.
+        guard composer.state == .editing else { return }
+        let composer = composer
+        let openWindow = openWindow
+        Task {
+          if await !composer.close() { Composing.show(composer, with: openWindow) }
+        }
       }
     }
 
@@ -222,7 +231,7 @@
         }
         .labelsHidden()
         .fixedSize()
-        .disabled(!composer.isEditable)
+        .disabled(!composer.canChangeAccount)
         .accessibilityLabel("From")
       } else {
         Text(composer.account.map(Self.label) ?? "")
@@ -277,8 +286,7 @@
           .help("Delete this message")
           .disabled(composer.state != .editing)
         Button("Send", systemImage: "paperplane") { Task { await composer.send() } }
-          .keyboardShortcut("d", modifiers: [.command, .shift])
-          .help("Send (⇧⌘D)")
+          .help("Send (⇧⌘D, in the Message menu)")
           .disabled(!composer.canSend)
       }
     }

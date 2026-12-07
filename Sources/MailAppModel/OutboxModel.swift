@@ -119,7 +119,14 @@ public final class OutboxModel {
 
   /// The hold a failure that needs the user put on the account's sending, if any.
   public var hold: SendingHold? {
-    settings?.hold ?? entries.lazy.compactMap(\.accountHold).first
+    Self.hold(settings: settings, entryHolds: entries.map(\.accountHold))
+  }
+
+  /// The hold on an account's sending: the Sent settings' once they are known (a released hold
+  /// is gone there first), else the first one an entry of the outbox carries.
+  static func hold(settings: SentSettings?, entryHolds: [SendingHold?]) -> SendingHold? {
+    if let settings { return settings.hold }
+    return entryHolds.lazy.compactMap { $0 }.first
   }
 
   /// What the hold says: why nothing is sent, and what the user must do before

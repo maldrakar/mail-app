@@ -57,7 +57,11 @@ extension AppModel {
   /// ``defaultSendingAccount``); `nil` without an account.
   @discardableResult
   public func composeNewMessage(from account: AccountID? = nil) -> ComposeModel? {
-    guard let engine, let account = account ?? defaultSendingAccount else {
+    guard let engine, storeState == .open else {
+      composeFailure = "The mail store is not open yet, so no message can be written."
+      return nil
+    }
+    guard let account = account ?? defaultSendingAccount else {
       composeFailure = "Add an account before writing a message."
       return nil
     }
@@ -120,6 +124,15 @@ extension AppModel {
     composers[composer.id] = composer
     return composer
   }
+
+  /// Saves what was typed in every open compose window at once, without waiting for the
+  /// autosave delay; for the app's termination, which waits for it.
+  public func saveAllComposers() async {
+    for composer in composers.values { await composer.saveNow() }
+  }
+
+  /// Whether a compose window is open.
+  public var hasOpenComposers: Bool { !composers.isEmpty }
 
   /// A compose window is done: sent, closed or discarded.
   func composerFinished(_ composer: ComposeModel) {
@@ -207,9 +220,14 @@ extension AppModel {
     }
   }
 
-  /// Removes the account the prompt asks about, with its mail on this Mac (its unsent mail
-  /// only when the prompt named it). When unsent mail appeared since the question, nothing is
-  /// removed and the question is asked again with the new count.
+  /// Removes the account the prompt asks about, with its mail on this Mac and the unsent mail
+  /// the prompt named. Just before removing, the outbox is counted again: when the count
+  /// differs from the prompt's (a message was sent from a compose window meanwhile, or one left
+  /// the outbox), nothing is removed and the question is asked again with the new count. A
+  /// message queued in the moment between that count and the removal (a Send pressed then, or
+  /// another process)
+  /// is discarded with the others when the prompt named unsent mail; when it named none, the
+  /// removal is refused and the question asked again.
   public func confirmAccountRemoval() async {
     guard let prompt = accountPrompt else { return }
     await confirmAccountRemoval(prompt)
@@ -222,6 +240,12 @@ extension AppModel {
     let id = prompt.account.id
     do {
       let engine = try await openedEngine()
+      let unsent = try await engine.database.unsentMailCount(of: id)
+      guard unsent == prompt.unsentCount else {
+        accountPrompt = AccountPrompt(
+          account: prompt.account, unsentCount: unsent, draftCount: drafts[id]?.count ?? 0)
+        return
+      }
       try await Task {
         try await engine.removeAccount(id, discardingUnsentMail: prompt.unsentCount > 0)
       }.value

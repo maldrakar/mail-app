@@ -5,19 +5,35 @@
   import SwiftUI
 
   extension FocusedValues {
-    /// The model of the focused window, for the menu commands.
+    /// The model of the focused main window, for the menu commands. Only the main window
+    /// publishes it: the commands on its selection must never act from a compose window.
     @Entry var mailAppModel: AppModel?
+    /// The message of the focused compose window, for Send.
+    @Entry var composer: ComposeModel?
   }
 
-  /// The Message menu: replies to the message shown (Reply ⌘R, Reply All ⇧⌘R, Forward ⇧⌘F)
-  /// and the actions on the selected messages, with the usual shortcuts (Mark as Read or Unread
-  /// ⇧⌘U, Flag or Unflag ⇧⌘L, Delete ⌘⌫).
+  /// The Message menu. In the main window: replies to the message shown (Reply ⌘R, Reply All
+  /// ⇧⌘R, Forward ⇧⌘F) and the actions on the selected messages, with the usual shortcuts
+  /// (Mark as Read or Unread ⇧⌘U, Flag or Unflag ⇧⌘L, Delete ⌘⌫). In a compose window: Send
+  /// (⇧⌘D), the others disabled and without their keys (``AppCommand``), so that ⌘⌫ there
+  /// deletes text, not the message shown in the main window.
   struct MessageCommands: Commands {
     @FocusedValue(\.mailAppModel) private var model
+    @FocusedValue(\.composer) private var composer
+
+    private var window: AppCommand.Window {
+      if composer != nil { .compose } else if model != nil { .main } else { .none }
+    }
 
     var body: some Commands {
       CommandMenu("Message") {
-        if let model {
+        if AppCommand.send.isLive(in: window), let composer {
+          Button("Send", systemImage: "paperplane") { Task { await composer.send() } }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(!composer.canSend)
+          Divider()
+        }
+        if AppCommand.reply.isLive(in: window), let model {
           ResponseMenuItems(model: model, message: model.reader.messageID, shortcuts: true)
           Divider()
           MessageActionsMenu(
@@ -25,11 +41,8 @@
         } else {
           Group {
             Button("Reply", systemImage: "arrowshape.turn.up.left") {}
-              .keyboardShortcut("r", modifiers: .command)
             Button("Reply All", systemImage: "arrowshape.turn.up.left.2") {}
-              .keyboardShortcut("r", modifiers: [.command, .shift])
             Button("Forward", systemImage: "arrowshape.turn.up.right") {}
-              .keyboardShortcut("f", modifiers: [.command, .shift])
           }
           .disabled(true)
           Divider()
@@ -83,19 +96,17 @@
       Task { await action() }
     }
 
-    /// The Message menu while no window is focused: every item disabled.
+    /// The Message menu while no main window is focused: every item disabled, and without its
+    /// key equivalent, so the keys go to the focused window (a compose window's text).
     struct Placeholder: View {
       var body: some View {
         Group {
           Button("Mark as Read", systemImage: "envelope.open") {}
-            .keyboardShortcut("u", modifiers: [.command, .shift])
           Button("Flag", systemImage: "flag") {}
-            .keyboardShortcut("l", modifiers: [.command, .shift])
           Divider()
           Menu("Move To", systemImage: "folder") {}
           Divider()
           Button("Delete", systemImage: "trash") {}
-            .keyboardShortcut(.delete, modifiers: .command)
         }
         .disabled(true)
       }

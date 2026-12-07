@@ -490,6 +490,15 @@ struct ComposeTests {
     #expect(servers.credentials.outgoingSecrets[account.id] == nil)
     #expect(form.addedWithoutOutgoingServer == account)
 
+    // An emptied server name is a problem to fix ("Set Up Later" leaves it for later), not a
+    // server to check.
+    form.outgoing.host = ""
+    await form.submit()
+    #expect(form.visibleProblems.contains(.outgoing(.hostMissing)))
+    #expect(!form.canSubmit)
+    #expect(form.addedWithoutOutgoingServer == account)
+    form.outgoing.host = host
+
     // Submitting again checks the outgoing server only.
     form.outgoing.password = "smtp-secret"
     await form.submit()
@@ -588,5 +597,144 @@ struct ComposeTests {
     #expect(plain.confirmTitle == "Remove Account")
     await model.confirmAccountRemoval()
     #expect(model.accounts.isEmpty)
+  }
+
+  @Test func confirmingTheRemovalCountsTheOutboxAgainAndAsksAgainWhenItChanged() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    servers.setAnswering(false, at: Self.hosts[0])
+    let outbox = try #require(model.outboxes[first])
+    let composer = try #require(model.composeNewMessage(from: first))
+    composer.to = "bob@example.test"
+    await composer.send()
+    await until { outbox.unsentCount == 1 }
+    await model.requestRemoval(of: first)
+    let prompt = try #require(model.accountPrompt)
+    #expect(prompt.unsentCount == 1)
+
+    // While the question is up, another message is sent from a compose window.
+    let another = try #require(model.composeNewMessage(from: first))
+    another.to = "carol@example.test"
+    await another.send()
+    await until { outbox.unsentCount == 2 }
+
+    // The answer to the old question removes nothing: the question is asked again.
+    await model.confirmAccountRemoval(prompt)
+    #expect(model.accounts.map(\.id) == [first, second])
+    #expect(model.accountPrompt?.unsentCount == 2)
+    #expect(model.accountPrompt?.message.contains("2 unsent messages") == true)
+    #expect(model.outboxes[first]?.unsentCount == 2)
+
+    await model.confirmAccountRemoval()
+    #expect(model.accounts.map(\.id) == [second])
+  }
+
+  // MARK: Closing, quitting and the From account
+
+  @Test func aWindowWhoseDraftCannotBeSavedStaysOpenWhenClosed() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+    // The draft goes away behind the window's back, so its next save fails.
+    let engine = try #require(model.engine)
+    try await engine.discardDraft(try #require(composer.draftID))
+    composer.text = "Important words"
+
+    let closed = await composer.close()
+    #expect(!closed)
+    #expect(composer.state == .editing)
+    #expect(model.composer(composer.id) === composer, "still reachable, to open again")
+    #expect(composer.failure?.contains("could not be saved") == true)
+    #expect(composer.text == "Important words")
+  }
+
+  @Test func quittingSavesEveryOpenWindowWithoutWaitingForTheDelay() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let first = try #require(model.composeNewMessage())
+    first.to = "bob@example.test"
+    await saved(first)
+    let second = try #require(model.composeNewMessage())
+    second.to = "carol@example.test"
+    await saved(second)
+    first.text = "Typed just before quitting"
+    second.subject = "Also just before"
+    #expect(first.hasUnsavedChanges && second.hasUnsavedChanges)
+    #expect(model.hasOpenComposers)
+
+    // The clock is not moved: only the quit saves them.
+    await model.saveAllComposers()
+    #expect(!first.hasUnsavedChanges && !second.hasUnsavedChanges)
+    await until {
+      let drafts = model.drafts[account] ?? []
+      return drafts.contains { $0.content.text == "Typed just before quitting" }
+        && drafts.contains { $0.content.subject == "Also just before" }
+    }
+    // The windows stay as they are.
+    #expect(first.state == .editing && second.state == .editing)
+  }
+
+  @Test func theFromAccountCannotChangeWhileFilesAreBeingAttached() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    let composer = try #require(model.composeNewMessage(from: first))
+    composer.to = "bob@example.test"
+    await saved(composer)
+    #expect(composer.canChangeAccount)
+
+    composer.attachmentsBeingAdded = 1
+    #expect(!composer.canChangeAccount)
+    await composer.changeAccount(to: second)
+    #expect(composer.accountID == first)
+    #expect(model.drafts[first]?.count == 1)
+
+    composer.attachmentsBeingAdded = 0
+    await composer.changeAccount(to: second)
+    #expect(composer.accountID == second)
+
+    // The store's refusal of a file of another account is said in words.
+    let text = OutgoingText.composeFailure(
+      OutgoingMailError.outgoingFileOfAnotherAccount(name: "a.txt"))
+    #expect(text.contains("“a.txt”"))
+    #expect(!text.contains("outgoingFileOfAnotherAccount"))
+  }
+
+  @Test func newMessageBeforeTheStoreIsOpenSaysSo() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let model = AppModel(environment: servers.environment(.directory(directory.url)))
+    #expect(model.composeNewMessage() == nil)
+    let failure = try #require(model.composeFailure)
+    #expect(!failure.contains("Add an account"))
+    #expect(failure.contains("not open"))
+  }
+
+  // MARK: Rules
+
+  @Test func theMessageMenuActsForTheMainWindowOnlyAndSendForAComposeWindow() {
+    #expect(AppCommand.live(in: .compose) == [.newMessage, .send])
+    #expect(AppCommand.live(in: .main) == Set(AppCommand.allCases).subtracting([.send]))
+    #expect(AppCommand.live(in: .none) == [.newMessage])
+    #expect(!AppCommand.delete.isLive(in: .compose), "⌘⌫ in a compose window deletes text")
+  }
+
+  @Test func aKnownHoldIsTheSentSettingsOne() {
+    let hold = SendingHold(
+      failure: SendFailure(reason: .authenticationRejected, message: "535 rejected"),
+      since: Date(timeIntervalSince1970: 0))
+    // Released in the settings: an entry's older copy of it does not bring the notice back.
+    #expect(OutboxModel.hold(settings: SentSettings(), entryHolds: [hold]) == nil)
+    #expect(OutboxModel.hold(settings: SentSettings(hold: hold), entryHolds: [nil]) == hold)
+    // Before the settings are read, the entries tell.
+    #expect(OutboxModel.hold(settings: nil, entryHolds: [nil, hold]) == hold)
   }
 }
