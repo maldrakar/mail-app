@@ -38,7 +38,8 @@ extension MailEngineComposeTests {
   /// A message the outbox returned to Alice as a draft, with the attachment "r.bin".
   static func returnedDraft(
     _ rig: Rig, _ engine: MailEngine,
-    server: OutgoingServerInfo? = FakeMailServer.defaultOutgoingInfo
+    server: OutgoingServerInfo? = FakeMailServer.defaultOutgoingInfo,
+    refusedWith refusal: SubmissionOutcome = refusal
   ) async throws -> Draft {
     rig.aliceServer.scriptSubmissionNext(refusal, server: server)
     let draft = try await engine.createDraft(
@@ -499,6 +500,48 @@ extension MailEngineComposeTests {
     #expect(back.content.text == "Come back.\n")
     #expect(back.attachments.map(\.name) == ["r.bin"])
     #expect(rig.outgoingFiles(of: rig.alice).isEmpty)
+  }
+
+  /// A returned message moved to another account keeps the reason it came back for when that
+  /// reason is about the message (an address refused for good, too large); a refusal of the old
+  /// account's server about the account (a sender refused, any other permanent refusal) no
+  /// longer applies, and the draft is no longer returned.
+  @Test func aMovedDraftKeepsOnlyAReturnReasonAboutTheMessage() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+    let cases: [(SubmissionOutcome, SendFailure.Reason?)] = [
+      (Self.refusal, .recipientRefused),
+      (
+        .notSent(
+          OutgoingFailure(
+            .tooLarge(limit: nil), serverText: "552 5.3.4 Message too big",
+            detail: "the server refused the message's size")),
+        .tooLarge
+      ),
+      (
+        .notSent(
+          OutgoingFailure(
+            .refused(temporary: false), serverText: "553 5.7.1 Sender address rejected",
+            detail: "the server refused the sender")),
+        nil
+      ),
+    ]
+    for (refusal, kept) in cases {
+      let returned = try await Self.returnedDraft(rig, engine, refusedWith: refusal)
+      #expect(returned.returned?.reason.reason == kept ?? .permanent)
+
+      let moved = try await engine.moveDraft(returned.id, to: rig.bob.id)
+
+      #expect(moved.accountID == rig.bob.id)
+      #expect(moved.returned?.reason.reason == kept, "\(refusal)")
+      #expect(moved.returned?.file == nil)
+      #expect(moved.content.text == "Come back.\n")
+      #expect(moved.attachments.map(\.name) == ["r.bin"])
+      #expect(try await engine.draft(returned.id) == moved)
+      try await engine.discardDraft(returned.id)
+    }
   }
 
   /// A returned message is shown as it holds it without changing the draft or storing

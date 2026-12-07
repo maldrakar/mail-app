@@ -315,9 +315,13 @@ extension MailEngine {
   }
 
   /// Moves a draft to another account (the user chose another From; 0011): it keeps its
-  /// identifier, recipients, subject, text and returned reason, and its attachments are copied
-  /// into the new account's files (each gets a new identifier; the old copies are deleted). A
-  /// returned message is restored first (``restoreReturnedMessage(_:)``). A reply or forward
+  /// identifier, recipients, subject and text, and its attachments are copied into the new
+  /// account's files (each gets a new identifier; the old copies are deleted). A returned
+  /// message is restored first (``restoreReturnedMessage(_:)``); it keeps the reason it came
+  /// back for when that is about the message (an address refused for good, too large, taken
+  /// back), and is no longer returned when it was the old account's server's answer about the
+  /// account or for now (a rejected password, a sender or other permanent refusal, a refusal
+  /// for now, the recipient limit), which the new account's server may not give. A reply or forward
   /// keeps its kind and thread headers but no longer points at its original, which is the old
   /// account's: the original is not marked answered once the reply is sent.
   ///
