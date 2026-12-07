@@ -18,6 +18,8 @@
       let model = AppModel(environment: environment)
       _model = State(initialValue: model)
       Self.removeOnQuit(environment.openedAttachmentsDirectory, of: model)
+      // The first model made, the one the scene's state keeps.
+      if MailAppDelegate.model == nil { MailAppDelegate.model = model }
     }
 
     /// The folders already set to be removed when the app quits.
@@ -64,6 +66,28 @@
 
     /// The main window's identifier.
     static let mainWindowID = "accounts"
+  }
+
+  /// The app's delegate (the entry point adopts it): before the app quits, it saves what was
+  /// typed in every open compose window, which would otherwise wait for the autosave delay.
+  @MainActor
+  public final class MailAppDelegate: NSObject, NSApplicationDelegate {
+    /// The scene's model.
+    static var model: AppModel?
+
+    override public init() {
+      super.init()
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply
+    {
+      guard let model = Self.model, model.hasOpenComposers else { return .terminateNow }
+      Task {
+        await model.saveAllComposers()
+        NSApplication.shared.reply(toApplicationShouldTerminate: true)
+      }
+      return .terminateLater
+    }
   }
 
   extension MailAppEnvironment {

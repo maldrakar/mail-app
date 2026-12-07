@@ -69,7 +69,7 @@ public final class ComposeModel: Identifiable {
   /// Why the last save failed, until one succeeds.
   public private(set) var saveFailure: String?
   /// How many attachments are being copied into the draft.
-  public private(set) var attachmentsBeingAdded = 0
+  public internal(set) var attachmentsBeingAdded = 0
   /// Whether the draft is being moved to another account.
   public private(set) var isChangingAccount = false
   /// What the engine said when it took the message, once it did.
@@ -148,6 +148,10 @@ public final class ComposeModel: Identifiable {
 
   /// Whether Send can be pressed now.
   public var canSend: Bool { isEditable && attachmentsBeingAdded == 0 }
+
+  /// Whether the From account can change now: not while files are being attached (they are
+  /// copied for the account the draft is in).
+  public var canChangeAccount: Bool { isEditable && attachmentsBeingAdded == 0 }
 
   /// Clears ``failure``.
   public func dismissFailure() { failure = nil }
@@ -248,9 +252,9 @@ public final class ComposeModel: Identifiable {
   // MARK: Changing the message
 
   /// Sends the message from another account: the draft is saved and moved there (0011), its
-  /// attachments copied.
+  /// attachments copied. Refused while ``canChangeAccount`` is false.
   public func changeAccount(to account: AccountID) async {
-    guard account != accountID, isEditable else { return }
+    guard account != accountID, canChangeAccount else { return }
     isChangingAccount = true
     defer { isChangingAccount = false }
     autosave?.cancel()
@@ -367,16 +371,31 @@ public final class ComposeModel: Identifiable {
   }
 
   /// Saves at once and closes the window; a new message with nothing written is not kept.
-  public func close() async {
+  /// When the save fails, nothing closes: the message stays open (and among the app model's
+  /// compose windows) with ``failure`` saying why, so that what was typed is not lost; returns
+  /// whether it closed.
+  @discardableResult
+  public func close() async -> Bool {
+    guard state != .finished else { return true }
+    autosave?.cancel()
+    await save()
+    if let saveFailure {
+      failure = "\(saveFailure) The message stays open so that nothing you wrote is lost."
+      return false
+    }
+    if let draftID, isEmpty {
+      try? await engine.discardDraft(draftID)
+    }
+    state = .finished
+    owner?.composerFinished(self)
+    return true
+  }
+
+  /// Saves what was typed at once, the window staying open (the app quits).
+  public func saveNow() async {
     guard state != .finished else { return }
     autosave?.cancel()
     await save()
-    if let draftID, isEmpty, saveFailure == nil {
-      try? await engine.discardDraft(draftID)
-    }
-    if let saveFailure { owner?.composeFailure = saveFailure }
-    state = .finished
-    owner?.composerFinished(self)
   }
 
   /// Discards the draft with its attachments and closes the window.

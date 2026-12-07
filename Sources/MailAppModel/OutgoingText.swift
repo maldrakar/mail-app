@@ -83,6 +83,17 @@ public enum OutgoingText {
       return "The account has no Sent mailbox: choose one in the account's settings first."
     case OutgoingMailError.sentCopyNotKept:
       return "The Sent copy is no longer kept on this Mac."
+    case OutgoingMailError.unsentMail(_, let count):
+      return count == 1
+        ? "The account has an unsent message in its Outbox."
+        : "The account has \(count) unsent messages in its Outbox."
+    case OutgoingMailError.draftAttachmentNotFound:
+      return "The attachment is no longer part of the draft."
+    case OutgoingMailError.endOfDataNotRefused:
+      return "The server's answer does not show that the message was refused."
+    case OutgoingMailError.outgoingFileOfAnotherAccount(let name):
+      return "“\(name)” belongs to the message's other account (it was being attached while the "
+        + "message moved). Try again."
     default:
       return AddAccountFailure(storing: error).message
     }
