@@ -44,6 +44,14 @@ What the sync core, the command-line client and the macOS app knowingly leave op
 - **A draft moved to another account loses its link to the original.** Choosing another account for a reply keeps its subject, quote and thread headers, but the original belongs to the first account: once the reply is sent, the original is not marked answered.
 - **A message taken back from the outbox is unreadable to an older build.** Its draft records the reason "taken back", which builds made before that reason existed do not know: such a build fails to list that account's drafts until the draft is sent or discarded.
 
+### Composing in the macOS app
+
+- **Compose windows are not reopened after a relaunch.** Their drafts are kept: each account's Drafts in the sidebar lists them, and opening one opens its window again.
+- **A change is saved 3 seconds after the last one.** The first change of a new message, Send, attaching a file and closing the window save at once; quitting the app less than 3 seconds after a change may lose that change.
+- **The app's Drafts are its own.** They are kept on this Mac only (0027), apart from the server's Drafts mailbox, which the sidebar shows as any other mailbox; a draft written in another mail program is not in the app's Drafts.
+- **The question about a message that may have been sent is asked in the main window.** With no main window open it waits; the outbox row keeps its choices meanwhile.
+- **Removing an account can discard more unsent mail than the question named.** The question names how many messages its outbox holds. A message queued for that account between the question and the answer (from another process, such as the command-line client) is discarded with them; when the question named none, the app asks again instead.
+
 ## Message bodies
 
 - **Five or more failing bodies delay the rest.** A background download run ends as failed after it has lost 5 sessions. Bodies that each break the session for reasons of their own therefore end the run when five or more of them come before the others in the queue, and the rest of the queue waits until those bodies are set aside. Meanwhile each run that downloads nothing makes the next one wait longer: 5 seconds, doubling up to 4 hours (less up to half of it, at random). A body downloaded, by the background download or on demand, resets that wait, and so does an explicit request (start, sync now, an update of the account); a header pass alone does not. A failure before a body's first byte counts against the body only with evidence that the connection works (at most once per pass when nothing else is downloaded), so setting such bodies aside can take several passes, each waiting for that backoff.

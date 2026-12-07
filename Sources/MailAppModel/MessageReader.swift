@@ -170,7 +170,7 @@ public final class MessageReader {
   }
 
   /// A size for people: "512 bytes", "12 KB", "3.4 MB" (decimal units, as Finder counts).
-  public static func byteCount(_ bytes: Int64) -> String {
+  public nonisolated static func byteCount(_ bytes: Int64) -> String {
     if bytes < 1_000 { return bytes == 1 ? "1 byte" : "\(bytes) bytes" }
     if bytes < 1_000_000 { return "\((bytes + 500) / 1_000) KB" }
     let tenths = (bytes + 50_000) / 100_000

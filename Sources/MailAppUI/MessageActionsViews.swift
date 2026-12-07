@@ -9,17 +9,30 @@
     @Entry var mailAppModel: AppModel?
   }
 
-  /// The Message menu: the actions on the selected messages, with the usual shortcuts (Mark as
-  /// Read or Unread ⇧⌘U, Flag or Unflag ⇧⌘L, Delete ⌘⌫).
+  /// The Message menu: replies to the message shown (Reply ⌘R, Reply All ⇧⌘R, Forward ⇧⌘F)
+  /// and the actions on the selected messages, with the usual shortcuts (Mark as Read or Unread
+  /// ⇧⌘U, Flag or Unflag ⇧⌘L, Delete ⌘⌫).
   struct MessageCommands: Commands {
     @FocusedValue(\.mailAppModel) private var model
 
     var body: some Commands {
       CommandMenu("Message") {
         if let model {
+          ResponseMenuItems(model: model, message: model.reader.messageID, shortcuts: true)
+          Divider()
           MessageActionsMenu(
             model: model, ids: model.messageList?.selectedIDs ?? [], shortcuts: true)
         } else {
+          Group {
+            Button("Reply", systemImage: "arrowshape.turn.up.left") {}
+              .keyboardShortcut("r", modifiers: .command)
+            Button("Reply All", systemImage: "arrowshape.turn.up.left.2") {}
+              .keyboardShortcut("r", modifiers: [.command, .shift])
+            Button("Forward", systemImage: "arrowshape.turn.up.right") {}
+              .keyboardShortcut("f", modifiers: [.command, .shift])
+          }
+          .disabled(true)
+          Divider()
           MessageActionsMenu.Placeholder()
         }
       }
@@ -116,12 +129,31 @@
   /// The actions on the selection, in the window's toolbar above the reading view.
   struct MessageToolbar: ToolbarContent {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some ToolbarContent {
       let ids = model.messageList?.selectedIDs ?? []
       let marksRead = model.readActionMarksRead(ids)
       let flags = model.flagActionFlags(ids)
       let ordered = model.messageList?.selectedMessages.map(\.id) ?? []
+      let shown = model.reader.messageID
+      ToolbarItemGroup {
+        Button("Reply", systemImage: "arrowshape.turn.up.left") {
+          Composing.reply(to: shown, all: false, in: model, with: openWindow)
+        }
+        .help("Reply to the sender (⌘R)")
+        .disabled(shown == nil)
+        Button("Reply All", systemImage: "arrowshape.turn.up.left.2") {
+          Composing.reply(to: shown, all: true, in: model, with: openWindow)
+        }
+        .help("Reply to everyone (⇧⌘R)")
+        .disabled(shown == nil)
+        Button("Forward", systemImage: "arrowshape.turn.up.right") {
+          Composing.forward(shown, in: model, with: openWindow)
+        }
+        .help("Forward with its attachments (⇧⌘F)")
+        .disabled(shown == nil)
+      }
       ToolbarItemGroup {
         Button(
           marksRead ? "Mark as Read" : "Mark as Unread",

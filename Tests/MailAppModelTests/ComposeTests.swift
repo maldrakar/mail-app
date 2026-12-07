@@ -1,0 +1,592 @@
+import Foundation
+import MailEngine
+import MailModel
+import MailProvider
+import MailProviderTestSupport
+import MailStore
+import MailSync
+import Testing
+
+@testable import MailAppModel
+
+/// Composing and sending in the app: compose windows backed by drafts saved as the user types
+/// (on a clock only the test moves) and restored after a relaunch, Send with what the engine
+/// refuses, messages that come back, the outbox and its question about a message that may have
+/// been sent, the outgoing server in the add-account form, and removing an account with unsent
+/// mail. On a store in a temporary data directory (drafts and outgoing messages are files next
+/// to the database) and fake servers; sync is not started unless a test says so, so that Send
+/// sends in the call, as in a process that does not sync.
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct ComposeTests {
+  private let servers = Servers()
+  private static let hosts = ["mail-a.example.test", "mail-b.example.test"]
+
+  /// A model with one account per host, each with its outgoing server (the same fake server)
+  /// set in the add-account form.
+  private struct Fixture {
+    let directory: TemporaryDirectory
+    let model: AppModel
+    let accounts: [Account]
+    let servers: [FakeMailServer]
+  }
+
+  private func fixture(
+    _ hosts: [String] = [hosts[0]], directory: TemporaryDirectory = TemporaryDirectory(),
+    setUp: (FakeMailServer) -> Void = { _ in }
+  ) async throws -> Fixture {
+    let model = AppModel(environment: servers.environment(.directory(directory.url)))
+    await model.open()
+    var accounts: [Account] = []
+    var added: [FakeMailServer] = []
+    for (index, host) in hosts.enumerated() {
+      let server = servers.add(host, password: "secret")
+      setUp(server)
+      added.append(server)
+      accounts.append(try await add(model, email: "alice\(index)@example.test", host: host))
+    }
+    return Fixture(directory: directory, model: model, accounts: accounts, servers: added)
+  }
+
+  /// Adds an account at `host` whose outgoing server is the same host, through the form.
+  private func add(_ model: AppModel, email: String, host: String) async throws -> Account {
+    let form = model.makeAddAccountForm()
+    form.emailAddress = email
+    form.host = host
+    form.password = "secret"
+    #expect(form.asksForOutgoingServer)
+    form.outgoing.host = host
+    await form.submit()
+    guard case .added(let account) = form.state else {
+      Issue.record("not added: \(form.state)")
+      throw CancellationError()
+    }
+    #expect(account.outgoing.host == host)
+    #expect(account.outgoing.port == 465)
+    return account
+  }
+
+  /// A file of `size` bytes in `directory`.
+  private func file(_ name: String, size: Int, in directory: TemporaryDirectory) throws -> URL {
+    let folder = directory.url.appendingPathComponent("files", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let url = folder.appendingPathComponent(name)
+    try Data((0..<size).map { UInt8(truncatingIfNeeded: $0) }).write(to: url)
+    return url
+  }
+
+  /// Returns once the window's changes are all saved.
+  private func saved(_ composer: ComposeModel) async {
+    await until { composer.draftID != nil && !composer.hasUnsavedChanges }
+  }
+
+  // MARK: Drafts
+
+  @Test func aChangeIsSavedAfterTheAutosaveDelayOnTheClock() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let composer = try #require(model.composeNewMessage())
+    #expect(composer.accountID == account)
+    #expect(model.composer(composer.id) === composer)
+
+    // The first change makes the draft at once.
+    composer.to = "bob@example.test"
+    await saved(composer)
+    await until { model.drafts[account]?.count == 1 }
+    #expect(model.drafts[account]?.first?.content.to.map(\.address) == ["bob@example.test"])
+
+    // Later changes wait for the delay after the last one.
+    composer.subject = "Plans"
+    composer.text = "Hello"
+    #expect(composer.hasUnsavedChanges)
+    await servers.clock.waitForSleepers(1)
+    #expect(composer.hasUnsavedChanges)
+    #expect(model.drafts[account]?.first?.content.text == "")
+    servers.clock.advance(by: .seconds(ComposeModel.autosaveDelay))
+    await until { model.drafts[account]?.first?.content.text == "Hello" }
+    #expect(model.drafts[account]?.first?.content.subject == "Plans")
+    await saved(composer)
+
+    // Closing saves at once, without waiting for the delay.
+    composer.text = "Hello again"
+    await composer.close()
+    #expect(composer.state == .finished)
+    #expect(model.composer(composer.id) == nil)
+    await until { model.drafts[account]?.first?.content.text == "Hello again" }
+  }
+
+  @Test func aDraftIsRestoredByAModelRebuiltOverTheSameStore() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let attachment = try file("notes.txt", size: 1_500, in: directory)
+    var draftID: DraftID?
+    var accountID: AccountID?
+    do {
+      let fixture = try await fixture(directory: directory)
+      let composer = try #require(fixture.model.composeNewMessage())
+      composer.to = "Bob <bob@example.test>, carol@example.test"
+      composer.cc = "\"Doe, Dan\" <dan@example.test>"
+      composer.subject = "Notes"
+      composer.text = "See the notes."
+      await composer.addAttachments([attachment])
+      #expect(composer.attachments.map(\.name) == ["notes.txt"])
+      #expect(ComposeModel.size(of: composer.attachments[0]) == "2 KB")
+      // The window closes with the app; nothing typed is lost.
+      await composer.close()
+      draftID = composer.draftID
+      accountID = fixture.accounts[0].id
+    }
+    // The user's file may go: the draft holds a copy.
+    try FileManager.default.removeItem(at: attachment)
+
+    let model = AppModel(environment: servers.environment(.directory(directory.url)))
+    await model.open()
+    let account = try #require(accountID)
+    await until { model.drafts[account]?.count == 1 }
+    let draft = try #require(model.drafts[account]?.first)
+    #expect(draft.id == draftID)
+    let composer = try #require(await model.openDraft(draft.id))
+    #expect(composer.accountID == account)
+    #expect(composer.to == "Bob <bob@example.test>, carol@example.test")
+    #expect(composer.cc == "\"Doe, Dan\" <dan@example.test>")
+    #expect(composer.subject == "Notes")
+    #expect(composer.text == "See the notes.")
+    #expect(composer.attachments.map(\.name) == ["notes.txt"])
+    #expect(composer.attachments.first?.file.size == 1_500)
+    #expect(!composer.hasUnsavedChanges)
+    // Opening it again brings the same window forward.
+    #expect(await model.openDraft(draft.id) === composer)
+  }
+
+  @Test func addressFieldsNameWhatIsNotAnAddressAndSendRefusesIt() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let composer = try #require(fixture.model.composeNewMessage())
+    composer.to = "bob@example.test; bob"
+    composer.cc = "carol, dan@"
+    #expect(composer.problem(for: .to) == "“bob” is not an email address.")
+    #expect(composer.problem(for: .cc) == "“carol” and “dan@” are not email addresses.")
+    #expect(composer.problem(for: .bcc) == nil)
+    await composer.send()
+    #expect(composer.state == .editing)
+    #expect(composer.failure?.contains("To: “bob” is not an email address.") == true)
+    #expect(fixture.servers[0].submissions.isEmpty)
+
+    // A message without any recipient is refused in the engine's words.
+    composer.to = ""
+    composer.cc = ""
+    await composer.send()
+    #expect(composer.state == .editing)
+    #expect(composer.failure == ComposeError.noRecipients.description)
+
+    let parsed = AddressText("\"Last, First\" <first@example.test>; a@example.test b@example.test")
+    #expect(parsed.invalid.isEmpty)
+    #expect(
+      parsed.addresses == [
+        EmailAddress(name: "Last, First", address: "first@example.test"),
+        EmailAddress(address: "a@example.test"), EmailAddress(address: "b@example.test"),
+      ])
+    #expect(
+      AddressText.text(parsed.addresses)
+        == "\"Last, First\" <first@example.test>, a@example.test, b@example.test")
+  }
+
+  // MARK: Sending
+
+  @Test func sendHandsTheMessageOverAndClosesTheWindow() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    composer.subject = "Hi"
+    composer.text = "Hello Bob"
+    await composer.send()
+    #expect(composer.state == .finished)
+    #expect(composer.outcome == .sent)
+    #expect(model.composer(composer.id) == nil)
+    #expect(fixture.servers[0].acceptedSubmissions.count == 1)
+    #expect(
+      fixture.servers[0].acceptedSubmissions.first?.envelope.recipients == ["bob@example.test"])
+    await until { model.drafts[account]?.isEmpty == true }
+    let outbox = try #require(model.outboxes[account])
+    await until { outbox.unsentCount == 0 }
+  }
+
+  @Test func sendIsRefusedOverTheServersKnownSizeLimitNamingIt() async throws {
+    let fixture = try await fixture { server in
+      server.setOutgoingInfo(
+        OutgoingServerInfo(
+          sizeLimit: 2_000, acceptsNonASCIIAddresses: true, accepts8BitContent: true))
+    }
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    composer.text = "The file."
+    await composer.addAttachments([try file("big.bin", size: 10_000, in: fixture.directory)])
+    await composer.send()
+    #expect(composer.state == .editing)
+    let failure = try #require(composer.failure)
+    #expect(failure.contains("more than the"))
+    #expect(failure.contains("(2000 bytes) the account's outgoing server accepts"))
+    #expect(fixture.servers[0].submissions.isEmpty)
+    // The draft stays, attachment and all.
+    #expect(model.composer(composer.id) === composer)
+    await until { model.drafts[fixture.accounts[0].id]?.first?.attachments.count == 1 }
+
+    // Without the attachment it goes.
+    let attachment = try #require(composer.attachments.first)
+    await composer.removeAttachment(attachment.id)
+    #expect(composer.attachments.isEmpty)
+    await composer.send()
+    #expect(composer.state == .finished)
+    #expect(fixture.servers[0].acceptedSubmissions.count == 1)
+  }
+
+  @Test func aRefusedMessageReopensAsADraftNamingTheRefusedAddress() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    fixture.servers[0].scriptSubmissionNext(
+      .notSent(
+        OutgoingFailure(
+          .recipientRefused(address: "nobody@example.test", temporary: false),
+          serverText: "550 5.1.1 no such user", detail: "the server refused a recipient")))
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test, nobody@example.test"
+    composer.subject = "Party"
+    composer.text = "Come along."
+    await composer.send()
+
+    // The window stays, with the message restored for editing and why it came back.
+    #expect(composer.state == .editing)
+    #expect(model.composer(composer.id) === composer)
+    let notice = try #require(composer.returnedNotice)
+    #expect(notice.contains("nobody@example.test"))
+    #expect(notice.contains("550 5.1.1 no such user"))
+    #expect(composer.to == "bob@example.test, nobody@example.test")
+    #expect(composer.subject == "Party")
+    #expect(composer.text.hasPrefix("Come along."))
+    #expect(!composer.hasUnsavedChanges)
+    let outbox = try #require(model.outboxes[account])
+    await until { outbox.returnedDrafts.count == 1 && outbox.unsentCount == 0 }
+
+    // Closed and opened again from the drafts, it still says why.
+    let draftID = try #require(composer.draftID)
+    await composer.close()
+    let reopened = try #require(await model.openDraft(draftID))
+    #expect(reopened.returnedNotice?.contains("nobody@example.test") == true)
+
+    // Corrected, it goes.
+    reopened.to = "bob@example.test"
+    await reopened.send()
+    #expect(reopened.state == .finished)
+    #expect(
+      fixture.servers[0].acceptedSubmissions.last?.envelope.recipients == ["bob@example.test"])
+    await until { outbox.returnedDrafts.isEmpty }
+  }
+
+  @Test func aMessageThatMayHaveBeenSentAsksToSendAgainOrMarkAsSent() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let server = fixture.servers[0]
+    server.scriptSubmissionNext(
+      .mayHaveBeenAccepted(
+        OutgoingFailure(.noAnswer(.connectionLost), detail: "the connection ended")))
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    composer.subject = "Invoice"
+    await composer.send()
+    // The engine has it: the window closes, and the outbox asks.
+    #expect(composer.state == .finished)
+    let outbox = try #require(model.outboxes[account])
+    await until { outbox.prompt != nil }
+    let prompt = try #require(outbox.prompt)
+    #expect(prompt.choices == [.sendAgain, .markAsSent, .discard])
+    #expect(prompt.choices.map(\.title) == ["Send Again", "Mark as Sent", "Discard"])
+    #expect(prompt.title.contains("Invoice"))
+    #expect(prompt.message.contains("It may have arrived."))
+    let item = try #require(outbox.items.first)
+    #expect(item.needsAnswer)
+    #expect(item.status == "May have been sent")
+    #expect(item.actions == [.sendAgain, .markAsSent, .discard])
+    #expect(outbox.unsentCount == 1)
+
+    // Put off, the question goes; the row keeps the choices.
+    outbox.postpone(prompt.id)
+    #expect(outbox.prompt == nil)
+    outbox.ask(about: prompt.id)
+    #expect(outbox.prompt?.id == prompt.id)
+
+    await outbox.perform(.markAsSent, on: prompt.id)
+    #expect(outbox.failure == nil)
+    await until { outbox.unsentCount == 0 }
+    #expect(outbox.prompt == nil)
+    #expect(server.submissions.count == 1, "marked as sent, not sent again")
+  }
+
+  @Test func oneAccountFailingDoesNotHoldTheOthersMessage() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    servers.setAnswering(false, at: Self.hosts[0])
+
+    let failing = try #require(model.composeNewMessage(from: first))
+    failing.to = "bob@example.test"
+    failing.subject = "From the first"
+    await failing.send()
+    // The engine has it: it waits in the first account's outbox with its error.
+    #expect(failing.state == .finished)
+    let firstOutbox = try #require(model.outboxes[first])
+    await until { firstOutbox.unsentCount == 1 && firstOutbox.items.first?.lastError != nil }
+    let item = try #require(firstOutbox.items.first)
+    #expect(item.subject == "From the first")
+    #expect(item.lastError?.contains("could not be reached") == true)
+    #expect(item.actions.contains(.returnToDrafts))
+
+    let sending = try #require(model.composeNewMessage(from: second))
+    sending.to = "carol@example.test"
+    sending.subject = "From the second"
+    await sending.send()
+    #expect(sending.outcome == .sent)
+    #expect(fixture.servers[1].acceptedSubmissions.count == 1)
+    await until { model.outboxes[second]?.unsentCount == 0 }
+    #expect(firstOutbox.unsentCount == 1)
+
+    // Taken back, the first one's message is a draft again, open for editing.
+    await firstOutbox.perform(.returnToDrafts, on: item.id)
+    #expect(firstOutbox.failure == nil)
+    await until { firstOutbox.unsentCount == 0 }
+    let reopened = try #require(model.composers.values.first { $0.subject == "From the first" })
+    #expect(reopened.accountID == first)
+    #expect(reopened.returnedNotice?.contains("taken back") == true)
+  }
+
+  @Test func changingTheFromAccountMovesTheDraftWithItsAttachments() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    let composer = try #require(model.composeNewMessage(from: first))
+    #expect(composer.accounts.map(\.id) == [first, second])
+    composer.to = "bob@example.test"
+    composer.subject = "Moving"
+    composer.text = "Typed before the move."
+    await composer.addAttachments([try file("a.txt", size: 300, in: fixture.directory)])
+    await until { model.drafts[first]?.first?.attachments.count == 1 }
+
+    await composer.changeAccount(to: second)
+    #expect(composer.failure == nil)
+    #expect(composer.accountID == second)
+    #expect(composer.account?.emailAddress == "alice1@example.test")
+    #expect(composer.attachments.map(\.name) == ["a.txt"])
+    await until { model.drafts[first]?.isEmpty == true && model.drafts[second]?.count == 1 }
+    let moved = try #require(model.drafts[second]?.first)
+    #expect(moved.id == composer.draftID)
+    #expect(moved.content.text == "Typed before the move.")
+
+    await composer.send()
+    #expect(composer.state == .finished)
+    #expect(fixture.servers[0].submissions.isEmpty)
+    let sent = try #require(fixture.servers[1].acceptedSubmissions.first)
+    #expect(sent.envelope.sender == "alice1@example.test")
+  }
+
+  // MARK: Replies and forwards
+
+  @Test func replyAndForwardStartFromTheOriginalOrOpenNothing() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let host = Self.hosts[0]
+    let fixture = try await fixture(directory: directory) { server in
+      for (subject, age) in [("Recent", 1.0), ("Old", 400.0)] {
+        let body = Data(
+          "From: Carol <carol@example.test>\r\nTo: alice0@example.test\r\nSubject: \(subject)\r\n\r\nText of \(subject).\r\n"
+            .utf8)
+        server.append(
+          MessageHeader(
+            uid: 1, subject: subject,
+            from: [EmailAddress(name: "Carol", address: "carol@example.test")],
+            to: [EmailAddress(address: "alice0@example.test")],
+            receivedDate: servers.clock.now.addingTimeInterval(-age * 86_400),
+            size: Int64(body.count)),
+          body: body, to: "INBOX")
+      }
+    }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    await model.startSync()
+    await until { (model.syncStatus.accounts[account]?.bodies.completedRuns ?? 0) >= 1 }
+    await until { model.mailboxes[account]?.first?.totalCount == 2 }
+    await model.stopSync()
+    let inbox = try #require(model.mailboxes[account]?.first)
+    model.selectMailbox(inbox.id)
+    let list = try #require(model.messageList)
+    await until { !list.isLoading && list.messages.count == 2 }
+    let recent = try #require(list.messages.first { $0.header.subject == "Recent" }).id
+    let old = try #require(list.messages.first { $0.header.subject == "Old" }).id
+
+    let reply = try #require(await model.composeReply(to: recent, all: false))
+    #expect(reply.kind == .reply)
+    #expect(reply.title == "Re: Recent")
+    #expect(reply.to == "Carol <carol@example.test>")
+    #expect(reply.text.contains("> Text of Recent."))
+    #expect(reply.draftID != nil)
+    #expect(model.composeFailure == nil)
+
+    // The old message's body is on the server only, which cannot be reached: nothing opens.
+    servers.setAnswering(false, at: host)
+    let before = model.composers.count
+    #expect(await model.composeForward(of: old) == nil)
+    #expect(model.composers.count == before)
+    let failure = try #require(model.composeFailure)
+    #expect(failure.contains("could not be opened"))
+    await until { model.drafts[account]?.count == 1 }
+  }
+
+  // MARK: The outgoing server and accounts
+
+  @Test func theAddAccountFormChecksTheOutgoingServerAndShowsARejectedPassword() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let host = Self.hosts[0]
+    servers.add(host, password: "secret")
+    servers.setOutgoingPassword("smtp-secret", at: host)
+    let model = AppModel(environment: servers.environment(.directory(directory.url)))
+    await model.open()
+
+    let form = model.makeAddAccountForm()
+    form.emailAddress = "alice@example.test"
+    form.host = host
+    form.password = "secret"
+    #expect(form.asksForOutgoingServer)
+    #expect(!form.checksOutgoingServer, "without a preset it may be left for later")
+    form.outgoing.host = host
+    form.outgoing.security = .startTLS
+    #expect(form.outgoing.port == 587)
+    form.outgoing.usesSeparatePassword = true
+    #expect(form.problems == [.outgoing(.passwordMissing)])
+    form.outgoing.password = "wrong"
+    await form.submit()
+
+    // The account is added; its outgoing server is not, and the form says why as it says it
+    // for the incoming one.
+    guard case .outgoingFailed(let account, let failure) = form.state else {
+      Issue.record("not refused: \(form.state)")
+      return
+    }
+    #expect(failure == .passwordRejected(server: "\(host):587", hint: nil))
+    #expect(failure.message.contains("\(host):587"))
+    #expect(model.accounts.map(\.id) == [account.id])
+    #expect(model.accounts.first?.outgoing.host == "")
+    #expect(servers.credentials.outgoingSecrets[account.id] == nil)
+    #expect(form.addedWithoutOutgoingServer == account)
+
+    // Submitting again checks the outgoing server only.
+    form.outgoing.password = "smtp-secret"
+    await form.submit()
+    guard case .added(let added) = form.state else {
+      Issue.record("not added: \(form.state)")
+      return
+    }
+    #expect(added.id == account.id)
+    #expect(model.accounts.count == 1)
+    #expect(model.accounts.first?.outgoing.host == host)
+    #expect(model.accounts.first?.outgoing.port == 587)
+    #expect(servers.credentials.outgoingSecrets[account.id] == .password("smtp-secret"))
+    #expect(form.outgoing.password.isEmpty)
+
+    // The account's settings change it later the same way.
+    let settings = model.makeOutgoingServerForm(for: try #require(model.accounts.first))
+    #expect(settings.fields.host == host)
+    #expect(settings.fields.port == 587)
+    settings.passwordChoice = .sameAsIncoming
+    await settings.submit()
+    #expect(settings.state == .failed(.passwordRejected(server: "\(host):587", hint: nil)))
+    #expect(servers.credentials.outgoingSecrets[account.id] == .password("smtp-secret"))
+    servers.setOutgoingPassword("secret", at: host)
+    await settings.submit()
+    #expect(settings.state == .saved)
+    #expect(servers.credentials.outgoingSecrets[account.id] == nil)
+
+    // A preset's outgoing server is used as it is, unless set by hand.
+    let preset = model.makeAddAccountForm()
+    preset.emailAddress = "someone@gmail.com"
+    #expect(!preset.asksForOutgoingServer)
+    preset.setsOutgoingServer = true
+    #expect(preset.asksForOutgoingServer)
+    #expect(preset.checksOutgoingServer)
+  }
+
+  @Test func theSentSettingsAreChosenPerAccount() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let outbox = try #require(model.outboxes[fixture.accounts[0].id])
+    let other = try #require(model.outboxes[fixture.accounts[1].id])
+    await until { outbox.settings != nil && outbox.effectiveCopyMode == .append }
+    #expect(outbox.settings?.copyMode == nil)
+    #expect(!outbox.serverMarksSentMailbox)
+
+    await outbox.setCopyMode(SentCopyMode.none)
+    #expect(outbox.failure == nil)
+    await until { outbox.effectiveCopyMode == SentCopyMode.none }
+    #expect(outbox.settings?.copyMode == SentCopyMode.none)
+    #expect(OutboxModel.title(of: outbox.settings?.copyMode) == "Don’t keep a copy")
+    await until { other.settings != nil }
+    #expect(other.settings?.copyMode == nil, "the other account keeps its own")
+
+    await outbox.setCopyMode(nil)
+    await until { outbox.settings?.copyMode == nil && outbox.effectiveCopyMode == .append }
+    #expect(OutboxModel.title(of: nil) == "Provider’s default")
+  }
+
+  @Test func removingAnAccountWithUnsentMailAsksFirstNamingTheCount() async throws {
+    let fixture = try await fixture(Self.hosts)
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let (first, second) = (fixture.accounts[0].id, fixture.accounts[1].id)
+    servers.setAnswering(false, at: Self.hosts[0])
+    let composer = try #require(model.composeNewMessage(from: first))
+    composer.to = "bob@example.test"
+    await composer.send()
+    let outbox = try #require(model.outboxes[first])
+    await until { outbox.unsentCount == 1 }
+
+    await model.requestRemoval(of: first)
+    let prompt = try #require(model.accountPrompt)
+    #expect(prompt.unsentCount == 1)
+    #expect(prompt.message.contains("1 unsent message"))
+    #expect(prompt.confirmTitle == "Discard Unsent Mail and Remove")
+    // Nothing is removed before the answer; dismissed, nothing is.
+    #expect(model.accounts.map(\.id) == [first, second])
+    model.cancelAccountPrompt()
+    #expect(model.accounts.map(\.id) == [first, second])
+    #expect(model.outboxes[first]?.unsentCount == 1)
+
+    await model.requestRemoval(of: first)
+    await model.confirmAccountRemoval()
+    #expect(model.accountFailure == nil)
+    #expect(model.accountPrompt == nil)
+    #expect(model.accounts.map(\.id) == [second])
+    #expect(model.outboxes[first] == nil)
+    #expect(model.drafts[first] == nil)
+
+    // Without unsent mail, the question says nothing of it.
+    await model.requestRemoval(of: second)
+    let plain = try #require(model.accountPrompt)
+    #expect(plain.unsentCount == 0)
+    #expect(!plain.message.contains("unsent"))
+    #expect(plain.confirmTitle == "Remove Account")
+    await model.confirmAccountRemoval()
+    #expect(model.accounts.isEmpty)
+  }
+}
