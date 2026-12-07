@@ -44,8 +44,10 @@ def relay(tls, upstream):
     except (OSError, ssl.SSLError):
         pass
     finally:
-        try:  # send close_notify so clients see a clean TLS shutdown
-            tls.settimeout(1)
+        # Send close_notify so clients see a clean TLS shutdown, without waiting for theirs:
+        # on a non-blocking socket unwrap() sends ours, then raises SSLWantReadError at once.
+        try:
+            tls.settimeout(0)
             tls.unwrap()
         except (OSError, ssl.SSLError, ValueError):
             pass

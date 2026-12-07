@@ -8,6 +8,9 @@
     /// The model of the focused main window, for the menu commands. Only the main window
     /// publishes it: the commands on its selection must never act from a compose window.
     @Entry var mailAppModel: AppModel?
+    /// Whether the focused main window shows a sheet, dialog or alert, whose fields take the
+    /// keys: the commands on its selection are then not live (``AppCommand``).
+    @Entry var mainWindowHasSheet: Bool?
     /// The message of the focused compose window, for Send.
     @Entry var composer: ComposeModel?
   }
@@ -16,13 +19,17 @@
   /// ⇧⌘R, Forward ⇧⌘F) and the actions on the selected messages, with the usual shortcuts
   /// (Mark as Read or Unread ⇧⌘U, Flag or Unflag ⇧⌘L, Delete ⌘⌫). In a compose window: Send
   /// (⇧⌘D), the others disabled and without their keys (``AppCommand``), so that ⌘⌫ there
-  /// deletes text, not the message shown in the main window.
+  /// deletes text, not the message shown in the main window; the same while the main window
+  /// shows a sheet, dialog or alert.
   struct MessageCommands: Commands {
     @FocusedValue(\.mailAppModel) private var model
+    @FocusedValue(\.mainWindowHasSheet) private var mainWindowHasSheet
     @FocusedValue(\.composer) private var composer
 
     private var window: AppCommand.Window {
-      if composer != nil { .compose } else if model != nil { .main } else { .none }
+      .focused(
+        composing: composer != nil, mainWindow: model != nil,
+        sheetOverMain: mainWindowHasSheet == true)
     }
 
     var body: some Commands {

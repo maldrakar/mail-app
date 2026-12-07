@@ -53,12 +53,29 @@ extension AppModel {
   /// The compose window with this identifier, while it is open.
   public func composer(_ id: UUID) -> ComposeModel? { composers[id] }
 
+  /// Why File > New Message cannot open a compose window now, or `nil` when it can: the store
+  /// is not open (yet, or it failed to open: a draft is saved from the first change, so nothing
+  /// could be kept), or there is no account to send from.
+  public var newMessageUnavailableReason: String? {
+    switch storeState {
+    case .closed, .opening:
+      "The mail store is not open yet, so no message can be written."
+    case .failed:
+      "The mail store could not be opened, so no message can be written until it opens."
+    case .open:
+      accounts.isEmpty ? "Add an account before writing a message." : nil
+    }
+  }
+
   /// Opens a compose window for a new message from `account` (by default
-  /// ``defaultSendingAccount``); `nil` without an account.
+  /// ``defaultSendingAccount``); `nil` without an account, or while the store is not open
+  /// (``composeFailure`` then says why, as ``newMessageUnavailableReason`` does).
   @discardableResult
   public func composeNewMessage(from account: AccountID? = nil) -> ComposeModel? {
     guard let engine, storeState == .open else {
-      composeFailure = "The mail store is not open yet, so no message can be written."
+      composeFailure =
+        newMessageUnavailableReason
+        ?? "The mail store is not open yet, so no message can be written."
       return nil
     }
     guard let account = account ?? defaultSendingAccount else {
@@ -125,10 +142,59 @@ extension AppModel {
     return composer
   }
 
+  /// How long quitting waits, on the app's clock, for the open compose windows' saves.
+  public static let quitSaveLimit: TimeInterval = 10
+
   /// Saves what was typed in every open compose window at once, without waiting for the
-  /// autosave delay; for the app's termination, which waits for it.
-  public func saveAllComposers() async {
-    for composer in composers.values { await composer.saveNow() }
+  /// autosave delay, and tells whether the app may quit; for the app's termination, which
+  /// waits for it.
+  ///
+  /// The app may not quit when a save failed, or when the saves did not all end within
+  /// ``quitSaveLimit`` on the app's clock (a save that never returns would otherwise keep the
+  /// app from quitting at all): what was typed since the last save would be lost. Each window
+  /// concerned stays open and says why in ``ComposeModel/failure``; a save still running goes
+  /// on, and quitting again tries again.
+  public func saveComposersBeforeQuitting() async -> Bool {
+    let open = Array(composers.values)
+    guard !open.isEmpty else { return true }
+    let clock = environment.clock
+    let deadline = clock.now.addingTimeInterval(Self.quitSaveLimit)
+    // Saved in time (`true`) or not (`false`): whichever comes first.
+    let (outcomes, outcome) = AsyncStream<Bool>.makeStream()
+    // All at once, and not cancelled when time is up: a save still running goes on.
+    let saves = open.map { composer in Task { await composer.saveNow() } }
+    Task {
+      for save in saves { _ = await save.value }
+      outcome.yield(true)
+    }
+    let timer = Task {
+      do {
+        try await clock.sleep(until: deadline)
+      } catch {
+        return
+      }
+      outcome.yield(false)
+    }
+    var savedInTime = false
+    for await value in outcomes {
+      savedInTime = value
+      break
+    }
+    timer.cancel()
+
+    var mayQuit = savedInTime
+    for composer in open where composer.state != .finished {
+      if let saveFailure = composer.saveFailure {
+        composer.quitRefused(
+          "\(saveFailure) The app did not quit, so that nothing you wrote is lost.")
+        mayQuit = false
+      } else if !savedInTime, composer.hasUnsavedChanges {
+        composer.quitRefused(
+          "The draft was still being saved after \(Int(Self.quitSaveLimit)) seconds, so the "
+            + "app did not quit. Quit again once it is saved, or copy what you wrote.")
+      }
+    }
+    return mayQuit
   }
 
   /// Whether a compose window is open.

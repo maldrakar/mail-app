@@ -89,6 +89,10 @@ public final class TimeoutWatcher {
   }
 
   /// Replaces the watch with `watch`, which starts now (the start counts as activity).
+  ///
+  /// An inactivity timeout runs only while a read is outstanding: begun before the first
+  /// ``readRequested()`` (or while reading is paused, ``readingPaused()``), the watch is not
+  /// timed for inactivity until the next ``readRequested()``. Its deadline, if any, runs anyway.
   public func begin(_ watch: Watch) {
     self.watch = watch
     watchStarted = clock.now()

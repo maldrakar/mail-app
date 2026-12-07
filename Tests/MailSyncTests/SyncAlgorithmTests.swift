@@ -7,6 +7,11 @@ import Testing
 
 @testable import MailSync
 
+// Every suite here has a one-minute time limit. It is a hang guard, not a measure of these
+// tests: they run on a manual clock. Swift Testing counts it from the test's start, including
+// the time spent waiting for a thread, so it also measures the load of the whole run; that is
+// why the Linux CI job runs one test target per process.
+
 /// One pass at a time (`syncOnce`), against the fake server: what the store holds afterwards
 /// and which calls the server received.
 @Suite(.timeLimit(.minutes(1)))

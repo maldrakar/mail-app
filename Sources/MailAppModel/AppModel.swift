@@ -24,8 +24,9 @@ import Observation
 /// are sent once the other process lets go.
 ///
 /// ## The user's actions
-/// Marking, flagging, moving and deleting (0020) change the store at once, so the list shows
-/// them at once, and are sent by sync (see `AppModel+Actions.swift`). Opening a message in the
+/// Marking, flagging, moving and deleting (0020) change the store at once (the list shows the
+/// change once the store's observation hands it over), and are sent by sync (see
+/// `AppModel+Actions.swift`). Opening a message in the
 /// reading view marks it read.
 @MainActor
 @Observable

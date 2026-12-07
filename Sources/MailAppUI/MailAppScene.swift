@@ -70,6 +70,8 @@
 
   /// The app's delegate (the entry point adopts it): before the app quits, it saves what was
   /// typed in every open compose window, which would otherwise wait for the autosave delay.
+  /// When a save fails or takes too long, the app does not quit, and the window concerned says
+  /// why (``MailAppModel/AppModel/saveComposersBeforeQuitting()``).
   @MainActor
   public final class MailAppDelegate: NSObject, NSApplicationDelegate {
     /// The scene's model.
@@ -83,8 +85,8 @@
     {
       guard let model = Self.model, model.hasOpenComposers else { return .terminateNow }
       Task {
-        await model.saveAllComposers()
-        NSApplication.shared.reply(toApplicationShouldTerminate: true)
+        let mayQuit = await model.saveComposersBeforeQuitting()
+        NSApplication.shared.reply(toApplicationShouldTerminate: mayQuit)
       }
       return .terminateLater
     }
