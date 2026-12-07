@@ -218,6 +218,23 @@ private final class Harness {
     try harness.finish()
   }
 
+  /// A completed read is activity even when it brought no bytes the tracker counts (a TLS
+  /// record without application data, say): the silence starts again from it.
+  @Test func aCompletedReadWithoutBytesCountsAsActivity() throws {
+    let harness = Harness()
+    harness.watcher.begin(harness.inactivity(30, "silence"))
+    harness.watcher.readRequested()
+    harness.advance(by: 20)
+    harness.watcher.readCompleted()
+    harness.advance(by: 29)
+    harness.watcher.check()
+    #expect(harness.expired == [], "the silence restarted at 20 seconds")
+    harness.advance(by: 1)
+    #expect(harness.expired == ["silence"])
+    #expect(harness.elapsed == 50)
+    try harness.finish()
+  }
+
   /// A second request while a read is outstanding does not restart the silence.
   @Test func aRepeatedReadRequestDoesNotPostponeTheTimeout() throws {
     let harness = Harness()
