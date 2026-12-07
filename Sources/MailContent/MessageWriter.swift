@@ -74,8 +74,10 @@ public struct MessageWriter: Sendable {
   }
 
   /// Writes `message` to a new file at `url` (created owner-only; an existing file is an
-  /// error, never overwritten), flushed to disk with the folder that holds it, so that the file
-  /// is there after a crash once this returns. On any failure the file is removed.
+  /// error, never overwritten), flushed to disk once this returns. The folder that holds it is
+  /// flushed too, so that the file's name is there after a crash, but only as a best effort: a
+  /// folder that cannot be opened or flushed is not an error. On any failure the file is
+  /// removed.
   /// Message-ID and boundaries come from the system's random source.
   public func write(_ message: OutgoingMessage, toFile url: URL) throws -> WrittenMessage {
     var random = SystemRandomNumberGenerator()
@@ -462,12 +464,17 @@ struct PreparedMessage {
       let file = try AttachmentFile(url, index: index)
       defer { file.close() }
       var piece = [UInt8](repeating: 0, count: Base64Writer.bytesPerPiece)
+      // Bytes read from the file and not encoded yet.
+      var readAhead = 0
       while true {
         let count = try piece.withUnsafeMutableBytes { try file.fill($0) }
         measure.largestFileRead = max(measure.largestFileRead, count)
         measure.fileBytesRead += Int64(count)
+        readAhead += count
+        measure.largestReadAhead = max(measure.largestReadAhead, readAhead)
         if count == 0 { break }
         try piece.withUnsafeBytes { try emit(UnsafeRawBufferPointer(rebasing: $0[0..<count])) }
+        readAhead -= count
         if count < piece.count { break }
       }
     }
@@ -477,8 +484,12 @@ struct PreparedMessage {
 /// How a message's attachments were read and encoded: what tests assert to show that an
 /// attachment is never held whole in memory.
 struct WriteMeasure {
-  /// The most bytes one read from an attachment's file gave.
+  /// The most bytes one read from an attachment's file gave (one fill of the read buffer,
+  /// which may take several reads of the system).
   var largestFileRead = 0
+  /// The most bytes read from an attachment's file and not encoded yet, at any time: what
+  /// the encoder holds ahead, however the reads add up.
+  var largestReadAhead = 0
   /// The bytes read from attachments' files in all.
   var fileBytesRead: Int64 = 0
   /// The most bytes encoded at once.
