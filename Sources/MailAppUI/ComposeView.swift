@@ -46,6 +46,8 @@
   }
 
   /// File > New Message (⌘N) and New Viewer Window (⌥⌘N), in place of the new-window item.
+  /// New Message is disabled while it cannot work; the main window says why with the store's
+  /// failure, or with the accounts (``MailAppModel/AppModel/newMessageUnavailableReason``).
   struct ComposeCommands: Commands {
     let model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -54,7 +56,8 @@
       CommandGroup(replacing: .newItem) {
         Button("New Message") { Composing.newMessage(in: model, with: openWindow) }
           .keyboardShortcut("n", modifiers: .command)
-          .disabled(model.accounts.isEmpty)
+          .disabled(model.newMessageUnavailableReason != nil)
+          .help(model.newMessageUnavailableReason ?? "")
         Button("New Viewer Window") { openWindow(id: MailAppScene.mainWindowID) }
           .keyboardShortcut("n", modifiers: [.command, .option])
       }

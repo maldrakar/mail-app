@@ -391,11 +391,19 @@ public final class ComposeModel: Identifiable {
     return true
   }
 
-  /// Saves what was typed at once, the window staying open (the app quits).
-  public func saveNow() async {
-    guard state != .finished else { return }
+  /// Saves what was typed at once, the window staying open (the app quits); returns whether
+  /// the save succeeded (a failure is in ``saveFailure``).
+  @discardableResult
+  public func saveNow() async -> Bool {
+    guard state != .finished else { return true }
     autosave?.cancel()
     await save()
+    return saveFailure == nil
+  }
+
+  /// The app did not quit because of this window's draft: ``failure`` says why.
+  func quitRefused(_ reason: String) {
+    failure = reason
   }
 
   /// Discards the draft with its attachments and closes the window.

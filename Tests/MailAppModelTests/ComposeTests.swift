@@ -33,9 +33,12 @@ struct ComposeTests {
 
   private func fixture(
     _ hosts: [String] = [hosts[0]], directory: TemporaryDirectory = TemporaryDirectory(),
-    setUp: (FakeMailServer) -> Void = { _ in }
+    setUp: (FakeMailServer) -> Void = { _ in },
+    configure: (inout MailAppEnvironment) -> Void = { _ in }
   ) async throws -> Fixture {
-    let model = AppModel(environment: servers.environment(.directory(directory.url)))
+    var environment = servers.environment(.directory(directory.url))
+    configure(&environment)
+    let model = AppModel(environment: environment)
     await model.open()
     var accounts: [Account] = []
     var added: [FakeMailServer] = []
@@ -670,8 +673,9 @@ struct ComposeTests {
     #expect(model.hasOpenComposers)
 
     // The clock is not moved: only the quit saves them.
-    await model.saveAllComposers()
+    #expect(await model.saveComposersBeforeQuitting())
     #expect(!first.hasUnsavedChanges && !second.hasUnsavedChanges)
+    #expect(first.failure == nil && second.failure == nil)
     await until {
       let drafts = model.drafts[account] ?? []
       return drafts.contains { $0.content.text == "Typed just before quitting" }
@@ -679,6 +683,75 @@ struct ComposeTests {
     }
     // The windows stay as they are.
     #expect(first.state == .editing && second.state == .editing)
+  }
+
+  @Test func aSaveThatFailsWhenQuittingKeepsTheAppOpenAndSaysWhyInItsWindow() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let failing = try #require(model.composeNewMessage())
+    failing.to = "bob@example.test"
+    await saved(failing)
+    let other = try #require(model.composeNewMessage())
+    other.to = "carol@example.test"
+    await saved(other)
+    // The first window's draft goes away behind its back, so its next save fails.
+    let engine = try #require(model.engine)
+    try await engine.discardDraft(try #require(failing.draftID))
+    failing.text = "Typed just before quitting"
+    other.text = "Saved all the same"
+
+    #expect(await model.saveComposersBeforeQuitting() == false)
+    let failure = try #require(failing.failure)
+    #expect(failure.contains("could not be saved"))
+    #expect(failure.contains("did not quit"))
+    #expect(failing.state == .editing)
+    #expect(failing.text == "Typed just before quitting")
+    #expect(model.composer(failing.id) === failing)
+    // The other window was saved, and says nothing.
+    #expect(other.failure == nil)
+    #expect(!other.hasUnsavedChanges)
+    await until {
+      model.drafts[account]?.contains { $0.content.text == "Saved all the same" } == true
+    }
+  }
+
+  /// The save is held by another connection's write transaction: it does not return until the
+  /// test ends that transaction. The time limit runs on the manual clock.
+  @Test func aSaveThatDoesNotEndWhenQuittingKeepsTheAppOpenAfterTheLimit() async throws {
+    let fixture = try await fixture(configure: { $0.busyTimeout = 600 })
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+    composer.text = "Typed just before quitting"
+    let file = fixture.directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+    let holder = try await WriteHolder(file)
+
+    let clock = servers.clock
+    let limit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let quitting = Task { await model.saveComposersBeforeQuitting() }
+    // The quit's time limit is asleep on the clock (the autosave was cancelled by the quit).
+    while !clock.sleeperDeadlines.contains(limit) { await Task.yield() }
+    #expect(composer.failure == nil)
+    clock.advance(to: limit)
+    #expect(await quitting.value == false)
+    let failure = try #require(composer.failure)
+    #expect(failure.contains("still being saved after \(Int(AppModel.quitSaveLimit)) seconds"))
+    #expect(failure.contains("did not quit"))
+    #expect(composer.state == .editing)
+    #expect(model.composer(composer.id) === composer)
+
+    // The save goes on, and ends once the other connection lets go.
+    await holder.release()
+    await saved(composer)
+    await until {
+      model.drafts[account]?.first?.content.text == "Typed just before quitting"
+    }
+    #expect(await model.saveComposersBeforeQuitting())
   }
 
   @Test func theFromAccountCannotChangeWhileFilesAreBeingAttached() async throws {
@@ -716,6 +789,33 @@ struct ComposeTests {
     let failure = try #require(model.composeFailure)
     #expect(!failure.contains("Add an account"))
     #expect(failure.contains("not open"))
+    #expect(model.newMessageUnavailableReason == failure)
+  }
+
+  /// The New Message command is disabled with this reason, which the window shows with the
+  /// store's failure.
+  @Test func newMessageWhenTheStoreFailedToOpenSaysSo() async throws {
+    let model = AppModel(
+      environment: servers.environment(.unavailable(reason: "the app is not running sandboxed")))
+    await model.open()
+    guard case .failed = model.storeState else {
+      Issue.record("unexpected state \(model.storeState)")
+      return
+    }
+    let reason = try #require(model.newMessageUnavailableReason)
+    #expect(reason.contains("could not be opened"))
+    #expect(model.composeNewMessage() == nil)
+    #expect(model.composeFailure == reason)
+  }
+
+  @Test func newMessageIsAvailableOnceTheStoreIsOpenWithAnAccount() async throws {
+    let directory = TemporaryDirectory()
+    defer { directory.remove() }
+    let model = AppModel(environment: servers.environment(.directory(directory.url)))
+    await model.open()
+    #expect(model.newMessageUnavailableReason?.contains("Add an account") == true)
+    let fixture = try await fixture(directory: directory)
+    #expect(fixture.model.newMessageUnavailableReason == nil)
   }
 
   // MARK: Rules
@@ -725,6 +825,42 @@ struct ComposeTests {
     #expect(AppCommand.live(in: .main) == Set(AppCommand.allCases).subtracting([.send]))
     #expect(AppCommand.live(in: .none) == [.newMessage])
     #expect(!AppCommand.delete.isLive(in: .compose), "⌘⌫ in a compose window deletes text")
+  }
+
+  /// A sheet over the main window (adding an account, its settings, a question) takes the
+  /// keys: ⌘⌫ in its text field deletes text, not the selected message.
+  @Test func theMessageMenuDoesNotActForTheMainWindowWhileASheetIsUp() {
+    #expect(AppCommand.live(in: .mainWithSheet) == [.newMessage])
+    #expect(!AppCommand.delete.isLive(in: .mainWithSheet))
+    typealias Window = AppCommand.Window
+    #expect(Window.focused(composing: false, mainWindow: true, sheetOverMain: false) == .main)
+    #expect(
+      Window.focused(composing: false, mainWindow: true, sheetOverMain: true) == .mainWithSheet)
+    #expect(Window.focused(composing: true, mainWindow: true, sheetOverMain: true) == .compose)
+    #expect(Window.focused(composing: false, mainWindow: false, sheetOverMain: true) == .none)
+  }
+
+  @Test func theModelsQuestionsAndFailuresCoverTheMainWindow() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    #expect(!model.presentsOverMainWindow)
+    // The removal of an account asks first.
+    await model.requestRemoval(of: fixture.accounts[0].id)
+    #expect(model.accountPrompt != nil)
+    #expect(model.presentsOverMainWindow)
+    model.cancelAccountPrompt()
+    #expect(!model.presentsOverMainWindow)
+    model.composeFailure = "The message could not be opened."
+    #expect(model.presentsOverMainWindow)
+    model.dismissComposeFailure()
+    model.actionFailure = "The action was not done."
+    #expect(model.presentsOverMainWindow)
+    model.dismissActionFailure()
+    model.accountFailure = "The account could not be removed."
+    #expect(model.presentsOverMainWindow)
+    model.dismissAccountFailure()
+    #expect(!model.presentsOverMainWindow)
   }
 
   @Test func aKnownHoldIsTheSentSettingsOne() {
