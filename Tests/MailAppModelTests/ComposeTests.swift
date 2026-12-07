@@ -356,6 +356,65 @@ struct ComposeTests {
     #expect(server.submissions.count == 1, "marked as sent, not sent again")
   }
 
+  /// Send puts the message in the outbox, then fails before it ends (here, another process held
+  /// the data directory's lock, and once it let go the lock file could not be used): the draft
+  /// is gone with the queueing, so the window does not go back to editing it, and never says it
+  /// was sent or deleted elsewhere or offers to keep a copy (which could send it twice). It says
+  /// that the message is in the outbox and why sending stopped, saves nothing, and closes
+  /// without asking; quitting is not held up by it.
+  @Test func aSendThatFailsOnceTheMessageIsQueuedSaysItIsInTheOutbox() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let engine = try #require(model.engine)
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+
+    // Another process holds the lock: Send queues the message, then waits for the lock.
+    let directory = fixture.directory.url
+    let lock = try DataDirectoryLock(directory: directory)
+    let sending = Task { await composer.send() }
+    await servers.clock.waitForSleepers(1)
+    #expect(try await engine.outbox(of: account).count == 1)
+    lock.release()
+    let lockFile = directory.appendingPathComponent(DataDirectoryLock.fileName)
+    try FileManager.default.removeItem(at: lockFile)
+    try FileManager.default.createDirectory(at: lockFile, withIntermediateDirectories: false)
+    servers.clock.advance(by: .seconds(1))
+    await sending.value
+
+    #expect(composer.state == .queued)
+    let notice = try #require(composer.queuedNotice)
+    #expect(notice.hasPrefix("This message was put in the Outbox, then sending it stopped: "))
+    #expect(notice.hasSuffix("It is in the Outbox, which sends it or says why it waits."))
+    guard case .inOutbox(let entry) = composer.outcome else {
+      Issue.record("not in the outbox: \(String(describing: composer.outcome))")
+      return
+    }
+    #expect(entry.state == .queued)
+    #expect(!composer.isEditable && !composer.canSend)
+    #expect(composer.failure == nil)
+
+    // Nothing more is saved: the draft is not found gone, and no copy is offered.
+    composer.text = "Typed after Send"
+    #expect(await composer.saveNow())
+    await composer.keepAsNewDraft()
+    #expect(!composer.draftGone)
+    #expect(composer.draftGoneNotice == nil)
+    #expect(composer.saveFailure == nil)
+    #expect(try await engine.drafts(of: account).isEmpty)
+    #expect(try await engine.outbox(of: account).map(\.id) == [entry.id])
+    #expect(fixture.servers[0].submissions.isEmpty)
+    #expect(await model.saveComposersBeforeQuitting())
+
+    #expect(await composer.close())
+    #expect(composer.state == .finished)
+    #expect(model.composer(composer.id) == nil)
+    #expect(try await engine.drafts(of: account).isEmpty)
+  }
+
   @Test func oneAccountFailingDoesNotHoldTheOthersMessage() async throws {
     let fixture = try await fixture(Self.hosts)
     defer { fixture.directory.remove() }

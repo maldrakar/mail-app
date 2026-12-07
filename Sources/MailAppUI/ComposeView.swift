@@ -182,8 +182,9 @@
       .onDisappear {
         // The window closed: keep the draft (a new message with nothing in it is not kept).
         // While it is being sent, sending goes on.
-        // When the draft cannot be saved, the window opens again with the reason.
-        guard composer.state == .editing else { return }
+        // When the draft cannot be saved, the window opens again with the reason. A window
+        // whose message is in the outbox closes without saving.
+        guard composer.state == .editing || composer.state == .queued else { return }
         let composer = composer
         let openWindow = openWindow
         Task {
@@ -258,6 +259,13 @@
         if let notice = composer.returnedNotice {
           Label(notice, systemImage: "arrow.uturn.backward.circle")
             .foregroundStyle(.orange)
+        }
+        if let queued = composer.queuedNotice {
+          VStack(alignment: .leading, spacing: 4) {
+            Label(queued, systemImage: "tray.and.arrow.up")
+              .foregroundStyle(.orange)
+            Button("Close") { Task { await composer.close() } }
+          }
         }
         if let gone = composer.draftGoneNotice {
           VStack(alignment: .leading, spacing: 4) {
