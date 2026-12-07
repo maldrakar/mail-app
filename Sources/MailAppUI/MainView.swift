@@ -140,7 +140,9 @@
           Label("The Mail Store Could Not Be Opened", systemImage: "exclamationmark.triangle")
         } description: {
           // Why File > New Message is disabled meanwhile.
-          Text([message, model.newMessageUnavailableReason].compactMap(\.self).joined(separator: "\n\n"))
+          Text(
+            [message, model.newMessageUnavailableReason].compactMap(\.self)
+              .joined(separator: "\n\n"))
         } actions: {
           Button("Try Again") { Task { await model.open() } }
         }
