@@ -28,6 +28,9 @@ public final class MailDatabase: Sendable {
   /// Called by ``queueOutgoing(_:file:sentCopyFile:of:replacing:expecting:at:)`` before its
   /// transaction begins: a test changes the draft there, as another caller could. For tests.
   let queueTestHook = Mutex<(@Sendable () async throws -> Void)?>(nil)
+  /// Called with the database region an observation of the store tracks, when it starts and
+  /// whenever it changes. For tests.
+  let observedRegionTestHook = Mutex<(@Sendable (DatabaseRegion) -> Void)?>(nil)
   /// The outbox entries this process recorded as sent (identifiers are never reused).
   let entriesSentHere = Mutex<Set<Int64>>([])
   /// The outbox entries this process returned as drafts, with the draft each became.
@@ -308,7 +311,8 @@ public final class MailDatabase: Sendable {
   ///
   /// Only the newest unread value is kept: a consumer that falls behind, for example during a
   /// long sync, receives the current state when it next reads instead of a replay of every
-  /// intermediate one. Duplicate values are not emitted.
+  /// intermediate one. Duplicate values are not emitted. Every table `fetch` reads must have a
+  /// rowid (see ``Schema``).
   func observe<Value: Equatable & Sendable>(
     scheduling scheduler: some ValueObservationScheduler,
     _ fetch: @escaping @Sendable (Database) throws -> Value
@@ -316,6 +320,9 @@ public final class MailDatabase: Sendable {
     ValueObservation
       .tracking(fetch)
       .removeDuplicates()
+      .handleEvents(willTrackRegion: { [self] region in
+        observedRegionTestHook.withLock { $0 }?(region)
+      })
       .values(in: writer, scheduling: scheduler, bufferingPolicy: .bufferingNewest(1))
   }
 
