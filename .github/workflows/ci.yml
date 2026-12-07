@@ -170,5 +170,28 @@ jobs:
       - name: Build
         run: swift build
 
+      # One test target at a time, each in a process of its own, as `swift test` runs them on
+      # macOS. On Linux SwiftPM links every target's tests into one executable, and Swift Testing
+      # starts all of them at once on a pool as wide as the runner's 4 cores: each test then
+      # takes about as long as the whole run, so with every test added anywhere the long
+      # simulations (MailSync's manual-clock days, interruption points) came nearer their time
+      # limit, and passed it. Per target, a test shares the pool with its own target's tests
+      # only. The targets come from the test list, so a new one is never left out.
       - name: Test
-        run: swift test
+        shell: bash
+        run: |
+          swift build --build-tests
+          targets=$(swift test list --skip-build | sed -n 's/^\([A-Za-z0-9_]*\)\..*/\1/p' | sort -u)
+          if [ -z "$targets" ]; then
+            echo "error: swift test list found no test targets" >&2
+            exit 1
+          fi
+          failed=()
+          for target in $targets; do
+            echo "==> $target"
+            swift test --skip-build --filter "^$target\." || failed+=("$target")
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "error: tests failed in ${failed[*]}" >&2
+            exit 1
+          fi
