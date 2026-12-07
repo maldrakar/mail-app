@@ -246,6 +246,29 @@ struct ComposeCommandTests {
     #expect(try await rig.outboxMessages(alice).isEmpty)
   }
 
+  /// A message left for another process while its account's sending is held: no sync sends it
+  /// until the user acts, and the line says so and how, rather than that a sync will.
+  @Test func aMessageLeftForAnotherProcessWhileItsAccountIsHeldSaysWhatToDo() async throws {
+    let rig = try await SendingRig()
+    rig.alice.scriptSubmissionNext(.notSent(SendingRig.rejected))
+    #expect(await rig.send().status == 2)
+    let lock = try DataDirectoryLock(directory: rig.harness.dataDirectory)
+    let running = Task {
+      await rig.run(["send", "--from", alice, "--to", bob, "--subject", "Two"], stdin: "x\n")
+    }
+    await rig.harness.clock.waitForSleepers(1)
+    rig.harness.clock.advance(by: .seconds(3))
+    let result = await running.value
+    lock.release()
+
+    #expect(result.status == 0, "\(result.errors)")
+    #expect(result.output.contains("not sent: another"), "\(result.output)")
+    #expect(result.output.contains("sending from this account waits for you"))
+    #expect(result.output.contains("outbox retry --account alice@example.test"))
+    #expect(!result.output.contains("A sync that is running sends it"))
+    #expect(rig.alice.submissions.count == 1)
+  }
+
   @Test func recipientsAreReadStrictlyAndEachNamedOneGetsTheMessage() async throws {
     let rig = try await SendingRig()
     let refused = await rig.run(
@@ -646,6 +669,32 @@ struct ComposeCommandTests {
     #expect(missing.status == 1)
     #expect(try errorCode(missing) == "notFound")
     #expect(try await rig.drafts(bob).isEmpty)
+  }
+
+  /// A reply or forward is sent from the account that holds the original (0026): `--from`,
+  /// even naming that account, is a usage error that says so, and nothing is recorded or sent.
+  @Test(arguments: [
+    ["reply"], ["reply", "--all"], ["forward", "--to", "carol@example.test"],
+  ])
+  func aReplyOrForwardTakesNoOtherAccount(command: [String]) async throws {
+    let rig = try await SendingRig()
+    let id = try await rig.messageID(alice)
+    for from in [bob, alice] {
+      let result = await rig.run(command + [id, "--from", from, "--json"], stdin: "Hi.\n")
+      #expect(result.status == 64, "\(result.output)\(result.errors)")
+      #expect(try errorCode(result) == "usage")
+      #expect(
+        result.errors.contains("is sent from the account that holds the original message"),
+        "\(result.errors)")
+    }
+    let human = await rig.run(command + [id, "--from", bob], stdin: "Hi.\n")
+    #expect(human.status == 64)
+    #expect(human.errors.contains("--from cannot be given"), "\(human.errors)")
+    #expect(rig.alice.submissions.isEmpty && rig.bob.submissions.isEmpty)
+    for email in [alice, bob] {
+      #expect(try await rig.drafts(email).isEmpty)
+      #expect(try await rig.outboxMessages(email).isEmpty)
+    }
   }
 
   @Test func anUnknownMessageIsNotFound() async throws {

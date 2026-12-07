@@ -280,9 +280,11 @@ public actor MailEngine {
   /// (0011). Once only: a message or an action recorded after this look is left to the next
   /// process that sends. A message waiting for its retry time or one that may have been sent, a
   /// queue the last send left as it was, and an account that waits for the user (a rejected
-  /// password), are not touched. Cancelling the call ends
-  /// these sends (what they did not send stays queued) and still stops. Nothing is sent by an
-  /// engine that was not started while another process may hold the lock.
+  /// password), are not touched. Cancelling the call ends these sends and still stops: an
+  /// action, or a message not tried yet, stays queued; a message whose submission was cut short
+  /// stays as being sent until the next process that sends settles it (sent again or, once its
+  /// end of data was marked, as one that may have been sent, for the user). Nothing is sent by
+  /// an engine that was not started while another process may hold the lock.
   public func stop(sendingLeftActions: Bool) async {
     await lifecycle.run {
       let mayLook = sendingLeftActions && (syncLock != nil || lockedDirectory == nil)

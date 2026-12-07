@@ -138,9 +138,10 @@ struct SyncCommand: RunnableCommand {
       return result
     }
     // Returns once every account has stopped; every batch already written is consistent. After
-    // one pass, each account first sends the actions another process recorded during it and
-    // left to this one (it holds the data directory's lock); SIGINT or SIGTERM cuts that short,
-    // and the sync then ends as interrupted (what was not sent stays queued).
+    // one pass, each account first sends the actions and messages another process recorded
+    // during it and left to this one (it holds the data directory's lock); SIGINT or SIGTERM
+    // cuts that short, and the sync then ends as interrupted (what was not tried stays queued;
+    // a message cut short mid-send is settled by the next run).
     var lastLookInterrupted = false
     if case .finished = outcome {
       do {
