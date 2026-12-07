@@ -57,9 +57,9 @@ public final class AppModel {
   }
 
   /// Where opening the store stands.
-  public private(set) var storeState = StoreState.closed
+  public internal(set) var storeState = StoreState.closed
   /// The stored accounts, in the order they were added.
-  public private(set) var accounts: [Account] = []
+  public internal(set) var accounts: [Account] = []
   /// Where sync stands for the app as a whole.
   public private(set) var syncState = SyncState.notStarted
   /// Each account's mailboxes, for the sidebar, once read. An account's mailboxes appear with
@@ -82,6 +82,19 @@ public final class AppModel {
   /// mailbox is gone), every account's, oldest first, each once, until dismissed
   /// (``dismissUndoneActions(_:)``).
   public internal(set) var undoneActions: [UndoneActionItem] = []
+  /// Each account's drafts, the last saved first, messages that came back unsent among them.
+  public internal(set) var drafts: [AccountID: [Draft]] = [:]
+  /// Each account's outbox, kept Sent copies and Sent settings.
+  public internal(set) var outboxes: [AccountID: OutboxModel] = [:]
+  /// The open compose windows, by their identifier.
+  public internal(set) var composers: [UUID: ComposeModel] = [:]
+  /// Why a compose window could not be opened, or why closing one could not save its draft,
+  /// until ``dismissComposeFailure()``.
+  public internal(set) var composeFailure: String?
+  /// The question the removal of an account waits for (``requestRemoval(of:)``).
+  public internal(set) var accountPrompt: AccountPrompt?
+  /// Why the last change of an account's settings or its removal failed, until dismissed.
+  public internal(set) var accountFailure: String?
   /// How many actions have not ended yet. For tests.
   var actionsUnderWay = 0
 
@@ -92,8 +105,8 @@ public final class AppModel {
   /// How many messages a page of a message list holds. Tests make it small.
   @ObservationIgnored var messagePageSize = MessageList.defaultPageSize
 
-  @ObservationIgnored private let environment: MailAppEnvironment
-  @ObservationIgnored private var engine: MailEngine?
+  @ObservationIgnored let environment: MailAppEnvironment
+  @ObservationIgnored private(set) var engine: MailEngine?
   @ObservationIgnored private var opening: Task<MailEngine, any Error>?
   /// The sign-ins whose add is under way, from before the stored accounts are read until the
   /// add ends: a second add of the same sign-in is refused while the first runs.
@@ -117,6 +130,8 @@ public final class AppModel {
   @ObservationIgnored var dismissedUndone: Set<UndoneActionID> = []
   /// The messages a delete under way is carrying out; another delete leaves them to it.
   @ObservationIgnored var messagesBeingDeleted: Set<MessageID> = []
+  /// Hand each account's drafts over to ``drafts``, one task per account.
+  @ObservationIgnored var draftTasks: [AccountID: Task<Void, Never>] = [:]
 
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
@@ -129,6 +144,9 @@ public final class AppModel {
     busyRetry?.cancel()
     for task in mailboxTasks.values { task.cancel() }
     for task in undoneTasks.values { task.cancel() }
+    for task in draftTasks.values { task.cancel() }
+    for outbox in outboxes.values { outbox.stop() }
+    for composer in composers.values { composer.stopAutosave() }
     messageList?.close()
     reader.show(nil)
   }
@@ -298,7 +316,7 @@ public final class AppModel {
   }
 
   /// The engine on the opened store, opening it first when needed.
-  private func openedEngine() async throws -> MailEngine {
+  func openedEngine() async throws -> MailEngine {
     if let engine { return engine }
     let task: Task<MailEngine, any Error>
     if let opening {
@@ -352,6 +370,7 @@ public final class AppModel {
     storeState = .open
     observeMailboxes(of: stored, in: engine.database)
     observeUndoneActions(of: stored, in: engine)
+    observeOutgoingMail(of: stored, in: engine)
   }
 
   /// Follows the report of undone actions of each of `accounts` not followed yet.
@@ -425,6 +444,31 @@ public final class AppModel {
   private func mailboxesFailed(of account: AccountID, _ error: any Error) {
     mailboxTasks[account] = nil
     storeState = .failed(AddAccountFailure(storing: error).message)
+  }
+
+  /// Stops following a removed account and lets go of what was shown of it, then reads the
+  /// accounts again.
+  func forgetAccount(_ id: AccountID) async {
+    if messageList?.mailbox.accountID == id { selectMailbox(nil) }
+    for tasks in [mailboxTasks, undoneTasks, draftTasks] { tasks[id]?.cancel() }
+    mailboxTasks[id] = nil
+    undoneTasks[id] = nil
+    draftTasks[id] = nil
+    outboxes[id]?.stop()
+    outboxes[id] = nil
+    mailboxes[id] = nil
+    drafts[id] = nil
+    undoneByAccount[id] = nil
+    rebuildUndoneActions()
+    for composer in composers.values where composer.accountID == id {
+      composer.accountRemoved()
+      composers[composer.id] = nil
+    }
+    do {
+      try await Task { try await self.reloadAccounts() }.value
+    } catch {
+      storeState = .failed(AddAccountFailure(storing: error).message)
+    }
   }
 
   /// Adds `account` with `secret` after checking that it signs in, as the command-line

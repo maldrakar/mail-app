@@ -75,7 +75,11 @@
         VStack(alignment: .leading, spacing: 10) {
           HeaderView(message: message)
             // The message's own area keeps the web view's menu (copy and speech only).
-            .contextMenu { MessageActionsMenu(model: model, ids: [message.id]) }
+            .contextMenu {
+              ResponseMenuItems(model: model, message: message.id)
+              Divider()
+              MessageActionsMenu(model: model, ids: [message.id])
+            }
           RemoteImagesNotice(reader: reader, message: message)
           if let failure = reader.settingFailure {
             Text(failure).font(.callout).foregroundStyle(.red).lineLimit(3)

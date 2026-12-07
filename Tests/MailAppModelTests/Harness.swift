@@ -17,6 +17,8 @@ final class Servers: Sendable {
   private struct Entry {
     var server: FakeMailServer
     var password: String
+    /// The password its outgoing server accepts; the incoming one when `nil`.
+    var outgoingPassword: String?
     var answers = true
   }
 
@@ -40,6 +42,12 @@ final class Servers: Sendable {
     entries.withLock { $0[host]?.password = password }
   }
 
+  /// Makes the outgoing server at `host` accept `password` only (the incoming one keeps its
+  /// own).
+  func setOutgoingPassword(_ password: String, at host: String) {
+    entries.withLock { $0[host]?.outgoingPassword = password }
+  }
+
   /// Makes the server at `host` answer (`true`) or not, as when this Mac goes offline: while
   /// it does not, every sign-in there fails as one that reaches no server.
   func setAnswering(_ answering: Bool, at host: String) {
@@ -54,8 +62,8 @@ final class Servers: Sendable {
     var environment = MailAppEnvironment(store: store, credentialStore: credentials) {
       [self] account, credentials in
       CheckingProvider(
-        host: account.incoming.host, servers: self, accountID: account.id,
-        credentials: credentials, gate: signIns)
+        host: account.incoming.host, outgoingHost: account.outgoing.host, servers: self,
+        accountID: account.id, credentials: credentials, gate: signIns)
     }
     environment.clock = clock
     environment.syncPolicy = SyncPolicy(batchSize: 10)
@@ -71,28 +79,79 @@ final class Servers: Sendable {
       entries[host].flatMap { $0.answers ? ($0.server, $0.password) : nil }
     }
   }
+
+  /// The server at `host` and the password its outgoing server accepts; `nil` while none
+  /// answers there.
+  fileprivate func outgoingEntry(_ host: String) -> (server: FakeMailServer, password: String)? {
+    entries.withLock { entries in
+      entries[host].flatMap {
+        $0.answers ? ($0.server, $0.outgoingPassword ?? $0.password) : nil
+      }
+    }
+  }
+
+  /// The server at `host`, answering or not.
+  fileprivate func server(_ host: String) -> FakeMailServer? {
+    entries.withLock { $0[host]?.server }
+  }
 }
 
 /// A provider that signs in with the account's secret from its credential store, as the IMAP
 /// provider does, and is refused unless it is the server's password. Without a server, nothing
-/// answers at that host.
+/// answers at that host. Its outgoing server is the fake server at the outgoing host, which
+/// takes the separate outgoing secret when one is stored, else the account's.
 struct CheckingProvider: MailProvider {
-  var filesSentMessagesItself: Bool { false }
+  var filesSentMessagesItself: Bool {
+    servers.server(outgoingHost).map { FakeMailProvider(server: $0).filesSentMessagesItself }
+      ?? false
+  }
 
   func submit(
     _ message: OutgoingMessageFile, envelope: SubmissionEnvelope,
     beforeCommitting: @Sendable () async throws -> Void
   ) async -> SubmissionResult {
-    let failure = OutgoingFailure(
-      .notConfigured, detail: "this test provider has no outgoing server")
-    return SubmissionResult(outcome: .notSent(failure), server: nil)
+    do throws(OutgoingFailure) {
+      let server = try await signedInOutgoing()
+      return await FakeMailProvider(server: server).submit(
+        message, envelope: envelope, beforeCommitting: beforeCommitting)
+    } catch {
+      return SubmissionResult(outcome: .notSent(error), server: nil)
+    }
   }
 
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
-    throw OutgoingFailure(.notConfigured, detail: "this test provider has no outgoing server")
+    let server = try await signedInOutgoing()
+    return try await FakeMailProvider(server: server).checkOutgoingServer()
+  }
+
+  /// The outgoing server, once it accepted the secret the account sends with.
+  private func signedInOutgoing() async throws(OutgoingFailure) -> FakeMailServer {
+    guard !outgoingHost.isEmpty else {
+      throw OutgoingFailure(.notConfigured, detail: "no outgoing server is set")
+    }
+    guard let (server, password) = servers.outgoingEntry(outgoingHost) else {
+      throw OutgoingFailure(.noAnswer(.connectFailed), detail: "no server answers at this name")
+    }
+    let secret: AccountSecret?
+    do {
+      if let separate = try await credentials.separateOutgoingSecret(for: accountID) {
+        secret = separate
+      } else {
+        secret = try await credentials.secret(for: accountID)
+      }
+    } catch {
+      throw OutgoingFailure(.credentialUnavailable, detail: "\(error)")
+    }
+    guard secret == .password(password) || secret == .appPassword(password) else {
+      throw OutgoingFailure(
+        .authenticationRejected, serverText: "535 authentication failed",
+        detail: "the server rejected the credentials")
+    }
+    return server
   }
 
   let host: String
+  let outgoingHost: String
   let servers: Servers
   let accountID: AccountID
   let credentials: any CredentialStore

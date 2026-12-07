@@ -1,0 +1,428 @@
+import Foundation
+import MailEngine
+import MailModel
+import MailSync
+import Observation
+
+/// One compose window: the recipients, subject, text and attachments of a message being
+/// written, the account it is sent from, and Send.
+///
+/// ## Drafts
+/// The message is a draft (0027) from its first change on: the first change saves it at once,
+/// later ones ``autosaveDelay`` after the last change (on the app's clock, so tests move time
+/// themselves), and closing the window or pressing Send saves at once. Nothing typed is lost
+/// when the window closes: ``close()`` saves before it returns. Saves run one at a time, in
+/// order. A draft holds whatever was typed, an address or not (0027); Send refuses what is not
+/// an address, naming it per field (``problem(for:)``).
+///
+/// ## Sending
+/// ``send()`` checks the addresses, saves, and hands the draft to the engine. A draft saved
+/// meanwhile (in another window or process) is retried after saving again. Once the engine has
+/// the message (in the outbox, or sent), ``state`` is ``State/finished`` and the window closes;
+/// the draft is gone. What the engine refuses (no recipient, a message over the server's size
+/// limit, an attachment that cannot be read) is shown in ``failure`` in the engine's words. A
+/// message the server refused at once comes back as a draft: it is restored for editing and
+/// ``returnedNotice`` says why, naming a refused address.
+@MainActor
+@Observable
+public final class ComposeModel: Identifiable {
+  /// Where the window stands.
+  public enum State: Hashable, Sendable {
+    /// Being written.
+    case editing
+    /// Send was pressed and the engine has not answered yet.
+    case sending
+    /// The engine has the message (in the outbox or sent), or the window was closed or the draft
+    /// discarded: the window closes.
+    case finished
+  }
+
+  /// How long after the last change a draft is saved.
+  public static let autosaveDelay: TimeInterval = 3
+
+  /// Identifies the window.
+  public let id = UUID()
+  /// The account the message is sent from (``changeAccount(to:)``).
+  public private(set) var accountID: AccountID
+  /// The To field as typed.
+  public var to = "" { didSet { edited() } }
+  /// The Cc field as typed.
+  public var cc = "" { didSet { edited() } }
+  /// The Bcc field as typed.
+  public var bcc = "" { didSet { edited() } }
+  /// The subject.
+  public var subject = "" { didSet { edited() } }
+  /// The plain text.
+  public var text = "" { didSet { edited() } }
+  /// The attachments, as the draft holds them.
+  public private(set) var attachments: [DraftAttachment] = []
+  /// What the message is: new, a reply, a forward.
+  public private(set) var kind = DraftKind.new
+  /// The draft behind the window, once saved.
+  public private(set) var draftID: DraftID?
+  /// Why the message came back unsent, when it did.
+  public private(set) var returned: ReturnedMessage?
+  /// Where the window stands.
+  public private(set) var state = State.editing
+  /// Why the last Send, attachment or change of account failed, until the next one.
+  public private(set) var failure: String?
+  /// Why the last save failed, until one succeeds.
+  public private(set) var saveFailure: String?
+  /// How many attachments are being copied into the draft.
+  public internal(set) var attachmentsBeingAdded = 0
+  /// Whether the draft is being moved to another account.
+  public private(set) var isChangingAccount = false
+  /// What the engine said when it took the message, once it did.
+  public private(set) var outcome: SendOutcome?
+
+  /// Counts the changes; ``savedRevision`` is the last one saved.
+  private(set) var revision = 0
+  private(set) var savedRevision = 0
+
+  @ObservationIgnored private let engine: MailEngine
+  @ObservationIgnored private let clock: any SyncClock
+  @ObservationIgnored private weak var owner: AppModel?
+  /// While fields are set from a draft, they are not changes.
+  @ObservationIgnored private var loading = false
+  @ObservationIgnored private var autosave: Task<Void, Never>?
+  @ObservationIgnored private var saving: Task<Void, Never>?
+
+  init(account: AccountID, engine: MailEngine, clock: any SyncClock, owner: AppModel) {
+    accountID = account
+    self.engine = engine
+    self.clock = clock
+    self.owner = owner
+  }
+
+  isolated deinit {
+    autosave?.cancel()
+  }
+
+  // MARK: What the window shows
+
+  /// Whether a change is not saved yet.
+  public var hasUnsavedChanges: Bool { revision != savedRevision }
+
+  /// The window's title: the subject, or what the message is.
+  public var title: String {
+    let trimmed = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty { return trimmed }
+    return switch kind {
+    case .new: "New Message"
+    case .reply, .replyAll: "Reply"
+    case .forward: "Forward"
+    }
+  }
+
+  /// The accounts the message can be sent from.
+  public var accounts: [Account] { owner?.accounts ?? [] }
+
+  /// The account the message is sent from, when it is stored.
+  public var account: Account? { accounts.first(where: { $0.id == accountID }) }
+
+  /// What is wrong with an address field, or `nil`.
+  public func problem(for field: AddressField) -> String? {
+    AddressText(self.text(of: field)).problem
+  }
+
+  /// What a field holds as typed.
+  public func text(of field: AddressField) -> String {
+    switch field {
+    case .to: to
+    case .cc: cc
+    case .bcc: bcc
+    }
+  }
+
+  /// Why the message came back unsent, in sentences naming a refused address or the size
+  /// limit; `nil` for a message that did not come back.
+  public var returnedNotice: String? { returned.map(OutgoingText.returnedNotice) }
+
+  /// An attachment's size as the window shows it ("1.2 MB").
+  public static func size(of attachment: DraftAttachment) -> String {
+    MessageReader.byteCount(attachment.file.size)
+  }
+
+  /// Whether the window takes changes and Send now.
+  public var isEditable: Bool { state == .editing && !isChangingAccount }
+
+  /// Whether Send can be pressed now.
+  public var canSend: Bool { isEditable && attachmentsBeingAdded == 0 }
+
+  /// Whether the From account can change now: not while files are being attached (they are
+  /// copied for the account the draft is in).
+  public var canChangeAccount: Bool { isEditable && attachmentsBeingAdded == 0 }
+
+  /// Clears ``failure``.
+  public func dismissFailure() { failure = nil }
+
+  // MARK: Saving
+
+  /// Shows `draft` in the window: its fields, attachments and why it came back.
+  func load(_ draft: Draft) {
+    loading = true
+    defer { loading = false }
+    draftID = draft.id
+    accountID = draft.accountID
+    kind = draft.content.kind
+    to = AddressText.text(draft.content.to)
+    cc = AddressText.text(draft.content.cc)
+    bcc = AddressText.text(draft.content.bcc)
+    subject = draft.content.subject ?? ""
+    text = draft.content.text
+    attachments = draft.attachments
+    returned = draft.returned
+    savedRevision = revision
+  }
+
+  private func edited() {
+    guard !loading else { return }
+    revision += 1
+    guard state == .editing else { return }
+    if draftID == nil, saving == nil {
+      // The first change makes the draft at once.
+      Task { await self.save() }
+    } else {
+      scheduleAutosave()
+    }
+  }
+
+  private func scheduleAutosave() {
+    autosave?.cancel()
+    let clock = clock
+    let deadline = clock.now.addingTimeInterval(Self.autosaveDelay)
+    autosave = Task { [weak self] in
+      do {
+        try await clock.sleep(until: deadline)
+      } catch {
+        return
+      }
+      await self?.save()
+    }
+  }
+
+  /// Saves the changes not saved yet; with `creating`, makes the draft even when nothing was
+  /// typed (an attachment needs one). Saves run one at a time, in the order they were asked
+  /// for.
+  func save(creating: Bool = false) async {
+    let previous = saving
+    let task = Task {
+      await previous?.value
+      await self.performSave(creating: creating)
+    }
+    saving = task
+    await task.value
+    if saving == task { saving = nil }
+  }
+
+  private func performSave(creating: Bool) async {
+    guard revision != savedRevision || (creating && draftID == nil) else { return }
+    let snapshot = revision
+    let fields = (
+      to: AddressText(to).addresses, cc: AddressText(cc).addresses,
+      bcc: AddressText(bcc).addresses,
+      subject: subject.isEmpty ? nil : subject, text: text
+    )
+    do {
+      if let draftID {
+        try await engine.updateDraft(
+          draftID, to: fields.to, cc: fields.cc, bcc: fields.bcc, subject: fields.subject,
+          text: fields.text)
+      } else {
+        let draft = try await engine.createDraft(
+          for: accountID, to: fields.to, cc: fields.cc, bcc: fields.bcc,
+          subject: fields.subject, text: fields.text)
+        draftID = draft.id
+      }
+      savedRevision = max(savedRevision, snapshot)
+      saveFailure = nil
+    } catch {
+      saveFailure = "The draft could not be saved. \(OutgoingText.composeFailure(error))"
+    }
+  }
+
+  /// Whether the window holds nothing the user wrote or attached.
+  private var isEmpty: Bool {
+    kind == .new && attachments.isEmpty
+      && [to, cc, bcc, subject, text].allSatisfy {
+        $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }
+  }
+
+  // MARK: Changing the message
+
+  /// Sends the message from another account: the draft is saved and moved there (0011), its
+  /// attachments copied. Refused while ``canChangeAccount`` is false.
+  public func changeAccount(to account: AccountID) async {
+    guard account != accountID, canChangeAccount else { return }
+    isChangingAccount = true
+    defer { isChangingAccount = false }
+    autosave?.cancel()
+    await save()
+    guard let draftID else {
+      // Nothing stored yet: the draft is made in the new account.
+      accountID = account
+      return
+    }
+    do {
+      let moved = try await engine.moveDraft(draftID, to: account)
+      accountID = moved.accountID
+      attachments = moved.attachments
+    } catch {
+      failure =
+        "The message could not be moved to that account. \(OutgoingText.composeFailure(error))"
+    }
+    if hasUnsavedChanges { scheduleAutosave() }
+  }
+
+  /// Attaches copies of the files at `urls`, one by one; a file that cannot be attached is
+  /// named in ``failure`` and the others are still attached.
+  public func addAttachments(_ urls: [URL]) async {
+    guard isEditable, !urls.isEmpty else { return }
+    attachmentsBeingAdded += 1
+    defer { attachmentsBeingAdded -= 1 }
+    await save(creating: true)
+    guard let draftID else {
+      failure = saveFailure
+      return
+    }
+    var failed: [String] = []
+    for url in urls {
+      do {
+        let attachment = try await engine.addAttachment(url, to: draftID)
+        attachments.append(attachment)
+      } catch {
+        failed.append("“\(url.lastPathComponent)”: \(OutgoingText.composeFailure(error))")
+      }
+    }
+    if !failed.isEmpty {
+      failure = "Not attached: " + failed.joined(separator: " ")
+    }
+  }
+
+  /// Removes an attachment from the draft.
+  public func removeAttachment(_ id: DraftAttachmentID) async {
+    guard isEditable, let draftID else { return }
+    do {
+      try await engine.removeAttachment(id, from: draftID)
+      attachments.removeAll { $0.id == id }
+    } catch OutgoingMailError.draftAttachmentNotFound {
+      attachments.removeAll { $0.id == id }
+    } catch {
+      failure = "The attachment could not be removed. \(OutgoingText.composeFailure(error))"
+    }
+  }
+
+  // MARK: Sending and closing
+
+  /// Sends the message: see the type's documentation.
+  public func send() async {
+    guard canSend else { return }
+    failure = nil
+    let problems = AddressField.allCases.compactMap { field in
+      problem(for: field).map { "\(field.title): \($0)" }
+    }
+    guard problems.isEmpty else {
+      failure = problems.joined(separator: " ")
+      return
+    }
+    state = .sending
+    autosave?.cancel()
+    await save(creating: true)
+    guard saveFailure == nil, let draftID else {
+      failure = saveFailure
+      state = .editing
+      return
+    }
+    var retries = 0
+    while true {
+      do {
+        let result = try await engine.sendDraft(draftID)
+        if case .returned(let draft) = result.outcome {
+          await reopen(draft)
+          return
+        }
+        outcome = result.outcome
+        state = .finished
+        owner?.composerFinished(self)
+        return
+      } catch OutgoingMailError.draftChanged where retries < 3 {
+        // Saved meanwhile: send it as saved now.
+        retries += 1
+        await save()
+      } catch {
+        failure = OutgoingText.composeFailure(error)
+        state = .editing
+        if hasUnsavedChanges { scheduleAutosave() }
+        return
+      }
+    }
+  }
+
+  /// Shows a message that came back unsent, restored for editing.
+  private func reopen(_ draft: Draft) async {
+    do {
+      load(try await engine.restoreReturnedMessage(draft.id))
+    } catch {
+      load(draft)
+      failure = OutgoingText.composeFailure(error)
+    }
+    state = .editing
+  }
+
+  /// Saves at once and closes the window; a new message with nothing written is not kept.
+  /// When the save fails, nothing closes: the message stays open (and among the app model's
+  /// compose windows) with ``failure`` saying why, so that what was typed is not lost; returns
+  /// whether it closed.
+  @discardableResult
+  public func close() async -> Bool {
+    guard state != .finished else { return true }
+    autosave?.cancel()
+    await save()
+    if let saveFailure {
+      failure = "\(saveFailure) The message stays open so that nothing you wrote is lost."
+      return false
+    }
+    if let draftID, isEmpty {
+      try? await engine.discardDraft(draftID)
+    }
+    state = .finished
+    owner?.composerFinished(self)
+    return true
+  }
+
+  /// Saves what was typed at once, the window staying open (the app quits).
+  public func saveNow() async {
+    guard state != .finished else { return }
+    autosave?.cancel()
+    await save()
+  }
+
+  /// Discards the draft with its attachments and closes the window.
+  public func discard() async {
+    guard state == .editing else { return }
+    autosave?.cancel()
+    await saving?.value
+    if let draftID {
+      do {
+        try await engine.discardDraft(draftID)
+      } catch {
+        failure = "The draft could not be deleted. \(OutgoingText.composeFailure(error))"
+        return
+      }
+    }
+    state = .finished
+    owner?.composerFinished(self)
+  }
+
+  /// Closes the window without saving: its account was removed with its drafts.
+  func accountRemoved() {
+    autosave?.cancel()
+    state = .finished
+  }
+
+  /// Cancels a pending autosave (the app model goes away).
+  func stopAutosave() {
+    autosave?.cancel()
+  }
+}

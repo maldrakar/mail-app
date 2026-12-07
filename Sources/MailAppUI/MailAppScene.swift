@@ -18,6 +18,8 @@
       let model = AppModel(environment: environment)
       _model = State(initialValue: model)
       Self.removeOnQuit(environment.openedAttachmentsDirectory, of: model)
+      // The first model made, the one the scene's state keeps.
+      if MailAppDelegate.model == nil { MailAppDelegate.model = model }
     }
 
     /// The folders already set to be removed when the app quits.
@@ -41,13 +43,50 @@
       // A fixed identifier: without one, the saved window state is keyed by the view's type,
       // and an update that changes the type opens no window at the next launch. It keeps the
       // name it had when the window listed accounts only, so that saved state still matches.
-      WindowGroup(id: "accounts") {
+      WindowGroup(id: Self.mainWindowID) {
         MainView(model: model)
           .task { await model.open() }
           .frame(minWidth: 760, minHeight: 400)
       }
       .defaultSize(width: 1_000, height: 640)
-      .commands { MessageCommands() }
+      .commands {
+        ComposeCommands(model: model)
+        MessageCommands()
+      }
+      // Compose windows, several at once, each showing one message being written. They are
+      // not restored after a relaunch (their drafts are, in each account's Drafts), and add no
+      // menu items of their own (File > New Message opens one).
+      WindowGroup("New Message", id: Composing.windowID, for: UUID.self) { $id in
+        ComposeWindowView(model: model, id: id)
+      }
+      .defaultSize(width: 640, height: 540)
+      .restorationBehavior(.disabled)
+      .commandsRemoved()
+    }
+
+    /// The main window's identifier.
+    static let mainWindowID = "accounts"
+  }
+
+  /// The app's delegate (the entry point adopts it): before the app quits, it saves what was
+  /// typed in every open compose window, which would otherwise wait for the autosave delay.
+  @MainActor
+  public final class MailAppDelegate: NSObject, NSApplicationDelegate {
+    /// The scene's model.
+    static var model: AppModel?
+
+    override public init() {
+      super.init()
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply
+    {
+      guard let model = Self.model, model.hasOpenComposers else { return .terminateNow }
+      Task {
+        await model.saveAllComposers()
+        NSApplication.shared.reply(toApplicationShouldTerminate: true)
+      }
+      return .terminateLater
     }
   }
 
