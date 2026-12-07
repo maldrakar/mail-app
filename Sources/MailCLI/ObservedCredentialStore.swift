@@ -68,6 +68,12 @@ final class ObservedCredentialStore: CredentialStore {
     try await base.deleteSeparateOutgoingSecret(for: account)
   }
 
+  /// The base store's check, which reads no secret where it can (not a read: no failure is
+  /// remembered).
+  func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool {
+    try await base.hasSeparateOutgoingSecret(for: account)
+  }
+
   /// Reads one of the secrets of an account, remembering whether the read failed.
   private func observed(
     _ key: Key, _ read: () async throws -> AccountSecret?

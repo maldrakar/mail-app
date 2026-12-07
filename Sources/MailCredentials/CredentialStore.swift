@@ -47,6 +47,14 @@ public protocol CredentialStore: Sendable {
   ///
   /// - Throws: ``CredentialStoreError``.
   func deleteSeparateOutgoingSecret(for account: AccountID) async throws
+
+  /// Whether the account has a separate outgoing secret stored. A store that can tell without
+  /// reading the secret does so (the Keychain, without asking for the item's data), so a
+  /// stored one that cannot be read counts as stored; otherwise the default reads it
+  /// (``separateOutgoingSecret(for:)``).
+  ///
+  /// - Throws: ``CredentialStoreError``.
+  func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool
 }
 
 extension CredentialStore {
@@ -62,7 +70,7 @@ extension CredentialStore {
     return try await secret(for: account)
   }
 
-  /// Whether the account has a separate outgoing secret.
+  /// Whether the account has a separate outgoing secret, by reading it.
   ///
   /// - Throws: ``CredentialStoreError``, also when a stored one cannot be read.
   public func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool {
@@ -134,6 +142,10 @@ public final class InMemoryCredentialStore: CredentialStore {
 
   public func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
     secrets.withLock { $0.outgoing[account] = nil }
+  }
+
+  public func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool {
+    secrets.withLock { $0.outgoing[account] != nil }
   }
 }
 

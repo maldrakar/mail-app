@@ -113,6 +113,13 @@
       try delete(.outgoing(account))
     }
 
+    /// Whether the item exists, from its attributes: its data is not asked for, so the
+    /// Keychain does not ask the user for access to the secret, and a stored item that cannot
+    /// be read as a secret counts as stored.
+    public func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool {
+      try exists(.outgoing(account))
+    }
+
     /// One of an account's items.
     private enum Item {
       /// The account's secret.
@@ -153,6 +160,17 @@
         throw CredentialStoreError.unreadableItem("the keychain item is not in a known format")
       }
       return secret
+    }
+
+    private func exists(_ item: Item) throws -> Bool {
+      var query = baseQuery(item)
+      query[kSecReturnAttributes] = true
+      query[kSecMatchLimit] = kSecMatchLimitOne
+      var result: CFTypeRef?
+      let status = SecItemCopyMatching(query as CFDictionary, &result)
+      if status == errSecItemNotFound { return false }
+      try Self.check(status, "looking up")
+      return true
     }
 
     private func write(_ secret: AccountSecret, _ item: Item) throws {
