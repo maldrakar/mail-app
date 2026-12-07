@@ -18,6 +18,8 @@ import Synchronization
 public final class MailDatabase: Sendable {
   /// The underlying database. Internal so that tests can inspect it.
   let writer: any DatabaseWriter
+  /// The observations of the store, and what each write changes for them.
+  let observations: StoreObservations
   /// Called at the end of every outbox transition's transaction; what it throws rolls the
   /// transition back. For tests.
   let outboxTestHook = Mutex<(@Sendable (OutboxTransition) throws -> Void)?>(nil)
@@ -28,9 +30,13 @@ public final class MailDatabase: Sendable {
   /// Called by ``queueOutgoing(_:file:sentCopyFile:of:replacing:expecting:at:)`` before its
   /// transaction begins: a test changes the draft there, as another caller could. For tests.
   let queueTestHook = Mutex<(@Sendable () async throws -> Void)?>(nil)
-  /// Called with the database region an observation of the store tracks, when it starts and
-  /// whenever it changes. For tests.
+  /// Called with the database region an observation of the store tracks, once its first fetch
+  /// read it (the observation follows the writes from then on). For tests.
   let observedRegionTestHook = Mutex<(@Sendable (DatabaseRegion) -> Void)?>(nil)
+  /// Called by the store's observations as they deliver values and defer fetches, on the
+  /// thread doing it (a reader's, or the queue of ``StoreObservations``); it may block that
+  /// thread to hold the observation there. For tests.
+  let observationTestHook = Mutex<(@Sendable (ObservationTestEvent) -> Void)?>(nil)
   /// The outbox entries this process recorded as sent (identifiers are never reused).
   let entriesSentHere = Mutex<Set<Int64>>([])
   /// The outbox entries this process returned as drafts, with the draft each became.
@@ -39,6 +45,7 @@ public final class MailDatabase: Sendable {
   private init(writer: any DatabaseWriter) throws {
     self.writer = writer
     try Schema.migrator.migrate(writer)
+    observations = StoreObservations(writer: writer)
   }
 
   /// How long, in seconds, a write waits while another process is writing to the same
@@ -302,7 +309,7 @@ public final class MailDatabase: Sendable {
   /// ``observeMailboxes(of:)`` with a chosen scheduler, so that tests can tell when a value
   /// has been delivered.
   func observeMailboxes(of account: AccountID, scheduling scheduler: some ValueObservationScheduler)
-    -> AsyncValueObservation<[MailboxSummary]>
+    -> StoreObservation<[MailboxSummary]>
   {
     observe(scheduling: scheduler) { db in try Self.mailboxSummaries(db, account) }
   }
@@ -315,21 +322,37 @@ public final class MailDatabase: Sendable {
   /// rowid (see ``Schema``): in a debug build, an observation that reads one of
   /// ``tablesWithoutRowid`` stops the process when it starts tracking it, so every observation
   /// a test runs is checked.
+  ///
+  /// Writes never wait for observations: each new value is fetched on a reader connection
+  /// after the write that changed it has committed, while the write returns and the next one
+  /// goes on (``StoreObservations``). The observation tracks what `fetch` read the first time.
+  /// Hence two rules:
+  /// - `fetch` reads the same tables and columns whatever the data holds: it runs the same
+  ///   statements every time and never skips one because an earlier one found nothing, or a
+  ///   change to what it skipped would never be seen. A debug build checks it at every fetch.
+  /// - A caller that needs its own write in the value it shows waits for the value that holds
+  ///   it, not for the write's return.
+  ///
+  /// An observation's fetches run one at a time, each in a snapshot taken after the one before,
+  /// and each value is handed to the scheduler before the next fetch starts, so values come in
+  /// the order of the writes and never go back; a write committed while a fetch runs (or its
+  /// value is being handed over) is followed by another fetch, so the last value delivered
+  /// shows every write.
   func observe<Value: Equatable & Sendable>(
     scheduling scheduler: some ValueObservationScheduler,
     _ fetch: @escaping @Sendable (Database) throws -> Value
-  ) -> AsyncValueObservation<Value> {
-    ValueObservation
-      .tracking(fetch)
-      .removeDuplicates()
-      .handleEvents(willTrackRegion: { [self] region in
-        let unobservable = Self.tablesWithoutRowid(readIn: region)
-        assert(
-          unobservable.isEmpty,
-          "an observation reads \(unobservable), whose changes SQLite never reports")
-        observedRegionTestHook.withLock { $0 }?(region)
-      })
-      .values(in: writer, scheduling: scheduler, bufferingPolicy: .bufferingNewest(1))
+  ) -> StoreObservation<Value> {
+    StoreObservation(database: self, scheduler: scheduler, fetch: fetch)
+  }
+
+  /// An observation recorded the region it reads (``observe(scheduling:_:)``), and follows it
+  /// from now on.
+  func startedTracking(_ region: DatabaseRegion) {
+    let unobservable = Self.tablesWithoutRowid(readIn: region)
+    assert(
+      unobservable.isEmpty,
+      "an observation reads \(unobservable), whose changes SQLite never reports")
+    observedRegionTestHook.withLock { $0 }?(region)
   }
 
   /// The tables without a rowid (`WITHOUT ROWID`), whose changes SQLite does not report: no
@@ -767,7 +790,7 @@ public final class MailDatabase: Sendable {
   func observeMessages(
     in mailbox: MailboxID, after cursor: MessageCursor?, limit: Int,
     scheduling scheduler: some ValueObservationScheduler
-  ) -> AsyncValueObservation<MessagePage> {
+  ) -> StoreObservation<MessagePage> {
     observe(scheduling: scheduler) { db in
       try Self.page(db, filter: .mailbox(mailbox), after: cursor, limit: limit)
     }
