@@ -216,6 +216,13 @@ grep -q 'InsecureTestCredentialStoreTests' "$WORK/swift-cli.log" ||
 if grep -q 'skipped' "$WORK/swift-cli.log"; then
   fail "MailCLIIntegrationTests were skipped although the server is running"
 fi
+# `account set-outgoing` against the submission service: the right password accepted and saved,
+# a wrong one refused (authenticationRejected) with nothing saved.
+grep -q '^✔ Test accountSetOutgoingIsCheckedAgainstTheSubmissionService() passed' \
+  "$WORK/swift-cli.log" ||
+  fail "the account set-outgoing check against the submission service did not pass"
+log "ok: account set-outgoing checked against the submission service (right password saved," \
+  "wrong one refused as authenticationRejected, nothing saved)"
 
 # The SMTP client, after every suite that reads bob's INBOX: it delivers messages there. Their
 # subjects start with MAIL_TEST_SMTP_MARKER; the Python check below finds which arrived.

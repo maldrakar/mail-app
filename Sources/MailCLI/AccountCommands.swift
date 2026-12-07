@@ -12,7 +12,8 @@ struct AccountCommand: ParsableCommand {
     abstract: "Add, list and remove mail accounts.",
     subcommands: [
       AccountAddCommand.self, AccountListCommand.self, AccountRemoveCommand.self,
-      AccountSetPasswordCommand.self, AccountSetRetentionCommand.self,
+      AccountSetPasswordCommand.self, AccountSetOutgoingCommand.self,
+      AccountSetRetentionCommand.self,
     ])
 }
 
@@ -176,15 +177,25 @@ struct AccountAddCommand: RunnableCommand {
 
 /// Checks shared by the account commands.
 enum AccountChecks {
-  /// "host:port, TLS".
+  /// "host:port, TLS", of the incoming server.
   static func serverLabel(_ account: Account) -> String {
+    serverLabel(account.incoming)
+  }
+
+  /// "host:port, TLS".
+  static func serverLabel(_ server: ServerSettings) -> String {
     let security =
-      switch account.incoming.security {
+      switch server.security {
       case .tls: "TLS"
       case .startTLS: "STARTTLS"
       case .none: "no encryption"
       }
-    return "\(account.incoming.host):\(account.incoming.port), \(security)"
+    return "\(server.host):\(server.port), \(security)"
+  }
+
+  /// "host:port, TLS" of the outgoing server, or "not set".
+  static func outgoingLabel(_ account: Account) -> String {
+    account.outgoing.host.isEmpty ? "not set" : serverLabel(account.outgoing)
   }
 
   /// Signs in once with `secret` without storing it anywhere, and returns the number of
@@ -228,13 +239,24 @@ struct AccountListCommand: RunnableCommand {
   @OptionGroup var global: GlobalOptions
 
   struct Document: Encodable {
-    var accounts: [JSONOutput.AccountInfo]
+    var accounts: [JSONOutput.OutgoingAccountInfo]
   }
 
   func execute(_ context: CommandContext) async throws -> Int32 {
     let accounts = try await context.openDatabase().accounts()
+    // Whether each account has a separate outgoing password: unknown (`nil`) where there is no
+    // credential store or it cannot be read; the list is shown all the same.
+    let store = try? context.credentialStore()
+    var separate: [AccountID: Bool] = [:]
+    for account in accounts {
+      separate[account.id] = try? await store?.hasSeparateOutgoingSecret(for: account.id)
+    }
     if context.json {
-      context.printDocument(Document(accounts: accounts.map(JSONOutput.AccountInfo.init)))
+      context.printDocument(
+        Document(
+          accounts: accounts.map {
+            JSONOutput.OutgoingAccountInfo($0, separateOutgoingPassword: separate[$0.id])
+          }))
       return ExitStatus.success
     }
     guard !accounts.isEmpty else {
@@ -244,18 +266,46 @@ struct AccountListCommand: RunnableCommand {
     var table = Table(columns: [
       .init(header: "ID"), .init(header: "EMAIL", flexible: true),
       .init(header: "NAME", flexible: true), .init(header: "PROVIDER"),
-      .init(header: "SERVER", flexible: true), .init(header: "BODIES KEPT"),
+      .init(header: "SERVER", flexible: true), .init(header: "OUTGOING", flexible: true),
+      .init(header: "BODIES KEPT"),
     ])
     for account in accounts {
+      var outgoing = AccountChecks.outgoingLabel(account)
+      if separate[account.id] == true { outgoing += " (separate password)" }
       table.append([
         Cell(String(account.id.description.prefix(8))), Cell(account.emailAddress),
         Cell(account.displayName), Cell(account.providerKind.rawValue),
-        Cell(AccountChecks.serverLabel(account)),
+        Cell(AccountChecks.serverLabel(account)), Cell(outgoing),
         Cell(BodyText.retention(account.bodyRetention)),
       ])
     }
     context.printTable(table)
     return ExitStatus.success
+  }
+}
+
+extension JSONOutput {
+  /// An account object with whether the account has a separate outgoing password: `true` or
+  /// `false`, left out when the credential store could not tell. Never the password.
+  struct OutgoingAccountInfo: Encodable {
+    var account: AccountInfo
+    var separateOutgoingPassword: Bool?
+
+    init(_ account: Account, separateOutgoingPassword: Bool?) {
+      self.account = AccountInfo(account)
+      self.separateOutgoingPassword = separateOutgoingPassword
+    }
+
+    private enum CodingKeys: String, CodingKey {
+      case separateOutgoingPassword
+    }
+
+    func encode(to encoder: any Encoder) throws {
+      // The account object's fields and this one, in one object.
+      try account.encode(to: encoder)
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encodeIfPresent(separateOutgoingPassword, forKey: .separateOutgoingPassword)
+    }
   }
 }
 
@@ -350,6 +400,228 @@ struct AccountSetPasswordCommand: RunnableCommand {
       context.printLine("Password of \(target.emailAddress) updated.")
     }
     return ExitStatus.success
+  }
+}
+
+// MARK: - set-outgoing
+
+struct AccountSetOutgoingCommand: RunnableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "set-outgoing",
+    abstract: "Set an account's outgoing (SMTP) server, after checking that it can sign in.",
+    discussion: """
+      Signs in to the outgoing server once to check the settings; nothing is sent, and \
+      nothing is saved unless the check passes. Values not given are kept from the account's \
+      outgoing server (the user name, when there is none, from the incoming server). The \
+      port defaults to 465 with tls and to 587 with starttls or none.
+
+      The account sends with its password (the one it reads mail with) unless it has a \
+      separate outgoing password. --password-stdin sets one, read from standard input, never \
+      from an argument, and stored in the Keychain only; --same-password removes it, so that \
+      the account's password is used again. Without either, the password stays as it is.
+      """)
+
+  @OptionGroup var global: GlobalOptions
+
+  @Argument(help: "The account: its ID (or a prefix of it), address or name.")
+  var account: String
+
+  @Option(help: "The outgoing (SMTP) server's host name.")
+  var host: String?
+
+  @Option(help: "The outgoing server's port (default: 465 with tls, 587 otherwise).")
+  var port: Int?
+
+  @Option(
+    help: ArgumentHelp(
+      "How the connection is secured: tls (TLS from the start, as on port 465), starttls (as "
+        + "on port 587), or none (only for a server on this computer).", valueName: "mode"))
+  var security: String?
+
+  @Option(help: "The user name to sign in with.")
+  var username: String?
+
+  @Flag(help: "Read a separate password for the outgoing server from standard input (one line).")
+  var passwordStdin = false
+
+  @Flag(
+    help: ArgumentHelp(
+      "Send with the account's password (the one it reads mail with), removing a separate "
+        + "outgoing password."))
+  var samePassword = false
+
+  struct Document: Encodable {
+    var account: JSONOutput.OutgoingAccountInfo
+    /// The largest message the server takes, in bytes, when it said.
+    var sizeLimit: Int?
+  }
+
+  func execute(_ context: CommandContext) async throws -> Int32 {
+    if passwordStdin && samePassword {
+      throw CLIError.usage("--password-stdin and --same-password do not go together.")
+    }
+    let mode = try security.map(Self.parseSecurity)
+    if let port, !(1...65_535).contains(port) {
+      throw CLIError.usage("The port must be between 1 and 65535.")
+    }
+    if let host, host.isEmpty { throw CLIError.usage("The host name is empty.") }
+    let store = try context.credentialStore()
+    let (database, lock) = try await context.openDatabaseForWriting()
+    defer { withExtendedLifetime(lock) {} }
+    var target = try AccountSelection.resolve(account, in: try await database.accounts())
+    let current = target.outgoing
+    let isSet = !current.host.isEmpty
+
+    let securityMode = mode ?? (isSet ? current.security : .tls)
+    let serverHost: String
+    if let host {
+      serverHost = host
+    } else if isSet {
+      serverHost = current.host
+    } else {
+      serverHost = try context.ask("Outgoing (SMTP) server host name: ", missing: "--host")
+    }
+    let server = ServerSettings(
+      host: serverHost,
+      port: port ?? (mode == nil && isSet ? current.port : Self.defaultPort(securityMode)),
+      security: securityMode,
+      username: username
+        ?? (current.username.isEmpty ? target.incoming.username : current.username))
+    if server.security == .none, !AccountAddCommand.isLoopback(server.host) {
+      throw CLIError.usage(
+        "--security none sends the password unencrypted; it is allowed only for a server on "
+          + "this computer (localhost).")
+    }
+
+    let preset = AccountChecks.preset(of: target)
+    let password: OutgoingPassword
+    if passwordStdin {
+      let text = try PasswordInput.read(
+        context, fromStandardInput: true,
+        prompt: "Outgoing password for \(target.emailAddress): ")
+      password = .separate(preset?.secret(text) ?? .password(text))
+    } else if samePassword {
+      password = .sameAsIncoming
+    } else {
+      password = .unchanged
+    }
+
+    context.note("Signing in to \(server.host):\(server.port) (nothing is sent)...")
+    let engine = context.engine(database: database, store: store)
+    let environment = context.environment
+    let info: OutgoingServerInfo
+    do {
+      info = try await engine.setOutgoingServer(
+        server, password: password, for: target.id,
+        checkingWith: { environment.makeProvider($0, $1) })
+    } catch let failure as OutgoingFailure {
+      throw store.explain(failure, for: target, server: server)
+    }
+    target.outgoing = server
+
+    let separate: Bool?
+    switch password {
+    case .separate: separate = true
+    case .sameAsIncoming: separate = false
+    case .unchanged: separate = try? await store.hasSeparateOutgoingSecret(for: target.id)
+    }
+    let sizeLimit = info.sizeLimit.flatMap { $0 > 0 ? $0 : nil }
+    if context.json {
+      context.printDocument(
+        Document(
+          account: JSONOutput.OutgoingAccountInfo(target, separateOutgoingPassword: separate),
+          sizeLimit: sizeLimit))
+    } else {
+      context.printLine(
+        "Outgoing server of \(target.emailAddress) set: \(AccountChecks.serverLabel(server)), "
+          + "user \(server.username).")
+      switch separate {
+      case true?: context.printLine("It sends with its separate outgoing password.")
+      case false?: context.printLine("It sends with the account's password.")
+      case nil: break
+      }
+      if let sizeLimit {
+        context.printLine("The server takes messages up to \(BodyText.size(Int64(sizeLimit))).")
+      }
+    }
+    return ExitStatus.success
+  }
+
+  static func parseSecurity(_ text: String) throws -> ConnectionSecurity {
+    switch text.lowercased() {
+    case "tls", "ssl": return .tls
+    case "starttls": return .startTLS
+    case "none", "plain": return .none
+    default:
+      throw CLIError.usage("Unknown security mode \"\(text)\"; use tls, starttls or none.")
+    }
+  }
+
+  static func defaultPort(_ security: ConnectionSecurity) -> Int {
+    security == .tls ? 465 : 587
+  }
+}
+
+extension CLIError {
+  /// A failure of the outgoing server reached at `server` ("host:port") explained. Nothing in
+  /// it holds a secret: the provider removes them from what it reports. `hint` is added to a
+  /// rejected password.
+  static func outgoing(_ failure: OutgoingFailure, server: String, hint: String? = nil)
+    -> CLIError
+  {
+    let detail = failure.detail
+    switch failure.reason {
+    case .authenticationRejected:
+      var message: HumanText =
+        "Sign-in to \(server) failed: the server rejected the user name or password."
+      if let hint { message = message + " \(hint)" }
+      return CLIError(.authenticationRejected, message)
+    case .credentialsMissing:
+      return CLIError(
+        .credentialsMissing,
+        "No password is stored to send with (\(detail)). Give a separate one with "
+          + "`\(AppIdentity.name) account set-outgoing --password-stdin`, or set the account's "
+          + "with `\(AppIdentity.name) account set-password`.")
+    case .credentialUnavailable:
+      return CLIError(
+        .credentialStore,
+        "Could not read the password to send with: \(detail). " + CredentialStores.accessHint)
+    case .notConfigured:
+      return CLIError(.unsupported, "The outgoing server cannot be used as set: \(detail).")
+    case .notOffered(.secureConnectionUpgrade):
+      return CLIError(
+        .unsupported,
+        "\(server) does not offer STARTTLS, which --security starttls needs; nothing was sent "
+          + "unencrypted. Try --security tls with the server's TLS port (usually 465).")
+    case .notOffered(.signInMethod(let offered)):
+      let methods = offered.isEmpty ? "none" : offered.joined(separator: ", ")
+      return CLIError(
+        .unsupported,
+        "\(server) offers no way of signing in that works with a password (it offers: "
+          + "\(methods)).")
+    case .notOffered:
+      return CLIError(.unsupported, "\(server) does not support what is needed: \(detail).")
+    case .noAnswer(.secureConnectionFailed):
+      return CLIError(
+        .certificate,
+        "A secure connection to \(server) could not be established: the server's certificate "
+          + "is not trusted or names another server, or the port does not take this security "
+          + "mode (\(detail)).")
+    case .noAnswer(.cancelled):
+      return CLIError(.interrupted, "Interrupted.")
+    case .noAnswer:
+      return CLIError(
+        .network,
+        "Could not reach \(server): \(detail). Check the host name, the port and the network "
+          + "connection.")
+    case .refused(temporary: true), .recipientRefused(_, temporary: true), .recipientLimit:
+      return CLIError(
+        .network,
+        "\(server) was reached, but refused for now: \(detail). This is usually temporary; try "
+          + "again later.")
+    case .refused, .recipientRefused, .tooLarge, .invalidRequest, .stoppedBeforeCommitting:
+      return CLIError(.server, "\(server) refused the request: \(detail).")
+    }
   }
 }
 

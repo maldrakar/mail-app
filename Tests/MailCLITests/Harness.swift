@@ -120,9 +120,32 @@ struct FakeSigningInProvider: MailProvider {
       message, envelope: envelope, beforeCommitting: beforeCommitting)
   }
 
+  /// Signs in as the IMAP provider does: with the separate outgoing secret when one is stored,
+  /// otherwise the account's, which must be the outgoing password.
   func checkOutgoingServer() async throws(OutgoingFailure) -> OutgoingServerInfo {
+    if let outgoingFailure { throw outgoingFailure }
     guard let server else {
       throw OutgoingFailure(.noAnswer(.connectFailed), detail: "connection refused")
+    }
+    let stored: AccountSecret?
+    do {
+      stored = try await credentials.outgoingSecret(for: accountID)
+    } catch let error as CredentialStoreError {
+      if case .temporarilyUnavailable = error {
+        throw OutgoingFailure(.credentialUnavailable, detail: "\(error)")
+      }
+      throw OutgoingFailure(.credentialsMissing, detail: "\(error)")
+    } catch {
+      throw OutgoingFailure(.credentialsMissing, detail: "\(error)")
+    }
+    guard let secret = stored else {
+      throw OutgoingFailure(.credentialsMissing, detail: "no credential")
+    }
+    guard secret == .password(outgoingPassword) || secret == .appPassword(outgoingPassword)
+    else {
+      throw OutgoingFailure(
+        .authenticationRejected, serverText: "535 5.7.8 Authentication failed",
+        detail: "the outgoing server, at AUTH: 535 5.7.8 Authentication failed")
     }
     return try await FakeMailProvider(server: server).checkOutgoingServer()
   }
@@ -132,6 +155,10 @@ struct FakeSigningInProvider: MailProvider {
   let credentials: any CredentialStore
   let accountID: AccountID
   let failure: MailProviderError?
+  /// The password the outgoing server takes.
+  var outgoingPassword = ""
+  /// The failure of a check of the outgoing server, scripted by its host.
+  var outgoingFailure: OutgoingFailure? = nil
 
   func openSession() async throws -> any MailProviderSession {
     if let failure { throw failure }
@@ -206,6 +233,8 @@ final class Harness: Sendable {
   private struct Server {
     var server: FakeMailServer
     var password: String
+    /// The outgoing server's password when it differs from `password`.
+    var outgoingPassword: String?
   }
 
   let directory: URL
@@ -214,6 +243,8 @@ final class Harness: Sendable {
   private let servers = Mutex<[String: Server]>([:])
   /// Failures to throw when opening a session, by host.
   private let hostFailures = Mutex<[String: MailProviderError]>([:])
+  /// Failures to throw when checking an outgoing server, by its host.
+  private let outgoingFailures = Mutex<[String: OutgoingFailure]>([:])
   /// A failure to throw when a command reads a secret from the credential store.
   private let readFailure = Mutex<CredentialStoreError?>(nil)
   private let busyTimeout = Mutex<TimeInterval>(MailDatabase.busyTimeout)
@@ -256,6 +287,18 @@ final class Harness: Sendable {
   /// Makes every session to `host` fail with `error`; `nil` lets them succeed again.
   func failConnections(to host: String, with error: MailProviderError?) {
     hostFailures.withLock { $0[host] = error }
+  }
+
+  /// Makes the outgoing server of `email` take `password` instead of the account's (`nil`: the
+  /// account's again).
+  func setOutgoingPassword(_ email: String, _ password: String?) {
+    servers.withLock { $0[email]?.outgoingPassword = password }
+  }
+
+  /// Makes every check of the outgoing server at `host` fail with `failure`; `nil` lets them
+  /// pass again.
+  func failOutgoing(to host: String, with failure: OutgoingFailure?) {
+    outgoingFailures.withLock { $0[host] = failure }
   }
 
   /// Makes every read of a secret by a command fail, as a Keychain that refuses access does.
@@ -323,7 +366,9 @@ final class Harness: Sendable {
         return FakeSigningInProvider(
           server: entry?.server, password: entry?.password ?? "", credentials: store,
           accountID: account.id,
-          failure: hostFailures.withLock { $0[account.incoming.host] })
+          failure: hostFailures.withLock { $0[account.incoming.host] },
+          outgoingPassword: entry.map { $0.outgoingPassword ?? $0.password } ?? "",
+          outgoingFailure: outgoingFailures.withLock { $0[account.outgoing.host] })
       },
       clock: clock, reportBug: { Issue.record("engine bug: \($0)") },
       interrupts: { [self] in interruptStream() })

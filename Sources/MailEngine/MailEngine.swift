@@ -34,7 +34,7 @@ public actor MailEngine {
 
   /// The local store. Read and observe it; only the engine writes mail data.
   public nonisolated let database: MailDatabase
-  private let credentials: any CredentialStore
+  let credentials: any CredentialStore
   let sync: SyncEngine
   let lifecycle = LifecycleQueue()
   /// Deletes an account's rows from the store; replaced by tests to make the deletion fail.
