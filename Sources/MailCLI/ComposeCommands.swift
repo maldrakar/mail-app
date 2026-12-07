@@ -1067,17 +1067,27 @@ struct SendReport: Sendable {
           + "and send anew.", style: .red)
     case .leftForSyncingProcess where entry?.accountHold != nil:
       // No sync sends it while the account's sending is held: only the user's act does.
+      // `account set-outgoing` (and `sync --account`) take the data directory's lock, so they
+      // answer `busy` until the other process ends; `outbox retry --account` releases the hold
+      // without it and leaves the message to that process.
       let email = account?.emailAddress ?? ""
       context.printLine(
         who + ": in the outbox as message \(id), not sent: another \(name) process holds this "
-          + "data directory now, and sending from this account waits for you. " + why + " Fix "
-          + "it (`\(name) account set-outgoing \(email)`), then send with `\(name) outbox retry "
-          + "--account \(email)`.", style: .yellow)
+          + "data directory now, and sending from this account waits for you. " + why
+          + " Once that process has ended (stop a `\(name) sync --watch`), fix it with "
+          + "`\(name) account set-outgoing \(email)`, then send with `\(name) outbox retry "
+          + "--account \(email)`. If nothing needs fixing, `\(name) outbox retry --account "
+          + "\(email)` releases the hold now, and a `\(name) sync --watch` that is running sends "
+          + "it.", style: .yellow)
     case .leftForSyncingProcess:
+      // A sync holding the account's sign-in for the user (in its memory, which this process
+      // cannot read) may not send it: a one-pass sync's last look sends nothing of that account.
+      // A later sync, a new process, sends the outbox before it signs in to read mail.
       context.printLine(
         who + ": in the outbox as message \(id), not sent yet: another \(name) process holds "
-          + "this data directory now. A sync that is running sends it; if none is, the next "
-          + "`\(name) sync` or send does.")
+          + "this data directory now. A `\(name) sync` that is running sends it, though maybe "
+          + "not while this account needs attention there (a rejected password, say); otherwise "
+          + "the next `\(name) sync` or send does.")
     case .noLongerInOutbox:
       context.printLine(
         who + ": outbox message \(id) left the outbox meanwhile (another \(name) process sent "
