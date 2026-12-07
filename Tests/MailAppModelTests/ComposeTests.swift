@@ -754,6 +754,41 @@ struct ComposeTests {
     #expect(await model.saveComposersBeforeQuitting())
   }
 
+  /// A file attached to an empty new message makes its draft at once, with nothing typed (no
+  /// unsaved change): when another connection holds that save past the limit, the window still
+  /// says why the app did not quit.
+  @Test func aDraftBeingMadeForAFileWhenQuittingSaysWhyTheAppStaysOpen() async throws {
+    let fixture = try await fixture(configure: { $0.busyTimeout = 600 })
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let attachment = try file("a.txt", size: 300, in: fixture.directory)
+    let composer = try #require(model.composeNewMessage())
+    let file = fixture.directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+    let holder = try await WriteHolder(file)
+    let attaching = Task { await composer.addAttachments([attachment]) }
+    await until { composer.attachmentsBeingAdded == 1 }
+    #expect(!composer.hasUnsavedChanges)
+
+    let clock = servers.clock
+    let limit = clock.now.addingTimeInterval(AppModel.quitSaveLimit)
+    let quitting = Task { await model.saveComposersBeforeQuitting() }
+    while !clock.sleeperDeadlines.contains(limit) { await Task.yield() }
+    clock.advance(to: limit)
+    #expect(await quitting.value == false)
+    let failure = try #require(composer.failure)
+    #expect(failure.contains("still being saved after \(Int(AppModel.quitSaveLimit)) seconds"))
+    #expect(composer.draftID == nil)
+    #expect(model.composer(composer.id) === composer)
+
+    // The draft is made, and the file attached, once the other connection lets go.
+    await holder.release()
+    await attaching.value
+    #expect(composer.attachments.map(\.name) == ["a.txt"])
+    await until { model.drafts[account]?.first?.attachments.count == 1 }
+    #expect(await model.saveComposersBeforeQuitting())
+  }
+
   @Test func theFromAccountCannotChangeWhileFilesAreBeingAttached() async throws {
     let fixture = try await fixture(Self.hosts)
     defer { fixture.directory.remove() }
