@@ -3,6 +3,7 @@ import MailModel
 import MailProvider
 import MailProviderTestSupport
 import MailStore
+import Synchronization
 import Testing
 
 @testable import MailCLI
@@ -357,7 +358,7 @@ struct ComposeCommandTests {
       } adjust: { _ in
         // The interrupt comes while the draft is made, before it is queued.
         harness.interrupt()
-        while !Task.isCancelled { await Task.yield() }
+        await suspendUntilCancelled()
         throw CancellationError()
       }
     } throws: { error in
@@ -652,5 +653,27 @@ struct ComposeCommandTests {
     let reply = await rig.run(["reply", "999999", "--json"], stdin: "x\n")
     #expect(reply.status == 1)
     #expect(try errorCode(reply) == "notFound")
+  }
+}
+
+/// Suspends until the current task is cancelled (at once when it already is), without polling
+/// and without waiting for time.
+func suspendUntilCancelled() async {
+  let state = Mutex<(waiting: CheckedContinuation<Void, Never>?, cancelled: Bool)>((nil, false))
+  await withTaskCancellationHandler {
+    await withCheckedContinuation { continuation in
+      let now = state.withLock { state in
+        if !state.cancelled { state.waiting = continuation }
+        return state.cancelled
+      }
+      if now { continuation.resume() }
+    }
+  } onCancel: {
+    let waiting = state.withLock { state in
+      state.cancelled = true
+      defer { state.waiting = nil }
+      return state.waiting
+    }
+    waiting?.resume()
   }
 }
