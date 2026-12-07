@@ -7,22 +7,13 @@ import Testing
 @Suite(
   .serialized, .timeLimit(.minutes(5)),
   .enabled(
-    if: CLITestServer.current != nil && CLIOutgoingTests.submission != nil,
+    if: CLITestServer.current != nil && SubmissionService.current != nil,
     "needs MAIL_APP_CLI and the MAIL_TEST_* environment"))
 struct CLIOutgoingTests {
   private var server: CLITestServer { CLITestServer.current! }
 
-  /// The submission service: its host, plaintext port and announced size limit (when known).
-  static let submission: (host: String, port: Int, maximumSize: Int?)? = {
-    let environment = ProcessInfo.processInfo.environment
-    guard let host = environment["MAIL_TEST_SMTP_HOST"],
-      let port = environment["MAIL_TEST_SMTP_PORT"].flatMap(Int.init)
-    else { return nil }
-    return (host, port, environment["MAIL_TEST_SMTP_MAX_SIZE"].flatMap(Int.init))
-  }()
-
   @Test func accountSetOutgoingIsCheckedAgainstTheSubmissionService() throws {
-    let submission = try #require(Self.submission)
+    let submission = try #require(SubmissionService.current)
     let client = try CLIClient(server)
     defer { client.cleanUp() }
     let alice = server.alice
@@ -93,4 +84,22 @@ struct CLIOutgoingTests {
     try #require(accounts.count == 1)
     return accounts[0]
   }
+}
+
+/// The test server's submission service: its host, plaintext port and announced size limit
+/// (when known).
+struct SubmissionService {
+  var host: String
+  var port: Int
+  var maximumSize: Int?
+
+  static let current: SubmissionService? = {
+    let environment = ProcessInfo.processInfo.environment
+    guard let host = environment["MAIL_TEST_SMTP_HOST"],
+      let port = environment["MAIL_TEST_SMTP_PORT"].flatMap(Int.init)
+    else { return nil }
+    return SubmissionService(
+      host: host, port: port,
+      maximumSize: environment["MAIL_TEST_SMTP_MAX_SIZE"].flatMap(Int.init))
+  }()
 }
