@@ -147,6 +147,9 @@
         if let error = item.lastError {
           Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(4)
         }
+        if let sentCopy = item.sentCopy {
+          Text(sentCopy).font(.caption).foregroundStyle(.secondary).lineLimit(4)
+        }
         if !item.actions.isEmpty {
           HStack {
             ForEach(item.actions, id: \.self) { action in
