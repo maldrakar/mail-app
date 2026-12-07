@@ -225,8 +225,19 @@
       }
     }
 
+    /// A picker for a new message when there are several accounts; otherwise the account, with
+    /// why it cannot change for a reply or forward (0026).
     @ViewBuilder private var from: some View {
-      if composer.accounts.count > 1 {
+      if let reason = composer.fixedAccountReason {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(composer.account.map(Self.label) ?? "")
+            .accessibilityLabel("From")
+          if composer.accounts.count > 1 {
+            Text(reason).font(.caption).foregroundStyle(.secondary)
+          }
+        }
+        .help(reason)
+      } else if composer.accounts.count > 1 {
         Picker("From", selection: fromBinding) {
           ForEach(composer.accounts) { account in
             Text(Self.label(account)).tag(account.id)
@@ -247,6 +258,18 @@
         if let notice = composer.returnedNotice {
           Label(notice, systemImage: "arrow.uturn.backward.circle")
             .foregroundStyle(.orange)
+        }
+        if let gone = composer.draftGoneNotice {
+          VStack(alignment: .leading, spacing: 4) {
+            Label(gone, systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.orange)
+            HStack {
+              Button("Keep as New Draft") { Task { await composer.keepAsNewDraft() } }
+              Button("Close Without Saving", role: .destructive) {
+                composer.closeWithoutSaving()
+              }
+            }
+          }
         }
         if let failure = composer.failure {
           HStack(alignment: .firstTextBaseline) {

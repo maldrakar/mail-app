@@ -154,7 +154,8 @@ extension AppModel {
   /// app from quitting at all): what was typed since the last save would be lost, or a draft
   /// being made (for a file being attached, say) would be left half done. Each window
   /// concerned stays open and says why in ``ComposeModel/failure``: every window whose save had
-  /// not ended when the time was up, whatever it holds, and every window whose save failed. A
+  /// not ended when the time was up, whatever it holds, every window whose save failed, and
+  /// every window whose draft is gone elsewhere until the user chose what to do with it. A
   /// save still running goes on, and quitting again tries again; once it ends, the window's
   /// notice that it was still running goes (when it failed, the window shows the save's
   /// failure, ``ComposeModel/saveFailure``).
@@ -163,6 +164,8 @@ extension AppModel {
     guard !open.isEmpty else { return true }
     let clock = environment.clock
     let deadline = clock.now.addingTimeInterval(Self.quitSaveLimit)
+    // A window's notice that its save is still running is about this quit's save only.
+    let quit = UUID()
     // Every save ended (`true`) or the time is up (`false`): whichever comes first.
     let (outcomes, outcome) = AsyncStream<Bool>.makeStream()
     // The windows whose save has not ended yet. On the main actor, as the saves' tasks are:
@@ -175,7 +178,7 @@ extension AppModel {
         unfinished.ids.remove(composer.id)
         // A notice that it was still running goes now (when the save failed, the window shows
         // why).
-        composer.quitSaveEnded()
+        composer.quitSaveEnded(quit: quit)
       }
     }
     Task {
@@ -200,11 +203,18 @@ extension AppModel {
       if unfinished.ids.contains(composer.id) {
         composer.quitRefusedWhileSaving(
           "The draft was still being saved after \(Int(Self.quitSaveLimit)) seconds, so the "
-            + "app did not quit. Quit again once it is saved, or copy what you wrote.")
+            + "app did not quit. Quit again once it is saved, or copy what you wrote.",
+          quit: quit)
         mayQuit = false
       } else if let saveFailure = composer.saveFailure {
         composer.quitRefused(
           "\(saveFailure) The app did not quit, so that nothing you wrote is lost.")
+        mayQuit = false
+      } else if composer.draftGone {
+        // The window's notice asks what to do with it (ComposeModel.draftGoneNotice).
+        composer.quitRefused(
+          "The app did not quit: keep this message as a new draft or close it without saving "
+            + "first.")
         mayQuit = false
       }
     }
