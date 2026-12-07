@@ -83,6 +83,26 @@ struct ComposeTests {
     await until { composer.draftID != nil && !composer.hasUnsavedChanges }
   }
 
+  /// The statement, committed by another connection, after which the store refuses every
+  /// change of the draft `id`: a window's next save of it fails while the draft is still there.
+  private static func refusingChanges(of id: DraftID) -> String {
+    """
+    CREATE TRIGGER testRefusesChanges\(id.rawValue) BEFORE UPDATE ON draft
+    WHEN OLD.id = \(id.rawValue) BEGIN SELECT RAISE(ABORT, 'refused by the test'); END
+    """
+  }
+
+  /// The fixture's database file.
+  private func databaseFile(_ fixture: Fixture) -> URL {
+    fixture.directory.url.appendingPathComponent(MailAppEnvironment.databaseFileName)
+  }
+
+  /// Makes every later save of the draft `id` fail (``refusingChanges(of:)``).
+  private func refuseChanges(of id: DraftID, _ fixture: Fixture) async throws {
+    let holder = try await WriteHolder(databaseFile(fixture))
+    await holder.release(committing: Self.refusingChanges(of: id))
+  }
+
   // MARK: Drafts
 
   @Test func aChangeIsSavedAfterTheAutosaveDelayOnTheClock() async throws {
@@ -714,9 +734,8 @@ struct ComposeTests {
     let composer = try #require(model.composeNewMessage())
     composer.to = "bob@example.test"
     await saved(composer)
-    // The draft goes away behind the window's back, so its next save fails.
-    let engine = try #require(model.engine)
-    try await engine.discardDraft(try #require(composer.draftID))
+    // The store refuses the window's next save.
+    try await refuseChanges(of: try #require(composer.draftID), fixture)
     composer.text = "Important words"
 
     let closed = await composer.close()
@@ -725,6 +744,110 @@ struct ComposeTests {
     #expect(model.composer(composer.id) === composer, "still reachable, to open again")
     #expect(composer.failure?.contains("could not be saved") == true)
     #expect(composer.text == "Important words")
+    #expect(!composer.draftGone)
+  }
+
+  /// The draft is sent elsewhere (the command-line client's `drafts send`) while its window is
+  /// open, and the user types on: the autosave finds it gone. The window says so, takes no more
+  /// changes and does not close; the user keeps what it holds as a new draft, which then saves
+  /// and closes as any.
+  @Test func aWindowWhoseDraftWasSentElsewhereKeepsItsTextAsANewDraft() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let engine = try #require(model.engine)
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    composer.subject = "Plans"
+    await saved(composer)
+    let sent = try #require(composer.draftID)
+    _ = try await engine.sendDraft(sent)
+    #expect(fixture.servers[0].acceptedSubmissions.count == 1)
+
+    composer.text = "Typed after it was sent"
+    await servers.clock.waitForSleepers(1)
+    servers.clock.advance(by: .seconds(ComposeModel.autosaveDelay))
+    await until { composer.draftGone }
+    #expect(composer.saveFailure == nil)
+    #expect(!composer.isEditable && !composer.canSend)
+    let notice = try #require(composer.draftGoneNotice)
+    #expect(notice.contains("sent or deleted elsewhere"))
+    #expect(notice.contains("Keep it as a new draft, or close it without saving."))
+    #expect(await composer.close() == false)
+    #expect(model.composer(composer.id) === composer)
+    // Nothing more is saved, nor sent.
+    await composer.send()
+    #expect(composer.state == .editing)
+    #expect(fixture.servers[0].acceptedSubmissions.count == 1)
+
+    await composer.keepAsNewDraft()
+    #expect(!composer.draftGone)
+    #expect(composer.draftGoneNotice == nil)
+    let kept = try #require(composer.draftID)
+    #expect(kept != sent)
+    #expect(composer.kind == .new)
+    #expect(composer.isEditable)
+    await saved(composer)
+    let draft = try #require(try await engine.draft(kept))
+    #expect(draft.accountID == account)
+    #expect(draft.content.text == "Typed after it was sent")
+    #expect(draft.content.subject == "Plans")
+    #expect(draft.content.to.map(\.address) == ["bob@example.test"])
+    #expect(await composer.close())
+    #expect(model.composer(composer.id) == nil)
+  }
+
+  /// A reply whose draft was discarded elsewhere is found gone when it is closed; the user
+  /// closes it without saving, and nothing is kept.
+  @Test func aWindowWhoseDraftWasDiscardedElsewhereClosesWithoutSaving() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let engine = try #require(model.engine)
+    let id = try await engine.database.createDraft(
+      DraftContent(kind: .reply, to: [EmailAddress(address: "bob@example.test")], text: "Hi."),
+      for: account, at: servers.clock.now)
+    let composer = try #require(await model.openDraft(id))
+    try await engine.discardDraft(id)
+    composer.text = "Never saved"
+
+    #expect(await composer.close() == false)
+    #expect(composer.draftGone)
+    #expect(composer.state == .editing)
+
+    composer.closeWithoutSaving()
+    #expect(composer.state == .finished)
+    #expect(model.composer(composer.id) == nil)
+    #expect(try await engine.drafts(of: account).isEmpty)
+  }
+
+  /// Quitting with a window whose draft is gone elsewhere is refused until the user chooses:
+  /// the window says so; once it is kept as a new draft (or closed), the app quits.
+  @Test func quittingWaitsForAChoiceAboutADraftGoneElsewhere() async throws {
+    let fixture = try await fixture()
+    defer { fixture.directory.remove() }
+    let model = fixture.model
+    let account = fixture.accounts[0].id
+    let engine = try #require(model.engine)
+    let composer = try #require(model.composeNewMessage())
+    composer.to = "bob@example.test"
+    await saved(composer)
+    try await engine.discardDraft(try #require(composer.draftID))
+    composer.text = "Typed just before quitting"
+
+    #expect(await model.saveComposersBeforeQuitting() == false)
+    #expect(composer.draftGone)
+    #expect(composer.failure?.contains("did not quit") == true)
+    #expect(composer.failure?.contains("keep this message as a new draft") == true)
+    #expect(await model.saveComposersBeforeQuitting() == false)
+
+    await composer.keepAsNewDraft()
+    #expect(composer.failure == nil)
+    #expect(await model.saveComposersBeforeQuitting())
+    let drafts = try await engine.drafts(of: account)
+    #expect(drafts.map(\.content.text) == ["Typed just before quitting"])
   }
 
   @Test func quittingSavesEveryOpenWindowWithoutWaitingForTheDelay() async throws {
@@ -767,9 +890,8 @@ struct ComposeTests {
     let other = try #require(model.composeNewMessage())
     other.to = "carol@example.test"
     await saved(other)
-    // The first window's draft goes away behind its back, so its next save fails.
-    let engine = try #require(model.engine)
-    try await engine.discardDraft(try #require(failing.draftID))
+    // The store refuses the first window's next save.
+    try await refuseChanges(of: try #require(failing.draftID), fixture)
     failing.text = "Typed just before quitting"
     other.text = "Saved all the same"
 
@@ -885,8 +1007,8 @@ struct ComposeTests {
     #expect(composer.failure?.contains("still being saved") == true)
     #expect(composer.saveFailure == nil)
 
-    // The other connection deletes the draft behind the window's back, so the save fails.
-    await holder.release(committing: "DELETE FROM draft WHERE id = \(draft.rawValue)")
+    // The other connection makes the store refuse the draft's changes, so the save fails.
+    await holder.release(committing: Self.refusingChanges(of: draft))
     await until { composer.saveFailure != nil && composer.failure == nil }
     #expect(composer.saveFailure?.contains("could not be saved") == true)
     #expect(composer.state == .editing)

@@ -154,7 +154,8 @@ extension AppModel {
   /// app from quitting at all): what was typed since the last save would be lost, or a draft
   /// being made (for a file being attached, say) would be left half done. Each window
   /// concerned stays open and says why in ``ComposeModel/failure``: every window whose save had
-  /// not ended when the time was up, whatever it holds, and every window whose save failed. A
+  /// not ended when the time was up, whatever it holds, every window whose save failed, and
+  /// every window whose draft is gone elsewhere until the user chose what to do with it. A
   /// save still running goes on, and quitting again tries again; once it ends, the window's
   /// notice that it was still running goes (when it failed, the window shows the save's
   /// failure, ``ComposeModel/saveFailure``).
@@ -205,6 +206,12 @@ extension AppModel {
       } else if let saveFailure = composer.saveFailure {
         composer.quitRefused(
           "\(saveFailure) The app did not quit, so that nothing you wrote is lost.")
+        mayQuit = false
+      } else if composer.draftGone {
+        // The window's notice asks what to do with it (ComposeModel.draftGoneNotice).
+        composer.quitRefused(
+          "The app did not quit: keep this message as a new draft or close it without saving "
+            + "first.")
         mayQuit = false
       }
     }

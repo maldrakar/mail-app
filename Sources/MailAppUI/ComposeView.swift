@@ -259,6 +259,18 @@
           Label(notice, systemImage: "arrow.uturn.backward.circle")
             .foregroundStyle(.orange)
         }
+        if let gone = composer.draftGoneNotice {
+          VStack(alignment: .leading, spacing: 4) {
+            Label(gone, systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.orange)
+            HStack {
+              Button("Keep as New Draft") { Task { await composer.keepAsNewDraft() } }
+              Button("Close Without Saving", role: .destructive) {
+                composer.closeWithoutSaving()
+              }
+            }
+          }
+        }
         if let failure = composer.failure {
           HStack(alignment: .firstTextBaseline) {
             Label(failure, systemImage: "exclamationmark.triangle")
