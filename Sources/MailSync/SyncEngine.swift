@@ -202,14 +202,17 @@ public actor SyncEngine {
 
   /// Stops syncing every account (and sending for those of ``sendWhileRunning(_:since:)``), and
   /// returns once all of them have stopped. With `sendingLeftOperations`, each of these accounts
-  /// then looks once more at its queue, and sends it when it holds operations its last send did
-  /// not leave in it: what another process recorded and left to this one while it ran, such as
-  /// an action recorded during a single pass after the pass's own send. The accounts send at
-  /// the same time (0011), and never while their task runs. Once only: an operation recorded
-  /// after this look is left to the next process that sends. A queue left as it was by the last
-  /// send (waiting for a server, or a move's turn), and an account held for the user (a
-  /// rejected password), are not touched. Cancelling the call ends these sends; what they did
-  /// not send stays queued.
+  /// then looks once more at its outbox and its queue, and sends what another process recorded
+  /// and left to this one while it ran, such as a message queued or an action recorded during a
+  /// single pass after the pass's own send: the outbox's messages asked to go now (queued, or
+  /// sent again by the user), and the queue when it holds operations its last send did not
+  /// leave in it (see ``AccountSyncer/sendWhatWasRecordedSinceLastRun()``). The accounts send at
+  /// the same time (0011), and never while their task runs. Once only: a message or an
+  /// operation recorded after this look is left to the next process that sends. A message
+  /// waiting for its retry time or one that may have been sent, a queue left as it was by the
+  /// last send (waiting for a server, or a move's turn), and an account held for the user (a
+  /// rejected password, for its sending or its sync), are not touched. Cancelling the call ends
+  /// these sends; what they did not send stays queued.
   ///
   /// The caller keeps it from sending while another process may send (it holds the data
   /// directory's lock).

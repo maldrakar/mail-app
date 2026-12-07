@@ -272,13 +272,15 @@ public actor MailEngine {
 
   /// Stops syncing as ``stop()`` does. With `sendingLeftActions`, before it releases the data
   /// directory's lock, every account this engine synced (or sent for, see
-  /// ``start(only:)``) looks once more at its queue of the user's actions, and sends it when it
-  /// holds actions recorded since the account's last send: those another process recorded
-  /// while this one held the lock, and left to it. For a run that syncs once and ends (the
-  /// command-line client's one-pass `sync`), so that it does not leave them unsent. The
-  /// accounts send at the same time (0011). Once only: an action recorded after this look is
-  /// left to the next process that sends. A queue the last send left as it was, and an account
-  /// that waits for the user (a rejected password), are not touched. Cancelling the call ends
+  /// ``start(only:)``) looks once more at its outbox and its queue of the user's actions, and
+  /// sends the messages and actions recorded since the account's last send: those another
+  /// process queued or recorded while this one held the lock, and left to it (a message sent
+  /// again by the user included). For a run that syncs once and ends (the command-line client's
+  /// one-pass `sync`), so that it does not leave them unsent. The accounts send at the same time
+  /// (0011). Once only: a message or an action recorded after this look is left to the next
+  /// process that sends. A message waiting for its retry time or one that may have been sent, a
+  /// queue the last send left as it was, and an account that waits for the user (a rejected
+  /// password), are not touched. Cancelling the call ends
   /// these sends (what they did not send stays queued) and still stops. Nothing is sent by an
   /// engine that was not started while another process may hold the lock.
   public func stop(sendingLeftActions: Bool) async {

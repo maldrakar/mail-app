@@ -936,4 +936,120 @@ struct OutboxTests {
     let uid = try #require(original.uid)
     #expect(serverA.header(uid: uid, in: "INBOX")?.flags.contains(.answered) == true)
   }
+
+  // MARK: The last look
+
+  /// The last look of an engine that stops after one pass sends a message another process
+  /// queued since the last run, once, with its Sent copy; never one the last run failed on and
+  /// that waits for its retry time, even when that time has come. Once only.
+  @Test func theLastLookSendsWhatWasQueuedSinceAndNotWhatTheLastRunFailedOn() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let (serverA, serverB) = (outboxServer(), outboxServer())
+    let alice = try await rig.account("alice", serverA)
+    let bob = try await rig.account("bob", serverB)
+    let (syncerA, syncerB) = (try await rig.syncer(alice), try await rig.syncer(bob))
+    let start = rig.clock.now
+    let offline = try await rig.queue(alice, "offline", at: start)
+    let later = try await rig.queue(alice, "later", at: start.addingTimeInterval(1))
+    serverA.scriptSubmissionNext(noAnswer(.connectionLost), server: nil)
+    serverA.scriptSubmissionNext(refusedForNow("451 4.7.1 Try again later"))
+    try await syncerA.sendOutbox()
+    let failed = [
+      try await rig.entry(offline, of: alice), try await rig.entry(later, of: alice),
+    ]
+    #expect(failed.map(\.state) == [.waiting, .waiting])
+    // Their retry time has come; nothing was queued since: nothing is sent.
+    rig.clock.advance(to: try #require(failed.compactMap(\.retryAfter).max()))
+    await syncerA.sendWhatWasRecordedSinceLastRun()
+    await syncerB.sendWhatWasRecordedSinceLastRun()
+    #expect(serverA.submissions.count == 2)
+    #expect(serverB.submissions.isEmpty)
+
+    // Another process queues one for each account: each goes, alone, with its Sent copy.
+    try await rig.queue(alice, "new")
+    try await rig.queue(bob, "bob's")
+    await syncerA.sendWhatWasRecordedSinceLastRun()
+    await syncerB.sendWhatWasRecordedSinceLastRun()
+    #expect(subjects(serverA.submissions) == ["offline", "later", "new"])
+    #expect(subjects(serverA.acceptedSubmissions) == ["new"])
+    #expect(subjects(serverB.acceptedSubmissions) == ["bob's"])
+    #expect(copies("new", in: "Sent", on: serverA) == 1)
+    #expect(copies("bob's", in: "Sent", on: serverB) == 1)
+    #expect(try await rig.database.pendingOperations(of: alice.id).isEmpty)
+    let left = try await rig.database.outbox(of: alice.id)
+    #expect(left.map(\.id) == [offline, later])
+    #expect(left.map(\.state) == [.waiting, .waiting])
+    #expect(left.map(\.attemptCount) == [1, 1])
+    #expect(try await rig.database.outbox(of: bob.id).isEmpty)
+
+    // Once only: a look with nothing new sends nothing.
+    await syncerA.sendWhatWasRecordedSinceLastRun()
+    #expect(serverA.submissions.count == 3)
+  }
+
+  /// The last look leaves a message that may have been sent, and attempts left in flight (a
+  /// process that died while sending), as they are: it neither sends them nor settles them;
+  /// a message queued since goes.
+  @Test func theLastLookLeavesWhatMayHaveBeenSentOrIsInFlight() async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    let alice = try await rig.account("alice", server)
+    let syncer = try await rig.syncer(alice)
+    let start = rig.clock.now
+    let maybe = try await rig.queue(alice, "maybe", at: start)
+    server.scriptSubmissionNext(lostAnswer)
+    try await syncer.sendOutbox()
+    #expect(try await rig.entry(maybe, of: alice).state == .mayHaveBeenSent)
+    let begun = try await rig.queue(alice, "begun", at: start.addingTimeInterval(1))
+    try await rig.database.beginAttempt(begun, at: start)
+    let marked = try await rig.queue(alice, "marked", at: start.addingTimeInterval(2))
+    try await rig.database.beginAttempt(marked, at: start)
+    try await rig.database.markEndOfData(marked)
+    rig.clock.advance(by: .seconds(24 * 3600))
+
+    await syncer.sendWhatWasRecordedSinceLastRun()
+    #expect(server.submissions.count == 1)
+
+    try await rig.queue(alice, "new", at: start.addingTimeInterval(3))
+    await syncer.sendWhatWasRecordedSinceLastRun()
+    #expect(subjects(server.submissions) == ["maybe", "new"])
+    #expect(subjects(server.acceptedSubmissions) == ["new"])
+    let left = try await rig.database.outbox(of: alice.id)
+    #expect(left.map(\.id) == [maybe, begun, marked])
+    #expect(left.map(\.state) == [.mayHaveBeenSent, .sending, .awaitingAnswer])
+  }
+
+  /// The last look signs in to no account held for the user: neither one whose sending is held
+  /// (a rejected password at the outgoing server), nor one whose sync is (at the incoming
+  /// server). A message queued since stays queued.
+  @Test(arguments: [true, false])
+  func theLastLookSignsInToNoAccountHeldForTheUser(sendingHeld: Bool) async throws {
+    let rig = try Outboxes()
+    defer { rig.remove() }
+    let server = outboxServer()
+    let alice = try await rig.account("alice", server)
+    let syncer = try await rig.syncer(alice)
+    if sendingHeld {
+      try await rig.queue(alice, "held")
+      server.scriptSubmissionNext(
+        .notSent(OutgoingFailure(.authenticationRejected, detail: "535 bad password")),
+        server: nil)
+      try await syncer.sendOutbox()
+      #expect(try await rig.database.sentSettings(of: alice.id).hold != nil)
+    } else {
+      let issue = SyncIssue(kind: .authenticationRejected, detail: "bad password")
+      #expect(await syncer.hold(issue, namedSince: await syncer.namedRequests))
+    }
+    let submissions = server.submissions.count
+    let sessions = server.calls.filter { $0 == .openSession }.count
+
+    let new = try await rig.queue(alice, "new")
+    await syncer.sendWhatWasRecordedSinceLastRun()
+
+    #expect(server.submissions.count == submissions)
+    #expect(server.calls.filter { $0 == .openSession }.count == sessions)
+    #expect(try await rig.entry(new, of: alice).state == .queued)
+  }
 }

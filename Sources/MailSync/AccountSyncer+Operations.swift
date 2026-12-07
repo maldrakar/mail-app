@@ -13,7 +13,8 @@ import MailStore
 /// (``SyncPolicy/pendingOperationCheckInterval``) finds actions recorded by another process.
 /// Between passes this happens only after a successful pass; while the account waits to retry a
 /// failed pass, or for the user, the next pass sends first. An engine that stops after one pass
-/// may look at the queue once more (``AccountSyncer/sendWhatWasRecordedSinceLastRun()``). An
+/// may look at the queue and the outbox once more
+/// (``AccountSyncer/sendWhatWasRecordedSinceLastRun()``). An
 /// account the engine does not sync may have a task that only sends, with the same check
 /// (``SyncEngine/sendWhileRunning(_:since:)``).
 ///
@@ -393,7 +394,12 @@ extension AccountSyncer {
 
   /// Sends the queue once outside the loop, on a session of its own that is closed after (see
   /// ``SyncEngine/sendPendingOperationsNow(of:)``); while the loop runs, only asks it to send.
-  func sendOutsideLoop() async -> SyncEngine.ImmediateSend {
+  ///
+  /// - Parameter lastLook: Whether this is the last look
+  ///   (``sendWhatWasRecordedSinceLastRun()``): the outbox sends only the messages asked for
+  ///   since, and the queue is sent only when it holds operations the last run did not leave in
+  ///   it (a Sent copy of a message just sent, or actions another process recorded).
+  func sendOutsideLoop(lastLook: Bool = false) async -> SyncEngine.ImmediateSend {
     guard !isRunning else {
       sendNow()
       return .requested
@@ -402,8 +408,10 @@ extension AccountSyncer {
     operationRetryAttempt = 0
     operationRetryAt = nil
     do {
-      try await sendOutbox()
-      try await sendPendingOperations()
+      try await sendOutbox(askedForOnly: lastLook)
+      // Read after the outbox, which may have queued a Sent copy's append.
+      let sendingQueue = lastLook ? await queueChangedSinceLastRun() : true
+      if sendingQueue { try await sendPendingOperations() }
       await collectSettledCopies()
     } catch let failure as AccountFailure {
       operationIssue = SyncIssue(failure.error, reason: failure.reason)
@@ -418,19 +426,30 @@ extension AccountSyncer {
   }
 
   /// The last look, once the account's task has stopped (see
-  /// ``SyncEngine/stop(sendingLeftOperations:)``): sends the queue once, outside the loop, when
-  /// it holds operations the last run did not leave in it (actions another process recorded
-  /// and left to this one since). A queue the last attempt left as it is, whether it sent or
-  /// failed (an operation waiting for a server that does not answer or cannot be reached, or
-  /// for a move's turn), is not touched, and neither is an account held for the user (a
-  /// rejected password): no sign-in that would fail again. With nothing new, it costs one read
-  /// of the store.
+  /// ``SyncEngine/stop(sendingLeftOperations:)``): sends once, outside the loop, what another
+  /// process recorded and left to this one since the last run: the messages of the outbox
+  /// asked to go now (``isAskedFor(_:)``: queued, or sent again by the user), oldest first,
+  /// under every rule of the outbox's run, and the queue when it holds operations the last run
+  /// did not leave in it (actions, and the Sent copies of the messages this look sent). One run
+  /// of each, never a loop. Not touched: a message waiting for its retry time (the last run's
+  /// failures among them, even once their time has come), one that may have been sent, an
+  /// attempt left in flight; a queue the last attempt left as it is, whether it sent or failed
+  /// (an operation waiting for a server that does not answer or cannot be reached, or for a
+  /// move's turn); and an account held for the user (a rejected password, for its sending or
+  /// its sync): no sign-in that would fail again. With nothing new, it costs two reads of the
+  /// store.
   func sendWhatWasRecordedSinceLastRun() async {
-    guard !isRunning, heldIssue == nil, !Task.isCancelled,
-      let signature = try? await queueSignature(),
-      !signature.isEmpty && signature != lastQueueSignature
-    else { return }
-    _ = await sendOutsideLoop()
+    guard !isRunning, heldIssue == nil, !Task.isCancelled else { return }
+    var due = await outboxHoldsMessagesAskedFor()
+    if !due { due = await queueChangedSinceLastRun() }
+    guard due else { return }
+    _ = await sendOutsideLoop(lastLook: true)
+  }
+
+  /// Whether the queue holds operations the last run did not leave in it.
+  func queueChangedSinceLastRun() async -> Bool {
+    guard let signature = try? await queueSignature() else { return false }
+    return !signature.isEmpty && signature != lastQueueSignature
   }
 
   /// The queue as this process last knew it (``lastQueueSignature``), before a task that only

@@ -650,6 +650,41 @@ extension MailEngineComposeTests {
     #expect(rig.aliceServer.acceptedSubmissions.count == 1)
   }
 
+  /// A message left to a process that syncs once and ends (the command-line client's one-pass
+  /// `sync`) is sent by its last look before it releases the lock: once, and it ends as sent,
+  /// with its Sent copy.
+  @Test func aMessageLeftToAOnePassSyncIsSentBeforeItEnds() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let first = try rig.engine()
+    try await first.start()
+    // Its sync waits for a request only: it does not look at the outbox by itself meanwhile.
+    _ = await first.sync.waitsForARequestOnly(rig.alice.id)
+    let second = try rig.engine()
+
+    let result = try await second.send(
+      from: rig.alice.id, to: [EmailAddress(address: "x@example.org")], subject: "Left",
+      text: "-")
+
+    guard case .leftForSyncingProcess = result.outcome else {
+      Issue.record("not left: \(result.outcome)")
+      await first.stop()
+      return
+    }
+    #expect(rig.aliceServer.submissions.isEmpty)
+    await first.stop(sendingLeftActions: true)
+
+    #expect(rig.aliceServer.submissions.count == 1)
+    let accepted = try #require(rig.aliceServer.acceptedSubmissions.first)
+    #expect(rig.aliceServer.acceptedSubmissions.count == 1)
+    #expect(Self.messageID(of: accepted) == result.messageID)
+    #expect(try await second.outboxEntry(result.entry) == nil)
+    #expect(try await second.outbox(of: rig.alice.id).isEmpty)
+    #expect(Self.messageIDs(in: "Sent", on: rig.aliceServer) == [result.messageID])
+    #expect(rig.bobServer.submissions.isEmpty)
+  }
+
   /// In a process that syncs the account, trying again releases the hold and asks its sync
   /// to send.
   @Test func tryingAgainInASyncingProcessAsksItsSync() async throws {
