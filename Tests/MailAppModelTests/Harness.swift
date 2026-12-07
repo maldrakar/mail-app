@@ -297,17 +297,25 @@ final class Flag: Sendable {
 
 /// Another connection (as another process would hold it) inside a write transaction on a
 /// database file until ``release()``.
+///
+/// The transaction is held open on the other connection's own writer queue (GRDB runs a
+/// write's closure there, not on a thread of Swift's cooperative pool), which waits for the
+/// release there. Nothing else blocks a thread: the test is told asynchronously when the
+/// transaction began, and when it ended.
 final class WriteHolder: Sendable {
-  private let finish = DispatchSemaphore(value: 0)
-  private let done = DispatchSemaphore(value: 0)
+  /// Waited for on the other connection's writer queue only.
+  private let finish: DispatchSemaphore
+  /// The task holding the write; it ends once the transaction has ended.
+  private let holding: Task<Void, Never>
 
   init(_ url: URL) async throws {
     var configuration = Configuration()
     configuration.busyMode = .timeout(60)
     let other = try DatabasePool(path: url.path, configuration: configuration)
-    let (finish, done) = (finish, done)
+    let finish = DispatchSemaphore(value: 0)
+    self.finish = finish
     let (began, beginning) = AsyncStream<Bool>.makeStream()
-    Task {
+    holding = Task {
       let began = Flag()
       try? await other.writeWithoutTransaction { db in
         // An empty write-ahead log, as after a checkpoint: opening the database then needs the
@@ -320,7 +328,6 @@ final class WriteHolder: Sendable {
         try db.execute(sql: "ROLLBACK")
       }
       if !began.isSet { beginning.yield(false) }
-      done.signal()
     }
     var result = false
     for await value in began {
@@ -331,9 +338,9 @@ final class WriteHolder: Sendable {
   }
 
   /// Ends the other connection's transaction, and returns once it has ended.
-  func release() {
+  func release() async {
     finish.signal()
-    done.wait()
+    await holding.value
   }
 }
 
