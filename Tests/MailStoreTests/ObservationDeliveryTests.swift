@@ -179,6 +179,73 @@ import Testing
     #expect(fetches.onWriter == 0)
   }
 
+  /// What the observation in ``aValueHeldOnItsWayIsNotOvertakenByANewerOne()`` did.
+  private enum Step: Equatable {
+    /// Value 1 is held between its fetch and the scheduler.
+    case holding
+    /// Another value is about to be handed to the scheduler.
+    case delivering(Int)
+    /// A write asked for a fetch, deferred until the value under way is handed over.
+    case deferred
+  }
+
+  /// A value held between its fetch and the scheduler: a write committed meanwhile waits for it
+  /// instead of fetching and delivering its newer value first, so the consumer never sees the
+  /// older value after the newer one and ends on the newest.
+  @Test func aValueHeldOnItsWayIsNotOvertakenByANewerOne() async throws {
+    let world = try await World.make()
+    defer { world.remove() }
+    let observed = try await world.observeCount(
+      Fetches(), scheduling: DeliverySignallingScheduler())
+    var values = observed.values
+    #expect(observed.first == 0)
+    let (steps, step) = AsyncStream<Step>.makeStream()
+    let release = DispatchSemaphore(value: 0)
+    // Held on a reader's thread, never on one of Swift's tasks.
+    world.store.observationTestHook.withLock { hook in
+      hook = { event in
+        switch event {
+        case .delivering(let value as Int) where value == 1:
+          step.yield(.holding)
+          release.wait()
+        case .delivering(let value as Int):
+          step.yield(.delivering(value))
+        case .delivering:
+          Issue.record("an unexpected value: \(event)")
+        case .fetchDeferred:
+          step.yield(.deferred)
+        }
+      }
+    }
+    defer { world.store.observationTestHook.withLock { $0 = nil } }
+    var next = steps.makeAsyncIterator()
+
+    try await world.write(1)
+    // The first write may come while the first value is still on its way.
+    var first = await next.next()
+    while first == .deferred { first = await next.next() }
+    #expect(first == .holding)
+    try await world.write(2)
+    var seen: [Int] = []
+    switch await next.next() {
+    case .deferred?:
+      break
+    case .delivering(let value)?:
+      // The second write's fetch ran and its value went out while the first was held.
+      #expect(value == 2)
+      seen.append(try #require(try await values.next()))
+    case let other:
+      Issue.record("unexpected: \(String(describing: other))")
+    }
+    release.signal()
+    while let value = try await values.next() {
+      seen.append(value)
+      if value == 2 || seen.count > 1 && value < seen[seen.count - 2] { break }
+    }
+    #expect(zip(seen, seen.dropFirst()).allSatisfy { $0 < $1 }, "\(seen)")
+    #expect(seen.last == 2)
+  }
+
   /// The drafts' observation tracks their attachments also while there is no draft: its region
   /// is the one its first read reads.
   @Test func theDraftsObservationTracksAttachmentsWithoutDrafts() async throws {

@@ -175,8 +175,16 @@ struct StoreObservation<Element: Equatable & Sendable>: AsyncSequence, Sendable 
       deinit { subscription.cancel() }
     }
 
+    /// A fetch and the delivery of its value form one step: the next fetch starts only once
+    /// the value before it has been handed to the scheduler, so values reach the scheduler in
+    /// the order of their fetches.
     private enum Phase {
-      case idle, fetching, fetchingAndNeedsFetch
+      /// No fetch or delivery under way.
+      case idle
+      /// A fetch, or the delivery of its value, is under way.
+      case fetching
+      /// The same, and a write committed meanwhile changed what the observation reads.
+      case fetchingAndNeedsFetch
     }
 
     private struct State {
@@ -234,12 +242,12 @@ struct StoreObservation<Element: Equatable & Sendable>: AsyncSequence, Sendable 
     /// A committed write changed `changes`: fetches again if it touches what the observation
     /// reads, once the fetch under way (if any) has ended.
     private func changed(_ changes: [DatabaseEventKind]) {
-      let start = state.withLock { state -> Bool in
-        if state.isCancelled { return false }
+      let start = state.withLock { state -> Bool? in
+        if state.isCancelled { return nil }
         if let region = state.region,
           !changes.contains(where: { region.isModified(byEventsOfKind: $0) })
         {
-          return false
+          return nil
         }
         switch state.phase {
         case .idle:
@@ -250,7 +258,11 @@ struct StoreObservation<Element: Equatable & Sendable>: AsyncSequence, Sendable 
           return false
         }
       }
-      if start { fetchNow() }
+      switch start {
+      case true?: fetchNow()
+      case false?: database.observationTestHook.withLock { $0 }?(.fetchDeferred)
+      case nil: break
+      }
     }
 
     private func fetchNow() {
@@ -276,39 +288,63 @@ struct StoreObservation<Element: Equatable & Sendable>: AsyncSequence, Sendable 
       return value
     }
 
+    /// Hands the value of a fetch to the scheduler, then starts the next fetch if a write
+    /// committed meanwhile. The phase stays `fetching` until the value is handed over: a
+    /// commit that comes in between only asks for another fetch, which starts here, after.
+    /// So values reach the scheduler one at a time, in the order of the fetches, and each
+    /// scheduler the store is given (``ValueObservationScheduler/task`` in the app, one that
+    /// runs the action at once in tests) keeps that order. No lock is held while scheduling,
+    /// and the action only yields to the stream, which never calls back into the observation:
+    /// a scheduler that runs it at once can neither deadlock nor re-enter.
     private func finish(_ result: Result<Element, any Error>) {
       let value: Element
       switch result {
       case .success(let fetched):
         value = fetched
       case .failure(let error):
-        let first = state.withLock { state in
-          defer { state.isCancelled = true }
-          return state.isCancelled ? nil : Optional(state.id)
+        let ended = state.withLock { state -> Int?? in
+          guard !state.isCancelled else { return nil }
+          state.isCancelled = true
+          return .some(state.id)
         }
-        guard let first else { return }
-        if let id = first { database.observations.remove(id) }
-        continuation.finish(throwing: error)
+        guard let ended else { return }
+        if let id = ended { database.observations.remove(id) }
+        // Through the scheduler, after the values handed to it before.
+        let continuation = continuation
+        scheduler.schedule { continuation.finish(throwing: error) }
         return
       }
-      let (deliver, again) = state.withLock { state -> (Bool, Bool) in
-        if state.isCancelled { return (false, false) }
-        let deliver = state.last != value
-        if deliver { state.last = value }
-        if state.phase == .fetchingAndNeedsFetch {
-          state.phase = .fetching
-          return (deliver, true)
-        }
-        state.phase = .idle
-        return (deliver, false)
+      let deliver = state.withLock { state -> Bool in
+        guard !state.isCancelled, state.last != value else { return false }
+        state.last = value
+        return true
       }
       if deliver {
+        database.observationTestHook.withLock { $0 }?(.delivering(value))
         let continuation = continuation
         scheduler.schedule { continuation.yield(value) }
+      }
+      let again = state.withLock { state -> Bool in
+        guard !state.isCancelled else { return false }
+        if state.phase == .fetchingAndNeedsFetch {
+          state.phase = .fetching
+          return true
+        }
+        state.phase = .idle
+        return false
       }
       if again { fetchNow() }
     }
   }
+}
+
+/// What an observation of the store does, as told to ``MailDatabase/observationTestHook``.
+enum ObservationTestEvent: Sendable {
+  /// A fetch ended with this value, which is about to be handed to the scheduler.
+  case delivering(any Sendable)
+  /// A committed write asked for a fetch while one, or the delivery of its value, was under
+  /// way: the fetch starts once that delivery is done.
+  case fetchDeferred
 }
 
 extension StoreObservations {

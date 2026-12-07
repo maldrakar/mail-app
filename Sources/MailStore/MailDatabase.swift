@@ -33,6 +33,10 @@ public final class MailDatabase: Sendable {
   /// Called with the database region an observation of the store tracks, once its first fetch
   /// read it (the observation follows the writes from then on). For tests.
   let observedRegionTestHook = Mutex<(@Sendable (DatabaseRegion) -> Void)?>(nil)
+  /// Called by the store's observations as they deliver values and defer fetches, on the
+  /// thread doing it (a reader's, or the queue of ``StoreObservations``); it may block that
+  /// thread to hold the observation there. For tests.
+  let observationTestHook = Mutex<(@Sendable (ObservationTestEvent) -> Void)?>(nil)
   /// The outbox entries this process recorded as sent (identifiers are never reused).
   let entriesSentHere = Mutex<Set<Int64>>([])
   /// The outbox entries this process returned as drafts, with the draft each became.
@@ -330,8 +334,10 @@ public final class MailDatabase: Sendable {
   ///   it, not for the write's return.
   ///
   /// An observation's fetches run one at a time, each in a snapshot taken after the one before,
-  /// so values come in the order of the writes and never go back; a write committed while a
-  /// fetch runs is followed by another fetch, so the last value delivered shows every write.
+  /// and each value is handed to the scheduler before the next fetch starts, so values come in
+  /// the order of the writes and never go back; a write committed while a fetch runs (or its
+  /// value is being handed over) is followed by another fetch, so the last value delivered
+  /// shows every write.
   func observe<Value: Equatable & Sendable>(
     scheduling scheduler: some ValueObservationScheduler,
     _ fetch: @escaping @Sendable (Database) throws -> Value
