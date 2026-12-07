@@ -15,7 +15,9 @@ import Synchronization
 /// does so in any state of the account's sync (a pass that failed, a sign-in to the incoming
 /// server that waits for the user): sending needs only the outgoing server. One run sends each
 /// due message of the account once, oldest first; a message that waits (in backoff, for the user,
-/// or because it may have been sent) never holds back a later one.
+/// or because it may have been sent) never holds back a later one. An engine that stops after
+/// one pass runs it once more, for the messages asked for since (queued, or sent again), and
+/// only those (``AccountSyncer/sendWhatWasRecordedSinceLastRun()``).
 ///
 /// Before anything is sent, a run settles what a crash interrupted
 /// (``MailStore/MailDatabase/settleInterruptedSends(of:at:)``): this process holds the data
@@ -89,10 +91,14 @@ extension AccountSyncer {
   /// publishes the outbox and plans the next run (``outboxWakeAt``). A failure of the local
   /// store ends the run and tries again after sync's backoff.
   ///
-  /// - Parameter syncingSent: Whether a message the provider files in Sent itself is followed by
-  ///   a targeted sync of Sent (between passes; before a pass, the pass syncs it).
+  /// - Parameters:
+  ///   - syncingSent: Whether a message the provider files in Sent itself is followed by a
+  ///     targeted sync of Sent (between passes; before a pass, the pass syncs it).
+  ///   - askedForOnly: Whether the run tries only the messages asked to go now
+  ///     (``isAskedFor(_:)``), and neither settles attempts nor releases a hold: the last look
+  ///     (``sendWhatWasRecordedSinceLastRun()``).
   /// - Throws: `CancellationError`; a ``MailStore/SimulatedCrash`` from a hook.
-  func sendOutbox(syncingSent: Bool = false) async throws {
+  func sendOutbox(syncingSent: Bool = false, askedForOnly: Bool = false) async throws {
     guard !outboxRunning else {
       outboxRequested = true
       return
@@ -102,7 +108,7 @@ extension AccountSyncer {
     outboxRequested = false
     let attempted: Bool
     do {
-      attempted = try await runOutbox(syncingSent: syncingSent)
+      attempted = try await runOutbox(syncingSent: syncingSent, askedForOnly: askedForOnly)
       outboxRetryAttempt = 0
     } catch {
       await publishOutbox()
@@ -130,12 +136,36 @@ extension AccountSyncer {
     await planOutbox(afterAttempting: true)
   }
 
+  /// Whether `entry` was asked to go now rather than waiting for its time: queued (a new
+  /// message, or one the user sent again after it may have been sent), or waiting with no
+  /// retry time (the user sent it again, or released the account's hold). An attempt that
+  /// failed and proved the message unsent always leaves it waiting for a time or for the user
+  /// (the account's hold), so a message the last run failed on is never asked for.
+  static func isAskedFor(_ entry: OutboxEntry) -> Bool {
+    switch entry.state {
+    case .queued: true
+    case .waiting: entry.retryAfter == nil && entry.accountHold == nil
+    case .sending, .awaitingAnswer, .mayHaveBeenSent, .sentCopyWaiting: false
+    }
+  }
+
+  /// Whether the outbox holds a message to send that was asked for since this process's last
+  /// run (``isAskedFor(_:)``), with the account's sending not held.
+  func outboxHoldsMessagesAskedFor() async -> Bool {
+    guard context.bodies != nil,
+      let due = try? await database.dueOutboxEntries(of: id, at: context.clock.now)
+    else { return false }
+    return due.contains(where: Self.isAskedFor)
+  }
+
   /// - Returns: Whether any message was tried.
-  private func runOutbox(syncingSent: Bool) async throws -> Bool {
+  private func runOutbox(syncingSent: Bool, askedForOnly: Bool) async throws -> Bool {
     // Without a bodies directory there is no file to send, and no lock of the data directory:
     // another process may be sending, so nothing is settled either.
     guard let bodies = context.bodies else { return false }
-    if outboxUserActed {
+    // The last look leaves the user's release of a hold, and attempts left in flight, to the
+    // next run: it sends only what was asked for.
+    if outboxUserActed && !askedForOnly {
       outboxUserActed = false
       if try await database.sentSettings(of: id).hold != nil {
         try await database.releaseSendingHold(of: id)
@@ -147,7 +177,9 @@ extension AccountSyncer {
       }
     }
     let entries = try await database.outbox(of: id)
-    if entries.contains(where: { $0.state == .sending || $0.state == .awaitingAnswer }) {
+    if !askedForOnly,
+      entries.contains(where: { $0.state == .sending || $0.state == .awaitingAnswer })
+    {
       // Interrupted by a crash (no attempt of this process is in flight).
       try await database.settleInterruptedSends(of: id, at: context.clock.now)
     }
@@ -159,7 +191,11 @@ extension AccountSyncer {
     while true {
       try Task.checkCancellation()
       let due = try await database.dueOutboxEntries(of: id, at: context.clock.now)
-      guard let entry = due.first(where: { !tried.contains($0.id) }) else { break }
+      guard
+        let entry = due.first(where: {
+          !tried.contains($0.id) && (!askedForOnly || Self.isAskedFor($0))
+        })
+      else { break }
       tried.insert(entry.id)
       let end: AttemptEnd
       do {
