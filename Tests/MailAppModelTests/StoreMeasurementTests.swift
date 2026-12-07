@@ -237,6 +237,14 @@ struct StoreMeasurementTests {
         let page = try await store.messages(in: inbox, limit: pageSize)
         #expect(page.messages.count == pageSize)
       })
+    // As many rows as the first page reads after a batch of 1,000 new headers above it.
+    let grownPage = pageSize + batchSize
+    report.timing(
+      "store.first_page_\(grownPage)",
+      try await repeated {
+        let page = try await store.messages(in: inbox, limit: grownPage)
+        #expect(page.messages.count == grownPage)
+      })
 
     // The cursor after about the 50,000th message (fewer in a smaller store).
     let depth = min(50_000, layout.inboxCount - 2 * pageSize)
