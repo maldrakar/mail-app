@@ -28,7 +28,9 @@ import MailModel
 /// a reply that cannot be written.
 public enum MessageResponses {
   /// A reply to `original` from `identity` (the account's address and display name), dated
-  /// `date`, with `text` above the quote.
+  /// `date`, with `text` above the quote. Its recipients are
+  /// ``replyRecipients(from:replyTo:to:cc:all:identity:)``'s: it may have none, when the
+  /// original names no one a reply can be written to (the caller then asks for one).
   ///
   /// - Parameters:
   ///   - all: Whether the reply goes to all of the original's recipients.
@@ -231,7 +233,9 @@ public enum MessageResponses {
   ///   back (``writable(_:)``); a display name is made one line (``singleLine(_:)``).
   /// - An address that cannot be written even so (no domain, as a malformed header gives:
   ///   `To: recipients`, `Reply-To: <nobody>`) is left out, as if the original did not list
-  ///   it, so that a reply is never held up by another message's malformed header.
+  ///   it, so that a reply is never held up by another message's malformed header. A reply may
+  ///   therefore end up with no recipient at all: when the original's sender (and its
+  ///   Reply-To) cannot be written either, or it names none. The caller must then ask for one.
   public static func replyRecipients(
     from originalFrom: [EmailAddress], replyTo originalReplyTo: [EmailAddress],
     to originalTo: [EmailAddress], cc originalCc: [EmailAddress], all: Bool,
@@ -329,20 +333,24 @@ public enum MessageResponses {
     return String(result)
   }
 
-  /// An address for comparing (``sameAddress(_:_:)``): a quoted local part without its
-  /// quotes, in lower case only when it is a dot-atom; the domain in lower case.
+  /// An address for comparing (``sameAddress(_:_:)``): its local part as the address means
+  /// it (a quoted one unquoted), in lower case only when it is a dot-atom; the domain in lower
+  /// case.
   ///
-  /// White space is removed only outside the address: after it, and before a quoted local
-  /// part's opening quote. The parser gives `" me"@example.org` as ` me@example.org`, whose
-  /// leading space is the local part's.
+  /// White space is removed only after the address. The address is read as an addr-spec when
+  /// it is one (`"ME"@example.org` is `me@example.org`); otherwise it is as the parser gives
+  /// it, without the quotes it had, and is first made one (``writable(_:)``): the parser gives
+  /// `" me"@example.org` as ` me@example.org`, and `" \"me\""@example.org` as
+  /// ` "me"@example.org`, whose leading space and quotes are the local part's.
   static func addressKey(_ address: String) -> String {
-    var text = Substring(address)
-    while let last = text.last, last.isASCII, last.isWhitespace { text.removeLast() }
-    let start = text.drop { $0.isASCII && $0.isWhitespace }
-    if start.first == "\"" { text = start }
+    var trimmed = Substring(address)
+    while let last = trimmed.last, last.isASCII, last.isWhitespace { trimmed.removeLast() }
+    let text = writable(EmailAddress(address: String(trimmed))).address
     guard let at = text.lastIndex(of: "@") else { return text.lowercased() }
     var local = String(text[..<at])
-    if local.count >= 2, local.hasPrefix("\""), local.hasSuffix("\"") {
+    if AddressSyntax.domain(ofAddrSpec: text) != nil, local.count >= 2, local.hasPrefix("\""),
+      local.hasSuffix("\"")
+    {
       var unquoted = ""
       var escaped = false
       for character in local.dropFirst().dropLast() {

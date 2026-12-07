@@ -312,3 +312,63 @@ extension Optional {
     return try await transform(self)
   }
 }
+
+/// A stored failure whose reason this build does not know, as a later build may write one.
+@Suite struct UnknownFailureReasonTests {
+  /// A reason a later build wrote is read as a permanent refusal with what was stored besides;
+  /// reading the outbox, the drafts and the Sent settings never fails for it. Values that are
+  /// not stored failures still fail as corrupt.
+  @Test func anUnknownReasonIsReadAsAPermanentRefusal() async throws {
+    let world = try await SendingWorld.make()
+    defer { world.remove() }
+    let store = world.store
+    let account = world.first.id
+    let waiting = try await world.entry(in: .waiting, of: world.first, "Waiting")
+    let returning = try await world.entry(in: .queued, of: world.first, "Returned")
+    let refused = SendFailure(
+      reason: .recipientRefused, message: "550 No such user", address: "nobody@example.org")
+    let draft = try await store.returnToDrafts(returning, reason: refused, at: SendingWorld.start)
+    let rejected = SendFailure(reason: .authenticationRejected, message: "535 Rejected")
+    try await store.holdSending(of: account, rejected, at: SendingWorld.start)
+
+    func stored(_ failure: SendFailure) throws -> String {
+      try Rows.encodeFailure(failure).replacingOccurrences(
+        of: "\"\(failure.reason.rawValue)\"", with: "\"aReasonFromALaterBuild\"")
+    }
+    let entryError = try #require(try await store.outboxEntry(waiting)?.lastError)
+    let lastError = try stored(entryError)
+    let returnReason = try stored(refused)
+    let holdReason = try stored(rejected)
+    #expect(lastError.contains("aReasonFromALaterBuild"))
+    try await store.writer.write { db in
+      try db.execute(
+        sql: "UPDATE outboxEntry SET lastError = ? WHERE id = ?",
+        arguments: [lastError, waiting.rawValue])
+      try db.execute(
+        sql: "UPDATE draft SET returnReason = ? WHERE id = ?",
+        arguments: [returnReason, draft.rawValue])
+      try db.execute(
+        sql: "UPDATE accountSending SET holdReason = ? WHERE accountId = ?",
+        arguments: [holdReason, account.rawValue.uuidString])
+    }
+
+    let held = SendFailure(reason: .permanent, message: "535 Rejected")
+    let entry = try #require(try await store.outbox(of: account).first { $0.id == waiting })
+    #expect(entry.lastError == SendFailure(reason: .permanent, message: entryError.message))
+    #expect(entry.accountHold?.failure == held)
+    #expect(try await store.outboxEntry(waiting) == entry)
+    let expected = SendFailure(
+      reason: .permanent, message: "550 No such user", address: "nobody@example.org")
+    #expect(try await store.draft(draft)?.returned?.reason == expected)
+    #expect(try await store.drafts(of: account).map { $0.returned?.reason } == [expected])
+    #expect(try await store.sentSettings(of: account).hold?.failure == held)
+
+    // Not a stored failure at all: corrupt.
+    try await store.writer.write { db in
+      try db.execute(
+        sql: "UPDATE draft SET returnReason = ? WHERE id = ?",
+        arguments: ["{\"message\":\"no reason\"}", draft.rawValue])
+    }
+    await #expect(throws: MailStoreError.self) { try await store.draft(draft) }
+  }
+}

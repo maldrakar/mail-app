@@ -309,6 +309,33 @@ struct OutgoingCommandTests {
     #expect((account["outgoing"] as? [String: Any])?["port"] as? Int == 465)
   }
 
+  /// `account list` tells whether a separate outgoing password is stored without reading it:
+  /// a store that refuses to give the secret still says there is one. When the store cannot say
+  /// either, the list says it is unknown (JSON leaves the field out).
+  @Test func theListTellsASeparatePasswordWithoutReadingIt() async throws {
+    let harness = try Harness()
+    try await harness.addAccount(Self.email, password: "incoming-pw")
+    harness.setOutgoingPassword(Self.email, Self.secret)
+    let set = await harness.run(
+      ["account", "set-outgoing", Self.email, "--host", "smtp.example.test", "--password-stdin"],
+      stdin: Self.secret)
+    try #require(set.status == 0, "\(set.errors)")
+
+    harness.failSecretReads(with: .temporarilyUnavailable("access to the secret was denied"))
+    #expect(try await listed(harness).first?["separateOutgoingPassword"] as? Bool == true)
+    let table = await harness.run(["account", "list"])
+    #expect(table.status == 0, "\(table.errors)")
+    #expect(
+      table.output.contains("smtp.example.test:465, TLS (separate password)"), "\(table.output)")
+
+    harness.failSecretPresenceChecks(with: .temporarilyUnavailable("the Keychain is locked"))
+    let account = try #require(try await listed(harness).first)
+    #expect(account["separateOutgoingPassword"] == nil)
+    let unknown = await harness.run(["account", "list"])
+    #expect(unknown.status == 0, "\(unknown.errors)")
+    #expect(unknown.output.contains("TLS (separate password: unknown)"), "\(unknown.output)")
+  }
+
   @Test func oneAccountsCheckFailsWhileTheOtherIsSet() async throws {
     let harness = try Harness()
     try await harness.addAccount(Self.email, password: "alice-pw")

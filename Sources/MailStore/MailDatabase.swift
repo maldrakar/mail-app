@@ -312,7 +312,9 @@ public final class MailDatabase: Sendable {
   /// Only the newest unread value is kept: a consumer that falls behind, for example during a
   /// long sync, receives the current state when it next reads instead of a replay of every
   /// intermediate one. Duplicate values are not emitted. Every table `fetch` reads must have a
-  /// rowid (see ``Schema``).
+  /// rowid (see ``Schema``): in a debug build, an observation that reads one of
+  /// ``tablesWithoutRowid`` stops the process when it starts tracking it, so every observation
+  /// a test runs is checked.
   func observe<Value: Equatable & Sendable>(
     scheduling scheduler: some ValueObservationScheduler,
     _ fetch: @escaping @Sendable (Database) throws -> Value
@@ -321,9 +323,25 @@ public final class MailDatabase: Sendable {
       .tracking(fetch)
       .removeDuplicates()
       .handleEvents(willTrackRegion: { [self] region in
+        let unobservable = Self.tablesWithoutRowid(readIn: region)
+        assert(
+          unobservable.isEmpty,
+          "an observation reads \(unobservable), whose changes SQLite never reports")
         observedRegionTestHook.withLock { $0 }?(region)
       })
       .values(in: writer, scheduling: scheduler, bufferingPolicy: .bufferingNewest(1))
+  }
+
+  /// The tables without a rowid (`WITHOUT ROWID`), whose changes SQLite does not report: no
+  /// observation may read them (``Schema``). `ObservedTablesTests` keeps it equal to the schema.
+  static let tablesWithoutRowid: Set<String> = ["refetchRequest", "remoteImageSender"]
+
+  /// Those of ``tablesWithoutRowid`` that `region` reads, by name; none for a region an
+  /// observation may track.
+  static func tablesWithoutRowid(readIn region: DatabaseRegion) -> [String] {
+    tablesWithoutRowid.sorted().filter {
+      region.isModified(byEventsOfKind: .insert(tableName: $0))
+    }
   }
 
   private static func mailboxSummaries(_ db: Database, _ account: AccountID) throws

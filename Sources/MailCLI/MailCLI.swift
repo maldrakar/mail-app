@@ -272,6 +272,8 @@ private struct NoCredentialStore: CredentialStore {
   func deleteSeparateOutgoingSecret(for account: AccountID) async throws {
     throw CLIError(.failed, "This command does not delete passwords.")
   }
+
+  func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool { false }
 }
 
 /// Finding the accounts a command is about.

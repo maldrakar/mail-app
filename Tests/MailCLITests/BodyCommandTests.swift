@@ -517,12 +517,12 @@ struct ShowCommandTests {
   @Test func showGoesOnOnceTheOtherProcessEndsItsWrite() async throws {
     let (harness, _) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
-    let finish = DispatchSemaphore(value: 0)
+    let writes = OtherWrites(on: harness.databaseFile)
     // Once show has opened the database, another process starts a write transaction, and ends
-    // it from a thread of its own, before or while show records that the message was opened.
+    // it on its own queue, before or while show records that the message was opened.
     harness.onCredentialStore {
-      holdWrite(on: harness.databaseFile, until: finish)
-      Thread { finish.signal() }.start()
+      writes.begin()
+      writes.releaseWithoutWaiting()
     }
     let result = await harness.run(["show", "--raw", id])
     #expect(result.status == 0, "\(result.errors)")
@@ -533,9 +533,9 @@ struct ShowCommandTests {
     let (harness, _) = try await syncedHarness()
     let id = try await messageReference(harness, uid: 1)
     harness.setBusyTimeout(0.02)
-    let finish = DispatchSemaphore(value: 0)
-    defer { finish.signal() }
-    harness.onCredentialStore { holdWrite(on: harness.databaseFile, until: finish) }
+    let writes = OtherWrites(on: harness.databaseFile)
+    defer { writes.releaseWithoutWaiting() }
+    harness.onCredentialStore { writes.begin() }
     let output = harness.directory.appendingPathComponent("out.eml")
     let result = await harness.run(["show", "--raw", id, "--output", output.path, "--json"])
     #expect(result.status == ExitStatus.failure)
@@ -564,28 +564,6 @@ struct ShowCommandTests {
     let both = await harness.run(["show", "--raw", id, "--output", "-", "--json"])
     #expect(both.status == ExitStatus.usage)
   }
-}
-
-/// Starts a write transaction on `file` from another connection (as another process would)
-/// and returns once it has begun; it ends when `finish` is signalled.
-func holdWrite(on file: URL, until finish: DispatchSemaphore) {
-  let began = DispatchSemaphore(value: 0)
-  Thread {
-    guard let writer = try? DatabaseQueue(path: file.path) else {
-      began.signal()
-      return
-    }
-    var signalled = false
-    try? writer.inDatabase { db in
-      try db.execute(sql: "BEGIN IMMEDIATE")
-      signalled = true
-      began.signal()
-      finish.wait()
-      try db.execute(sql: "ROLLBACK")
-    }
-    if !signalled { began.signal() }
-  }.start()
-  began.wait()
 }
 
 /// `--output` writes through a temporary file or not at all: a copy that fails half way leaves

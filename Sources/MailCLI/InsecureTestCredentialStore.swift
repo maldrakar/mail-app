@@ -76,6 +76,11 @@
       try deleteSecrets(at: [Self.outgoingKey(account)])
     }
 
+    /// Whether the file has the item, without decoding it (as the Keychain store tells).
+    func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool {
+      try lock.withLock { _ in try read()[Self.outgoingKey(account)] != nil }
+    }
+
     /// The file's key for the account's separate outgoing secret, beside its secret under its
     /// identifier (as the Keychain store keeps them).
     private static func outgoingKey(_ account: AccountID) -> String {

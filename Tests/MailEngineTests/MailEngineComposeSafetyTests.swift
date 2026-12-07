@@ -38,7 +38,8 @@ extension MailEngineComposeTests {
   /// A message the outbox returned to Alice as a draft, with the attachment "r.bin".
   static func returnedDraft(
     _ rig: Rig, _ engine: MailEngine,
-    server: OutgoingServerInfo? = FakeMailServer.defaultOutgoingInfo
+    server: OutgoingServerInfo? = FakeMailServer.defaultOutgoingInfo,
+    refusedWith refusal: SubmissionOutcome = refusal
   ) async throws -> Draft {
     rig.aliceServer.scriptSubmissionNext(refusal, server: server)
     let draft = try await engine.createDraft(
@@ -193,6 +194,77 @@ extension MailEngineComposeTests {
       try await engine.discardDraft(returned.id)
     }
     #expect(rig.outgoingFiles(of: rig.alice).isEmpty)
+  }
+
+  /// A call that read the draft before another call's restore committed, and reads the
+  /// returned message's file only after that restore deleted it, gets the draft as restored
+  /// (or, for a send, sends it as restored): never "cannot be read". The other call runs, to its
+  /// end, in the hook between the first call's read of the draft and its read of the file.
+  @Test func aCallThatFindsTheFileOfARestoreBeforeItGetsTheRestoredDraft() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+
+    /// Runs `call` on a returned draft, with a whole restore made in the hook the first time.
+    func racing<T: Sendable>(
+      _ call: @Sendable (Draft) async throws -> T
+    ) async throws -> (draft: Draft, restored: Draft?, result: T) {
+      let returned = try await Self.returnedDraft(rig, engine)
+      let first = ComposeRecorder(true)
+      let restored = ComposeRecorder<Draft?>(nil)
+      let files = ComposeRecorder<Int?>(nil)
+      engine.returnedFileReadTestHook.withLock {
+        $0 = { id in
+          guard id == returned.id,
+            first.update({ value in
+              defer { value = false }
+              return value
+            })
+          else { return }
+          let done = try await engine.restoreReturnedMessage(id)
+          restored.update { $0 = done }
+          files.update { $0 = rig.outgoingFiles(of: rig.alice).count }
+        }
+      }
+      defer { engine.returnedFileReadTestHook.withLock { $0 = nil } }
+      let result = try await call(returned)
+      // The other restore ran in between, and its file was gone: only the attachment is left.
+      #expect(restored.value?.returned?.file == nil)
+      #expect(files.value == 1)
+      return (returned, restored.value, result)
+    }
+
+    // A restore.
+    let restore = try await racing { try await engine.restoreReturnedMessage($0.id) }
+    #expect(restore.result == restore.restored)
+    #expect(restore.result.attachments.map(\.name) == ["r.bin"])
+    #expect(restore.result.content.text == "Come back.\n")
+    try await engine.discardDraft(restore.draft.id)
+
+    // An edit, which restores first: the edit is kept, with the attachment once.
+    let edit = try await racing {
+      try await engine.updateDraft(
+        $0.id, to: [EmailAddress(address: "somebody@example.org")], cc: [], bcc: [],
+        subject: "Back", text: "Edited.")
+    }
+    #expect(edit.result.content.text == "Edited.")
+    #expect(edit.result.attachments.map(\.name) == ["r.bin"])
+    #expect(rig.outgoingFiles(of: rig.alice).count == 1)
+    try await engine.discardDraft(edit.draft.id)
+
+    // Showing it: it is the draft's own content now.
+    let shown = try await racing { try await engine.returnedMessageContent(of: $0.id) }
+    #expect(shown.result == nil)
+    try await engine.discardDraft(shown.draft.id)
+
+    // Sending it: the draft as restored is sent.
+    let accepted = rig.aliceServer.acceptedSubmissions.count
+    let sent = try await racing { try await engine.sendDraft($0.id) }
+    #expect(sent.result.outcome == .sent)
+    #expect(rig.aliceServer.acceptedSubmissions.count == accepted + 1)
+    #expect(try await engine.draft(sent.draft.id) == nil)
+    #expect(try await engine.drafts(of: rig.alice.id).isEmpty)
   }
 
   // MARK: A crash around queueing
@@ -428,6 +500,48 @@ extension MailEngineComposeTests {
     #expect(back.content.text == "Come back.\n")
     #expect(back.attachments.map(\.name) == ["r.bin"])
     #expect(rig.outgoingFiles(of: rig.alice).isEmpty)
+  }
+
+  /// A returned message moved to another account keeps the reason it came back for when that
+  /// reason is about the message (an address refused for good, too large); a refusal of the old
+  /// account's server about the account (a sender refused, any other permanent refusal) no
+  /// longer applies, and the draft is no longer returned.
+  @Test func aMovedDraftKeepsOnlyAReturnReasonAboutTheMessage() async throws {
+    let rig = Rig()
+    defer { rig.remove() }
+    try await rig.setUp()
+    let engine = try rig.engine()
+    let cases: [(SubmissionOutcome, SendFailure.Reason?)] = [
+      (Self.refusal, .recipientRefused),
+      (
+        .notSent(
+          OutgoingFailure(
+            .tooLarge(limit: nil), serverText: "552 5.3.4 Message too big",
+            detail: "the server refused the message's size")),
+        .tooLarge
+      ),
+      (
+        .notSent(
+          OutgoingFailure(
+            .refused(temporary: false), serverText: "553 5.7.1 Sender address rejected",
+            detail: "the server refused the sender")),
+        nil
+      ),
+    ]
+    for (refusal, kept) in cases {
+      let returned = try await Self.returnedDraft(rig, engine, refusedWith: refusal)
+      #expect(returned.returned?.reason.reason == kept ?? .permanent)
+
+      let moved = try await engine.moveDraft(returned.id, to: rig.bob.id)
+
+      #expect(moved.accountID == rig.bob.id)
+      #expect(moved.returned?.reason.reason == kept, "\(refusal)")
+      #expect(moved.returned?.file == nil)
+      #expect(moved.content.text == "Come back.\n")
+      #expect(moved.attachments.map(\.name) == ["r.bin"])
+      #expect(try await engine.draft(returned.id) == moved)
+      try await engine.discardDraft(returned.id)
+    }
   }
 
   /// A returned message is shown as it holds it without changing the draft or storing

@@ -730,9 +730,9 @@ struct ActionCommandTests {
     defer { harness.setBusyTimeout(MailDatabase.busyTimeout) }
     let running = Task { await harness.run(arguments) }
     await harness.clock.waitForSleepers(1)
-    let release = await holdWriteTransaction(on: harness.databaseFile)
-    defer { release?() }
-    #expect(release != nil, "another process holds a write transaction")
+    let writes = OtherWrites(on: harness.databaseFile)
+    defer { writes.releaseWithoutWaiting() }
+    #expect(writes.begin(), "another process holds a write transaction")
     harness.clock.advance(by: .seconds(3))
     return await running.value
   }

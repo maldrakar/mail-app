@@ -197,12 +197,18 @@ struct FakeSigningInProvider: MailProvider {
   }
 }
 
-/// A store whose reads fail; writes and deletes go to `base`.
+/// A store whose reads of secrets fail with `failure`, and whose checks for a separate outgoing
+/// secret fail with `presenceFailure` (as a Keychain may refuse access to a secret but still say
+/// whether there is one); the rest goes to `base`.
 struct FailingReadsStore: CredentialStore {
   let base: any CredentialStore
-  let failure: CredentialStoreError
+  let failure: CredentialStoreError?
+  var presenceFailure: CredentialStoreError?
 
-  func secret(for account: AccountID) async throws -> AccountSecret? { throw failure }
+  func secret(for account: AccountID) async throws -> AccountSecret? {
+    if let failure { throw failure }
+    return try await base.secret(for: account)
+  }
 
   func setSecret(_ secret: AccountSecret, for account: AccountID) async throws {
     try await base.setSecret(secret, for: account)
@@ -213,7 +219,13 @@ struct FailingReadsStore: CredentialStore {
   }
 
   func separateOutgoingSecret(for account: AccountID) async throws -> AccountSecret? {
-    throw failure
+    if let failure { throw failure }
+    return try await base.separateOutgoingSecret(for: account)
+  }
+
+  func hasSeparateOutgoingSecret(for account: AccountID) async throws -> Bool {
+    if let presenceFailure { throw presenceFailure }
+    return try await base.hasSeparateOutgoingSecret(for: account)
   }
 
   func setSeparateOutgoingSecret(_ secret: AccountSecret, for account: AccountID) async throws {
@@ -260,6 +272,8 @@ final class Harness: Sendable {
   private let outgoingFailures = Mutex<[String: OutgoingFailure]>([:])
   /// A failure to throw when a command reads a secret from the credential store.
   private let readFailure = Mutex<CredentialStoreError?>(nil)
+  /// A failure to throw when a command checks whether a separate outgoing secret is stored.
+  private let presenceFailure = Mutex<CredentialStoreError?>(nil)
   private let busyTimeout = Mutex<TimeInterval>(MailDatabase.busyTimeout)
   /// Run when a command asks for the credential store (after it listed the accounts).
   private let credentialStoreHook = Mutex<(@Sendable () -> Void)?>(nil)
@@ -319,6 +333,11 @@ final class Harness: Sendable {
     readFailure.withLock { $0 = error }
   }
 
+  /// Makes every check by a command for a separate outgoing secret fail.
+  func failSecretPresenceChecks(with error: CredentialStoreError?) {
+    presenceFailure.withLock { $0 = error }
+  }
+
   /// Runs `hook` whenever a command asks for the credential store.
   /// How long the commands' writes wait for another process's write (SQLite's busy timeout).
   func setBusyTimeout(_ seconds: TimeInterval) {
@@ -371,8 +390,11 @@ final class Harness: Sendable {
       variables: [:], homeDirectory: directory, timeZone: timeZone,
       credentialStore: { [self] _ in
         credentialStoreHook.withLock { $0 }?()
-        guard let failure = readFailure.withLock({ $0 }) else { return credentials }
-        return FailingReadsStore(base: credentials, failure: failure)
+        let failure = readFailure.withLock { $0 }
+        let presenceFailure = presenceFailure.withLock { $0 }
+        guard failure != nil || presenceFailure != nil else { return credentials }
+        return FailingReadsStore(
+          base: credentials, failure: failure, presenceFailure: presenceFailure)
       },
       makeProvider: { [self] account, store in
         let entry = servers.withLock { $0[account.emailAddress] }

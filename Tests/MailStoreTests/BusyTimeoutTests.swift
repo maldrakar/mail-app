@@ -33,7 +33,7 @@ struct BusyTimeoutTests {
     }
     let account = Fixtures.account()
     try await store.createAccount(account)
-    holder.release()
+    await holder.release()
     #expect(try await store.accounts() == [account])
   }
 
@@ -53,7 +53,7 @@ struct BusyTimeoutTests {
     let error = try #require(failure)
     #expect(MailDatabase.isBusy(error))
     #expect(MailDatabase.isStoreFailure(error))
-    holder.release()
+    await holder.release()
 
     // Nothing was written; the next write goes through.
     #expect(try await store.accounts().isEmpty)
@@ -78,52 +78,41 @@ struct BusyTimeoutTests {
       _ = try MailDatabase.open(at: url, busyTimeout: 0.02)
     } throws: { MailDatabase.isBusy($0) }
     let opening = Task { try MailDatabase.open(at: url, busyTimeout: 60) }
-    holder.release()
+    await holder.release()
     let store = try await opening.value
     #expect(try await store.accounts().isEmpty)
   }
 }
 
 /// Another connection (as another process would hold it) inside a write transaction until
-/// ``release()``, on a thread of its own: GRDB ends a transaction at the end of each access.
+/// ``release()``. The connection lets a transaction outlast an access (GRDB otherwise ends it at
+/// the end of each), so no thread is kept waiting while it is held.
 private final class WriteHolder: Sendable {
-  private let finish = DispatchSemaphore(value: 0)
-  private let done = DispatchSemaphore(value: 0)
+  private let queue: DatabaseQueue
 
   init(_ url: URL) async throws {
-    let queue = try DatabaseQueue(path: url.path(percentEncoded: false))
-    let (finish, done) = (finish, done)
-    let began = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-      Thread {
-        var began = false
-        do {
-          try queue.inDatabase { db in
-            // An empty write-ahead log, as after a checkpoint: opening the database then needs
-            // the write lock too (GRDB writes to an empty log when it opens a pool).
-            _ = try Int.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)")
-            try db.execute(sql: "BEGIN IMMEDIATE")
-            began = true
-            continuation.resume(returning: true)
-            finish.wait()
-            try? db.execute(sql: "ROLLBACK")
-          }
-        } catch {
-          if !began { continuation.resume(returning: false) }
-        }
-        done.signal()
-      }.start()
+    var configuration = Configuration()
+    configuration.allowsUnsafeTransactions = true
+    queue = try DatabaseQueue(path: url.path(percentEncoded: false), configuration: configuration)
+    try await queue.writeWithoutTransaction { db in
+      // An empty write-ahead log, as after a checkpoint: opening the database then needs the
+      // write lock too (GRDB writes to an empty log when it opens a pool).
+      _ = try Int.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+      try db.execute(sql: "BEGIN IMMEDIATE")
     }
-    try #require(began, "the other connection could not begin a write transaction")
   }
 
   /// Ends the other connection's transaction, and returns once it has ended.
-  func release() {
-    finish.signal()
-    done.wait()
+  func release() async {
+    try? await queue.writeWithoutTransaction { db in Self.rollBack(db) }
   }
 
-  /// Lets the other connection end its transaction, without waiting for it.
+  /// Lets the other connection end its transaction on its own queue, without waiting for it.
   func releaseWithoutWaiting() {
-    finish.signal()
+    queue.asyncWriteWithoutTransaction { db in Self.rollBack(db) }
+  }
+
+  private static func rollBack(_ db: Database) {
+    if db.isInsideTransaction { try? db.execute(sql: "ROLLBACK") }
   }
 }

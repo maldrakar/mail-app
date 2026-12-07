@@ -82,8 +82,31 @@ import Testing
     #expect(tables == ["refetchRequest", "remoteImageSender"])
   }
 
+  /// The store's own list of the tables without a rowid, which every observation it makes is
+  /// checked against (in debug builds, so in every test that observes), is the schema's, and the
+  /// check finds them in what a statement reads.
+  @Test func everyObservationIsCheckedAgainstTheTablesWithoutRowid() async throws {
+    let store = try MailDatabase.inMemory()
+    let (tables, regions) = try await store.writer.read { db in
+      (
+        try Self.tablesWithoutRowid(db),
+        try [
+          "SELECT * FROM remoteImageSender",
+          "SELECT * FROM mailbox WHERE id IN (SELECT mailboxId FROM refetchRequest)",
+          "SELECT * FROM account JOIN accountSending ON accountSending.accountId = account.id",
+        ].map { try db.makeStatement(sql: $0).databaseRegion }
+      )
+    }
+    #expect(MailDatabase.tablesWithoutRowid == Set(tables))
+    #expect(
+      regions.map(MailDatabase.tablesWithoutRowid(readIn:)) == [
+        ["remoteImageSender"], ["refetchRequest"], [],
+      ])
+  }
+
   /// Every observation of the store tracks only tables with a rowid, whose changes SQLite
-  /// reports.
+  /// reports. (The store checks every observation it makes, as
+  /// ``everyObservationIsCheckedAgainstTheTablesWithoutRowid()`` shows; this runs each kind.)
   @Test func noObservationReadsATableWithoutRowid() async throws {
     let world = try await SendingWorld.make()
     defer { world.remove() }

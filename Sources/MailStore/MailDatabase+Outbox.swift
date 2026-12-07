@@ -717,13 +717,34 @@ extension Rows {
     String(decoding: try JSONEncoder().encode(failure), as: UTF8.self)
   }
 
+  /// A stored failure (an outbox entry's last error, a draft's return reason, an account's
+  /// hold). A reason this build does not know (written by a later build, which may add
+  /// reasons) is read as ``MailModel/SendFailure/Reason/permanent``, "any other refusal", with
+  /// the stored message, address and limits: reading the outbox, the drafts or the Sent
+  /// settings never fails for it. The stored value is not changed.
+  ///
+  /// - Throws: ``MailStoreError/corruptValue(column:value:)`` for a value that is not a stored
+  ///   failure.
   static func decodeFailure(_ text: String?) throws -> SendFailure? {
     guard let text else { return nil }
     do {
-      return try JSONDecoder().decode(SendFailure.self, from: Data(text.utf8))
+      let stored = try JSONDecoder().decode(StoredFailure.self, from: Data(text.utf8))
+      return SendFailure(
+        reason: SendFailure.Reason(rawValue: stored.reason) ?? .permanent,
+        message: stored.message, address: stored.address,
+        acceptedRecipients: stored.acceptedRecipients, limit: stored.limit)
     } catch {
       throw MailStoreError.corruptValue(column: "failure", value: text)
     }
+  }
+
+  /// A ``MailModel/SendFailure`` as ``encodeFailure(_:)`` stores it, its reason as stored.
+  private struct StoredFailure: Decodable {
+    var reason: String
+    var message: String
+    var address: String?
+    var acceptedRecipients: Int?
+    var limit: Int64?
   }
 
   /// The hold of a row with `holdReason` and `holdSince`.

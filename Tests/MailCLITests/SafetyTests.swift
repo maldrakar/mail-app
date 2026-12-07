@@ -743,39 +743,13 @@ struct ConcurrentUseTests {
   }
 
   /// Holds a write transaction on `file` from another connection, as a sync in another process
-  /// does while it stores a batch, until `finish` is signalled.
-  ///
-  /// The write-ahead log is emptied first, as a checkpoint does: opening the database then
-  /// needs the write lock (GRDB writes to an empty log when it opens a pool), so a command that
-  /// opens it meanwhile finds it locked. With a non-empty log, opening needs no lock at all.
-  private func holdWriteTransaction(on file: URL, until finish: DispatchSemaphore) async throws
-    -> DatabaseQueue
-  {
-    // GRDB ends transactions at the end of each access, so one access stays open on a thread
-    // of its own.
-    let writer = try DatabaseQueue(path: file.path)
-    let began = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-      Thread {
-        do {
-          try writer.inDatabase { db in
-            // The first column is 1 when the checkpoint could not finish.
-            guard try Int.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)") == 0 else {
-              continuation.resume(returning: false)
-              return
-            }
-            try db.execute(sql: "BEGIN IMMEDIATE")
-            try db.execute(sql: "UPDATE account SET displayName = 'changing'")
-            continuation.resume(returning: true)
-            finish.wait()
-            try db.execute(sql: "ROLLBACK")
-          }
-        } catch {
-          continuation.resume(returning: false)
-        }
-      }.start()
-    }
-    #expect(began)
-    return writer
+  /// does while it stores a batch, until it is released. The write-ahead log is emptied first
+  /// (``OtherWrites/begin(emptyingLog:change:)``), so a command that opens the database
+  /// meanwhile finds it locked.
+  private func holdWriteTransaction(on file: URL) -> OtherWrites {
+    let writes = OtherWrites(on: file)
+    #expect(writes.begin(emptyingLog: true, change: "UPDATE account SET displayName = 'changing'"))
+    return writes
   }
 
   @Test func readsDoNotWaitForAWriteTransaction() async throws {
@@ -788,13 +762,11 @@ struct ConcurrentUseTests {
       in: harness.dataDirectory, busyTimeout: MailDatabase.busyTimeout)
     let account = try #require(try await database.accounts().first)
 
-    let finish = DispatchSemaphore(value: 0)
-    let writer = try await holdWriteTransaction(on: harness.databaseFile, until: finish)
+    let writes = holdWriteTransaction(on: harness.databaseFile)
     // What the read-only commands read, while the transaction is open: the committed state.
     #expect(try await database.accounts().map(\.displayName) == ["alice@example.test"])
     #expect(try await database.mailboxes(of: account.id).count == 6)
-    finish.signal()
-    writer.inDatabase { _ in }
+    await writes.release()
   }
 
   /// Only that the read-only commands go on when a write transaction ends around the time they
@@ -811,13 +783,11 @@ struct ConcurrentUseTests {
     for arguments in [
       ["account", "list"], ["status"], ["mailboxes"], ["messages"], ["verify", "--deep"],
     ] {
-      let finish = DispatchSemaphore(value: 0)
-      let writer = try await holdWriteTransaction(on: harness.databaseFile, until: finish)
+      let writes = holdWriteTransaction(on: harness.databaseFile)
       let run = Task { await harness.run(arguments) }
       // The writer commits (here: rolls back) while the command opens the database, or waits
       // for it inside SQLite (its busy timeout): either way the command goes on.
-      finish.signal()
-      writer.inDatabase { _ in }
+      await writes.release()
       let result = await run.value
       #expect(result.status == 0, "\(arguments): \(result.errors)")
       #expect(!result.output.contains("changing"), "uncommitted changes are not seen")
@@ -828,11 +798,9 @@ struct ConcurrentUseTests {
     let harness = try Harness()
     try await harness.addAccount("alice@example.test", password: "a")
     harness.setBusyTimeout(0.02)
-    let finish = DispatchSemaphore(value: 0)
-    let writer = try await holdWriteTransaction(on: harness.databaseFile, until: finish)
+    let writes = holdWriteTransaction(on: harness.databaseFile)
     let result = await harness.run(["status", "--json"])
-    finish.signal()
-    writer.inDatabase { _ in }
+    await writes.release()
     #expect(result.status == ExitStatus.failure)
     let error = try #require(try json(result.errors)["error"] as? [String: Any])
     #expect(error["code"] as? String == "busy")
@@ -849,26 +817,10 @@ struct ConcurrentUseTests {
     server.appendMessages(3, to: "INBOX")
     try await harness.addAccount("alice@example.test", password: "a", server: server)
     harness.setBusyTimeout(0.02)
-    let finish = DispatchSemaphore(value: 0)
-    let file = harness.databaseFile
+    let writes = OtherWrites(on: harness.databaseFile)
     // Once sync has opened the database, another process holds a write transaction.
-    harness.onCredentialStore {
-      let began = DispatchSemaphore(value: 0)
-      Thread {
-        guard let writer = try? DatabaseQueue(path: file.path) else {
-          began.signal()
-          return
-        }
-        try? writer.inDatabase { db in
-          try db.execute(sql: "BEGIN IMMEDIATE")
-          began.signal()
-          finish.wait()
-          try db.execute(sql: "ROLLBACK")
-        }
-      }.start()
-      began.wait()
-    }
-    defer { finish.signal() }
+    harness.onCredentialStore { writes.begin() }
+    defer { writes.releaseWithoutWaiting() }
 
     let result = await harness.run(["sync", "--json"])
     #expect(result.status == ExitStatus.failure, "\(result.output)\(result.errors)")

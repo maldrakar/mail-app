@@ -5,6 +5,7 @@ import MailProvider
 import MailProviderIMAP
 import MailStore
 import MailSync
+import Synchronization
 
 /// The facade apps and the command-line client use: accounts with their credentials, sync of
 /// every account into the local store, and where sync stands.
@@ -53,6 +54,10 @@ public actor MailEngine {
   /// The engine's clock and policy, which the wait for another process's send uses.
   let clock: any SyncClock
   let policy: SyncPolicy
+  /// Called with a draft's identifier after a call read the draft holding a returned message's
+  /// file and before it reads that file: a test restores the draft there, as a call made at
+  /// the same time could. For tests.
+  nonisolated let returnedFileReadTestHook = Mutex<(@Sendable (DraftID) async throws -> Void)?>(nil)
 
   /// Creates an engine with a provider factory of your own (tests pass fakes).
   ///

@@ -278,7 +278,11 @@ struct AccountListCommand: RunnableCommand {
     ])
     for account in accounts {
       var outgoing = AccountChecks.outgoingLabel(account)
-      if separate[account.id] == true { outgoing += " (separate password)" }
+      switch separate[account.id] {
+      case true?: outgoing += " (separate password)"
+      case false?: break
+      case nil: outgoing += " (separate password: unknown)"
+      }
       table.append([
         Cell(String(account.id.description.prefix(8))), Cell(account.emailAddress),
         Cell(account.displayName), Cell(account.providerKind.rawValue),

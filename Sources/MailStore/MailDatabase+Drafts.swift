@@ -103,10 +103,13 @@ extension MailDatabase {
   }
 
   /// Moves a draft to another account (the user chose another From), in one transaction: it
-  /// keeps its identifier, content and returned reason; its attachments become `attachments`,
-  /// files written for `account` (their old files are let go); its original message, which is
-  /// the old account's, is dropped (a reply keeps its kind and thread headers, but its original
-  /// is not marked answered once sent). Call it from the `record` of
+  /// keeps its identifier and content; its attachments become `attachments`, files written for
+  /// `account` (their old files are let go); its original message, which is the old account's,
+  /// is dropped (a reply keeps its kind and thread headers, but its original is not marked
+  /// answered once sent). A returned message keeps the reason it came back for only when that
+  /// reason is about the message, wherever it is sent from
+  /// (``returnReasonFollowsTheMessage(_:)``); a refusal of the old account's server is
+  /// forgotten, so the draft is no longer returned. Call it from the `record` of
   /// ``BodyStore/storeOutgoingFiles(_:of:record:)``.
   ///
   /// - Parameter expected: The draft as read to copy its attachments: when the stored one
@@ -130,7 +133,33 @@ extension MailDatabase {
       try db.execute(
         sql: "UPDATE draft SET accountId = ?, originalMessageId = NULL, updatedAt = ? WHERE id = ?",
         arguments: [account.rawValue.uuidString, Rows.millis(date), id.rawValue])
+      if let reason = expected.returned?.reason.reason,
+        !Self.returnReasonFollowsTheMessage(reason)
+      {
+        try db.execute(
+          sql: """
+            UPDATE draft SET returnReason = NULL, returnedAt = NULL,
+              returnedMessageIdHeader = NULL
+            WHERE id = ?
+            """,
+          arguments: [id.rawValue])
+      }
       try Self.insertAttachments(attachments, of: id, account: account, db)
+    }
+  }
+
+  /// Whether a returned message's reason still applies once it is moved to another account:
+  /// `true` for what is about the message itself (an address refused for good, a message too
+  /// large, one the user took back, one whose file was damaged here), `false` for what the old
+  /// account's server answered about the account or for now (a rejected password, a sender or
+  /// anything else refused, a refusal for now, the server's recipient limit), which another
+  /// account's server may not answer.
+  package static func returnReasonFollowsTheMessage(_ reason: SendFailure.Reason) -> Bool {
+    switch reason {
+    case .recipientRefused, .tooLarge, .takenBack, .fileMissing: true
+    case .noAnswer, .temporary, .recipientRefusedForNow, .recipientLimit,
+      .authenticationRejected, .permanent, .answerLost:
+      false
     }
   }
 
