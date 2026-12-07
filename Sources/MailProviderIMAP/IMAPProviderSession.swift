@@ -22,7 +22,9 @@ enum ChangeStrategy: Int, Comparable, Sendable {
 ///
 /// Every operation opens the mailbox it names, so a cached selection can never be stale, then
 /// checks the validity the caller's UIDs belong to before sending anything else. Reads and
-/// copies open it with EXAMINE (read-only); changes to it with SELECT.
+/// copies open it with EXAMINE (read-only); changes to it with SELECT. One exception: a body
+/// fetch in the mailbox already selected with the caller's validity sends NOOP instead, which
+/// brings the selection's view up to date as well (see `refreshOrSelect`).
 final class IMAPProviderSession: MailProviderSession {
   private let connection: IMAPConnection
   private let changeStrategyLimit: ChangeStrategy?
@@ -172,7 +174,7 @@ final class IMAPProviderSession: MailProviderSession {
     _ body: (ProviderStream<Data>) async throws -> Result
   ) async throws -> Result {
     try await perform("fetching the body of UID \(uid) in \(mailbox)") {
-      _ = try await select(mailbox, validity: validity)
+      try await refreshOrSelect(mailbox, validity: validity)
       let tracker = StreamTracker()
       return try await withOpenStream(tracker) {
         try await connection.fetchBody(uid: uid) { chunks in
@@ -520,6 +522,27 @@ final class IMAPProviderSession: MailProviderSession {
     let selected = try await connection.examine(Mapping.normalizedPath(mailbox))
     try checkValidity(selected, validity)
     return selected
+  }
+
+  /// Makes `mailbox` the selected mailbox with a current view, for a read: when it is selected
+  /// already with `validity`, NOOP brings its view up to date (new messages, expunges), as
+  /// opening it again would; otherwise it is opened (``select(_:validity:)``).
+  ///
+  /// Opening a mailbox again can cost the server as much as the mailbox (Dovecot rescans a
+  /// maildir on every EXAMINE), so consecutive body fetches in one mailbox, as the background
+  /// download makes, would each cost that much.
+  private func refreshOrSelect(_ mailbox: String, validity: MailboxValidity) async throws {
+    let path = Mapping.normalizedPath(mailbox)
+    func isCurrent(_ selected: SelectedMailbox?) -> Bool {
+      guard let selected else { return false }
+      return selected.path == path && MailboxValidity(uidValidity: selected.uidValidity) == validity
+    }
+    if isCurrent(await connection.selectedMailbox) {
+      try await connection.noop()
+      // The server closed the mailbox or announced another validity: open it again.
+      if isCurrent(await connection.selectedMailbox) { return }
+    }
+    _ = try await select(mailbox, validity: validity)
   }
 
   private func checkValidity(_ selected: SelectedMailbox, _ validity: MailboxValidity) throws {

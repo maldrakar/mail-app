@@ -94,7 +94,7 @@ import Testing
             db, sql: "SELECT seq FROM sqlite_sequence WHERE name = 'pendingOperation'")
         )
       }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10"])
     #expect(after == before)
     #expect(foreignKeyFailures == 0 && integrity == ["ok"])
     #expect(newTables == [0, 0, 0, 0, 0])
@@ -211,7 +211,7 @@ import Testing
           .filter { !columns.contains($0) }
       )
     }
-    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9"])
+    #expect(migrations == ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10"])
     #expect(after == before)
     #expect(foreignKeyFailures == 0 && integrity == ["ok"])
     #expect(added == ["sentCopyCheckedAt", "sentCopyFoundAt", "sentCopyMessageId"])
