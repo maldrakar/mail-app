@@ -10,7 +10,7 @@
 
 ## Stages
 
-The command-line client on macOS is a first-class app, not a test tool: it grows with each stage (decision 0014). The shared core is kept buildable and tested on Linux from stage 1 on, so the command-line client can later run there too (decision 0017).
+The command-line client on macOS is a first-class app, not a test tool: it grows with each stage (decision 0014). The shared core is kept buildable and tested on Linux from stage 1 on, so the command-line client can later run there too (decision 0017). Every stage ends with the performance budgets checked: speed and memory measured and within their bounds, or a regression fixed or knowingly accepted in a new decision (decision 0028).
 
 | # | Outcome | Status |
 |---|---------|--------|
