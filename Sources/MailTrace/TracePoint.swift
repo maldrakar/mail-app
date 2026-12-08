@@ -1,0 +1,75 @@
+/// Every point the app marks, reviewed in this one file. Closed: a new point is a new case here
+/// and a new name in `SignpostTracer`, which needs a static string for each.
+///
+/// The raw value is the point's name in a trace (Instruments, measurement output). The comment
+/// of each case says where it begins and ends and what its value means; a point without a value
+/// passes 0.
+public enum TracePoint: String, CaseIterable, Hashable, Sendable {
+  /// Whether a point is an interval (begun and ended) or a single moment (an event).
+  public enum Kind: Hashable, Sendable {
+    case interval
+    case event
+  }
+
+  /// Interval: from the app's scene being made to ``sidebarShown``.
+  case launch = "launch"
+  /// Event: the main window's task starts, before the app model opens.
+  case launchWindow = "launch.window"
+  /// Interval: opening the store, until the engine is made.
+  case storeOpen = "store.open"
+  /// Interval: reading the accounts. Value: the number of accounts.
+  case accountsRead = "accounts.read"
+  /// Event: the first time every account has mailboxes. Value: the number of mailboxes.
+  case sidebarShown = "sidebar.shown"
+  /// Interval: a page of the message list, from starting its query to its first result (a
+  /// restarted query ends the old interval). Value: the page index.
+  case listPage = "list.page"
+  /// Interval: decoding a page's stored headers. Value: the number of rows.
+  case listDecode = "list.decode"
+  /// Interval: updating the message list in place. Value: the number of rows replaced.
+  case listUpdate = "list.update"
+  /// Interval: rebuilding the message list. Value: the number of messages.
+  case listRebuild = "list.rebuild"
+  /// Event: the first row of the message list appears.
+  case listFirstRow = "list.first_row"
+  /// Interval: compiling the web view's content rules.
+  case rulesCompile = "rules.compile"
+  /// Interval: from asking to read a message to its document loaded in the web view, or the read
+  /// failing, showing no document, or being replaced. End value: 0 rendered, 1 failed or empty,
+  /// 2 replaced.
+  case messageOpen = "message.open"
+  /// Interval: loading a message to read, away from the main actor.
+  case messageRead = "message.read"
+  /// Interval: getting a message's body, from the store or the provider. Value: bytes.
+  case bodyFetch = "body.fetch"
+  /// Interval: parsing a message. Value: bytes.
+  case messageParse = "message.parse"
+  /// Interval: sanitising a message's HTML. Value: input bytes.
+  case htmlSanitize = "html.sanitize"
+  /// Interval: building the document the reading view shows. Value: document bytes.
+  case documentBuild = "document.build"
+  /// Interval: loading a document into the web view, until it has finished. Value: document
+  /// bytes.
+  case webviewLoad = "webview.load"
+  /// Interval: one sync pass of an account. Value: the number of mailboxes.
+  case syncPass = "sync.pass"
+  /// Interval: syncing one mailbox within a pass.
+  case syncMailbox = "sync.mailbox"
+  /// Event: the main thread did not answer in time. Value: milliseconds.
+  case hang = "hang"
+
+  /// The point's name in a trace.
+  public var name: String { rawValue }
+
+  /// Whether the point is an interval or an event.
+  public var kind: Kind {
+    switch self {
+    case .launchWindow, .sidebarShown, .listFirstRow, .hang:
+      .event
+    case .launch, .storeOpen, .accountsRead, .listPage, .listDecode, .listUpdate, .listRebuild,
+      .rulesCompile, .messageOpen, .messageRead, .bodyFetch, .messageParse, .htmlSanitize,
+      .documentBuild, .webviewLoad, .syncPass, .syncMailbox:
+      .interval
+    }
+  }
+}
