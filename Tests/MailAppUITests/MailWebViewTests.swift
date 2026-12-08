@@ -3,6 +3,7 @@
   import AppKit
   import Foundation
   import MailAppModel
+  import MailTrace
   import Testing
   import WebKit
 
@@ -103,6 +104,47 @@
           "\(text) \(type.rawValue)")
       }
       #expect(MailWebView.decide(url: nil, type: .other, targetsMainFrame: true) == .cancel)
+    }
+
+    /// The document's load ends once: `webview.load` with 0 when finished, 1 when failed, 2 when
+    /// the web view went away first; only the first two say whether it was shown. (A navigation
+    /// cannot be made without loading, so every load here has none, which matches any; the
+    /// opt-in load tests match a real one.)
+    @Test func theDelegateEndsTheDocumentsLoadOnce() {
+      let tracer = RecordingTracer(now: { .zero })
+      let delegate = MessageNavigationDelegate { _ in }
+      let webView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+      var shown: [Bool] = []
+      func start() {
+        delegate.documentLoad = MessageNavigationDelegate.DocumentLoad(
+          navigation: nil, interval: tracer.begin(.webviewLoad, value: 120), tracer: tracer,
+          loaded: { shown.append($0) })
+      }
+
+      start()
+      #expect(tracer.openIntervals.map(\.point) == [.webviewLoad])
+      delegate.webView(webView, didFinish: nil)
+      delegate.webView(webView, didFinish: nil)
+      delegate.abandonDocumentLoad()
+      #expect(shown == [true])
+
+      start()
+      delegate.webView(webView, didFail: nil, withError: URLError(.cancelled))
+      delegate.webView(webView, didFinish: nil)
+      #expect(shown == [true, false])
+
+      start()
+      delegate.webView(webView, didFailProvisionalNavigation: nil, withError: URLError(.cancelled))
+      #expect(shown == [true, false, false])
+
+      start()
+      delegate.abandonDocumentLoad()
+      delegate.webView(webView, didFinish: nil)
+      #expect(shown == [true, false, false])
+
+      #expect(tracer.intervals(of: .webviewLoad).map(\.beginValue) == [120, 120, 120, 120])
+      #expect(tracer.intervals(of: .webviewLoad).map(\.endValue) == [0, 1, 1, 2])
+      #expect(tracer.openIntervals.isEmpty)
     }
 
     @Test func theDelegateCancelsALinkClickAndHandsItToTheBrowser() throws {

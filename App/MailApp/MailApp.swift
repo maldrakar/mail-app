@@ -9,6 +9,12 @@ struct MailApp: App {
   @NSApplicationDelegateAdaptor(MailAppDelegate.self) private var delegate
 
   var body: some Scene {
-    MailAppScene()
+    // The hang watchdog runs in Debug builds only (and in measurement runs, whatever the
+    // build): it wakes the process every 50 ms.
+    #if DEBUG
+      MailAppScene(watchesHangs: true)
+    #else
+      MailAppScene()
+    #endif
   }
 }

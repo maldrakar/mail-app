@@ -132,20 +132,55 @@ public final class AppModel {
   @ObservationIgnored var dismissedUndone: Set<UndoneActionID> = []
   /// Whether `sidebar.shown` was marked: once, the first time every account has mailboxes.
   @ObservationIgnored private var markedSidebarShown = false
+  /// The app's `launch` interval, until the launch ends (``LaunchEnd``).
+  @ObservationIgnored private var launch: TraceInterval?
+  /// Whether the first account's inbox was selected (``MailAppEnvironment/selectsFirstInbox``).
+  @ObservationIgnored private var selectedFirstInbox = false
   /// The messages a delete under way is carrying out; another delete leaves them to it.
   @ObservationIgnored var messagesBeingDeleted: Set<MessageID> = []
   /// Hand each account's drafts over to ``drafts``, one task per account.
   @ObservationIgnored var draftTasks: [AccountID: Task<Void, Never>] = [:]
 
+  /// How the app's `launch` interval ends: its end value.
+  public enum LaunchEnd: Int, Sendable {
+    /// Every account has its mailboxes in the sidebar (`sidebar.shown`).
+    case sidebarShown = 0
+    /// The store opened with no account: the sidebar offers to add one.
+    case noAccount = 1
+    /// The store, or an account's mailboxes, could not be read.
+    case failed = 2
+    /// The model went away first.
+    case closed = 3
+  }
+
   /// Creates the model; nothing is opened until ``open()``.
-  public init(environment: MailAppEnvironment) {
+  ///
+  /// - Parameters:
+  ///   - environment: What the model runs on.
+  ///   - launch: The app's `launch` interval, begun on `environment`'s tracer, which the model
+  ///     ends once (``LaunchEnd``): when every account has its mailboxes (`sidebar.shown`), when
+  ///     the store opens with no account, when the store or the mailboxes cannot be read, or
+  ///     when the model goes away first. The app gives it to the first model it makes.
+  public init(environment: MailAppEnvironment, launch: TraceInterval? = nil) {
     self.environment = environment
+    self.launch = launch
     reader = MessageReader(
       copies: AttachmentCopies(root: environment.openedAttachmentsDirectory),
       tracer: environment.tracer)
   }
 
+  /// Where the app's marks go (``MailAppEnvironment/tracer``); the views mark through it too.
+  public var tracer: any Tracer { environment.tracer }
+
+  /// Ends the `launch` interval, if it is open.
+  private func endLaunch(_ end: LaunchEnd) {
+    guard let launch else { return }
+    self.launch = nil
+    environment.tracer.end(launch, value: end.rawValue)
+  }
+
   isolated deinit {
+    endLaunch(.closed)
     statusTask?.cancel()
     busyRetry?.cancel()
     for task in mailboxTasks.values { task.cancel() }
@@ -174,6 +209,7 @@ public final class AppModel {
       try await reloadAccounts()
     } catch {
       storeState = .failed(AddAccountFailure(storing: error).message)
+      endLaunch(.failed)
       return
     }
     if environment.startsSync, syncState == .notStarted { await startSync() }
@@ -385,6 +421,7 @@ public final class AppModel {
     read = stored.count
     accounts = stored
     storeState = .open
+    if stored.isEmpty { endLaunch(.noAccount) }
     observeMailboxes(of: stored, in: engine.database)
     observeUndoneActions(of: stored, in: engine)
     observeOutgoingMail(of: stored, in: engine)
@@ -448,6 +485,7 @@ public final class AppModel {
     let items = MailboxItem.items(summaries)
     if mailboxes[account] != items { mailboxes[account] = items }
     markSidebarShownOnce()
+    selectFirstInboxOnce(of: account, in: items)
     // A selected mailbox that is gone (deleted on the server) is no longer selected. Any other
     // change (new mail, read state) leaves the selection and its list as they are.
     if let selected = selectedMailboxID, messageList?.mailbox.accountID == account,
@@ -467,6 +505,17 @@ public final class AppModel {
     markedSidebarShown = true
     environment.tracer.event(
       .sidebarShown, value: mailboxes.values.reduce(0) { $0 + $1.count })
+    endLaunch(.sidebarShown)
+  }
+
+  /// Selects the first account's inbox the first time that account's mailboxes include one,
+  /// when the environment asks for it (the measurement mode) and nothing is selected yet.
+  private func selectFirstInboxOnce(of account: AccountID, in items: [MailboxItem]) {
+    guard environment.selectsFirstInbox, !selectedFirstInbox, account == accounts.first?.id,
+      let inbox = items.first(where: { $0.role == .inbox })
+    else { return }
+    selectedFirstInbox = true
+    if selectedMailboxID == nil { selectMailbox(inbox.id) }
   }
 
   /// Reading an account's mailboxes failed: the store is shown as failed, and ``open()``
@@ -474,6 +523,7 @@ public final class AppModel {
   private func mailboxesFailed(of account: AccountID, _ error: any Error) {
     mailboxTasks[account] = nil
     storeState = .failed(AddAccountFailure(storing: error).message)
+    endLaunch(.failed)
   }
 
   /// Stops following a removed account and lets go of what was shown of it, then reads the

@@ -61,7 +61,8 @@ public final class MessageReader {
   @ObservationIgnored private var current: (id: MessageID, images: RemoteImageChoice)?
   @ObservationIgnored private let tracer: any Tracer
   /// The `message.open` interval of the last read, until its document is rendered
-  /// (``rendered(_:)``), the read fails or shows no document, or another read replaces it; and
+  /// (``rendered(_:)``) or not shown (``documentNotShown(_:)``), the read fails, shows no
+  /// document or the document already shown, or another read replaces it; and
   /// whether its document is loaded (so that only its rendering ends it).
   @ObservationIgnored private var opening: (interval: TraceInterval, isLoaded: Bool)?
 
@@ -73,6 +74,9 @@ public final class MessageReader {
     case failedOrEmpty = 1
     /// Another read (or showing nothing) replaced it.
     case replaced = 2
+    /// The read gave the document already shown (``DocumentIdentity``): the same message read
+    /// again with the same remote-image choice, which the reading view does not load again.
+    case alreadyShown = 3
   }
 
   init(copies: AttachmentCopies, tracer: any Tracer = NoTracer()) {
@@ -100,6 +104,14 @@ public final class MessageReader {
   public func rendered(_ id: MessageID) {
     guard message?.id == id, opening?.isLoaded == true else { return }
     endOpening(.rendered)
+  }
+
+  /// Says that the document of `id` is not shown: the reading view has no web view for it (the
+  /// content rules could not be compiled) or the web view failed to load it. Ends its
+  /// `message.open` interval as failed, under the same conditions as ``rendered(_:)``.
+  public func documentNotShown(_ id: MessageID) {
+    guard message?.id == id, opening?.isLoaded == true else { return }
+    endOpening(.failedOrEmpty)
   }
 
   /// Ends the `message.open` interval of the last read, if it is open.
@@ -297,14 +309,42 @@ public final class MessageReader {
     task = nil
     switch result {
     case .success(let message):
+      // The document shown while this read ran (a read that keeps showing the message).
+      let shown = self.message.flatMap { $0.document == nil ? nil : $0.documentIdentity }
       state = .loaded(message)
       opening?.isLoaded = true
-      // Nothing for the web view to render.
-      if message.document == nil { endOpening(.failedOrEmpty) }
+      if message.document == nil {
+        // Nothing for the web view to render.
+        endOpening(.failedOrEmpty)
+      } else if shown == message.documentIdentity {
+        // Kept shown while it was read again, and still the same document: the reading view
+        // keeps its web view, so no rendering follows.
+        endOpening(.alreadyShown)
+      }
     case .failure(let failure):
       state = .failed(id, failure)
       endOpening(.failedOrEmpty)
     }
+  }
+}
+
+/// What makes a message's document another one for the reading view: the message, and whether
+/// its remote images are loaded. The reading view makes a new web view, which loads the
+/// document, for each identity; a read that gives the identity shown loads nothing.
+public struct DocumentIdentity: Hashable, Sendable {
+  public var id: MessageID
+  public var remoteImages: Bool
+
+  public init(id: MessageID, remoteImages: Bool) {
+    self.id = id
+    self.remoteImages = remoteImages
+  }
+}
+
+extension ReadingMessage {
+  /// What makes its document another one for the reading view.
+  public var documentIdentity: DocumentIdentity {
+    DocumentIdentity(id: id, remoteImages: remoteImagesLoaded)
   }
 }
 

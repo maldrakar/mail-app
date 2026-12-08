@@ -1,6 +1,7 @@
 #if canImport(SwiftUI)
   import MailAppModel
   import MailModel
+  import MailTrace
   import SwiftUI
 
   /// The messages of a mailbox, newest first, a page at a time: reaching the end of the list
@@ -10,6 +11,8 @@
     let model: AppModel
     let list: MessageList
     let title: String
+    /// Marks `list.first_row` once for this list (the view is made anew for each mailbox).
+    @State private var firstRow = FirstRowMark()
 
     var body: some View {
       content
@@ -36,6 +39,7 @@
           ForEach(list.messages) { message in
             MessageRow(message: message)
               .onAppear {
+                firstRow.mark(on: model.tracer)
                 if message.id == list.messages.last?.id { list.loadMore() }
               }
           }
@@ -54,6 +58,19 @@
           Task { await model.delete(ids) }
         }
       }
+    }
+  }
+
+  /// Whether a list's first row has appeared. A plain object, not observed: marking it changes
+  /// nothing on screen.
+  @MainActor private final class FirstRowMark {
+    private var marked = false
+
+    /// Marks `list.first_row` on `tracer` the first time it is called.
+    func mark(on tracer: any Tracer) {
+      guard !marked else { return }
+      marked = true
+      tracer.event(.listFirstRow)
     }
   }
 

@@ -2,6 +2,7 @@
   import AppKit
   import MailAppModel
   import MailModel
+  import MailTrace
   import SwiftUI
   import WebKit
 
@@ -20,10 +21,15 @@
       content
         .task {
           guard ruleLists == nil else { return }
+          // `rules.compile`: 0 compiled, 1 failed.
+          let tracer = model.tracer
+          let compiling = tracer.begin(.rulesCompile)
           do {
             ruleLists = try await MailWebView.compileRuleLists()
+            tracer.end(compiling, value: 0)
           } catch {
             ruleListFailure = String(describing: error)
+            tracer.end(compiling, value: 1)
           }
         }
     }
@@ -110,16 +116,24 @@
       if let failure = ruleListFailure {
         ContentUnavailableView(
           "The Message Cannot Be Shown", systemImage: "exclamationmark.triangle",
-          description: Text("It is not shown, to keep it from loading anything: \(failure)."))
+          description: Text("It is not shown, to keep it from loading anything: \(failure).")
+        )
+        // No web view loads the document: its `message.open` ends here, once per document.
+        .task(id: message.documentIdentity) {
+          if message.document != nil { reader.documentNotShown(message.id) }
+        }
       } else if let text = message.document {
         if let ruleLists {
           MessageWebView(
-            message: message, document: text, ruleLists: ruleLists,
-            openExternally: { NSWorkspace.shared.open($0) }
+            message: message, document: text, ruleLists: ruleLists, tracer: model.tracer,
+            openExternally: { NSWorkspace.shared.open($0) },
+            loaded: { [reader, id = message.id] shown in
+              if shown { reader.rendered(id) } else { reader.documentNotShown(id) }
+            }
           )
           // A new web view, with its rule list fixed before it loads, for each message and
-          // each remote-image choice.
-          .id(WebViewIdentity(id: message.id, remoteImages: message.remoteImagesLoaded))
+          // each remote-image choice: the reader counts on it (DocumentIdentity).
+          .id(message.documentIdentity)
         } else {
           ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -128,11 +142,6 @@
           "No Text", systemImage: "doc", description: Text("This message has no text to show."))
       }
     }
-  }
-
-  private struct WebViewIdentity: Hashable {
-    let id: MessageID
-    let remoteImages: Bool
   }
 
   /// Subject, sender, recipients and date.

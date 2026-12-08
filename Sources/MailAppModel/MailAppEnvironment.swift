@@ -52,7 +52,7 @@ public struct MailAppEnvironment: Sendable {
   public var additionalCharsets: (any CharsetDecoder)?
   /// Marks what measurements and Instruments look at: opening the store, reading the accounts,
   /// the message list's pages, reading a message, sync's passes (``MailTrace/TracePoint``).
-  /// Nothing by default; the app's marks are signposts.
+  /// Nothing by default; the app's marks are signposts (`MailAppEnvironment.live`).
   public var tracer: any Tracer = NoTracer()
 
   /// How long opening the store waits for another process's write (SQLite's busy timeout).
@@ -67,8 +67,13 @@ public struct MailAppEnvironment: Sendable {
   /// Called when the sync engine finds a bug of its own. Tests make it fail the test.
   var reportBug: @Sendable (String) -> Void = SyncEngine.defaultBugReporter
   /// Whether ``AppModel/open()`` starts sync. Tests of adding accounts turn it off, so that
-  /// the only sign-ins they see are the ones they check.
-  var startsSync = true
+  /// the only sign-ins they see are the ones they check; so does the app's measurement mode
+  /// (``MeasurementLaunch``), which connects to nothing.
+  public var startsSync = true
+  /// Whether the first account's inbox is selected as soon as its mailbox appears, as a click
+  /// would select it: the app's measurement mode only. The app does not restore a selection
+  /// for users.
+  public var selectsFirstInbox = false
 
   /// Creates an environment.
   ///
