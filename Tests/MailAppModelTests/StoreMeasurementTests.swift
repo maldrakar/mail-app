@@ -1,5 +1,6 @@
 import Foundation
 import MailContent
+import MailMeasurementSupport
 import MailModel
 import MailStore
 import Observation
@@ -9,12 +10,7 @@ import Testing
 @testable import MailAppModel
 
 #if canImport(Darwin)
-  import Darwin
   import MailContentApple
-#elseif canImport(Glibc)
-  import Glibc
-#elseif canImport(Musl)
-  import Musl
 #endif
 
 /// How the local store and the message list behave at scale. A measurement, not a check: it runs
@@ -26,7 +22,8 @@ import Testing
 ///
 /// It builds a store of `MAIL_STORE_MEASURE_COUNT` messages (default 100,000) in a temporary
 /// directory, through the write sync uses (batches of 500 headers): two accounts, 60% of the
-/// messages in one account's inbox and the rest in ten mailboxes of both accounts. Then it times
+/// messages in one account's inbox and the rest in ten mailboxes of both accounts
+/// (``GeneratedStore``, which `StoreFixtureTests` builds to keep). Then it times
 /// opening the store as the app does, the reads of the message list, the sidebar and the unified
 /// inbox, and sync-like writes while a ``MessageList`` of the large inbox has 1, 10 or 50 pages
 /// loaded and the sidebar's observations run, from the write until the list and the sidebar show
@@ -46,7 +43,7 @@ struct StoreMeasurementTests {
   static let environment = ProcessInfo.processInfo.environment
   static let pageSize = MessageList.defaultPageSize
   /// The headers sync stores in one write: its default batch size.
-  static let syncBatch = 500
+  static let syncBatch = GeneratedStore.syncBatch
   /// Repetitions of each read, after one that is not counted.
   static let readRepetitions = 50
   static let openRepetitions = 20
@@ -75,8 +72,7 @@ struct StoreMeasurementTests {
   ]
 
   @Test func storeAndMessageListAtScale() async throws {
-    let count = max(
-      Self.environment["MAIL_STORE_MEASURE_COUNT"].flatMap { Int($0) } ?? 100_000, 2_000)
+    let count = GeneratedStore.messageCount(Self.environment)
     let directory = FileManager.default.temporaryDirectory.appending(
       path: "StoreMeasurement-\(UUID().uuidString)", directoryHint: .isDirectory)
     let keep = Self.environment["MAIL_STORE_MEASURE_KEEP"] == "1"
@@ -91,16 +87,16 @@ struct StoreMeasurementTests {
     var report = MeasurementReport(prefix: "store.c\(count)")
     report.value("messages", Double(count), unit: "count")
 
-    var layout = try await Self.generate(count: count, at: file, into: &report)
+    var layout = try await GeneratedStore.generate(count: count, at: file, into: &report)
     let databaseBytes = [file.path, file.path + "-wal"].map(Self.fileSize).reduce(0, +)
     report.value("database.size", Double(databaseBytes) / 1_048_576, unit: "MB")
     // The process's peak resident size is a high-water mark: these show where it grew.
-    report.value("peak_memory.generated", Self.peakResidentMegabytes, unit: "MB")
+    report.value("peak_memory.generated", PeakMemory.residentMegabytes, unit: "MB")
 
     try await Self.measureOpening(file, into: &report)
     let store = try await MailDatabase.openInBackground(at: file)
     try await Self.measureReads(store, layout, into: &report)
-    report.value("peak_memory.read", Self.peakResidentMegabytes, unit: "MB")
+    report.value("peak_memory.read", PeakMemory.residentMegabytes, unit: "MB")
     for setup in Self.setups {
       try await Self.measureWrites(store, &layout, setup, into: &report)
     }
@@ -108,115 +104,15 @@ struct StoreMeasurementTests {
       try await Self.measureBodies(store, layout, setup, into: &report)
     }
 
-    report.value("peak_memory", Self.peakResidentMegabytes, unit: "MB")
+    report.value("peak_memory", PeakMemory.residentMegabytes, unit: "MB")
     print(report.table(title: "Local store and message list, \(count) messages"))
-    if let output = Self.environment["MAIL_MEASURE_OUTPUT"], !output.isEmpty {
-      try report.append(toFile: output)
-    }
+    try report.appendToRequestedOutput()
   }
 
   // MARK: - The generated store
 
-  /// A mailbox of the generated store: its account (by index), path, role and share of the
-  /// messages.
-  struct PlannedMailbox {
-    var account: Int
-    var path: String
-    var role: MailboxRole
-    var share: Double
-  }
-
-  static let plan = [
-    PlannedMailbox(account: 0, path: "INBOX", role: .inbox, share: 0.6),
-    PlannedMailbox(account: 0, path: "Archive", role: .archive, share: 0.12),
-    PlannedMailbox(account: 1, path: "INBOX", role: .inbox, share: 0.08),
-    PlannedMailbox(account: 0, path: "Sent", role: .sent, share: 0.06),
-    PlannedMailbox(account: 0, path: "Lists/swift-evolution", role: .none, share: 0.04),
-    PlannedMailbox(account: 1, path: "Archive", role: .archive, share: 0.032),
-    PlannedMailbox(account: 0, path: "Newsletters", role: .none, share: 0.024),
-    PlannedMailbox(account: 1, path: "Sent", role: .sent, share: 0.02),
-    PlannedMailbox(account: 0, path: "Trash", role: .trash, share: 0.012),
-    PlannedMailbox(account: 1, path: "Receipts", role: .none, share: 0.008),
-    PlannedMailbox(account: 1, path: "Junk", role: .junk, share: 0.004),
-  ]
-
-  /// What the measurements need of the generated store.
-  struct Layout {
-    var accounts: [Account]
-    /// The large inbox (the first account's).
-    var inbox: Mailbox
-    var inboxCount: Int
-    var inboxMailboxes: Int
-    var largeAccountMailboxes: Int
-    /// The next UID and received date of a new message in the large inbox.
-    var nextUID: UInt32
-    var nextDate: Date
-  }
-
-  static func account(_ name: String) -> Account {
-    Account(
-      displayName: name,
-      emailAddress: "\(name.lowercased())@example.com",
-      providerKind: .genericIMAP,
-      incoming: ServerSettings(
-        host: "imap.example.com", port: 993, security: .tls,
-        username: "\(name.lowercased())@example.com"),
-      outgoing: ServerSettings(
-        host: "smtp.example.com", port: 587, security: .startTLS,
-        username: "\(name.lowercased())@example.com"))
-  }
-
-  /// Builds the store at `file` through the write sync uses, and closes it.
-  static func generate(count: Int, at file: URL, into report: inout MeasurementReport)
-    async throws -> Layout
-  {
-    let store = try MailDatabase.open(at: file)
-    let accounts = [account("Work"), account("Personal")]
-    var mailboxes: [[Mailbox]] = []
-    for (index, account) in accounts.enumerated() {
-      try await store.createAccount(account)
-      let descriptors = plan.filter { $0.account == index }.map {
-        MailboxDescriptor(path: $0.path, delimiter: "/", role: $0.role)
-      }
-      mailboxes.append(try await store.upsertMailboxes(descriptors, for: account.id))
-    }
-    var sizes = plan.map { Int(($0.share * Double(count)).rounded()) }
-    sizes[0] = count - sizes.dropFirst().reduce(0, +)
-
-    var factory = HeaderFactory(seed: 2_026)
-    var writes: [Duration] = []
-    for (planned, size) in zip(plan, sizes) {
-      let mailbox = try #require(mailboxes[planned.account].first { $0.path == planned.path })
-      let owner = EmailAddress(address: accounts[planned.account].emailAddress)
-      var stored = 0
-      while stored < size {
-        let headers = (stored..<min(stored + syncBatch, size)).map {
-          factory.header(
-            uid: UInt32($0 + 1), date: HeaderFactory.date(of: $0, in: size), owner: owner)
-        }
-        stored += headers.count
-        let state = MailboxSyncState(uidValidity: 1, uidNext: UInt32(stored + 1))
-        writes.append(
-          try await timed {
-            try await store.writeMessages(headers, to: mailbox.id, syncState: state)
-          }.duration)
-      }
-    }
-    let total = writes.reduce(Duration.zero, +)
-    report.value("generate.rate", Double(count) / total.seconds, unit: "per_s")
-    report.timing("generate.batch_500", writes)
-
-    let summaries = try await store.mailboxes(of: accounts[0].id)
-    let inbox = try #require(summaries.first { $0.mailbox.role == .inbox })
-    let others = try await store.mailboxes(of: accounts[1].id)
-    #expect(inbox.totalCount == sizes[0])
-    #expect((summaries + others).map(\.totalCount).reduce(0, +) == count)
-    return Layout(
-      accounts: accounts, inbox: inbox.mailbox, inboxCount: sizes[0],
-      inboxMailboxes: sizes[0] + sizes[2], largeAccountMailboxes: summaries.count,
-      nextUID: UInt32(sizes[0] + 1),
-      nextDate: HeaderFactory.end.addingTimeInterval(3_600))
-  }
+  /// What the measurements need of the generated store (``GeneratedStore``).
+  typealias Layout = GeneratedStore.Layout
 
   // MARK: - Opening and reading
 
@@ -608,16 +504,6 @@ struct StoreMeasurementTests {
     return times
   }
 
-  /// Runs `body` away from the main actor and times it there, so that work queued on the main
-  /// actor (the list taking new rows) does not count.
-  @concurrent nonisolated static func timed<Value: Sendable>(
-    _ body: @Sendable () async throws -> Value
-  ) async throws -> (value: Value, start: ContinuousClock.Instant, duration: Duration) {
-    let start = ContinuousClock.now
-    let value = try await body()
-    return (value, start, start.duration(to: .now))
-  }
-
   /// How long ``waitUntil(failure:_:)`` waits for its condition before it gives up: far above
   /// any measured time, so that only a hang reaches it.
   static let waitLimit: Duration = .seconds(120)
@@ -681,78 +567,6 @@ struct StoreMeasurementTests {
     let attributes = try? FileManager.default.attributesOfItem(atPath: path)
     return (attributes?[.size] as? NSNumber)?.intValue ?? 0
   }
-
-  static var peakResidentMegabytes: Double { Double(peakResidentBytes()) / 1_048_576 }
-
-  static func peakResidentBytes() -> Int {
-    var usage = rusage()
-    #if canImport(Darwin)
-      getrusage(RUSAGE_SELF, &usage)
-      return Int(usage.ru_maxrss)
-    #else
-      // Glibc imports RUSAGE_SELF as an enum value; getrusage takes its raw value.
-      getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
-      return Int(usage.ru_maxrss) * 1_024
-    #endif
-  }
-}
-
-/// The processor time of the whole process (user and system, all threads) over some writes,
-/// with half a second's pause before and after them, so that the work of earlier writes is
-/// done before it starts and the work the writes leave (fetches of observations whose values
-/// did not change what the waits look at) is in it.
-struct ProcessorTime {
-  static let pause: Duration = .milliseconds(500)
-  private var start: Double
-
-  static func start() async throws -> ProcessorTime {
-    try await Task.sleep(for: pause)
-    return ProcessorTime(start: seconds)
-  }
-
-  /// Milliseconds of processor time per write, for `count` writes.
-  func end(per count: Int) async throws -> Double {
-    try await Task.sleep(for: Self.pause)
-    return (Self.seconds - start) * 1_000 / Double(count)
-  }
-
-  static var seconds: Double {
-    var usage = rusage()
-    #if canImport(Darwin)
-      getrusage(RUSAGE_SELF, &usage)
-    #else
-      getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
-    #endif
-    func value(_ time: timeval) -> Double { Double(time.tv_sec) + Double(time.tv_usec) / 1e6 }
-    return value(usage.ru_utime) + value(usage.ru_stime)
-  }
-}
-
-/// The processor time of the main thread, which runs the main actor, from ``start()`` on: how
-/// long the main actor was busy (whatever ran on it, the measurement's own waiting included).
-/// Read on the main actor, so on the main thread.
-@MainActor
-struct MainThreadTime {
-  private var start: Double
-
-  static func start() -> MainThreadTime {
-    MainThreadTime(start: seconds)
-  }
-
-  /// Milliseconds of the main thread's processor time per write, for `count` writes.
-  func end(per count: Int) -> Double {
-    (Self.seconds - start) * 1_000 / Double(count)
-  }
-
-  static var seconds: Double {
-    #if canImport(Darwin)
-      Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9
-    #else
-      var time = timespec()
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
-      return Double(time.tv_sec) + Double(time.tv_nsec) / 1e9
-    #endif
-  }
 }
 
 /// A sidebar's observation of one account's mailboxes, received on the main actor as the app
@@ -813,234 +627,5 @@ private final class Waiter: Sendable {
       state.isExpired = true
       return state.continuation.take()
     }?.resume()
-  }
-}
-
-/// The measured numbers: timings as median and 95th percentile in milliseconds, and single
-/// values.
-struct MeasurementReport {
-  struct Row {
-    var name: String
-    var value: Double
-    var p95: Double?
-    var unit: String
-    var samples: Int?
-  }
-
-  /// What every name starts with (`store.c100000`).
-  let prefix: String
-  private(set) var rows: [Row] = []
-
-  mutating func timing(_ name: String, _ times: [Duration]) {
-    let sorted = times.sorted()
-    guard !sorted.isEmpty else { return }
-    let p95 = sorted[Int((Double(sorted.count) * 0.95).rounded(.up)) - 1]
-    rows.append(
-      Row(
-        name: "\(prefix).\(name)", value: sorted[(sorted.count - 1) / 2].milliseconds,
-        p95: p95.milliseconds,
-        unit: "ms", samples: sorted.count))
-  }
-
-  mutating func value(_ name: String, _ value: Double, unit: String) {
-    rows.append(Row(name: "\(prefix).\(name)", value: value, unit: unit))
-  }
-
-  /// One line per row: name, median (or value), p95, unit, samples.
-  func table(title: String) -> String {
-    let width = rows.map(\.name.count).max() ?? 0
-    func cell(_ text: String, _ width: Int) -> String {
-      String(repeating: " ", count: max(width - text.count, 0)) + text
-    }
-    var lines = [
-      title,
-      "name".padding(toLength: width, withPad: " ", startingAt: 0) + cell("median/value", 14)
-        + cell("p95", 11) + "  unit   n",
-    ]
-    for row in rows {
-      lines.append(
-        row.name.padding(toLength: width, withPad: " ", startingAt: 0)
-          + cell(Self.format(row.value), 14) + cell(row.p95.map(Self.format) ?? "", 11) + "  "
-          + row.unit.padding(toLength: 6, withPad: " ", startingAt: 0)
-          + cell(row.samples.map(String.init) ?? "", 4))
-    }
-    return lines.joined(separator: "\n")
-  }
-
-  /// The JSON lines: a timing gives `.median` and `.p95`, a value its name as is.
-  var jsonLines: [String] {
-    rows.flatMap { row -> [String] in
-      guard let p95 = row.p95 else { return [Self.json(row.name, row.value, row.unit)] }
-      return [
-        Self.json("\(row.name).median", row.value, row.unit),
-        Self.json("\(row.name).p95", p95, row.unit),
-      ]
-    }
-  }
-
-  /// The output file could not be created.
-  struct OutputFailed: Error {
-    var path: String
-  }
-
-  func append(toFile path: String) throws {
-    let data = Data(jsonLines.map { $0 + "\n" }.joined().utf8)
-    // `createFile` is not `@discardableResult` in swift-corelibs-foundation.
-    if !FileManager.default.fileExists(atPath: path),
-      !FileManager.default.createFile(atPath: path, contents: nil)
-    {
-      throw OutputFailed(path: path)
-    }
-    let handle = try FileHandle(forWritingTo: URL(filePath: path))
-    defer { try? handle.close() }
-    try handle.seekToEnd()
-    try handle.write(contentsOf: data)
-  }
-
-  static func json(_ name: String, _ value: Double, _ unit: String) -> String {
-    "{\"name\":\"\(name)\",\"value\":\(format(value)),\"unit\":\"\(unit)\"}"
-  }
-
-  /// A number with three decimals, or none for a large one or a count.
-  static func format(_ value: Double) -> String {
-    value >= 10_000 || value == value.rounded()
-      ? String(Int(value.rounded()))
-      : String(format: "%.3f", value)
-  }
-}
-
-extension Duration {
-  fileprivate var seconds: Double {
-    Double(components.seconds) + Double(components.attoseconds) / 1e18
-  }
-
-  fileprivate var milliseconds: Double { seconds * 1_000 }
-}
-
-/// A seeded random generator (SplitMix64), so that every run builds the same store.
-private struct SeededGenerator: RandomNumberGenerator {
-  private var state: UInt64
-
-  init(seed: UInt64) {
-    state = seed
-  }
-
-  mutating func next() -> UInt64 {
-    state &+= 0x9E37_79B9_7F4A_7C15
-    var value = state
-    value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
-    value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
-    return value ^ (value >> 31)
-  }
-}
-
-/// Headers shaped like real mail: a few hundred senders, subjects of varying length (some
-/// replies and forwards, some not in English, a few very long), one to three recipients and
-/// sometimes copies, threads' references, most old mail read and some recent mail unread, a few
-/// flagged or answered, and a body structure as sync stores it.
-private struct HeaderFactory {
-  /// The newest received date of the generated mail; dates go back six years from it.
-  static let end = Date(timeIntervalSince1970: 1_796_000_000)
-  static let span: TimeInterval = 6 * 365 * 86_400
-
-  static let words = [
-    "quarterly", "report", "meeting", "invoice", "update", "project", "review", "draft",
-    "schedule", "notes", "budget", "release", "plan", "question", "feedback", "agenda", "team",
-    "contract", "proposal", "summary", "weekly", "launch", "design", "issue", "travel", "order",
-    "confirmation", "payment", "reminder", "invitation", "newsletter", "results", "follow-up",
-  ]
-  static let otherLanguages = [
-    "Отчёт за квартал", "Grüße aus München", "会議の議事録", "Réunion de l'équipe",
-    "Ενημέρωση έργου", "Zamówienie nr", "Informe semanal",
-  ]
-  static let names = [
-    "Anna", "Ben", "Chloé", "Dmitri", "Eva", "Felix", "Grace", "Hiro", "Ines", "Jonas", "Kira",
-    "Liam", "Maria", "Noah", "Olga", "Pavel", "Quinn", "Rosa", "Sven", "Tara",
-  ]
-  static let surnames = [
-    "Smith", "Müller", "Ivanova", "Tanaka", "García", "Rossi", "Nowak", "Dubois", "Kowalski",
-    "Novak", "Jensen", "Silva", "Kim", "Okafor", "Larsen", "Petrov", "Haddad", "Moreau",
-  ]
-  static let domains = ["example.com", "example.org", "mail.example.net", "lists.example.io"]
-
-  private var random: SeededGenerator
-  private let senders: [EmailAddress]
-
-  init(seed: UInt64) {
-    var random = SeededGenerator(seed: seed)
-    senders = (0..<400).map { index in
-      let name = Self.names[Int.random(in: 0..<Self.names.count, using: &random)]
-      let surname = Self.surnames[Int.random(in: 0..<Self.surnames.count, using: &random)]
-      let domain = Self.domains[index % Self.domains.count]
-      return EmailAddress(
-        name: index % 7 == 0 ? nil : "\(name) \(surname)",
-        address: "\(name.lowercased()).\(index)@\(domain)")
-    }
-    self.random = random
-  }
-
-  /// The received date of the `index`th of `count` messages of a mailbox, oldest first, spread
-  /// over six years with up to half an hour of disorder.
-  static func date(of index: Int, in count: Int) -> Date {
-    let jitter = Double((index &* 7_919) % 3_600) - 1_800
-    return end.addingTimeInterval(-span + span * Double(index) / Double(count) + jitter)
-  }
-
-  private mutating func chance(_ percent: Int) -> Bool {
-    Int.random(in: 0..<100, using: &random) < percent
-  }
-
-  private mutating func sender() -> EmailAddress {
-    senders[Int.random(in: 0..<senders.count, using: &random)]
-  }
-
-  private mutating func subject() -> String {
-    var subject: String
-    if chance(10) {
-      subject =
-        Self.otherLanguages[Int.random(in: 0..<Self.otherLanguages.count, using: &random)]
-        + " \(Int.random(in: 1...9_999, using: &random))"
-    } else {
-      subject = (0..<Int.random(in: 2...10, using: &random)).map { _ in
-        Self.words[Int.random(in: 0..<Self.words.count, using: &random)]
-      }.joined(separator: " ")
-    }
-    if chance(1) { subject = Array(repeating: subject, count: 12).joined(separator: " ") }
-    if chance(20) { return "Re: " + subject }
-    if chance(4) { return "Fwd: " + subject }
-    return subject
-  }
-
-  mutating func header(uid: UInt32, date: Date, owner: EmailAddress) -> MessageHeader {
-    let recent = Self.end.timeIntervalSince(date) < 30 * 86_400
-    var flags: MessageFlags = []
-    if chance(recent ? 60 : 98) { flags.insert(.seen) }
-    if chance(2) { flags.insert(.flagged) }
-    if chance(8) { flags.insert(.answered) }
-    let references =
-      chance(25)
-      ? (0..<Int.random(in: 1...6, using: &random)).map { _ in
-        "<\(Int.random(in: 1...1_000_000, using: &random))@example.org>"
-      } : []
-    let recipients = Int.random(in: 0...2, using: &random)
-    let copies = chance(20) ? Int.random(in: 1...3, using: &random) : 0
-    let structureBytes = Int.random(in: 150...450, using: &random)
-    return MessageHeader(
-      uid: uid,
-      messageIDHeader: "<\(uid).\(random.next() % 1_000_000_007)@example.com>",
-      inReplyTo: references.last,
-      references: references,
-      subject: subject(),
-      from: [sender()],
-      to: [owner] + (0..<recipients).map { _ in sender() },
-      cc: (0..<copies).map { _ in sender() },
-      sentDate: date.addingTimeInterval(-Double(Int.random(in: 0...300, using: &random))),
-      receivedDate: date,
-      size: Int64.random(in: 2_000...250_000, using: &random),
-      flags: flags,
-      keywords: chance(3) ? ["$Forwarded"] : [],
-      bodyStructure: Data(
-        (0..<structureBytes).map { _ in UInt8.random(in: 32...126, using: &random) })
-    )
   }
 }
