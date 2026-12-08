@@ -157,6 +157,27 @@ No numbers are recorded here yet. With `MAIL_MEASURE_OUTPUT` every number is app
 - `hostile.<shape>.x<repetitions>` (ms, one run): each hostile shape at each repetition count of `MAIL_SANITIZER_MEASURE_COUNTS`, the shape's name in lower case with `_` between words and the actual count in the name (`sanitizer.hostile.nested_tables.x40000`), so that inputs of another size never share a name;
 - with `MAIL_SANITIZER_MEASURE_MEMORY=shape:size`, `memory.<shape>.size_<size>.` (and `limit_<limit>.` after it when `MAIL_SANITIZER_MEASURE_LIMIT` is set) followed by `peak_memory` and `peak_memory.before` (MB), `nodes` (count) and `bytes_per_node` (bytes).
 
+The generated newsletter is shared with the reading measurement below (`GeneratedNewsletter` in the measurements' support code), so both measure the same HTML.
+
+## Reading a message
+
+```sh
+MAIL_READING_MEASURE=1 MAIL_MEASURE_OUTPUT=reading.jsonl \
+  swift test -c release -Xswiftc -enable-testing --filter ReadingMeasurement
+```
+
+The test opens messages in the reading view's model as the app does: the app's model (with the system's charset decoder on macOS) syncs an inbox from an in-process fake server into a store in a temporary directory, sync is stopped, and each message is shown in the reader until it has the document. The inputs are the sanitiser's generated newsletter of 1 MB and 5 MB (one 8-bit HTML part), 100 KB of plain text, and a short HTML part showing four images of 256 KB each from the message itself (`cid:`, base64). Every message is older than the retention period, so no body is stored until it is opened: each input is first opened in six copies, each body fetched on demand from the fake server and stored as a file (the first not counted), then the first copy is opened eleven times from its file in the store (the first not counted). The times are the reader's and the engine's own trace marks, recorded in memory: `message.read` (the whole read, off the main actor), `body.fetch` (the body found and its file mapped, or fetched first), `message.parse`, `html.sanitize` and `document.build`. A run takes about 20 seconds once built.
+
+No numbers are recorded here yet. With `MAIL_MEASURE_OUTPUT` every number is appended to that file as one JSON object per line, in the store measurement's form; every name starts with `reading.`, then the input's name, `newsletter_mb1`, `newsletter_mb5`, `plain_kb100` or `inline_images_4_kb256`, then:
+
+- from the store: `read`, `fetch`, `parse`, `sanitize` (HTML only) and `build` (timings of ten reads, so `.median` and `.p95`, ms): `reading.newsletter_mb1.read.median`, `reading.newsletter_mb1.sanitize.median`;
+- fetched on demand: the same after `on_demand.` (timings of five reads): `reading.newsletter_mb1.on_demand.read.median`;
+- `body_bytes`, `html_bytes` (HTML only: what the sanitiser was given) and `document_bytes` (bytes);
+
+and last `reading.peak_memory` (MB, the process's).
+
+Not covered: the web view's load of the document (until `didFinish`, with the content rules and the `cid:` images it asks for), so `message.open` is not measured and nothing is drawn; marking the message read, which selecting it in the list also does; a real network (the fake server answers in the process: a fetch on demand costs no round trip, TLS or IMAP parsing); quoted-printable or base64 HTML, whose decoding parsing would add.
+
 ## Checking the ratio budgets
 
 The ratio budgets of [0028](decisions/0028-performance-budgets.md) are listed in [performance-budgets.txt](performance-budgets.txt), each with the two JSON names it divides, its bound and the record's row. To compare measurements with them:
