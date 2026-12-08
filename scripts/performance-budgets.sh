@@ -23,8 +23,9 @@
 #     that pass counts as not passed, whatever its ratio.
 #   - Each measurement has a time limit (MAIL_BUDGETS_MEASURE_LIMIT seconds; default 1200 for
 #     store, 1800 for sync, far above a normal run and below the workflow's job limits). At the
-#     limit its whole process group is stopped (TERM, then KILL after 60 s, so that
-#     measure-first-sync.sh stops its server) and the pass counts as not passed.
+#     limit every process below it is stopped, whatever its process group (TERM, then KILL
+#     after 60 s, so that measure-first-sync.sh stops its server) and the pass counts as not
+#     passed.
 #   - A number the measurement did not write, or a ratio that cannot be computed, does not pass.
 # The verdict after both passes: `passed` if pass 1 or pass 2 passed; `broken` if a ratio was
 # outside its bound in both passes and both measurements succeeded; `timeout` if a measurement
@@ -108,13 +109,115 @@ measure() {
   esac
 }
 
+# Prints "pid parent-pid" for every process: from ps where it exists (macOS; procps on Linux),
+# otherwise from /proc (Linux without procps).
+process_table() {
+  if command -v ps >/dev/null 2>&1; then
+    ps -A -o pid= -o ppid=
+    return
+  fi
+  local stat line pid parent
+  for stat in /proc/[0-9]*/stat; do
+    # A process can end between the listing and the read.
+    { read -r line <"$stat"; } 2>/dev/null || continue
+    pid=${stat#/proc/}
+    # The command name (in parentheses) may hold spaces: the state and the parent follow the
+    # last parenthesis.
+    read -r _ parent _ <<<"${line##*) }"
+    echo "${pid%/stat} $parent"
+  done
+}
+
+# The process IDs below the processes $@ (not those themselves), parents before children.
+descendants() {
+  process_table | awk -v roots="$*" '
+    { children[$2] = children[$2] " " $1 }
+    END {
+      n = split(roots, queue, " ")
+      for (i = 1; i <= n; i++) {
+        k = split(children[queue[i]], found, " ")
+        for (j = 1; j <= k; j++) {
+          if (!(found[j] in seen)) {
+            seen[found[j]] = 1
+            queue[++n] = found[j]
+            print found[j]
+          }
+        }
+      }
+    }'
+}
+
+# Prints when process $1 started (nothing once it has ended), so that a process ID reused by an
+# unrelated process during the grace below is not taken for the measurement's.
+process_start() {
+  if command -v ps >/dev/null 2>&1; then
+    ps -o lstart= -p "$1" 2>/dev/null | tr -d ' ' || true
+    return
+  fi
+  local line fields
+  { read -r line <"/proc/$1/stat"; } 2>/dev/null || return 0
+  read -r -a fields <<<"${line##*) }"
+  # The start time is field 22 of the line, the 20th after the command name.
+  echo "${fields[19]:-}"
+}
+
+# Stops the measurement $1 (a process group leader) and every process below it, whatever its
+# process group: swift test starts its test process in a group of its own, out of reach of a
+# signal to the measurement's group. The processes are listed before any is signalled (once one
+# ends, its children are no longer below it); TERM goes to them and to the group, then, for up
+# to 60 s, those of them still running are waited for (processes they start meanwhile, such as
+# measure-first-sync.sh's cleanup, are added), and KILL goes to what is left.
+stop_measurement() {
+  local root=$1 tracked="" entry pid start live waited=0
+  for pid in "$root" $(descendants "$root"); do
+    start=$(process_start "$pid")
+    if [ -n "$start" ]; then tracked="$tracked $pid:$start"; fi
+  done
+  kill -TERM -- "-$root" 2>/dev/null || true
+  for entry in $tracked; do
+    kill -TERM "${entry%%:*}" 2>/dev/null || true
+  done
+  while true; do
+    live=""
+    for entry in $tracked; do
+      pid=${entry%%:*}
+      if [ "$(process_start "$pid")" = "${entry#*:}" ]; then live="$live $pid"; fi
+    done
+    if [ -z "$live" ] && ! kill -0 -- "-$root" 2>/dev/null; then
+      return 0
+    fi
+    if [ "$waited" -ge 60 ]; then
+      break
+    fi
+    # shellcheck disable=SC2086
+    for pid in $(descendants $live); do
+      case "$tracked " in
+      *" $pid:"*) ;;
+      *)
+        start=$(process_start "$pid")
+        if [ -n "$start" ]; then tracked="$tracked $pid:$start"; fi
+        ;;
+      esac
+    done
+    sleep 1
+    waited=$((waited + 1))
+  done
+  kill -KILL -- "-$root" 2>/dev/null || true
+  for entry in $tracked; do
+    pid=${entry%%:*}
+    if [ "$(process_start "$pid")" = "${entry#*:}" ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
 # Runs `measure "$1"` with its output in $2, in a process group of its own, for at most LIMIT
 # seconds; returns its exit status, or 124 when the limit stopped it (and then creates $3). Not
 # GNU timeout, which macOS lacks.
 measure_with_limit() {
   local json=$1 log=$2 marker=$3 pid watchdog status=0
-  # Job control gives the background job its own process group, so that the limit stops every
-  # process of it (swift test's helpers, the sync client, the message generator).
+  # Job control gives the background job its own process group (the sync client, the message
+  # generator); stop_measurement also reaches the processes below it in other groups.
   set -m
   measure "$json" >"$log" 2>&1 &
   pid=$!
@@ -124,12 +227,7 @@ measure_with_limit() {
     while kill -0 "$pid" 2>/dev/null; do
       if [ "$SECONDS" -ge "$deadline" ]; then
         touch "$marker"
-        kill -TERM -- "-$pid" 2>/dev/null || true
-        for _ in $(seq 60); do
-          kill -0 -- "-$pid" 2>/dev/null || exit 0
-          sleep 1
-        done
-        kill -KILL -- "-$pid" 2>/dev/null || true
+        stop_measurement "$pid"
         exit 0
       fi
       sleep 1

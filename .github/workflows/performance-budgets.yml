@@ -145,9 +145,11 @@ jobs:
           swift --version
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
 
+      # Retried: the bottle's host is sometimes unreachable for a while, and a failed setup step
+      # would file an issue.
       - name: Install Dovecot
         run: |
-          brew install dovecot
+          scripts/retry.sh brew install dovecot
           "$(brew --prefix dovecot)/sbin/dovecot" --version
 
       # measure-first-sync.sh builds the client in a build directory of its own (.build/measure),
@@ -201,6 +203,13 @@ jobs:
     permissions:
       issues: write
     steps:
+      # Only for scripts/retry.sh, which retries the calls to GitHub below.
+      - name: Check out the retry script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/retry.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download the comparisons
         uses: actions/download-artifact@v4
         with:
@@ -256,10 +265,10 @@ jobs:
               cat "$report"
             done
           } >body.md
-          number=$(gh issue list --state open --limit 1000 --json number,title \
+          number=$(scripts/retry.sh gh issue list --state open --limit 1000 --json number,title \
             --jq "map(select(.title == \"$title\")) | first | .number // empty")
           if [ -n "$number" ]; then
-            gh issue comment "$number" --body-file body.md
+            scripts/retry.sh gh issue comment "$number" --body-file body.md
           else
-            gh issue create --title "$title" --body-file body.md
+            scripts/retry.sh gh issue create --title "$title" --body-file body.md
           fi
