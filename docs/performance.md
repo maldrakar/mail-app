@@ -1,8 +1,8 @@
 # Performance
 
-Measurements of the sync core, kept so later changes can be compared with them. No target number is set yet.
+Measurements of the sync core, kept so later changes can be compared with them. No target number is set yet; [0028](decisions/0028-performance-budgets.md) proposes budgets based on these numbers.
 
-The current numbers below were taken on 2026-12-08 between 04:33 and 05:16, on the code of #98, one measurement at a time. Machine: Apple M4 Pro (14 cores, 48 GB), macOS 27.2.1, Swift 6.4.2, release builds, Homebrew Dovecot 2.4.3 on localhost. Each run started once the 1-minute load average was below 3 and no build or test of another project was running, or after waiting 20 minutes for that. Two runs started after those 20 minutes, with an `xcodebuild test-without-building` run of another project still active; they are marked below. The load average is given before → after each run.
+The current numbers below were taken on 2026-12-08 between 04:33 and 05:16, on the code of #98, one measurement at a time. Machine: Apple M4 Pro (14 cores, 48 GB), macOS 27.2.1, Swift 6.4.2, release builds, Homebrew Dovecot 2.4.3 on localhost. Each run started once the 1-minute load average was below 3 and no build or test of another project was running, or after waiting 20 minutes for that. Two runs started after those 20 minutes, with an `xcodebuild test-without-building` run of another project still active (seen with `ps` during the runs, not kept in the raw files); they are marked below. The load average is given before → after each run.
 
 ## First sync
 
@@ -92,7 +92,7 @@ Two runs: the first with load 2.88 → 4.14, with an `xcodebuild test-without-bu
 
 Except for opening the store, each read's lower median and p95 are from the quiet run; the first run's other reads were 14 to 42% slower, and its p95s of the deep page, the sidebar and the unified inbox 2.0 to 2.8 times its medians.
 
-Sync-like writes to the large inbox, median, commit / settled, and the processor time per write (header / flag change). The two runs' medians differ by more than 30% in the sub-millisecond commit cells and in the rows with nothing or only the sidebars open; the writes' p95s are not given because they varied up to 3.8 times between the runs.
+Sync-like writes to the large inbox, median, commit / settled, and the processor time per write (header / flag change). The two runs' medians differ by more than 30% in these cells: the commit of a new header with the sidebars or 10 pages, and of a flag change with nothing, the sidebars, 10 or 50 pages; with nothing open, the flag change's settled time, the batch's commit, settled time and rate, and both processor times; with the sidebars open, the batch's commit, settled time and rate; with 1 page, both processor times. The writes' p95s are not given because they varied up to 3.8 times between the runs.
 
 | Open while writing | One new header | One flag change | Batch of 1,000 new headers | Batch rate (settled) | Processor time per write |
 |---|---|---|---|---|---|

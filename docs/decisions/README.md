@@ -49,3 +49,4 @@ This folder holds the project's architectural and key product decisions, one per
 | [0025](0025-smtp-client.md) | SMTP client | Accepted |
 | [0026](0026-sending-mail.md) | Sending mail: outbox, outcome, Sent copy, identity | Accepted |
 | [0027](0027-composing-and-drafts.md) | Composing: format, replies, attachments, drafts | Accepted |
+| [0028](0028-performance-budgets.md) | Performance budgets | Proposed |
