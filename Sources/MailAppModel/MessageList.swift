@@ -322,8 +322,14 @@ public final class MessageList {
   /// changed are replaced there, in one change of ``messages``, so the work grows with the page,
   /// not with the list. Otherwise every page is joined again (``rebuild()``). Either way
   /// ``messages`` ends as the join of every page's rows.
+  ///
+  /// Marked as `list.update`, from the start (the comparison of the rows included) to the update
+  /// in place, or to the rebuild, which `list.rebuild` marks after it: its value is the number of
+  /// the page's rows at the begin, and of the rows replaced in place at the end (none when the
+  /// list is rebuilt).
   private func show(page index: Int, replacing shown: [Message]) {
     let rows = pages[index].rows
+    let traced = tracer.begin(.listUpdate, value: rows.count)
     var changed: [Int] = []
     var inPlace = showsEveryRow && rows.count == shown.count
     if inPlace {
@@ -345,12 +351,10 @@ public final class MessageList {
       inPlace = false
     }
     guard inPlace else {
+      tracer.end(traced, value: 0)
       rebuild()
       return
     }
-    // `list.update`: the in-place path, from when it is chosen; its value is the number of
-    // rows replaced.
-    let traced = tracer.begin(.listUpdate, value: changed.count)
     if !changed.isEmpty {
       pageUpdates += 1
       Self.replace(&messages, at: offset, with: rows, changed)
