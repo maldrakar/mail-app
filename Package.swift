@@ -33,6 +33,8 @@ let package = Package(
     .library(name: "MailSMTP", targets: ["MailSMTP"]),
     .library(name: "MailStore", targets: ["MailStore"]),
     .library(name: "MailSync", targets: ["MailSync"]),
+    .library(name: "MailTrace", targets: ["MailTrace"]),
+    .library(name: "MailTraceSignpost", targets: ["MailTraceSignpost"]),
     .library(name: "MailTransport", targets: ["MailTransport"]),
   ],
   dependencies: [
@@ -209,6 +211,18 @@ let package = Package(
       dependencies: ["MailCredentials", "MailModel"],
       swiftSettings: strictSettings
     ),
+    // Marks for measurements and Instruments: the tracer interface, its points, a recording
+    // tracer, and the measurements' JSON-line form. Portable, no dependencies.
+    .target(
+      name: "MailTrace",
+      swiftSettings: strictSettings
+    ),
+    // The app's tracer: marks as signposts. Apple-only: its sources compile to nothing without os.
+    .target(
+      name: "MailTraceSignpost",
+      dependencies: ["MailTrace"],
+      swiftSettings: strictSettings
+    ),
     .target(
       name: "MailStore",
       dependencies: [
@@ -382,6 +396,18 @@ let package = Package(
     .testTarget(
       name: "MailModelTests",
       dependencies: ["MailModel"],
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "MailTraceTests",
+      dependencies: ["MailTrace"],
+      swiftSettings: strictSettings
+    ),
+    // The signpost tracer. Apple-only: empty without os. `SignpostCostMeasurementTests` in it
+    // runs only with MAIL_TRACE_MEASURE=1.
+    .testTarget(
+      name: "MailTraceSignpostTests",
+      dependencies: ["MailTrace", "MailTraceSignpost"],
       swiftSettings: strictSettings
     ),
     .testTarget(
