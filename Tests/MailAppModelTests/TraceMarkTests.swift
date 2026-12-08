@@ -527,6 +527,208 @@ struct TraceMarkTests {
     #expect(tracer.intervals(of: .messageOpen).map(\.endValue) == [1])
     #expect(tracer.openIntervals.isEmpty)
   }
+
+  /// The reading view keeps its web view when a read gives the document it shows (the same
+  /// message and remote-image choice, ``DocumentIdentity``): no rendering follows, so the read
+  /// ends its open itself, before any next read.
+  @Test func aDocumentReadAgainAsItIsShownEndsItsOpenAsAlreadyShown() async throws {
+    let tracer = RecordingTracer(now: { .zero })
+    let fixture = try await synced(tracer)
+    let reader = fixture.reader
+    let id = try fixture.id("Newsletter")
+    fixture.model.selectMessage(id)
+    await settled(reader)
+    reader.rendered(id)
+    // Its images loaded once: another document, which a new web view renders.
+    reader.loadRemoteImagesOnce()
+    await settled(reader)
+    #expect(reader.message?.remoteImagesLoaded == true)
+    #expect(tracer.openIntervals.map(\.point) == [.messageOpen])
+    reader.rendered(id)
+    #expect(tracer.intervals(of: .messageOpen).map(\.endValue) == [0, 0])
+    tracer.removeAll()
+
+    // Then always from its sender: read again, with its images loaded as shown.
+    await reader.alwaysLoadRemoteImages()
+    await settled(reader)
+    #expect(reader.message?.remoteImagesLoaded == true)
+    #expect(tracer.intervals(of: .messageOpen).map(\.endValue) == [3])
+    #expect(tracer.openIntervals.isEmpty, "open: \(tracer.openIntervals)")
+    // A late rendering of the document shown ends nothing more.
+    reader.rendered(id)
+    #expect(tracer.records(of: .messageOpen).count == 2)
+
+    await fixture.close()
+    #expect(tracer.records(of: .messageOpen).count == 2)
+    #expect(tracer.openIntervals.isEmpty, "open: \(tracer.openIntervals)")
+  }
+
+  /// A document the reading view cannot show (its content rules failed to compile, or the web
+  /// view failed to load it) ends its open as failed, once it is read; never before.
+  @Test func aDocumentNotShownEndsItsOpenAsFailed() async throws {
+    let tracer = RecordingTracer(now: { .zero })
+    let fixture = try await synced(tracer)
+    let reader = fixture.reader
+    let id = try fixture.id("Newsletter")
+    let other = try fixture.id("Newsletter 2")
+    tracer.removeAll()
+
+    fixture.model.selectMessage(id)
+    // Still being read: not ended (the document shown, if any, is not this read's).
+    reader.documentNotShown(id)
+    #expect(tracer.intervals(of: .messageOpen).isEmpty)
+    await settled(reader)
+    // Another message's document ends nothing.
+    reader.documentNotShown(other)
+    #expect(tracer.intervals(of: .messageOpen).isEmpty)
+    reader.documentNotShown(id)
+    #expect(tracer.intervals(of: .messageOpen).map(\.endValue) == [1])
+    reader.documentNotShown(id)
+    reader.rendered(id)
+    #expect(tracer.records(of: .messageOpen).count == 2)
+
+    // The next read is not ended as replaced by its predecessor's end.
+    fixture.model.selectMessage(other)
+    await settled(reader)
+    reader.rendered(other)
+    #expect(tracer.intervals(of: .messageOpen).map(\.endValue) == [1, 0])
+
+    await fixture.close()
+    #expect(tracer.openIntervals.isEmpty, "open: \(tracer.openIntervals)")
+  }
+
+  // MARK: The launch
+
+  /// With accounts, the launch ends when every account has its mailboxes, right at
+  /// `sidebar.shown`; the measurement mode's environment selects the first account's inbox then
+  /// (the first added, of two), and does not sync.
+  @Test func aLaunchWithAccountsEndsAtTheSidebar() async throws {
+    let tracer = RecordingTracer(now: { .zero })
+    let fixture = try await synced(tracer)
+    let other = "imap.other.test"
+    let otherServer = servers.add(other, password: "secret")
+    otherServer.append(
+      MessageHeader(uid: 1, subject: "Other", receivedDate: servers.clock.now, size: 3),
+      body: ReadingTests.wire("Subject: Other\n\nHi."), to: "INBOX")
+    let form = fixture.model.makeAddAccountForm()
+    form.emailAddress = "bob@example.test"
+    form.host = other
+    form.password = "secret"
+    await form.submit()
+    guard case .added(let bob) = form.state else {
+      Issue.record("not added: \(form.state)")
+      await fixture.close()
+      return
+    }
+    await until { fixture.model.mailboxes[bob.id]?.isEmpty == false }
+    let accounts = fixture.model.accounts
+    #expect(accounts.count == 2)
+    await fixture.model.stopSync()
+    tracer.removeAll()
+
+    var environment = servers.environment(.directory(fixture.directory.url))
+    environment.tracer = tracer
+    environment.selectsFirstInbox = true
+    let model = AppModel(environment: environment, launch: tracer.begin(.launch))
+    await model.open()
+    await until { model.messageList.map { !$0.isLoading } ?? false }
+
+    #expect(tracer.intervals(of: .launch).map(\.endValue) == [0])
+    let records = tracer.records
+    let end = try #require(records.firstIndex { $0.point == .launch && $0.kind == .end })
+    #expect(records[end - 1].point == .sidebarShown)
+    let selected = try #require(model.messageList?.mailbox)
+    #expect(selected.accountID == accounts.first?.id)
+    #expect(selected.role == .inbox)
+    #expect(model.selectedMailboxID == selected.id)
+    #expect(model.syncState == .notStarted)
+    // The milestones the model gives (the window and the first row are the views').
+    #expect(
+      Set(MeasurementLaunch.milestones(records).keys) == [.storeOpen, .sidebar, .firstPage])
+
+    model.selectMailbox(nil)
+    await fixture.close()
+    #expect(tracer.records(of: .launch).count == 2)
+  }
+
+  /// Without the measurement mode, nothing is selected at launch.
+  @Test func aLaunchSelectsNoMailboxForUsers() async throws {
+    let tracer = RecordingTracer(now: { .zero })
+    let fixture = try await synced(tracer)
+    await fixture.model.stopSync()
+
+    var environment = servers.environment(.directory(fixture.directory.url))
+    environment.tracer = tracer
+    let model = AppModel(environment: environment)
+    await model.open()
+    await until { !model.mailboxes.isEmpty }
+    #expect(model.selectedMailboxID == nil)
+    #expect(model.messageList == nil)
+
+    await fixture.close()
+  }
+
+  /// A first launch, with no account: it ends once the store is open with none (the sidebar
+  /// offers to add one); adding one later ends nothing more.
+  @Test func aLaunchWithNoAccountEndsWhenTheStoreOpensEmpty() async {
+    let tracer = RecordingTracer(now: { .zero })
+    _ = servers.add(Self.host, password: "secret")
+    var environment = servers.environment()
+    environment.tracer = tracer
+    let model = AppModel(environment: environment, launch: tracer.begin(.launch))
+
+    await model.open()
+
+    #expect(model.storeState == .open)
+    #expect(model.accounts.isEmpty)
+    #expect(tracer.intervals(of: .launch).map(\.endValue) == [1])
+    #expect(tracer.records(of: .sidebarShown).isEmpty)
+    #expect(tracer.openIntervals.isEmpty, "open: \(tracer.openIntervals)")
+
+    let form = model.makeAddAccountForm()
+    form.emailAddress = "alice@example.test"
+    form.host = Self.host
+    form.password = "secret"
+    await form.submit()
+    await until { !model.mailboxes.isEmpty }
+    #expect(tracer.records(of: .sidebarShown).count == 1)
+    #expect(tracer.records(of: .launch).count == 2)
+  }
+
+  @Test func aLaunchWhoseStoreCannotBeOpenedEndsAsFailed() async {
+    let tracer = RecordingTracer(now: { .zero })
+    var environment = servers.environment(.unavailable(reason: "no store here"))
+    environment.tracer = tracer
+    let model = AppModel(environment: environment, launch: tracer.begin(.launch))
+
+    await model.open()
+    await model.open()
+
+    guard case .failed = model.storeState else {
+      Issue.record("not failed: \(model.storeState)")
+      return
+    }
+    #expect(tracer.intervals(of: .launch).map(\.endValue) == [2])
+    #expect(tracer.records(of: .launch).count == 2)
+  }
+
+  @Test func aModelGoneBeforeItsLaunchEndedEndsIt() {
+    let tracer = RecordingTracer(now: { .zero })
+    var environment = servers.environment()
+    environment.tracer = tracer
+    do {
+      let model = AppModel(environment: environment, launch: tracer.begin(.launch))
+      #expect(model.storeState == .closed)
+    }
+    #expect(tracer.intervals(of: .launch).map(\.endValue) == [3])
+    // A model given no launch interval ends none.
+    tracer.removeAll()
+    do {
+      let model = AppModel(environment: environment)
+      #expect(model.storeState == .closed)
+    }
+    #expect(tracer.records.isEmpty)
+  }
 }
 
 /// Knows no charset: decoding stored headers with it changes nothing, but runs.

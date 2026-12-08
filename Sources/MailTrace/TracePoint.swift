@@ -11,7 +11,9 @@ public enum TracePoint: String, CaseIterable, Hashable, Sendable {
     case event
   }
 
-  /// Interval: from the app's scene being made to ``sidebarShown``.
+  /// Interval: from the app's scene being made to ``sidebarShown``; with no account, to the store
+  /// opening with none. End value: 0 sidebar shown, 1 no account, 2 the store or the mailboxes
+  /// could not be read, 3 the app's model went away first.
   case launch = "launch"
   /// Event: the main window's task starts, before the app model opens.
   case launchWindow = "launch.window"
@@ -32,13 +34,14 @@ public enum TracePoint: String, CaseIterable, Hashable, Sendable {
   case listUpdate = "list.update"
   /// Interval: rebuilding the message list. Value: the number of messages.
   case listRebuild = "list.rebuild"
-  /// Event: the first row of the message list appears.
+  /// Event: the first row of a message list appears, once per list shown (per mailbox selected).
   case listFirstRow = "list.first_row"
-  /// Interval: compiling the web view's content rules.
+  /// Interval: compiling the web view's content rules. End value: 0 compiled, 1 failed.
   case rulesCompile = "rules.compile"
   /// Interval: from asking to read a message to its document loaded in the web view, or the read
-  /// failing, showing no document, or being replaced. End value: 0 rendered, 1 failed or empty,
-  /// 2 replaced.
+  /// failing, showing no document (none to show, or the web view cannot show it), giving the
+  /// document already shown, or being replaced. End value: 0 rendered, 1 failed or empty or not
+  /// shown, 2 replaced, 3 already shown.
   case messageOpen = "message.open"
   /// Interval: loading a message to read, away from the main actor.
   case messageRead = "message.read"
@@ -51,7 +54,7 @@ public enum TracePoint: String, CaseIterable, Hashable, Sendable {
   /// Interval: building the document the reading view shows. Value: document bytes.
   case documentBuild = "document.build"
   /// Interval: loading a document into the web view, until it has finished. Value: document
-  /// bytes.
+  /// bytes at the begin; at the end 0 finished, 1 failed, 2 the web view went away first.
   case webviewLoad = "webview.load"
   /// Interval: one sync pass of an account. Value: the number of mailboxes.
   case syncPass = "sync.pass"

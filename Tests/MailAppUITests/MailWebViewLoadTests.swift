@@ -3,6 +3,7 @@
   import AppKit
   import Foundation
   import MailAppModel
+  import MailTrace
   import Network
   import Testing
   import WebKit
@@ -133,10 +134,19 @@
       }
 
       let html = document("http://127.0.0.1:\(port)", "http://127.0.0.1:\(otherPort)")
-      webView.loadHTMLString(html, baseURL: nil)
+      // Marked as the app marks it: `webview.load` ends with 0 once the document is shown.
+      let tracer = RecordingTracer()
+      var shown: [Bool] = []
+      let interval = tracer.begin(.webviewLoad, value: html.utf8.count)
+      navigation.documentLoad = MessageNavigationDelegate.DocumentLoad(
+        navigation: webView.loadHTMLString(html, baseURL: nil), interval: interval,
+        tracer: tracer, loaded: { shown.append($0) })
       try await finishLoading(webView)
       // Late loads (lazy images, prefetches) have a moment more.
       try await Task.sleep(for: .seconds(2))
+      #expect(shown == [true])
+      #expect(tracer.intervals(of: .webviewLoad).map(\.endValue) == [0])
+      #expect(tracer.openIntervals.isEmpty)
 
       // The document is shown (the rules did not block it), and its `data:` image decoded.
       let text = try await webView.evaluateJavaScript("document.body.innerText") as? String

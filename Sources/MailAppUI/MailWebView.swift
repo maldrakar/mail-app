@@ -4,6 +4,7 @@
   import Foundation
   import MailAppModel
   import MailContent
+  import MailTrace
   import WebKit
 
   /// The web view that shows a message's document (0009): JavaScript off, a non-persistent
@@ -182,13 +183,62 @@
   }
 
   /// The navigation delegate of the message's web view: applies
-  /// ``MailWebView/decide(url:type:targetsMainFrame:)`` and hands links to `openExternally`.
+  /// ``MailWebView/decide(url:type:targetsMainFrame:)`` and hands links to `openExternally`;
+  /// ends the document's load (``documentLoad``) when the web view has finished it or failed.
   @MainActor
   final class MessageNavigationDelegate: NSObject, WKNavigationDelegate {
+    /// The load of the message's document: its navigation, its `webview.load` interval, and
+    /// what to call when it ends.
+    struct DocumentLoad {
+      /// The navigation `loadHTMLString` returned; `nil` matches any navigation.
+      let navigation: WKNavigation?
+      let interval: TraceInterval
+      let tracer: any Tracer
+      /// Called once, with whether the document was shown.
+      let loaded: @MainActor (Bool) -> Void
+    }
+
     let openExternally: @MainActor (URL) -> Void
+    /// The document's load under way, until it finishes, fails or is abandoned.
+    var documentLoad: DocumentLoad?
 
     init(openExternally: @escaping @MainActor (URL) -> Void) {
       self.openExternally = openExternally
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+      endDocumentLoad(navigation, shown: true)
+    }
+
+    func webView(
+      _ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error
+    ) {
+      endDocumentLoad(navigation, shown: false)
+    }
+
+    func webView(
+      _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+      withError error: any Error
+    ) {
+      endDocumentLoad(navigation, shown: false)
+    }
+
+    /// Ends the document's load, if `navigation` is its own: `webview.load` with 0 (shown) or
+    /// 1 (failed), then its `loaded`. Once only: later navigations end nothing.
+    private func endDocumentLoad(_ navigation: WKNavigation?, shown: Bool) {
+      guard let load = documentLoad, load.navigation == nil || load.navigation === navigation
+      else { return }
+      documentLoad = nil
+      load.tracer.end(load.interval, value: shown ? 0 : 1)
+      load.loaded(shown)
+    }
+
+    /// Ends the document's load, if it is still under way, as abandoned (`webview.load` with 2):
+    /// the web view goes away. Calls nothing.
+    func abandonDocumentLoad() {
+      guard let load = documentLoad else { return }
+      documentLoad = nil
+      load.tracer.end(load.interval, value: 2)
     }
 
     func webView(
