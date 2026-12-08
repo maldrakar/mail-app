@@ -168,12 +168,14 @@ struct NoTracerTests {
 
 struct TracePointTests {
   @Test func everyPointOfThePlanIsThereWithItsKind() {
-    let events: Set<TracePoint> = [.launchWindow, .sidebarShown, .listFirstRow, .hang]
+    let events: Set<TracePoint> = [
+      .launchWindow, .sidebarShown, .listFirstRow, .hang, .hangOngoing,
+    ]
     let names = [
       "launch", "launch.window", "store.open", "accounts.read", "sidebar.shown", "list.page",
       "list.decode", "list.update", "list.rebuild", "list.first_row", "rules.compile",
       "message.open", "message.read", "body.fetch", "message.parse", "html.sanitize",
-      "document.build", "webview.load", "sync.pass", "sync.mailbox", "hang",
+      "document.build", "webview.load", "sync.pass", "sync.mailbox", "hang", "hang.ongoing",
     ]
 
     #expect(TracePoint.allCases.map(\.name) == names)

@@ -72,6 +72,7 @@
       case .syncPass: "sync.pass"
       case .syncMailbox: "sync.mailbox"
       case .hang: "hang"
+      case .hangOngoing: "hang.ongoing"
       }
     }
   }
