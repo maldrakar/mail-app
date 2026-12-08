@@ -31,9 +31,12 @@ import Testing
 /// inbox, and sync-like writes while a ``MessageList`` of the large inbox has 1, 10 or 50 pages
 /// loaded and the sidebar's observations run, from the write until the list and the sidebar show
 /// its result, with the processor time of the whole process per write (``ProcessorTime``) and
-/// how many times a batch made the first page's query start again. When `MAIL_MEASURE_OUTPUT`
-/// names a file, every number is appended to it as one JSON object per line
-/// (`{"name":"store.first_page.p95","value":1.9,"unit":"ms"}`).
+/// how many times a batch made the first page's query start again; and bodies recorded as stored
+/// for the messages the list has loaded, as the background download stores them, with the main
+/// actor's share (``MainThreadTime``). When `MAIL_MEASURE_OUTPUT` names a file, every number is
+/// appended to it as one JSON object per line, its name starting with `store.c` and the number
+/// of messages, so that runs of different sizes never share a name
+/// (`{"name":"store.c100000.first_page.p95","value":1.9,"unit":"ms"}`).
 /// `MAIL_STORE_MEASURE_KEEP=1` keeps the store and prints where it is, to look at its queries.
 @MainActor
 @Suite(
@@ -51,6 +54,9 @@ struct StoreMeasurementTests {
   static let writeRepetitions = 30
   static let batchRepetitions = 10
   static let batchSize = 1_000
+  /// The bodies stored in a row, without waiting for the list in between, and how many times.
+  static let bodyBurst = 1_000
+  static let burstRepetitions = 3
 
   /// What is open while the writes are measured: loaded pages of the large inbox's list, and
   /// whether both accounts' sidebars are observed.
@@ -82,24 +88,27 @@ struct StoreMeasurementTests {
       }
     }
     let file = directory.appending(path: "mail.sqlite")
-    var report = MeasurementReport()
-    report.value("store.messages", Double(count), unit: "count")
+    var report = MeasurementReport(prefix: "store.c\(count)")
+    report.value("messages", Double(count), unit: "count")
 
     var layout = try await Self.generate(count: count, at: file, into: &report)
     let databaseBytes = [file.path, file.path + "-wal"].map(Self.fileSize).reduce(0, +)
-    report.value("store.database.size", Double(databaseBytes) / 1_048_576, unit: "MB")
+    report.value("database.size", Double(databaseBytes) / 1_048_576, unit: "MB")
     // The process's peak resident size is a high-water mark: these show where it grew.
-    report.value("store.peak_memory.generated", Self.peakResidentMegabytes, unit: "MB")
+    report.value("peak_memory.generated", Self.peakResidentMegabytes, unit: "MB")
 
     try await Self.measureOpening(file, into: &report)
     let store = try await MailDatabase.openInBackground(at: file)
     try await Self.measureReads(store, layout, into: &report)
-    report.value("store.peak_memory.read", Self.peakResidentMegabytes, unit: "MB")
+    report.value("peak_memory.read", Self.peakResidentMegabytes, unit: "MB")
     for setup in Self.setups {
       try await Self.measureWrites(store, &layout, setup, into: &report)
     }
+    for setup in Self.setups where setup.pages > 0 {
+      try await Self.measureBodies(store, layout, setup, into: &report)
+    }
 
-    report.value("store.peak_memory", Self.peakResidentMegabytes, unit: "MB")
+    report.value("peak_memory", Self.peakResidentMegabytes, unit: "MB")
     print(report.table(title: "Local store and message list, \(count) messages"))
     if let output = Self.environment["MAIL_MEASURE_OUTPUT"], !output.isEmpty {
       try report.append(toFile: output)
@@ -194,8 +203,8 @@ struct StoreMeasurementTests {
       }
     }
     let total = writes.reduce(Duration.zero, +)
-    report.value("store.generate.rate", Double(count) / total.seconds, unit: "per_s")
-    report.timing("store.generate.batch_500", writes)
+    report.value("generate.rate", Double(count) / total.seconds, unit: "per_s")
+    report.timing("generate.batch_500", writes)
 
     let summaries = try await store.mailboxes(of: accounts[0].id)
     let inbox = try #require(summaries.first { $0.mailbox.role == .inbox })
@@ -223,7 +232,7 @@ struct StoreMeasurementTests {
       _ = store
       if repetition > 0 { times.append(duration) }
     }
-    report.timing("store.open", times)
+    report.timing("open", times)
   }
 
   static func measureReads(
@@ -232,7 +241,7 @@ struct StoreMeasurementTests {
     let inbox = layout.inbox.id
     let pageSize = pageSize
     report.timing(
-      "store.first_page",
+      "first_page",
       try await repeated {
         let page = try await store.messages(in: inbox, limit: pageSize)
         #expect(page.messages.count == pageSize)
@@ -240,7 +249,7 @@ struct StoreMeasurementTests {
     // As many rows as the first page reads after a batch of 1,000 new headers above it.
     let grownPage = pageSize + batchSize
     report.timing(
-      "store.first_page_\(grownPage)",
+      "first_page_\(grownPage)",
       try await repeated {
         let page = try await store.messages(in: inbox, limit: grownPage)
         #expect(page.messages.count == grownPage)
@@ -256,9 +265,9 @@ struct StoreMeasurementTests {
       cursor = try await store.messages(in: inbox, after: cursor, limit: depth % 1_000).nextCursor
     }
     let deep = try #require(cursor)
-    report.value("store.deep_page.position", Double(depth), unit: "count")
+    report.value("deep_page.position", Double(depth), unit: "count")
     report.timing(
-      "store.deep_page",
+      "deep_page",
       try await repeated {
         let page = try await store.messages(in: inbox, after: deep, limit: pageSize)
         #expect(page.messages.count == pageSize)
@@ -268,7 +277,7 @@ struct StoreMeasurementTests {
     let mailboxes = layout.largeAccountMailboxes
     let inboxCount = layout.inboxCount
     report.timing(
-      "store.sidebar",
+      "sidebar",
       try await repeated {
         let summaries = try await store.mailboxes(of: account)
         #expect(summaries.count == mailboxes)
@@ -276,7 +285,7 @@ struct StoreMeasurementTests {
       })
 
     report.timing(
-      "store.unified_first_page",
+      "unified_first_page",
       try await repeated {
         let page = try await store.unifiedMessages(role: .inbox, limit: pageSize)
         #expect(page.messages.count == pageSize)
@@ -294,7 +303,7 @@ struct StoreMeasurementTests {
     _ store: MailDatabase, _ layout: inout Layout, _ setup: Setup,
     into report: inout MeasurementReport
   ) async throws {
-    let prefix = "store.write"
+    let prefix = "write"
     let inbox = layout.inbox
     var factory = HeaderFactory(seed: 7)
     let owner = EmailAddress(address: layout.accounts[0].emailAddress)
@@ -437,6 +446,117 @@ struct StoreMeasurementTests {
     }
   }
 
+  // MARK: - Bodies stored while the list is open
+
+  /// The background download of bodies with `setup` open: bodies recorded as stored one per
+  /// write, newest first, as the download takes the inbox, so first those of the messages the
+  /// list has loaded. First ``writeRepetitions`` bodies one at a time, each timed until the list
+  /// shows it; then ``bodyBurst`` bodies in a row, as the download stores them, timed until the
+  /// list shows every loaded one of them. Besides the process's processor time per body, the
+  /// main actor's (``MainThreadTime``: the list taking the pages' rows, the sidebars taking their
+  /// values, and the measurement's own waiting), and how many times the list rebuilt its
+  /// messages. Each part starts with no body stored and a list opened afresh, and the bodies are
+  /// recorded as not stored again afterwards (only the records: no file is written).
+  static func measureBodies(
+    _ store: MailDatabase, _ layout: Layout, _ setup: Setup, into report: inout MeasurementReport
+  ) async throws {
+    let inbox = layout.inbox
+    let sidebars =
+      setup.sidebars ? layout.accounts.map { SidebarObserver(store: store, account: $0.id) } : []
+    defer {
+      for sidebar in sidebars { sidebar.stop() }
+    }
+    let sidebarFailure = { sidebars.lazy.compactMap(\.failure).first }
+    try await waitUntil(failure: sidebarFailure) { sidebars.allSatisfy { $0.summaries != nil } }
+    let newest = try await store.messages(in: inbox.id, limit: bodyBurst).messages.map(\.id)
+    try #require(newest.count == bodyBurst)
+    let downloadedAt = Date()
+    @Sendable func storeBody(_ id: MessageID) async throws {
+      let stored = try await store.recordBodyStored(
+        id, size: 2_000, downloadedAt: downloadedAt, openedAt: nil)
+      #expect(stored)
+    }
+
+    // One body at a time, each shown before the next is stored.
+    var list = try await openList(store, inbox, pages: setup.pages)
+    var failure = { sidebarFailure() ?? list.failure }
+    try #require(
+      list.messages.prefix(writeRepetitions).map(\.id) == Array(newest.prefix(writeRepetitions)))
+    var commits: [Duration] = []
+    var settles: [Duration] = []
+    var rebuilds = list.rebuilds
+    var processor = try await ProcessorTime.start()
+    var mainActor = MainThreadTime.start()
+    for index in 0..<writeRepetitions {
+      let id = newest[index]
+      let write = try await timed { try await storeBody(id) }
+      try await waitUntil(failure: failure) { list.messages[index].bodyState == .downloaded }
+      commits.append(write.duration)
+      settles.append(write.start.duration(to: .now))
+    }
+    let name = "write.body.\(setup.name)"
+    report.value(
+      "\(name).processor", try await processor.end(per: writeRepetitions), unit: "ms")
+    report.value("\(name).main_actor", mainActor.end(per: writeRepetitions), unit: "ms")
+    report.value(
+      "\(name).rebuilds", Double(list.rebuilds - rebuilds) / Double(writeRepetitions),
+      unit: "count")
+    report.timing("\(name).commit", commits)
+    report.timing("\(name).settled", settles)
+    list.close()
+    try await store.forgetStoredBodies(Array(newest.prefix(writeRepetitions)))
+
+    // Bodies in a row, the list following as the main actor gets to it.
+    commits = []
+    settles = []
+    var totals: [Duration] = []
+    var burstRebuilds: [Double] = []
+    var processorTimes: [Double] = []
+    var mainActorTimes: [Double] = []
+    for _ in 0..<burstRepetitions {
+      list = try await openList(store, inbox, pages: setup.pages)
+      failure = { sidebarFailure() ?? list.failure }
+      let loaded = min(bodyBurst, list.messages.count)
+      try #require(list.messages.prefix(loaded).map(\.id) == Array(newest.prefix(loaded)))
+      rebuilds = list.rebuilds
+      processor = try await ProcessorTime.start()
+      mainActor = MainThreadTime.start()
+      let burst = try await timed {
+        var commits: [Duration] = []
+        for id in newest {
+          let start = ContinuousClock.now
+          try await storeBody(id)
+          commits.append(start.duration(to: .now))
+        }
+        return commits
+      }
+      // Once shown stored, a loaded message stays so: each is looked at once.
+      var shown = 0
+      try await waitUntil(failure: failure) {
+        let messages = list.messages
+        while shown < loaded, messages[shown].bodyState == .downloaded { shown += 1 }
+        return shown == loaded
+      }
+      settles.append(burst.start.duration(to: .now))
+      totals.append(burst.duration)
+      commits += burst.value
+      burstRebuilds.append(Double(list.rebuilds - rebuilds))
+      processorTimes.append(try await processor.end(per: bodyBurst))
+      mainActorTimes.append(mainActor.end(per: bodyBurst))
+      list.close()
+      try await store.forgetStoredBodies(newest)
+    }
+    let burstName = "write.bodies_\(bodyBurst).\(setup.name)"
+    report.timing("\(burstName).commit", commits)
+    report.timing("\(burstName).writes", totals)
+    report.timing("\(burstName).settled", settles)
+    report.value(
+      "\(burstName).rate", Double(bodyBurst) / median(settles).seconds, unit: "per_s")
+    report.value("\(burstName).processor", median(processorTimes), unit: "ms")
+    report.value("\(burstName).main_actor", median(mainActorTimes), unit: "ms")
+    report.value("\(burstName).rebuilds", median(burstRebuilds), unit: "count")
+  }
+
   /// The charsets the app's lists decode with: the system's on Apple platforms, as the app
   /// passes them (`MailAppScene`), none elsewhere.
   static var additionalCharsets: (any CharsetDecoder)? {
@@ -542,8 +662,9 @@ struct StoreMeasurementTests {
     }
   }
 
-  static func median(_ times: [Duration]) -> Duration {
-    let sorted = times.sorted()
+  /// The lower median.
+  static func median<Value: Comparable>(_ values: [Value]) -> Value {
+    let sorted = values.sorted()
     return sorted[(sorted.count - 1) / 2]
   }
 
@@ -595,6 +716,33 @@ struct ProcessorTime {
     #endif
     func value(_ time: timeval) -> Double { Double(time.tv_sec) + Double(time.tv_usec) / 1e6 }
     return value(usage.ru_utime) + value(usage.ru_stime)
+  }
+}
+
+/// The processor time of the main thread, which runs the main actor, from ``start()`` on: how
+/// long the main actor was busy (whatever ran on it, the measurement's own waiting included).
+/// Read on the main actor, so on the main thread.
+@MainActor
+struct MainThreadTime {
+  private var start: Double
+
+  static func start() -> MainThreadTime {
+    MainThreadTime(start: seconds)
+  }
+
+  /// Milliseconds of the main thread's processor time per write, for `count` writes.
+  func end(per count: Int) -> Double {
+    (Self.seconds - start) * 1_000 / Double(count)
+  }
+
+  static var seconds: Double {
+    #if canImport(Darwin)
+      Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9
+    #else
+      var time = timespec()
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+      return Double(time.tv_sec) + Double(time.tv_nsec) / 1e9
+    #endif
   }
 }
 
@@ -670,6 +818,8 @@ struct MeasurementReport {
     var samples: Int?
   }
 
+  /// What every name starts with (`store.c100000`).
+  let prefix: String
   private(set) var rows: [Row] = []
 
   mutating func timing(_ name: String, _ times: [Duration]) {
@@ -678,12 +828,13 @@ struct MeasurementReport {
     let p95 = sorted[Int((Double(sorted.count) * 0.95).rounded(.up)) - 1]
     rows.append(
       Row(
-        name: name, value: sorted[(sorted.count - 1) / 2].milliseconds, p95: p95.milliseconds,
+        name: "\(prefix).\(name)", value: sorted[(sorted.count - 1) / 2].milliseconds,
+        p95: p95.milliseconds,
         unit: "ms", samples: sorted.count))
   }
 
   mutating func value(_ name: String, _ value: Double, unit: String) {
-    rows.append(Row(name: name, value: value, unit: unit))
+    rows.append(Row(name: "\(prefix).\(name)", value: value, unit: unit))
   }
 
   /// One line per row: name, median (or value), p95, unit, samples.

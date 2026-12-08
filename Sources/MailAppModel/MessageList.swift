@@ -114,6 +114,9 @@ public final class MessageList {
   @ObservationIgnored private var generations = 0
   /// How many times each page's query was started (restarts included). For tests.
   @ObservationIgnored private(set) var queryStarts: [Int] = []
+  /// How many times ``messages`` was rebuilt from every page's rows. For tests and
+  /// measurements.
+  @ObservationIgnored private(set) var rebuilds = 0
 
   init(
     database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize,
@@ -280,6 +283,7 @@ public final class MessageList {
   /// Joins the pages into ``messages``, each message once (a message whose date changed can
   /// be in two pages for a moment).
   private func rebuild() {
+    rebuilds += 1
     var seen = Set<MessageID>()
     var joined: [Message] = []
     joined.reserveCapacity(pages.reduce(0) { $0 + $1.rows.count })
