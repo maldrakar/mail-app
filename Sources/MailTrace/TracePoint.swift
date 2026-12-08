@@ -55,8 +55,13 @@ public enum TracePoint: String, CaseIterable, Hashable, Sendable {
   case syncPass = "sync.pass"
   /// Interval: syncing one mailbox within a pass.
   case syncMailbox = "sync.mailbox"
-  /// Event: the main thread did not answer in time. Value: milliseconds.
+  /// Event: the main thread answered, after a long wait (100 ms or more; 250 ms or more is a
+  /// hang). Value: the full wait, in milliseconds.
   case hang = "hang"
+  /// Event: the main thread has not answered for a long time (1 s) and still has not: a hang
+  /// that is still going on. Its full length follows as a ``hang`` once it answers. Value: the
+  /// wait so far, in milliseconds.
+  case hangOngoing = "hang.ongoing"
 
   /// The point's name in a trace.
   public var name: String { rawValue }
@@ -64,7 +69,7 @@ public enum TracePoint: String, CaseIterable, Hashable, Sendable {
   /// Whether the point is an interval or an event.
   public var kind: Kind {
     switch self {
-    case .launchWindow, .sidebarShown, .listFirstRow, .hang:
+    case .launchWindow, .sidebarShown, .listFirstRow, .hang, .hangOngoing:
       .event
     case .launch, .storeOpen, .accountsRead, .listPage, .listDecode, .listUpdate, .listRebuild,
       .rulesCompile, .messageOpen, .messageRead, .bodyFetch, .messageParse, .htmlSanitize,
