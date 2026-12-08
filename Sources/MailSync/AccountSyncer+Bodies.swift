@@ -10,8 +10,10 @@ import MailStore
 /// when it keeps everything), that are not stored yet, whose header declares at most
 /// ``SyncPolicy/backgroundBodySizeLimit`` bytes (larger ones are left for on demand), and that
 /// the download has not set aside. The inbox comes first, then the other mailboxes, and junk,
-/// trash and all mail last; newest first within each group, across its mailboxes. One body at a
-/// time: the queue is the store itself (the next body is read from it each time), so it resumes
+/// trash and all mail last; within each group one mailbox after the other, by the role ranks of
+/// a pass (`syncOrder`) and then by path, newest first within each mailbox (a mailbox's bodies
+/// all come before the next one's, however much older), so that the server is asked
+/// to switch mailboxes as rarely as possible. One body at a time: the queue is the store itself (the next body is read from it each time), so it resumes
 /// after any interruption without state of its own.
 ///
 /// ## When

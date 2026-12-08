@@ -5,12 +5,14 @@ import Testing
 
 @testable import MailStore
 
-/// The background download's queue (`bodyQueue`): the same bodies in the same order as the
-/// query that sorted every queued body, read through indexes whose cost does not grow with the
-/// number of messages, and the migration that adds them.
+/// The background download's queue (`bodyQueue`): the same bodies in the same order as a query
+/// that sorts every queued body, read through indexes whose cost does not grow with the number
+/// of messages; its order (one mailbox after the other); and the migration that adds the
+/// indexes.
 @Suite struct BodyQueueQueryTests {
-  /// The queue as it was defined before it was read through `message_body_queue`: every queued
-  /// body of the account, sorted. The reference for the order.
+  /// The queue as plainly as SQL can say it: every queued body of the account, sorted by group
+  /// (inbox, others, junk, trash and all mail), by mailbox in the order of a pass (role, then
+  /// path) and newest first within each mailbox. The reference for the order.
   static func referenceQueue(
     _ db: Database, of account: AccountID, window: BodyWindow,
     excludingMailboxes excludedMailboxes: Set<MailboxID>,
@@ -44,7 +46,10 @@ import Testing
           AND mailbox.uidValidity IS NOT NULL \(exclusion)
         ORDER BY CASE WHEN mailbox.path = 'INBOX' OR mailbox.role = 'inbox' THEN 0
             WHEN mailbox.role IN ('junk', 'trash', 'allMail') THEN 2 ELSE 1 END,
-          message.receivedDate DESC, message.id DESC
+          CASE mailbox.role WHEN 'sent' THEN 1 WHEN 'drafts' THEN 2 WHEN 'archive' THEN 3
+            WHEN 'flagged' THEN 4 WHEN 'junk' THEN 6 WHEN 'trash' THEN 7 WHEN 'allMail' THEN 8
+            ELSE 5 END,
+          mailbox.path, message.receivedDate DESC, message.id DESC
         LIMIT ?
         """,
       arguments: arguments)
@@ -196,6 +201,54 @@ import Testing
       try db.execute(sql: "UPDATE message SET isRemoved = 1 WHERE id % 11 = 0")
     }
     try await Self.expectSameQueue(store, account)
+  }
+
+  /// Within a group, one mailbox after the other, each newest first, even where the dates of
+  /// two mailboxes interleave; the inbox still comes before them, and junk and trash still come
+  /// last, even with newer bodies.
+  @Test func eachMailboxOfAGroupComesWholeBeforeTheNext() async throws {
+    let store = try MailDatabase.inMemory()
+    let account = Fixtures.account("Personal")
+    try await store.createAccount(account)
+    try await store.writer.write { db in
+      let mailboxes: [(Int64, String, String)] = [
+        (1, "INBOX", "inbox"), (2, "Lists", "none"), (3, "Archive", "archive"),
+        (4, "Bills", "none"), (5, "Trash", "trash"), (6, "Junk", "junk"),
+      ]
+      for (id, path, role) in mailboxes {
+        try db.execute(
+          sql: """
+            INSERT INTO mailbox (id, accountId, path, delimiter, role, uidValidity)
+            VALUES (?, ?, ?, '/', ?, 1)
+            """,
+          arguments: [id, account.id.rawValue.uuidString, path, role])
+      }
+      // (message, mailbox, seconds after the base date)
+      let messages: [(Int64, Int64, Int64)] = [
+        (1, 1, 10), (2, 1, 40), (3, 2, 90), (4, 3, 80), (5, 2, 70), (6, 3, 60), (7, 4, 95),
+        (8, 5, 100), (9, 6, 50), (10, 5, 20),
+      ]
+      for (id, mailbox, seconds) in messages {
+        try db.execute(
+          sql: """
+            INSERT INTO message (id, mailboxId, uid, uidValidity, receivedDate, size)
+            VALUES (?, ?, ?, 1, ?, 100)
+            """,
+          arguments: [id, mailbox, id, Self.base + seconds * 1_000])
+      }
+    }
+    let window = BodyWindow(notBefore: nil, sizeLimit: .max, now: Date(timeIntervalSince1970: 0))
+    func queue(limit: Int) async throws -> [Int64] {
+      try await store.bodyQueue(
+        of: account.id, window: window, excludingMailboxes: [], limit: limit
+      ).map(\.messageID.rawValue)
+    }
+    // INBOX; then Archive (a role), Bills and Lists (none, by path); then Junk and Trash.
+    let expected: [Int64] = [2, 1, 4, 6, 7, 3, 5, 9, 8, 10]
+    #expect(try await queue(limit: 100) == expected)
+    for limit in 1...expected.count {
+      #expect(try await queue(limit: limit) == Array(expected.prefix(limit)))
+    }
   }
 
   /// A queued body's target says where to fetch it, as before.

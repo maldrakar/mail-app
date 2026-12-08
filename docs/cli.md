@@ -89,7 +89,7 @@ Like other command-line tools, `mail-app` ends silently on SIGPIPE when the read
 
 Headers of every message are always stored. Bodies (the raw message, RFC 5322, with its attachments) are stored as decided in decision 0015:
 
-- The bodies of messages received in the last 90 days (the account's retention period; `account set-retention`, or `all`) download in the background after each sync pass, the inbox first, newest first. Bodies larger than 25 MB (as their headers declare) are left for when they are shown, as are older ones.
+- The bodies of messages received in the last 90 days (the account's retention period; `account set-retention`, or `all`) download in the background after each sync pass: the inbox first, then the other mailboxes one at a time in the order a pass syncs them (Junk, Trash and All Mail last), each mailbox newest first. Bodies larger than 25 MB (as their headers declare) are left for when they are shown, as are older ones.
 - Shortening the period deletes the bodies it leaves out at the next sync (headers stay; bodies shown in the last 30 days are kept for now). Lengthening it downloads more at the next sync.
 - `show` fetches a body that is not stored and stores it.
 - Only a running `sync` tidies the bodies directory (eviction, files of deleted messages, repairs after a crash). `account remove` deletes the account's bodies.
