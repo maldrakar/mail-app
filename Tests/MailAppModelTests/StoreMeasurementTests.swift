@@ -455,8 +455,9 @@ struct StoreMeasurementTests {
   /// list shows every loaded one of them. Besides the process's processor time per body, the
   /// main actor's (``MainThreadTime``: the list taking the pages' rows, the sidebars taking their
   /// values, and the measurement's own waiting), and how many times the list rebuilt its
-  /// messages from every page and updated one page's rows in place. Each part starts with no body stored and a list opened afresh, and the bodies are
-  /// recorded as not stored again afterwards (only the records: no file is written).
+  /// messages from every page and updated one page's rows in place. Each part starts with no
+  /// body stored and a list opened afresh, and the bodies are recorded as not stored again
+  /// afterwards (only the records: no file is written).
   static func measureBodies(
     _ store: MailDatabase, _ layout: Layout, _ setup: Setup, into report: inout MeasurementReport
   ) async throws {
