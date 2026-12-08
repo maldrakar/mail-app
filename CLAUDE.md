@@ -21,6 +21,7 @@ English for code, comments, docs, commit messages and pull requests.
 - Everything else the coordinator decides, and merges after checks and review pass.
 - Do not push or open pull requests until the GitHub remote exists.
 - To change an accepted decision, write a new record that supersedes it; never edit the old decision.
+- A roadmap stage is finished only when the absolute performance budgets of 0028 have been measured on the reference machine and `docs/performance.md` updated. A broken budget is a regression: fix it, or supersede the number with a new record.
 
 ## Roadmap rules
 
