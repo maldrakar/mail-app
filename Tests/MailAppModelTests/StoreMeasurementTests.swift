@@ -455,7 +455,7 @@ struct StoreMeasurementTests {
   /// list shows every loaded one of them. Besides the process's processor time per body, the
   /// main actor's (``MainThreadTime``: the list taking the pages' rows, the sidebars taking their
   /// values, and the measurement's own waiting), and how many times the list rebuilt its
-  /// messages. Each part starts with no body stored and a list opened afresh, and the bodies are
+  /// messages from every page and updated one page's rows in place. Each part starts with no body stored and a list opened afresh, and the bodies are
   /// recorded as not stored again afterwards (only the records: no file is written).
   static func measureBodies(
     _ store: MailDatabase, _ layout: Layout, _ setup: Setup, into report: inout MeasurementReport
@@ -485,6 +485,7 @@ struct StoreMeasurementTests {
     var commits: [Duration] = []
     var settles: [Duration] = []
     var rebuilds = list.rebuilds
+    var pageUpdates = list.pageUpdates
     var processor = try await ProcessorTime.start()
     var mainActor = MainThreadTime.start()
     for index in 0..<writeRepetitions {
@@ -501,6 +502,9 @@ struct StoreMeasurementTests {
     report.value(
       "\(name).rebuilds", Double(list.rebuilds - rebuilds) / Double(writeRepetitions),
       unit: "count")
+    report.value(
+      "\(name).page_updates",
+      Double(list.pageUpdates - pageUpdates) / Double(writeRepetitions), unit: "count")
     report.timing("\(name).commit", commits)
     report.timing("\(name).settled", settles)
     list.close()
@@ -511,6 +515,7 @@ struct StoreMeasurementTests {
     settles = []
     var totals: [Duration] = []
     var burstRebuilds: [Double] = []
+    var burstPageUpdates: [Double] = []
     var processorTimes: [Double] = []
     var mainActorTimes: [Double] = []
     for _ in 0..<burstRepetitions {
@@ -519,6 +524,7 @@ struct StoreMeasurementTests {
       let loaded = min(bodyBurst, list.messages.count)
       try #require(list.messages.prefix(loaded).map(\.id) == Array(newest.prefix(loaded)))
       rebuilds = list.rebuilds
+      pageUpdates = list.pageUpdates
       processor = try await ProcessorTime.start()
       mainActor = MainThreadTime.start()
       let burst = try await timed {
@@ -541,6 +547,7 @@ struct StoreMeasurementTests {
       totals.append(burst.duration)
       commits += burst.value
       burstRebuilds.append(Double(list.rebuilds - rebuilds))
+      burstPageUpdates.append(Double(list.pageUpdates - pageUpdates))
       processorTimes.append(try await processor.end(per: bodyBurst))
       mainActorTimes.append(mainActor.end(per: bodyBurst))
       list.close()
@@ -555,6 +562,7 @@ struct StoreMeasurementTests {
     report.value("\(burstName).processor", median(processorTimes), unit: "ms")
     report.value("\(burstName).main_actor", median(mainActorTimes), unit: "ms")
     report.value("\(burstName).rebuilds", median(burstRebuilds), unit: "count")
+    report.value("\(burstName).page_updates", median(burstPageUpdates), unit: "count")
   }
 
   /// The charsets the app's lists decode with: the system's on Apple platforms, as the app

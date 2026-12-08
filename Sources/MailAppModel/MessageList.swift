@@ -22,8 +22,10 @@ import Observation
 /// A page's query runs again, away from the main actor, only after a write that can change
 /// what it shows (a row it read changed, or a row of the mailbox now sorts in its range; for
 /// a large write, or one to the mailboxes themselves, every page's query runs again); only a
-/// page whose rows changed hands them over, and only then is ``messages`` rebuilt (on the main
-/// actor, in time linear in the messages loaded).
+/// page whose rows changed hands them over, and only then are ``messages`` updated, on the main
+/// actor. When the page holds the same messages in the same order as before (a flag changed, or
+/// a body was stored), only its rows that changed are replaced, in time linear in the page;
+/// otherwise every page's rows are joined again, in time linear in the messages loaded.
 ///
 /// ## Stored headers
 /// Sync keeps encoded-words in charsets the built-in tables lack as written. Given additional
@@ -117,6 +119,13 @@ public final class MessageList {
   /// How many times ``messages`` was rebuilt from every page's rows. For tests and
   /// measurements.
   @ObservationIgnored private(set) var rebuilds = 0
+  /// How many times rows of one page were replaced in ``messages`` in place. For tests and
+  /// measurements.
+  @ObservationIgnored private(set) var pageUpdates = 0
+  /// Whether ``messages`` holds every page's rows, each page's after the ones before it, with no
+  /// message in two pages: as the last rebuild left it, since an update in place changes no
+  /// page's messages.
+  @ObservationIgnored private var showsEveryRow = false
 
   init(
     database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize,
@@ -243,12 +252,13 @@ public final class MessageList {
     } else {
       page.hasOlder = false
     }
+    let shown = page.rows
     page.rows = rows
     page.isLoaded = true
     pages[index] = page
     if index == 0 { isLoading = false }
     if index == pages.count - 1 { isLoadingMore = false }
-    rebuild()
+    show(page: index, replacing: shown)
   }
 
   private func failed(_ error: any Error, page index: Int, generation: Int) {
@@ -280,19 +290,71 @@ public final class MessageList {
     return page
   }
 
+  /// Shows the new rows of a page, which replace `shown`. When they are the same messages in
+  /// the same order and ``messages`` holds every page's rows (``showsEveryRow``), the page's
+  /// rows are at a known place in it, after the rows of the pages before it: only the rows that
+  /// changed are replaced there, in one change of ``messages``, so the work grows with the page,
+  /// not with the list. Otherwise every page is joined again (``rebuild()``). Either way
+  /// ``messages`` ends as the join of every page's rows.
+  private func show(page index: Int, replacing shown: [Message]) {
+    let rows = pages[index].rows
+    var changed: [Int] = []
+    var inPlace = showsEveryRow && rows.count == shown.count
+    if inPlace {
+      for row in rows.indices {
+        guard rows[row].id == shown[row].id else {
+          inPlace = false
+          break
+        }
+        if rows[row] != shown[row] { changed.append(row) }
+      }
+    }
+    let offset = pages[..<index].reduce(0) { $0 + $1.rows.count }
+    // The rows replaced are where the page's rows are, which the join guarantees; checked at
+    // both ends all the same, at no cost that grows.
+    if inPlace, !rows.isEmpty,
+      offset + rows.count > messages.count || messages[offset].id != rows[0].id
+        || messages[offset + rows.count - 1].id != rows[rows.count - 1].id
+    {
+      inPlace = false
+    }
+    guard inPlace else {
+      rebuild()
+      return
+    }
+    if !changed.isEmpty {
+      pageUpdates += 1
+      Self.replace(&messages, at: offset, with: rows, changed)
+    }
+    showHasMore()
+  }
+
+  /// Replaces `changed` rows of `rows`, which `messages` holds from `offset` on.
+  private static func replace(
+    _ messages: inout [Message], at offset: Int, with rows: [Message], _ changed: [Int]
+  ) {
+    for row in changed { messages[offset + row] = rows[row] }
+  }
+
   /// Joins the pages into ``messages``, each message once (a message whose date changed can
   /// be in two pages for a moment).
   private func rebuild() {
     rebuilds += 1
     var seen = Set<MessageID>()
     var joined: [Message] = []
-    joined.reserveCapacity(pages.reduce(0) { $0 + $1.rows.count })
+    let count = pages.reduce(0) { $0 + $1.rows.count }
+    joined.reserveCapacity(count)
     for page in pages {
       for message in page.rows where seen.insert(message.id).inserted {
         joined.append(message)
       }
     }
+    showsEveryRow = joined.count == count
     if joined != messages { messages = joined }
+    showHasMore()
+  }
+
+  private func showHasMore() {
     let more = pages.last.map { $0.next != nil && $0.hasOlder } ?? false
     if hasMore != more { hasMore = more }
   }
