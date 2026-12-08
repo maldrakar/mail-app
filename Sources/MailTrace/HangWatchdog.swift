@@ -22,8 +22,10 @@ import Synchronization
 /// the tracer's marks.
 ///
 /// Runs for as long as ``run()``'s task is not cancelled, or between ``start()`` and ``stop()``.
+/// The probe under way when it is cancelled is the last one: its answer is counted and reported
+/// like any other (a hang that ends the run is the one that matters most), and no probe follows.
 /// A probe that does not return when its task is cancelled (the default does not) keeps the loop,
-/// and ``stop()``, waiting until it answers; that answer is not reported.
+/// and ``stop()``, waiting until it answers.
 public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration {
   /// The watchdog's thresholds.
   public struct Configuration: Hashable, Sendable {
@@ -48,8 +50,8 @@ public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration
     }
   }
 
-  /// What the watchdog has seen so far: the probes that answered (one that was still waiting when
-  /// the watchdog stopped is not counted).
+  /// What the watchdog has seen so far: the probes that answered, the last one included (the one
+  /// under way when the watchdog was stopped, counted once it answered).
   public struct Summary: Hashable, Sendable {
     /// Answers that took ``Configuration/longWait`` or more, hangs included.
     public var longWaits: Int
@@ -93,7 +95,8 @@ public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration
     state.withLock { $0.summary }
   }
 
-  /// Watches until the calling task is cancelled. Run one at a time.
+  /// Watches until the calling task is cancelled, and returns once the probe under way then has
+  /// answered and its answer is reported. Run one at a time.
   public func run() async {
     while !Task.isCancelled {
       let start = clock.now
@@ -104,8 +107,9 @@ public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration
         group.cancelAll()
         return answer
       }
-      guard !Task.isCancelled else { return }
+      // Reported even when the task was cancelled meanwhile: the wait was real.
       answered(after: start.duration(to: answer))
+      guard !Task.isCancelled else { return }
       do {
         try await clock.sleep(until: start.advanced(by: configuration.interval), tolerance: nil)
       } catch {
@@ -123,7 +127,8 @@ public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration
   }
 
   /// Stops watching, and returns once the loop that ``start()`` started has ended (at once if it
-  /// was not started). Nothing is reported after it returns.
+  /// was not started): once the probe under way, if any, has answered and its answer is counted
+  /// and reported. Nothing is reported after it returns, and no probe starts.
   public func stop() async {
     let task = state.withLock { state in
       defer { state.task = nil }

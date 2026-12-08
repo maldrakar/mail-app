@@ -103,14 +103,92 @@ struct HangWatchdogTests {
 
     await probe.waitForCalls(1)
     clock.advance(by: .milliseconds(400))
-    // Stopping cancels the waiting probe, which then answers; its 400 ms are not reported.
+    // Stopping cancels the waiting probe, which then answers: its 400 ms are reported before
+    // `stop()` returns, and nothing after.
     await watchdog.stop()
+    let reported = tracer.records
     clock.advance(by: .seconds(2))
 
-    #expect(tracer.records.isEmpty)
-    #expect(watchdog.summary == .init())
+    #expect(reported == [hang(.hang, 400, at: .milliseconds(400))])
+    #expect(tracer.records == reported)
+    #expect(watchdog.summary == .init(longWaits: 1, hangs: 1, longest: .milliseconds(400)))
     #expect(probe.calls == 1)
     #expect(clock.sleeperCount == 0)
+  }
+
+  /// The probe under way when the watchdog is stopped is its last: its answer counts by the same
+  /// thresholds as any other, before `stop()` returns.
+  @Test(arguments: [50, 99, 100, 150, 249, 250, 400])
+  func theAnswerInFlightWhenStoppedIsCountedAndReported(milliseconds: Int) async throws {
+    let watchdog = makeWatchdog()
+    watchdog.start()
+    let latency = Duration.milliseconds(milliseconds)
+
+    await probe.waitForCalls(1)
+    clock.advance(by: latency)
+    await watchdog.stop()
+
+    let expected = milliseconds >= 100 ? [hang(.hang, milliseconds, at: latency)] : []
+    #expect(tracer.records == expected)
+    #expect(
+      watchdog.summary
+        == .init(
+          longWaits: milliseconds >= 100 ? 1 : 0, hangs: milliseconds >= 250 ? 1 : 0,
+          longest: latency))
+    #expect(probe.calls == 1)
+    #expect(clock.sleeperCount == 0)
+  }
+
+  @Test func aLaterAnswerInFlightWhenStoppedIsCountedWithTheOnesBefore() async throws {
+    let watchdog = makeWatchdog()
+    watchdog.start()
+
+    await probe.waitForCalls(1)
+    clock.advance(by: .milliseconds(150))
+    try #require(probe.answer())
+    await probe.waitForCalls(2)
+    clock.advance(by: .milliseconds(300))
+    await watchdog.stop()
+
+    #expect(
+      tracer.records == [
+        hang(.hang, 150, at: .milliseconds(150)), hang(.hang, 300, at: .milliseconds(450)),
+      ])
+    #expect(watchdog.summary == .init(longWaits: 2, hangs: 1, longest: .milliseconds(300)))
+    #expect(probe.calls == 2)
+  }
+
+  @Test func anOngoingHangStoppedStillEndsWithTheHangsReport() async throws {
+    let watchdog = makeWatchdog()
+    watchdog.start()
+
+    await probe.waitForCalls(1)
+    clock.advance(by: .seconds(1))
+    await tracer.waitForRecords(1)
+    #expect(tracer.records == [hang(.hangOngoing, 1_000, at: .seconds(1))])
+    clock.advance(by: .milliseconds(500))
+    await watchdog.stop()
+
+    #expect(
+      tracer.records == [
+        hang(.hangOngoing, 1_000, at: .seconds(1)), hang(.hang, 1_500, at: .milliseconds(1_500)),
+      ])
+    #expect(watchdog.summary == .init(longWaits: 1, hangs: 1, longest: .milliseconds(1_500)))
+    #expect(clock.sleeperCount == 0)
+  }
+
+  @Test func aRunWhoseTaskIsCancelledReportsTheAnswerInFlight() async throws {
+    let watchdog = makeWatchdog()
+    let run = Task { await watchdog.run() }
+
+    await probe.waitForCalls(1)
+    clock.advance(by: .milliseconds(300))
+    run.cancel()
+    await run.value
+
+    #expect(tracer.records == [hang(.hang, 300, at: .milliseconds(300))])
+    #expect(watchdog.summary == .init(longWaits: 1, hangs: 1, longest: .milliseconds(300)))
+    #expect(probe.calls == 1)
   }
 
   @Test func stoppingBetweenProbesEndsTheLoopAtOnce() async throws {

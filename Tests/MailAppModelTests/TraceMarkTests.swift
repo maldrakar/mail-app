@@ -1,12 +1,15 @@
+import Dispatch
 import Foundation
+import GRDB
 import MailContent
 import MailModel
 import MailProviderTestSupport
-import MailStore
 import MailTrace
+import Synchronization
 import Testing
 
 @testable import MailAppModel
+@testable import MailStore
 
 /// The marks of the app's model, recorded by a ``MailTrace/RecordingTracer``: the message
 /// list's pages, updates and rebuilds; opening the store, reading the accounts, the sidebar;
@@ -27,7 +30,7 @@ struct TraceMarkTests {
 
   /// A list of `mailbox` with `pages` pages of five loaded, once every fetch has run.
   private func openList(
-    _ world: World, pages: Int, tracer: RecordingTracer,
+    _ world: World, pages: Int, tracer: any Tracer,
     additionalCharsets: (any CharsetDecoder)? = nil
   ) async -> MessageList {
     let list = MessageList(
@@ -81,15 +84,18 @@ struct TraceMarkTests {
     await until { list.message(thirteen.id)?.bodyState == .downloaded }
     await world.settle()
 
+    // Begun with the page's rows, which it compares; ended with the one row replaced.
     let updates = tracer.intervals(of: .listUpdate)
-    #expect(updates.map(\.beginValue) == [1])
+    #expect(updates.map(\.beginValue) == [5])
     #expect(updates.map(\.endValue) == [1])
     #expect(tracer.records(of: .listRebuild).isEmpty)
     #expect(tracer.records(of: .listPage).isEmpty, "no query was restarted")
     #expect(tracer.openIntervals.isEmpty)
   }
 
-  @Test func aNewHeaderGivesListRebuild() async throws {
+  /// The comparison that chooses a rebuild is inside `list.update`, which ends, with no row
+  /// replaced in place, just before `list.rebuild` begins.
+  @Test func aNewHeaderGivesListRebuildAfterTheComparison() async throws {
     let tracer = RecordingTracer(now: { .zero })
     let world = try await World.make()
     try await world.write((1...20).map { Self.header($0, minute: Double($0)) }, to: world.inbox)
@@ -104,7 +110,14 @@ struct TraceMarkTests {
     let rebuilds = tracer.intervals(of: .listRebuild)
     #expect(!rebuilds.isEmpty)
     #expect(rebuilds.last?.endValue == 16)
-    #expect(tracer.records(of: .listUpdate).isEmpty)
+    let updates = tracer.intervals(of: .listUpdate)
+    #expect(updates.count == rebuilds.count)
+    #expect(updates.allSatisfy { $0.endValue == 0 })
+    let marks = tracer.records.filter { $0.point == .listUpdate || $0.point == .listRebuild }
+    let one = ["begin list.update", "end list.update", "begin list.rebuild", "end list.rebuild"]
+    #expect(
+      marks.map { "\($0.kind) \($0.point.name)" }
+        == Array(repeating: one, count: rebuilds.count).flatMap { $0 })
     #expect(tracer.openIntervals.isEmpty)
   }
 
@@ -134,6 +147,138 @@ struct TraceMarkTests {
     #expect(tracer.intervals(of: .listPage).map(\.endValue) == [0])
     #expect(tracer.openIntervals.isEmpty)
     #expect(list.messages.isEmpty)
+  }
+
+  /// Every `list.page` interval begun was ended exactly once, and none is open.
+  private func expectEveryPageIntervalEndedOnce(
+    _ tracer: RecordingTracer, sourceLocation: SourceLocation = #_sourceLocation
+  ) {
+    let records = tracer.records(of: .listPage)
+    let begun = records.filter { $0.kind == .begin }.map(\.id)
+    let ended = records.filter { $0.kind == .end }.map(\.id)
+    #expect(ended.sorted() == begun.sorted(), sourceLocation: sourceLocation)
+    #expect(
+      tracer.openIntervals.isEmpty, "open: \(tracer.openIntervals)",
+      sourceLocation: sourceLocation)
+  }
+
+  /// New mail above a loaded page makes it ask for its whole range: the restarted query has an
+  /// interval of its own, ended by its first value.
+  @Test func aRangeReadRestartedEndsEachListPageOnce() async throws {
+    let tracer = RecordingTracer(now: { .zero })
+    let world = try await World.make()
+    try await world.write((1...12).map { Self.header($0, minute: Double($0)) }, to: world.inbox)
+    let list = await openList(world, pages: 1, tracer: tracer)
+    #expect(list.queryStarts == [1])
+
+    try await world.write([Self.header(13, minute: 100)], to: world.inbox)
+    await until { list.messages.count == 6 }
+    await world.settle()
+
+    #expect(list.queryStarts == [2])
+    #expect(tracer.intervals(of: .listPage).map(\.beginValue) == [0, 0])
+    #expect(tracer.intervals(of: .listPage).map(\.endValue) == [0, 0])
+    expectEveryPageIntervalEndedOnce(tracer)
+  }
+
+  /// A read that fails ends the open interval; the retry has one of its own.
+  @Test func aRetryAfterAFailedReadEndsEachListPageOnce() async throws {
+    let tracer = RecordingTracer(now: { .zero })
+    let world = try await World.make()
+    try await world.write((1...7).map { Self.header($0, minute: Double($0)) }, to: world.inbox)
+    try await world.store.writer.write { db in
+      try db.execute(sql: "ALTER TABLE message RENAME TO message_away")
+    }
+
+    let list = MessageList(database: world.store, mailbox: world.inbox, tracer: tracer)
+    await until { list.failure != nil }
+    #expect(tracer.intervals(of: .listPage).map(\.endValue) == [0])
+    expectEveryPageIntervalEndedOnce(tracer)
+
+    try await world.store.writer.write { db in
+      try db.execute(sql: "ALTER TABLE message_away RENAME TO message")
+    }
+    list.retry()
+    #expect(tracer.openIntervals.map(\.point) == [.listPage])
+    await until { list.messages.count == 7 }
+    await world.settle()
+
+    #expect(list.failure == nil)
+    #expect(list.queryStarts == [2])
+    #expect(tracer.intervals(of: .listPage).map(\.endValue) == [0, 0])
+    expectEveryPageIntervalEndedOnce(tracer)
+  }
+
+  /// A value of a page's query that comes back from decoding after the query was replaced
+  /// (here by a retry) is of a stale generation: it is not shown and ends no interval, and the
+  /// replacing query's interval ends at its own first value.
+  @Test func anAnswerOfAStaleGenerationEndsNoListPage() async throws {
+    let holding = HoldingTracer()
+    defer { holding.release() }
+    let tracer = holding.recording
+    let world = try await World.make()
+    try await world.write((1...12).map { Self.header($0, minute: Double($0)) }, to: world.inbox)
+    let list = await openList(
+      world, pages: 2, tracer: holding, additionalCharsets: NoCharsets())
+    let first = try #require(list.messages.first)
+    let sixth = list.messages[5]
+    #expect(tracer.openIntervals.isEmpty)
+
+    // The first page's next value is held in its decoding, off the main actor.
+    holding.arm()
+    #expect(
+      try await world.store.recordBodyStored(
+        first.id, size: 1_000, downloadedAt: Date(), openedAt: nil))
+    await holding.held()
+
+    // Meanwhile every page's query fails, so the list closes; the store is mended, and the
+    // retry starts a new query for each page.
+    try await world.store.writer.write { db in
+      try db.execute(sql: "ALTER TABLE message RENAME TO message_away")
+      try db.execute(sql: "UPDATE mailbox SET accountId = accountId")
+    }
+    await until { list.failure != nil }
+    try await world.store.writer.write { db in
+      try db.execute(sql: "ALTER TABLE message_away RENAME TO message")
+    }
+    #expect(
+      try await world.store.recordBodyStored(
+        sixth.id, size: 1_000, downloadedAt: Date(), openedAt: nil))
+    list.retry()
+    // Open: the held decoding, and the retry's two pages.
+    #expect(tracer.openIntervals.map(\.point) == [.listDecode, .listPage, .listPage])
+    let retried = tracer.openIntervals.filter { $0.point == .listPage }
+
+    // The held value goes on: a value of the first page's replaced query.
+    holding.release()
+    await holding.decodeEnded()
+    await until {
+      list.message(first.id)?.bodyState == .downloaded
+        && list.message(sixth.id)?.bodyState == .downloaded
+    }
+    await world.settle()
+
+    #expect(list.failure == nil)
+    #expect(list.queryStarts == [2, 2])
+    let records = tracer.records
+    let heldEnd = try #require(
+      records.firstIndex {
+        $0.kind == .end && $0.point == .listDecode && $0.id == holding.heldID
+      })
+    let retriedBegins = records.indices.filter {
+      records[$0].kind == .begin
+        && retried.contains(TraceInterval(point: records[$0].point, id: records[$0].id))
+    }
+    #expect(retriedBegins.count == 2)
+    #expect(retriedBegins.allSatisfy { $0 < heldEnd }, "the held value came back after the retry")
+    // The first page's new interval ended at a value of its own query, decoded after the retry,
+    // not at the held one.
+    let firstPageEnd = try #require(
+      records.firstIndex { $0.kind == .end && $0.point == .listPage && $0.id == retried[0].id })
+    let decodedBefore = records[..<firstPageEnd].last { $0.kind == .end && $0.point == .listDecode }
+    #expect(decodedBefore.map { $0.id != holding.heldID } == true)
+    #expect(tracer.intervals(of: .listPage).map(\.endValue) == [0, 1, 0, 1])
+    expectEveryPageIntervalEndedOnce(tracer)
   }
 
   // MARK: Opening the app, and reading
@@ -387,4 +532,78 @@ struct TraceMarkTests {
 /// Knows no charset: decoding stored headers with it changes nothing, but runs.
 private struct NoCharsets: CharsetDecoder {
   func decode(_ bytes: [UInt8], charset: String) -> String? { nil }
+}
+
+/// A recording tracer that, once armed, holds the next `list.decode` at its begin, on the
+/// thread that decodes (off the main actor), until ``release()``: so that a test can act while
+/// a page's value is on its way to the list. Only that thread waits, and only for that one mark.
+private final class HoldingTracer: Tracer {
+  private struct State {
+    var armed = false
+    var released = false
+    var heldID: UInt64?
+    var decodeEnded = false
+  }
+
+  let recording = RecordingTracer(now: { .zero })
+  private let state = Mutex(State())
+  private let going = DispatchSemaphore(value: 0)
+  private let heldSignal = AsyncStream.makeStream(of: Void.self)
+  private let endedSignal = AsyncStream.makeStream(of: Void.self)
+
+  /// The interval of the `list.decode` held.
+  var heldID: UInt64? { state.withLock { $0.heldID } }
+
+  /// Holds the next `list.decode`.
+  func arm() { state.withLock { $0.armed = true } }
+
+  /// Returns once a `list.decode` is held.
+  func held() async {
+    for await _ in heldSignal.stream { break }
+  }
+
+  /// Lets the held `list.decode` go on; does nothing the second time.
+  func release() {
+    let first = state.withLock { state in
+      defer { state.released = true }
+      return !state.released
+    }
+    if first { going.signal() }
+  }
+
+  /// Returns once the held `list.decode` has ended.
+  func decodeEnded() async {
+    if state.withLock({ $0.decodeEnded }) { return }
+    for await _ in endedSignal.stream { break }
+  }
+
+  func begin(_ point: TracePoint, value: Int) -> TraceInterval {
+    let interval = recording.begin(point, value: value)
+    guard point == .listDecode else { return interval }
+    let hold = state.withLock { state in
+      guard state.armed else { return false }
+      state.armed = false
+      state.heldID = interval.id
+      return true
+    }
+    if hold {
+      heldSignal.continuation.yield()
+      going.wait()
+    }
+    return interval
+  }
+
+  func end(_ interval: TraceInterval, value: Int) {
+    recording.end(interval, value: value)
+    let held = state.withLock { state in
+      guard interval.point == .listDecode, interval.id == state.heldID else { return false }
+      state.decodeEnded = true
+      return true
+    }
+    if held { endedSignal.continuation.yield() }
+  }
+
+  func event(_ point: TracePoint, value: Int) {
+    recording.event(point, value: value)
+  }
 }

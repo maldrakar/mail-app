@@ -26,7 +26,9 @@ public enum TracePoint: String, CaseIterable, Hashable, Sendable {
   case listPage = "list.page"
   /// Interval: decoding a page's stored headers. Value: the number of rows.
   case listDecode = "list.decode"
-  /// Interval: updating the message list in place. Value: the number of rows replaced.
+  /// Interval: showing a page's new rows: comparing them with the rows shown, and replacing the
+  /// changed ones in place when they are the same messages (otherwise a ``listRebuild`` follows
+  /// it). Value: the page's rows at the begin; the rows replaced in place at the end.
   case listUpdate = "list.update"
   /// Interval: rebuilding the message list. Value: the number of messages.
   case listRebuild = "list.rebuild"
