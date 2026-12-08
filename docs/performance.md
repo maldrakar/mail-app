@@ -83,6 +83,8 @@ With `MAIL_MEASURE_OUTPUT` every number is appended to that file as one JSON obj
 
 Before 2026-12-08 the names had no count (`store.first_page.median`) and there were no stored-body names.
 
+The same generated store, without the measurement's writes, is built and kept by `MAIL_STORE_FIXTURE=<directory> swift test -c release -Xswiftc -enable-testing --filter StoreFixture` (`MAIL_STORE_MEASURE_COUNT` messages, default 100,000), for measurements that open a store as the app does. It writes no JSON lines.
+
 ### Current numbers
 
 Two runs: the first with load 2.88 → 4.14, with an `xcodebuild test-without-building` run of another project active when it started (seen with `ps` during the run, not kept in the raw files: an iOS simulator test run whose `xcodebuild`, app under test and simulator log process each used 8.9 to 10.8% of one core), the second with load 2.04 → 1.47. Both loads include building the tests before the measurement: 105 s in the first run (whose measurement took 20 s), 1.8 s in the second, so the difference between them is not the other work's load alone. Where they differ, the table gives the range of the two, times rounded outwards (the lower bound down, the upper bound up) and rates rounded down. Another run, the second of three in time, started as the load jumped to 31 and is not used.
@@ -141,6 +143,19 @@ Each of these was measured while other builds ran on the machine, so the figures
 - A batch of 1,000 new messages above an open list grows its first page to 1,200 rows in one step (its query restarts once). The list still settles 2.6 to 2.9 times later than the batch commits (27.3 to 31.0 ms against 9.64 to 11.8 ms): after the batch the first page reads its 1,200 rows again, which takes 12.2 to 13.9 ms on its own, besides the sidebars' fetches. Reading only the rows above the page's first message would remove most of it. With a list open the batch rate (32,200 to 36,600 /s) is the same however many pages are loaded, but stays below the rate with nothing open (81,500 to 111,300 /s).
 - Not measured: drawing the list and the sidebar in the app's views, the reading view, bodies' files and their download (only the records of stored bodies are measured), search, a mailbox shown while its first sync runs, a debug build, a slower Mac or disk, more than 100,000 messages, and stores grown over time (deleted rows, fragmentation).
 - The generated mail has no pending user actions; with many pending, the writes cost more.
+
+## HTML sanitiser
+
+```sh
+MAIL_SANITIZER_MEASURE=1 MAIL_MEASURE_OUTPUT=sanitizer.jsonl \
+  swift test -c release -Xswiftc -enable-testing --filter SanitizerMeasurementTests
+```
+
+No numbers are recorded here yet. With `MAIL_MEASURE_OUTPUT` every number is appended to that file as one JSON object per line, in the store measurement's form; every name starts with `sanitizer.`:
+
+- `newsletter.mb1` and `newsletter.mb5` (timings of five runs, so `.median` and `.p95`, ms): sanitising the generated newsletter of 1 MB and 5 MB;
+- `hostile.<shape>.x<repetitions>` (ms, one run): each hostile shape at each repetition count of `MAIL_SANITIZER_MEASURE_COUNTS`, the shape's name in lower case with `_` between words and the actual count in the name (`sanitizer.hostile.nested_tables.x40000`), so that inputs of another size never share a name;
+- with `MAIL_SANITIZER_MEASURE_MEMORY=shape:size`, `memory.<shape>.size_<size>.` (and `limit_<limit>.` after it when `MAIL_SANITIZER_MEASURE_LIMIT` is set) followed by `peak_memory` and `peak_memory.before` (MB), `nodes` (count) and `bytes_per_node` (bytes).
 
 ## Checking the ratio budgets
 

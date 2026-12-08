@@ -1,15 +1,8 @@
 import Foundation
+import MailMeasurementSupport
 import Testing
 
 @testable import MailContent
-
-#if canImport(Darwin)
-  import Darwin
-#elseif canImport(Glibc)
-  import Glibc
-#elseif canImport(Musl)
-  import Musl
-#endif
 
 /// How long sanitising takes on newsletter-like HTML of 1 MB and 5 MB (0021's open point on
 /// SwiftSoup's speed), and on hostile shapes (``HostileShape``) at the repetition counts in
@@ -19,6 +12,13 @@ import Testing
 ///
 ///     MAIL_SANITIZER_MEASURE=1 swift test -c release -Xswiftc -enable-testing \
 ///       --filter SanitizerMeasurementTests
+///
+/// When `MAIL_MEASURE_OUTPUT` names a file, every number is also appended to it as one JSON
+/// object per line, its name starting with `sanitizer.`: `sanitizer.newsletter.mb1.median` and
+/// `.p95` (ms, of the five runs; `mb5` likewise), `sanitizer.hostile.<shape>.x<repetitions>` (ms,
+/// one run; the shape's name in lower case with `_` between words), and for ``peakMemory()``
+/// `sanitizer.memory.<shape>.size_<size>[.limit_<limit>].` followed by `peak_memory`,
+/// `peak_memory.before` (MB), `nodes` (count) and `bytes_per_node` (bytes).
 @Suite(
   .enabled(if: ProcessInfo.processInfo.environment["MAIL_SANITIZER_MEASURE"] == "1"), .serialized)
 struct SanitizerMeasurementTests {
@@ -76,7 +76,12 @@ struct SanitizerMeasurementTests {
       + body + "</div></body></html>"
   }
 
-  @Test(arguments: [1, 5]) func sanitiseNewsletter(megabytes: Int) {
+  /// A shape's name as part of a JSON line's name: lower case, `_` between words.
+  static func slug(_ name: String) -> String {
+    String(name.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "_" })
+  }
+
+  @Test(arguments: [1, 5]) func sanitiseNewsletter(megabytes: Int) throws {
     let html = Self.newsletter(bytes: megabytes * 1_024 * 1_024)
     let clock = ContinuousClock()
     var times: [Duration] = []
@@ -90,6 +95,9 @@ struct SanitizerMeasurementTests {
         + "output \(result?.html.utf8.count ?? 0) bytes, "
         + "\(result?.blockedRemoteImages ?? 0) remote images blocked")
     #expect(result?.problems.isEmpty == true)
+    var report = MeasurementReport(prefix: "sanitizer")
+    report.timing("newsletter.mb\(megabytes)", times)
+    try report.appendToRequestedOutput()
   }
 
   /// The repetition counts the hostile shapes are measured at: `MAIL_SANITIZER_MEASURE_COUNTS`, a
@@ -108,7 +116,8 @@ struct SanitizerMeasurementTests {
     return largest / divisor
   }
 
-  @Test(arguments: HostileShape.all) func sanitiseHostileShape(shape: HostileShape) {
+  @Test(arguments: HostileShape.all) func sanitiseHostileShape(shape: HostileShape) throws {
+    var report = MeasurementReport(prefix: "sanitizer.hostile.\(Self.slug(shape.name))")
     for count in Self.counts {
       guard let repetitions = Self.repetitions(count, of: shape) else { continue }
       let html = shape.build(repetitions)
@@ -119,7 +128,9 @@ struct SanitizerMeasurementTests {
           + "output \(result?.html.utf8.count ?? 0) bytes, problems \(result?.problems ?? [])")
       #expect(
         result?.problems.allSatisfy { $0 == .depthLimitReached || $0 == .tooManyNodes } == true)
+      report.value("x\(repetitions)", time.milliseconds, unit: "ms")
     }
+    try report.appendToRequestedOutput()
   }
 
   /// The peak memory of sanitising one input, for choosing ``HTMLSanitizer/defaultMaximumNodes``.
@@ -138,14 +149,22 @@ struct SanitizerMeasurementTests {
     let limit = environment["MAIL_SANITIZER_MEASURE_LIMIT"].flatMap { Int($0) } ?? Int.max
     let nodes = HTMLNormalizer(maximumDepth: HTMLSanitizer.defaultMaximumDepth)
       .normalize(html).nodes
-    let before = Self.peakResidentBytes()
+    let before = PeakMemory.residentBytes()
     let result = HTMLSanitizer(limits: HTMLSanitizer.Limits(maximumNodes: limit))
       .sanitize(html)
-    let after = Self.peakResidentBytes()
+    let after = PeakMemory.residentBytes()
     print(
       "\(input) (\(html.utf8.count) bytes, \(nodes) nodes), limit \(limit): peak "
         + "\(after / 1_048_576) MB (\(before / 1_048_576) MB before), "
         + "\((after - before) / max(nodes, 1)) bytes per node; problems \(result.problems)")
+    let limitPart = limit == Int.max ? "" : ".limit_\(limit)"
+    var report = MeasurementReport(
+      prefix: "sanitizer.memory.\(Self.slug(shape)).size_\(size)\(limitPart)")
+    report.value("peak_memory", Double(after) / 1_048_576, unit: "MB")
+    report.value("peak_memory.before", Double(before) / 1_048_576, unit: "MB")
+    report.value("nodes", Double(nodes), unit: "count")
+    report.value("bytes_per_node", Double((after - before) / max(nodes, 1)), unit: "bytes")
+    try report.appendToRequestedOutput()
   }
 
   /// `piece` repeated to fill `kilobytes` between `prefix` and `suffix`.
@@ -189,18 +208,6 @@ struct SanitizerMeasurementTests {
     case "long-text": return filled("<p>", "x", "", kilobytes: size)
     default: return nil
     }
-  }
-
-  static func peakResidentBytes() -> Int {
-    var usage = rusage()
-    #if canImport(Darwin)
-      getrusage(RUSAGE_SELF, &usage)
-      return Int(usage.ru_maxrss)
-    #else
-      // Glibc imports RUSAGE_SELF as an enum value; getrusage takes its raw value.
-      getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
-      return Int(usage.ru_maxrss) * 1_024
-    #endif
   }
 }
 

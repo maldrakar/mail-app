@@ -175,6 +175,13 @@ let package = Package(
       ],
       swiftSettings: strictSettings
     ),
+    // What the opt-in measurement tests share: their report and JSON lines, the generated store
+    // (seeded headers), peak memory and processor time. Portable.
+    .target(
+      name: "MailMeasurementSupport",
+      dependencies: ["MailModel", "MailStore", "MailTrace"],
+      swiftSettings: strictSettings
+    ),
     .target(
       name: "MailModel",
       swiftSettings: strictSettings
@@ -252,8 +259,8 @@ let package = Package(
       name: "MailAppModelTests",
       dependencies: [
         "MailAppModel", "MailContent", "MailContentApple", "MailCredentials", "MailEngine",
-        "MailModel", "MailProvider", "MailProviderTestSupport", "MailStore", "MailSync",
-        "MailTrace",
+        "MailMeasurementSupport", "MailModel", "MailProvider", "MailProviderTestSupport",
+        "MailStore", "MailSync", "MailTrace",
         // To hold a write transaction from a second connection while the store opens.
         .product(name: "GRDB", package: "GRDB.swift"),
       ],
@@ -312,7 +319,7 @@ let package = Package(
     .testTarget(
       name: "MailContentTests",
       dependencies: [
-        "MailContent", "MailModel",
+        "MailContent", "MailMeasurementSupport", "MailModel",
         // To parse the sanitiser's output again and check the tree.
         .product(name: "SwiftSoup", package: "SwiftSoup"),
       ],
