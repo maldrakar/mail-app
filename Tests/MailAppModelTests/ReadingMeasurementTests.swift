@@ -58,8 +58,10 @@ import Testing
 /// of the report: microseconds, on the main actor because the reader lives there). It leaves out
 /// the test's setup (generating the inputs, the first sync, loading the list) and what follows
 /// (the table and the output file). A wait of 100 ms or more is printed with the reads it
-/// overlapped; a hang (250 ms or more) fails the test, after the numbers are written. A probe
-/// starts every 50 ms, so a block of the main actor is seen up to 50 ms shorter than it lasted.
+/// overlapped; a hang (250 ms or more) fails the test, and the numbers are still written; when
+/// a read throws, the long waits before it are still printed and a hang among them still fails the
+/// test. A probe starts every 50 ms, so a block of the main actor is seen up to 50 ms shorter than
+/// it lasted.
 ///
 /// When `MAIL_MEASURE_OUTPUT` names a file, every number is appended to it as one JSON object per
 /// line, its name starting with `reading.` and the input's name: `read`, `fetch`, `parse`,
@@ -295,8 +297,24 @@ struct ReadingMeasurementTests {
       thrown = error
     }
     await watchdog.stop()
-    if let thrown { throw thrown }
     let hangs = watchdog.summary
+    let longWaits = Self.describe(hangTracer.records(of: .hang), during: reads)
+    // Prints the long waits and fails the test on a hang: also when a read threw, and before the
+    // output file is written, so that neither an error nor a failed write hides a hang.
+    func reportHangs() {
+      for wait in longWaits { print("Main actor long wait: \(wait)") }
+      #expect(
+        hangs.hangs == 0,
+        """
+        the main actor hung \(hangs.hangs) time(s) for 250 ms or more while reading, the longest \
+        \(MeasurementLine.format(hangs.longest.milliseconds)) ms; long waits: \
+        \(longWaits.joined(separator: "; "))
+        """)
+    }
+    if let thrown {
+      reportHangs()
+      throw thrown
+    }
     report.value("peak_memory", PeakMemory.residentMegabytes, unit: "MB")
     report.value("hangs.over_100ms", Double(hangs.longWaits), unit: "count")
     report.value("hangs.over_250ms", Double(hangs.hangs), unit: "count")
@@ -306,16 +324,8 @@ struct ReadingMeasurementTests {
       report.table(
         title: "Reading messages: \(Self.storedRepetitions) reads from the store and "
           + "\(Self.onDemandRepetitions) fetches on demand of each"))
-    let longWaits = Self.describe(hangTracer.records(of: .hang), during: reads)
-    for wait in longWaits { print("Main actor long wait: \(wait)") }
+    reportHangs()
     try report.appendToRequestedOutput()
-    #expect(
-      hangs.hangs == 0,
-      """
-      the main actor hung \(hangs.hangs) time(s) for 250 ms or more while reading, the longest \
-      \(MeasurementLine.format(hangs.longest.milliseconds)) ms; long waits: \
-      \(longWaits.joined(separator: "; "))
-      """)
   }
 
   /// When a read ran, from the watchdog's tracer's origin.
