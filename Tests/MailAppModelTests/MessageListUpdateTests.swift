@@ -256,6 +256,100 @@ struct MessageListUpdateTests {
     try await expectShowsStore(world, list, world.inbox, downTo: end)
   }
 
+  /// The sidebar's mailboxes of one account, received on the main actor.
+  @MainActor
+  @Observable
+  final class Sidebar {
+    private(set) var summaries: [MailboxSummary]?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    init(store: MailDatabase, account: AccountID) {
+      let values = store.observeMailboxes(of: account)
+      task = Task { [weak self] in
+        do {
+          for try await summaries in values { self?.summaries = summaries }
+        } catch {}
+      }
+    }
+
+    func stop() { task?.cancel() }
+  }
+
+  /// Every sync pass lists the account's mailboxes again: a listing that changes nothing runs
+  /// no page's query and no sidebar's; a new mailbox, or a changed role or delimiter, runs
+  /// every page's query and the sidebar's, and the sidebar shows the change.
+  @Test func anUnchangedMailboxListingRunsNoQuery() async throws {
+    let world = try await World.make()
+    let sidebarFetches = Mutex(0)
+    let fetches = world.fetches
+    world.store.fetchTestHook.withLock { hook in
+      hook = { value in
+        if let page = value as? MessagePage { fetches.append(page) }
+        if value is [MailboxSummary] { sidebarFetches.withLock { $0 += 1 } }
+      }
+    }
+    try await world.write(
+      (1...20).map { Self.header($0, minute: Double($0) * 10) }, to: world.inbox)
+    let sidebar = Sidebar(store: world.store, account: world.account.id)
+    defer { sidebar.stop() }
+    let list = await world.openList(world.inbox, pages: 3)
+    await until { sidebar.summaries?.first { $0.mailbox.path == "INBOX" }?.totalCount == 20 }
+    await world.settle()
+    _ = world.fetches.take()
+    sidebarFetches.withLock { $0 = 0 }
+    let pages = Self.pages(list)
+    let end = MessageList.Key(try #require(list.messages.last))
+
+    var listing = [
+      MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+      MailboxDescriptor(path: "Archive", delimiter: "/", role: .archive),
+    ]
+    /// Lists `listing` again and returns how many page and sidebar queries ran.
+    func relist() async throws -> (pages: [Int], other: Int, sidebar: Int) {
+      try await world.store.upsertMailboxes(listing, for: world.account.id)
+      await world.settle()
+      let counts = Self.counts(world.fetches.take(), pages: pages)
+      let sidebar = sidebarFetches.withLock { count in
+        defer { count = 0 }
+        return count
+      }
+      return (counts.pages, counts.other, sidebar)
+    }
+
+    // The same listing, twice: nothing is written, nothing fetches.
+    for _ in 1...2 {
+      let counts = try await relist()
+      #expect(counts.pages == [0, 0, 0], "\(counts)")
+      #expect(counts.other == 0, "\(counts)")
+      #expect(counts.sidebar == 0, "\(counts)")
+    }
+
+    // A changed role, a changed delimiter, a new mailbox: every page and the sidebar fetch.
+    listing[1] = MailboxDescriptor(path: "Archive", delimiter: "/", role: .trash)
+    var counts = try await relist()
+    #expect(counts.pages.allSatisfy { $0 >= 1 }, "\(counts)")
+    #expect(counts.sidebar >= 1, "\(counts)")
+    await until {
+      sidebar.summaries?.first { $0.mailbox.path == "Archive" }?.mailbox.role == .trash
+    }
+
+    listing[1] = MailboxDescriptor(path: "Archive", delimiter: ".", role: .trash)
+    counts = try await relist()
+    #expect(counts.pages.allSatisfy { $0 >= 1 }, "\(counts)")
+    #expect(counts.sidebar >= 1, "\(counts)")
+    await until {
+      sidebar.summaries?.first { $0.mailbox.path == "Archive" }?.mailbox.delimiter == "."
+    }
+
+    listing.append(MailboxDescriptor(path: "Receipts", delimiter: "/", role: .none))
+    counts = try await relist()
+    #expect(counts.pages.allSatisfy { $0 >= 1 }, "\(counts)")
+    #expect(counts.sidebar >= 1, "\(counts)")
+    await until { sidebar.summaries?.map(\.mailbox.path) == ["Archive", "INBOX", "Receipts"] }
+
+    try await expectShowsStore(world, list, world.inbox, downTo: end)
+  }
+
   @Test func listsOfOtherMailboxesAndAccountsDoNotFetch() async throws {
     let world = try await World.make()
     let other = try await World(store: world.store, adding: "Bob")
