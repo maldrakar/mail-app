@@ -51,7 +51,7 @@ Bodies over the size limit and bodies set aside for a retry stay in the index of
 ## How to repeat it
 
 ```sh
-scripts/measure-first-sync.sh [count] [--mailboxes N] [--bodies] [--json PATH]   # default count: 50,000
+scripts/measure-first-sync.sh [count] [--mailboxes N] [--bodies] [--tls] [--json PATH]   # default count: 50,000
 ```
 
 The script needs Homebrew Dovecot (`brew install dovecot`). It starts a throwaway Dovecot on localhost, writes `count` generated messages into one INBOX, builds the command-line client in release mode, adds the account, times a first and a second (no-change) one-pass `sync`, runs `verify --deep`, prints wall time, rate, peak memory and database size, and removes everything it created, also when it fails or is interrupted. It is heavy: run it on request only, never from `scripts/check.sh` or `scripts/integration.sh` (see [CLAUDE.md](../CLAUDE.md)). Without options it does exactly what it did for the 2026-12-02 baseline.

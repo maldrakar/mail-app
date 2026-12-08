@@ -4,6 +4,7 @@ import MailCredentials
 import MailEngine
 import MailModel
 import MailProvider
+import MailProviderIMAP
 import MailStore
 import MailSync
 
@@ -159,6 +160,13 @@ extension CLIEnvironment {
   public static func live() -> CLIEnvironment {
     let variables = ProcessInfo.processInfo.environment
     let errorOutput = FileOutput.standardError
+    #if MAIL_APP_TEST_CREDENTIALS
+      let imapOptions = TestTrustRoots.imapOptions(variables: variables) {
+        errorOutput.write($0)
+      }
+    #else
+      let imapOptions = IMAPProvider.Options()
+    #endif
     return CLIEnvironment(
       output: FileOutput.standardOutput, rawOutput: FileOutput.standardOutput,
       errorOutput: errorOutput,
@@ -171,7 +179,7 @@ extension CLIEnvironment {
         }
       },
       makeProvider: { account, store in
-        MailEngine.imapProviderFactory(credentialStore: store)(account)
+        MailEngine.imapProviderFactory(credentialStore: store, options: imapOptions)(account)
       },
       clock: SystemSyncClock(),
       reportBug: {
