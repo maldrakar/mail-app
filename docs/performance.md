@@ -176,6 +176,8 @@ No numbers are recorded here yet. With `MAIL_MEASURE_OUTPUT` every number is app
 
 and last `reading.peak_memory` (MB, the process's).
 
+The reads from the store are warm: each opens a body file written moments before, so the operating system already holds it in memory. A body stored long ago may have to come from disk, which this does not measure. The file is mapped, not read, at `fetch`, so that cost would show mostly in `parse` (which first touches its pages) and in `read`, not in the `on_demand.` names. With ten and five samples, `.p95` is the slowest sample: the 95th percentile is the sample at rank ⌈0.95 × n⌉ in ascending order, the last one for any n under 20.
+
 Not covered: the web view's load of the document (until `didFinish`, with the content rules and the `cid:` images it asks for), so `message.open` is not measured and nothing is drawn; marking the message read, which selecting it in the list also does; a real network (the fake server answers in the process: a fetch on demand costs no round trip, TLS or IMAP parsing); quoted-printable or base64 HTML, whose decoding parsing would add.
 
 ## Checking the ratio budgets

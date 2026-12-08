@@ -3,9 +3,9 @@ import MailTrace
 import Testing
 
 struct MeasurementLineTests {
-  /// The form the store measurement has written so far (`MeasurementReport.json` and `format` in
-  /// Tests/MailAppModelTests/StoreMeasurementTests.swift), copied as it is: the reference the
-  /// lines must equal byte for byte.
+  /// The form the store measurement writes (`MeasurementReport.jsonLines` in
+  /// Sources/MailMeasurementSupport/MeasurementReport.swift), as it was before it used
+  /// ``MeasurementLine``, copied as it is: the reference the lines must equal byte for byte.
   static func reference(_ name: String, _ value: Double, _ unit: String) -> String {
     let formatted =
       value >= 10_000 || value == value.rounded()

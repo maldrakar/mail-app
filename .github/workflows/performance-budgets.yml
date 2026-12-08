@@ -30,6 +30,8 @@ on:
       - scripts/retry.sh
       - Package.swift
       - Package.resolved
+      - Sources/MailMeasurementSupport/**
+      - Sources/MailTrace/MeasurementLine.swift
       - Sources/PerformanceBudgets/**
       - Sources/performance-budgets/**
       - Tests/MailAppModelTests/StoreMeasurementTests.swift

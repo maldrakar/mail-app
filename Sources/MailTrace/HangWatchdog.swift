@@ -25,7 +25,8 @@ import Synchronization
 /// The probe under way when it is cancelled is the last one: its answer is counted and reported
 /// like any other (a hang that ends the run is the one that matters most), and no probe follows.
 /// A probe that does not return when its task is cancelled (the default does not) keeps the loop,
-/// and ``stop()``, waiting until it answers.
+/// and the ``stop()`` that ends it, waiting until it answers; ``stop()`` is called from one place
+/// at a time.
 public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration {
   /// The watchdog's thresholds.
   public struct Configuration: Hashable, Sendable {
@@ -129,6 +130,10 @@ public final class HangWatchdog<C: Clock>: Sendable where C.Duration == Duration
   /// Stops watching, and returns once the loop that ``start()`` started has ended (at once if it
   /// was not started): once the probe under way, if any, has answered and its answer is counted
   /// and reported. Nothing is reported after it returns, and no probe starts.
+  ///
+  /// Call it from one place at a time: that guarantee holds for the call that ends the loop. A
+  /// second call made while the first still waits finds no loop and returns at once, possibly
+  /// before the answer under way has been reported.
   public func stop() async {
     let task = state.withLock { state in
       defer { state.task = nil }
