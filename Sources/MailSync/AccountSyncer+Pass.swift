@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailStore
+import MailTrace
 
 /// One pass over an account: read the mailbox list, then bring each mailbox up to date, the
 /// inbox first.
@@ -36,11 +37,17 @@ extension AccountSyncer {
   static let mailboxAttemptsPerPass = 3
 
   func pass() async throws {
+    // `sync.pass`, ended however the pass ends; its value is the number of mailboxes listed.
+    let tracer = context.tracer
+    let traced = tracer.begin(.syncPass)
+    var listed = 0
+    defer { tracer.end(traced, value: listed) }
     hub.update(id) { status in
       status.activity = .syncing(completed: 0, total: 0)
       status.nextSync = nil
     }
     let mailboxes = try await refreshMailboxList()
+    listed = mailboxes.count
     let storedCounts = Dictionary(
       try await database.mailboxes(of: id).map { ($0.id, $0.identifiedCount) },
       uniquingKeysWith: { first, _ in first })
@@ -206,6 +213,10 @@ extension AccountSyncer {
   ///   not brought up to date (marked failed, stopped, or gone from the server).
   @discardableResult
   func syncMailbox(_ mailbox: Mailbox, storedCount: Int?) async throws -> Date? {
+    // `sync.mailbox`, ended however this ends.
+    let tracer = context.tracer
+    let traced = tracer.begin(.syncMailbox)
+    defer { tracer.end(traced) }
     var attempts = 0
     var shortcut = storedCount
     while true {

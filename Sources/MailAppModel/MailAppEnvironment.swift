@@ -6,6 +6,7 @@ import MailModel
 import MailProvider
 import MailStore
 import MailSync
+import MailTrace
 
 /// What the app's models run on: where the store is, where secrets go, and how servers are
 /// reached. The app passes the live one (the Keychain, its container, IMAP); tests pass an
@@ -49,6 +50,10 @@ public struct MailAppEnvironment: Sendable {
   /// message bodies and headers: the system's on Apple platforms, `nil` for the built-in tables
   /// only. The app's is the system's.
   public var additionalCharsets: (any CharsetDecoder)?
+  /// Marks what measurements and Instruments look at: opening the store, reading the accounts,
+  /// the message list's pages, reading a message, sync's passes (``MailTrace/TracePoint``).
+  /// Nothing by default; the app's marks are signposts.
+  public var tracer: any Tracer = NoTracer()
 
   /// How long opening the store waits for another process's write (SQLite's busy timeout).
   /// Tests lengthen it.

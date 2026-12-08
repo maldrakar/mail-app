@@ -3,6 +3,7 @@ import MailContent
 import MailModel
 import MailStore
 import MailSync
+import MailTrace
 
 #if canImport(Darwin)
   import Darwin
@@ -48,9 +49,11 @@ extension MailEngine {
       throw BodyFetchError(.messageNotFound)
     }
     try Task.checkCancellation()
+    let parsing = tracer.begin(.messageParse, value: data.count)
     let content = MessageParser(
       limits: options.parserLimits, additionalCharsets: options.additionalCharsets
     ).parse(data)
+    tracer.end(parsing, value: data.count)
     let sender = SenderAddress(from: content.from)
     var senderAllows = false
     if let sender { senderAllows = try await database.remoteImagesAllowed(from: sender) }
@@ -63,9 +66,12 @@ extension MailEngine {
     try Task.checkCancellation()
     let display: MessageDisplay
     if let html = content.html {
+      let bytes = html.utf8.count
+      let sanitizing = tracer.begin(.htmlSanitize, value: bytes)
       display = .html(
         HTMLSanitizer(limits: options.sanitizerLimits).sanitize(
           html, remoteImages: policy, fallbackText: content.plainText))
+      tracer.end(sanitizing, value: bytes)
     } else if let text = content.plainText {
       display = .plain(text)
     } else {
@@ -82,14 +88,22 @@ extension MailEngine {
 
   /// The body, mapped. A body the store deleted between returning it and its mapping (the
   /// syncing process evicted it) is asked for once more.
+  ///
+  /// Marked as `body.fetch`, however it ends; its value is the body's size in bytes, 0 when
+  /// it fails.
   private nonisolated func mappedBody(
     of message: MessageID, progress: (@Sendable (BodyProgress) -> Void)?
   ) async throws -> (MessageBody, Data) {
+    let fetching = tracer.begin(.bodyFetch)
+    var bytes = 0
+    defer { tracer.end(fetching, value: bytes) }
     var askedAgain = false
     while true {
       let body = try await body(of: message, progress: progress)
       do {
-        return (body, try body.mappedData())
+        let data = try body.mappedData()
+        bytes = data.count
+        return (body, data)
       } catch let error as BodyReadError where error.kind == .gone && !askedAgain {
         askedAgain = true
       }

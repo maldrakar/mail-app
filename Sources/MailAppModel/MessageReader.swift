@@ -4,6 +4,7 @@ import MailEngine
 import MailModel
 import MailStore
 import MailSync
+import MailTrace
 import Observation
 
 /// The reading view's state: the selected message, read through the engine (0021) with its
@@ -58,13 +59,30 @@ public final class MessageReader {
   @ObservationIgnored private var generation = 0
   /// The message shown, or being read, and how its remote images were chosen.
   @ObservationIgnored private var current: (id: MessageID, images: RemoteImageChoice)?
+  @ObservationIgnored private let tracer: any Tracer
+  /// The `message.open` interval of the last read, until its document is rendered
+  /// (``rendered(_:)``), the read fails or shows no document, or another read replaces it; and
+  /// whether its document is loaded (so that only its rendering ends it).
+  @ObservationIgnored private var opening: (interval: TraceInterval, isLoaded: Bool)?
 
-  init(copies: AttachmentCopies) {
+  /// How a `message.open` interval ends: its end value.
+  enum OpenEnd: Int {
+    /// The document was rendered.
+    case rendered = 0
+    /// The read failed, or the message has no document to show.
+    case failedOrEmpty = 1
+    /// Another read (or showing nothing) replaced it.
+    case replaced = 2
+  }
+
+  init(copies: AttachmentCopies, tracer: any Tracer = NoTracer()) {
     self.copies = copies
+    self.tracer = tracer
   }
 
   isolated deinit {
     task?.cancel()
+    endOpening(.replaced)
   }
 
   /// The message shown or being read, if any.
@@ -73,6 +91,22 @@ public final class MessageReader {
   /// The loaded message, if one is.
   public var message: ReadingMessage? {
     if case .loaded(let message) = state { message } else { nil }
+  }
+
+  /// Says that the web view has finished loading the document of `id`: the end of its
+  /// `message.open` interval. Does nothing unless the last read, of `id`, has loaded and its
+  /// interval is open: a document shown while a new read of the same message runs (remote
+  /// images loaded once), or one rendered again, ends nothing.
+  public func rendered(_ id: MessageID) {
+    guard message?.id == id, opening?.isLoaded == true else { return }
+    endOpening(.rendered)
+  }
+
+  /// Ends the `message.open` interval of the last read, if it is open.
+  private func endOpening(_ end: OpenEnd) {
+    guard let opening else { return }
+    self.opening = nil
+    tracer.end(opening.interval, value: end.rawValue)
   }
 
   /// Shows a message (or none), its remote images as the user set for its sender. Showing the
@@ -200,14 +234,17 @@ public final class MessageReader {
     generation += 1
     let generation = generation
     settingFailure = nil
+    endOpening(.replaced)
     guard let id else {
       current = nil
       state = .empty
       return
     }
     current = (id, images)
+    opening = (tracer.begin(.messageOpen), false)
     guard let engine else {
       state = .failed(id, ReadingFailure(.storage, "The mail store is not open."))
+      endOpening(.failedOrEmpty)
       return
     }
     if !keepShowing || message?.id != id { state = .loading(id, progress: nil) }
@@ -215,23 +252,33 @@ public final class MessageReader {
     let progress: @Sendable (BodyProgress) -> Void = { [weak self] progress in
       Task { @MainActor in self?.received(progress, generation: generation) }
     }
+    let tracer = tracer
     task = Task { [weak self] in
-      let result = await Self.load(id, images: images, engine: engine, progress: progress)
+      let result = await Self.load(
+        id, images: images, engine: engine, progress: progress, tracer: tracer)
       self?.finished(result, id: id, generation: generation)
     }
   }
 
   /// Reads the message and builds what the view shows (headers as text, the document), away
-  /// from the main actor: a large message's document takes a while.
+  /// from the main actor: a large message's document takes a while. Marked as `message.read`,
+  /// and the document's building as `document.build`, with the document's size in bytes.
   @concurrent private static func load(
     _ id: MessageID, images: RemoteImageChoice, engine: ReadingEngine,
-    progress: @escaping @Sendable (BodyProgress) -> Void
+    progress: @escaping @Sendable (BodyProgress) -> Void, tracer: any Tracer
   ) async -> Result<ReadingMessage, ReadingFailure> {
+    let reading = tracer.begin(.messageRead)
+    defer { tracer.end(reading) }
+    let opened: OpenedMessage
     do {
-      return .success(ReadingMessage(try await engine.readMessage(id, images, progress)))
+      opened = try await engine.readMessage(id, images, progress)
     } catch {
       return .failure(ReadingFailure(error))
     }
+    let building = tracer.begin(.documentBuild)
+    let message = ReadingMessage(opened)
+    tracer.end(building, value: message.document?.utf8.count ?? 0)
+    return .success(message)
   }
 
   private func received(_ progress: BodyProgress, generation: Int) {
@@ -251,8 +298,12 @@ public final class MessageReader {
     switch result {
     case .success(let message):
       state = .loaded(message)
+      opening?.isLoaded = true
+      // Nothing for the web view to render.
+      if message.document == nil { endOpening(.failedOrEmpty) }
     case .failure(let failure):
       state = .failed(id, failure)
+      endOpening(.failedOrEmpty)
     }
   }
 }

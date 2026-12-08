@@ -49,7 +49,7 @@ public struct ActionResult: Hashable, Sendable {
 /// - In a process that syncs the account (a started engine), the account's sync sends it soon:
 ///   ``ActionDelivery/queued(_:)``.
 /// - In a process that does not sync the account but may (no other process holds the data
-///   directory's lock; see ``init(database:credentialStore:providerFactory:clock:random:policy:reportBug:bodiesDirectory:)``),
+///   directory's lock; see ``init(database:credentialStore:providerFactory:clock:random:policy:reportBug:bodiesDirectory:tracer:)``),
 ///   the action sends the queue of each of its accounts now, the accounts at the same time,
 ///   and returns once they are sent: ``ActionDelivery/sent(undone:)``, or
 ///   ``ActionDelivery/queued(_:)`` for what stayed. The lock is held while the action runs, and

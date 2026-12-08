@@ -3,11 +3,12 @@
   import MailTrace
   import os
 
-  /// The tracer of the app: every mark is a signpost, shown by Instruments (the os_signpost and
-  /// Points of Interest instruments) next to its own tracks.
+  /// The tracer of the app: every mark is a signpost, for a tool such as Instruments to record.
   ///
-  /// The signposts go to a log of the `.dynamicTracing` category, which the system turns on only
-  /// while a tool such as Instruments records; otherwise a mark costs a check of that state (see
+  /// The signposts go to a log of the given subsystem with the `.dynamicTracing` category, not
+  /// the Points of Interest category (`.pointsOfInterest`); whether, and in which instrument, a
+  /// recording shows them is still to be verified. The system turns such a log on only while a
+  /// tool records it; otherwise a mark costs a check of that state (see
   /// `SignpostCostMeasurementTests`). Signposts stay in the Mac's signpost buffers: nothing is
   /// sent anywhere. A mark carries its point's name and its one integer, never a string.
   public struct SignpostTracer: Tracer {

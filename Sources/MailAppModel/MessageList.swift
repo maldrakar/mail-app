@@ -2,6 +2,7 @@ import Foundation
 import MailContent
 import MailModel
 import MailStore
+import MailTrace
 import Observation
 
 /// The messages of one mailbox, newest first, read from the store a page at a time and kept up
@@ -111,7 +112,11 @@ public final class MessageList {
   @ObservationIgnored private let database: MailDatabase
   @ObservationIgnored private let pageSize: Int
   @ObservationIgnored private let additionalCharsets: (any CharsetDecoder)?
+  @ObservationIgnored private let tracer: any Tracer
   @ObservationIgnored private var pages: [Page] = []
+  /// Each page's `list.page` interval, from the start of its query to its first value; `nil`
+  /// when it has none open.
+  @ObservationIgnored private var pageIntervals: [TraceInterval?] = []
   @ObservationIgnored private var tasks: [Task<Void, Never>?] = []
   @ObservationIgnored private var generations = 0
   /// How many times each page's query was started (restarts included). For tests.
@@ -129,12 +134,13 @@ public final class MessageList {
 
   init(
     database: MailDatabase, mailbox: Mailbox, pageSize: Int = MessageList.defaultPageSize,
-    additionalCharsets: (any CharsetDecoder)? = nil
+    additionalCharsets: (any CharsetDecoder)? = nil, tracer: any Tracer = NoTracer()
   ) {
     self.database = database
     self.mailbox = mailbox
     self.pageSize = max(pageSize, 1)
     self.additionalCharsets = additionalCharsets
+    self.tracer = tracer
     addPage(start: nil)
   }
 
@@ -167,17 +173,29 @@ public final class MessageList {
   func close() {
     for task in tasks { task?.cancel() }
     tasks = Array(repeating: nil, count: tasks.count)
+    for index in pageIntervals.indices { endPageInterval(index) }
   }
 
   private func addPage(start: MessageCursor?) {
     pages.append(Page(start: start))
     tasks.append(nil)
     queryStarts.append(0)
+    pageIntervals.append(nil)
     observe(page: pages.count - 1)
+  }
+
+  /// Ends the `list.page` interval of a page, if one is open.
+  private func endPageInterval(_ index: Int) {
+    guard let interval = pageIntervals[index] else { return }
+    pageIntervals[index] = nil
+    tracer.end(interval, value: index)
   }
 
   /// Starts (or restarts) the query of a page: a page of rows, or the page's whole range.
   private func observe(page index: Int) {
+    // A restarted query ends the interval of the one it replaces.
+    endPageInterval(index)
+    pageIntervals[index] = tracer.begin(.listPage, value: index)
     generations += 1
     let generation = generations
     pages[index].generation = generation
@@ -201,12 +219,14 @@ public final class MessageList {
   ) {
     tasks[index]?.cancel()
     let additionalCharsets = additionalCharsets
+    let tracer = tracer
     tasks[index] = Task { [weak self] in
       do {
         for try await value in values {
           var value = value
           if let additionalCharsets {
-            value = await Self.decodingStoredHeaders(value, additionalCharsets: additionalCharsets)
+            value = await Self.decodingStoredHeaders(
+              value, additionalCharsets: additionalCharsets, tracer: tracer)
           }
           self?.received(value, page: index, generation: generation)
         }
@@ -259,6 +279,8 @@ public final class MessageList {
     if index == 0 { isLoading = false }
     if index == pages.count - 1 { isLoadingMore = false }
     show(page: index, replacing: shown)
+    // The page's first value of this query is shown.
+    endPageInterval(index)
   }
 
   private func failed(_ error: any Error, page index: Int, generation: Int) {
@@ -270,10 +292,14 @@ public final class MessageList {
   }
 
   /// `page` with the encoded-words sync kept in its rows' subjects and first senders' names
-  /// decoded, in a bounded prefix of each; on the global executor, not the main actor.
+  /// decoded, in a bounded prefix of each; on the global executor, not the main actor. Marked
+  /// as `list.decode`, with the number of rows.
   @concurrent nonisolated private static func decodingStoredHeaders(
-    _ page: MessagePage, additionalCharsets: any CharsetDecoder
+    _ page: MessagePage, additionalCharsets: any CharsetDecoder, tracer: any Tracer
   ) async -> MessagePage {
+    let rows = page.messages.count
+    let traced = tracer.begin(.listDecode, value: rows)
+    defer { tracer.end(traced, value: rows) }
     var page = page
     for index in page.messages.indices {
       var header = page.messages[index].header
@@ -322,11 +348,15 @@ public final class MessageList {
       rebuild()
       return
     }
+    // `list.update`: the in-place path, from when it is chosen; its value is the number of
+    // rows replaced.
+    let traced = tracer.begin(.listUpdate, value: changed.count)
     if !changed.isEmpty {
       pageUpdates += 1
       Self.replace(&messages, at: offset, with: rows, changed)
     }
     showHasMore()
+    tracer.end(traced, value: changed.count)
   }
 
   /// Replaces `changed` rows of `rows`, which `messages` holds from `offset` on.
@@ -340,9 +370,12 @@ public final class MessageList {
   /// be in two pages for a moment).
   private func rebuild() {
     rebuilds += 1
+    let count = pages.reduce(0) { $0 + $1.rows.count }
+    // `list.rebuild`: its value is the number of rows joined at the begin, of messages shown at
+    // the end.
+    let traced = tracer.begin(.listRebuild, value: count)
     var seen = Set<MessageID>()
     var joined: [Message] = []
-    let count = pages.reduce(0) { $0 + $1.rows.count }
     joined.reserveCapacity(count)
     for page in pages {
       for message in page.rows where seen.insert(message.id).inserted {
@@ -352,6 +385,7 @@ public final class MessageList {
     showsEveryRow = joined.count == count
     if joined != messages { messages = joined }
     showHasMore()
+    tracer.end(traced, value: messages.count)
   }
 
   private func showHasMore() {
