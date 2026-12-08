@@ -190,4 +190,37 @@ import Testing
       #endif
     }
   }
+
+  @Suite struct TestTrustRootsTests {
+    @Test func theSystemIsTrustedUnlessTheVariableNamesAFile() {
+      let warnings = CapturedOutput()
+      let options = TestTrustRoots.imapOptions(variables: [:]) { warnings.write($0) }
+      #expect(options.trustRoots == .system)
+      #expect(warnings.text.isEmpty)
+    }
+
+    @Test func theFileReplacesTheSystemsRootsAndSaysSo() throws {
+      let path = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "roots-\(UUID().uuidString).pem"
+      ).path
+      defer { try? FileManager.default.removeItem(atPath: path) }
+      let pem = Data("-----BEGIN CERTIFICATE-----\n".utf8)
+      #expect(FileManager.default.createFile(atPath: path, contents: pem))
+      let warnings = CapturedOutput()
+      let options = TestTrustRoots.imapOptions(variables: [TestTrustRoots.variable: path]) {
+        warnings.write($0)
+      }
+      #expect(options.trustRoots == .pemCertificates(pem))
+      #expect(warnings.text.contains("WARNING"))
+    }
+
+    @Test func anUnreadableFileTrustsNothing() {
+      let warnings = CapturedOutput()
+      let options = TestTrustRoots.imapOptions(
+        variables: [TestTrustRoots.variable: "/nonexistent/\(UUID().uuidString).pem"]
+      ) { warnings.write($0) }
+      #expect(options.trustRoots == .pemCertificates(Data()))
+      #expect(warnings.text.contains("unreadable"))
+    }
+  }
 #endif

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Speed measurement of a first sync through the command-line client (stage 1, piece 6).
 #
-# Usage: scripts/measure-first-sync.sh [COUNT] [--mailboxes N] [--bodies] [--json PATH]
+# Usage: scripts/measure-first-sync.sh [COUNT] [--mailboxes N] [--bodies] [--tls] [--json PATH]
 #        (default COUNT: 50000)
 #
 # Heavy: not part of scripts/check.sh or scripts/integration.sh; run it on request. It
@@ -42,21 +42,29 @@
 #                  bodies.wall, bodies.rate (bodies per second), bodies.mb_rate (MB_per_s),
 #                  bodies.peak_memory, bodies.downloaded, bodies.downloaded_size (raw messages, as
 #                  `status` reports them) and bodies.directory (disk use of the bodies directory).
-#                  --bodies changes no header-sync number, so it adds no name part.
-#
-# Not measured: TLS. The client trusts only the system's certificate authorities and has no way
-# to be told to trust the test server's per-run certificate (see docs/performance.md).
+#                  --bodies changes no header-sync number, so it adds no name part; --tls
+#                  changes them all, so its runs are named sync.c<COUNT>.m<N>.tls.<step>.
+#   --tls          Connect over implicit TLS (the server's IMAPS port, `--security tls`) instead
+#                  of plaintext, and print the connection in the result. The client verifies the
+#                  server's per-run certificate (MAIL_TEST_TLS_CERT) as its only trust root,
+#                  through MAIL_APP_TEST_TRUST_ROOTS_FILE, a setting that exists only in the test
+#                  build of step 3 (Sources/MailCLI/TestTrustRoots.swift); verification is never
+#                  turned off. TLS is terminated by scripts/mail-test-tls-proxy.py (Python's ssl
+#                  module, one thread per connection) in front of Dovecot's plaintext port, not by
+#                  Dovecot (see scripts/mail-test-server.sh), so the numbers include that proxy's
+#                  cost, which a real server's TLS does not have.
 set -euo pipefail
 # /usr/bin/time and awk follow the locale: decimals with a comma would break the JSON lines.
 export LC_ALL=C
 
 usage() {
-  echo "usage: $0 [COUNT] [--mailboxes N] [--bodies] [--json PATH]" >&2
+  echo "usage: $0 [COUNT] [--mailboxes N] [--bodies] [--tls] [--json PATH]" >&2
   exit 64
 }
 COUNT=""
 MAILBOXES=1
 BODIES=0
+TLS=0
 JSON_PATH="${MAIL_MEASURE_OUTPUT:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -66,6 +74,7 @@ while [ $# -gt 0 ]; do
     shift 2
     ;;
   --bodies) BODIES=1 && shift ;;
+  --tls) TLS=1 && shift ;;
   --json)
     [ $# -ge 2 ] || usage
     JSON_PATH=$2
@@ -107,6 +116,7 @@ if [ -n "$JSON_PATH" ]; then
   }
 fi
 PROFILE="sync.c$COUNT.m$MAILBOXES"
+[ "$TLS" -eq 0 ] || PROFILE="$PROFILE.tls"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -247,10 +257,18 @@ DATA="$WORK/data"
 export MAIL_APP_INSECURE_TEST_CREDENTIALS_FILE="$WORK/credentials.json"
 export NO_COLOR=1
 ACCOUNT="$MAIL_TEST_USER1@example.test"
+if [ "$TLS" -eq 1 ]; then
+  # Every run of the test build then trusts only the server's certificate (and says so on
+  # standard error).
+  export MAIL_APP_TEST_TRUST_ROOTS_FILE="$MAIL_TEST_TLS_CERT"
+  IMAP_PORT=$MAIL_TEST_IMAPS_PORT SECURITY=tls
+else
+  IMAP_PORT=$MAIL_TEST_IMAP_PORT SECURITY=none
+fi
 
 printf '%s\n' "$MAIL_TEST_PASSWORD1" | "$CLI" account add --data-dir "$DATA" \
-  --email "$ACCOUNT" --host "$MAIL_TEST_IMAP_HOST" --port "$MAIL_TEST_IMAP_PORT" \
-  --security none --username "$MAIL_TEST_USER1" --password-stdin 2>/dev/null >/dev/null
+  --email "$ACCOUNT" --host "$MAIL_TEST_IMAP_HOST" --port "$IMAP_PORT" \
+  --security "$SECURITY" --username "$MAIL_TEST_USER1" --password-stdin 2>/dev/null >/dev/null
 
 # Runs `sync` (with any further arguments) under /usr/bin/time; sets SECONDS_TAKEN and
 # PEAK_BYTES.
@@ -382,6 +400,9 @@ else
   echo "messages on the server:   $COUNT in $MAILBOXES mailboxes (maildir $(mb $((MAILDIR_BYTES * 1024))))"
 fi
 echo "messages stored:          $STORED"
+if [ "$TLS" -eq 1 ]; then
+  echo "connection:               implicit TLS (through the test server's TLS proxy)"
+fi
 echo "first sync:               ${FIRST_SECONDS}s wall, $(rate "$COUNT" "$FIRST_SECONDS") messages/s, peak memory $(mb "$FIRST_PEAK")"
 echo "second sync (no changes): ${SECOND_SECONDS}s wall, peak memory $(mb "$SECOND_PEAK")"
 echo "database size:            $(mb "$DB_BYTES")"

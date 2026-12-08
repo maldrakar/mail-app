@@ -205,15 +205,17 @@ log "ok: a reply sent through the engine arrived in bob's INBOX in its thread (I
 # executable made with -DMAIL_APP_TEST_CREDENTIALS, in a build path of its own: normal builds,
 # debug and release, do not contain the test credential store. With that flag the executable keeps
 # secrets in a test credential file in a temporary directory, never in the Keychain (see
-# Sources/MailCLI/InsecureTestCredentialStore.swift). The store's unit tests exist only in that
-# build, so they run here too.
+# Sources/MailCLI/InsecureTestCredentialStore.swift). The unit tests of the store and of the test
+# build's trust setting (Sources/MailCLI/TestTrustRoots.swift) exist only in that build, so they
+# run here too.
 log "Swift: the test credential store and MailCLIIntegrationTests (the built executable)"
 TEST_BUILD=(--build-path .build/test-credentials -Xswiftc -DMAIL_APP_TEST_CREDENTIALS)
 swift build "${TEST_BUILD[@]}" --product mail-app ||
   fail "building the mail-app executable with the test credential store failed"
 MAIL_APP_CLI="$(swift build "${TEST_BUILD[@]}" --show-bin-path)/mail-app"
 export MAIL_APP_CLI
-swift test "${TEST_BUILD[@]}" --filter 'InsecureTestCredentialStoreTests|MailCLIIntegrationTests' \
+swift test "${TEST_BUILD[@]}" \
+  --filter 'InsecureTestCredentialStoreTests|TestTrustRootsTests|MailCLIIntegrationTests' \
   2>&1 | tee "$WORK/swift-cli.log" ||
   fail "MailCLIIntegrationTests or the test credential store tests failed (output above)"
 grep -E '^(✔|✘) Test run with [0-9]+ tests? ' "$WORK/swift-cli.log" | grep -q '^✔' ||
