@@ -50,7 +50,7 @@ Injected, as the clock is: `MailAppEnvironment.tracer` (default `NoTracer()`), p
 | `sidebar.shown` | event | `AppModel.received(_:of:)`, the first time every account has mailboxes | | mailboxes |
 | `list.page` | interval | `MessageList.observe(page:)` | the first `received(_:page:generation:)` of that generation; a restarted query ends the old interval | page index |
 | `list.decode` | interval | `decodingStoredHeaders` | its return | rows |
-| `list.update` | interval | `show(page:replacing:)`, in-place path | its end | rows replaced |
+| `list.update` | interval | `show(page:replacing:)`, on every page shown, the comparison of its rows included | the rows replaced in place; or directly before `list.rebuild` | the page's rows at the begin; the rows replaced at the end (0 before a rebuild) |
 | `list.rebuild` | interval | `rebuild()` | its end | messages |
 | `list.first_row` | event | the first `onAppear` of a `MessageRow` in `MessageListView` | | |
 | `rules.compile` | interval | `ReadingView`'s `.task` around `MailWebView.compileRuleLists()` | | |

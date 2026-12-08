@@ -42,6 +42,14 @@ import Testing
 /// network: the fake server answers in the process, so a fetch on demand costs no round trip,
 /// TLS or IMAP parsing.
 ///
+/// The reads from the store are warm: each opens a body file written moments before, so the
+/// operating system already holds it in memory. A body stored long ago may have to come from
+/// disk, which this does not measure. The file is mapped, not read, at `body.fetch`, so that cost
+/// would show mostly in `message.parse` (which first touches its pages) and in `message.read`,
+/// not in the `on_demand.` names. With ``storedRepetitions`` and ``onDemandRepetitions``
+/// samples, `.p95` is the slowest sample: ``MeasurementReport`` takes the sample at rank
+/// ⌈0.95 × n⌉ in ascending order, the last one for any n under 20.
+///
 /// When `MAIL_MEASURE_OUTPUT` names a file, every number is appended to it as one JSON object per
 /// line, its name starting with `reading.` and the input's name: `read`, `fetch`, `parse`,
 /// `sanitize` (HTML only) and `build` from the store, the same after `on_demand.` for fetches on
