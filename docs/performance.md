@@ -174,7 +174,9 @@ No numbers are recorded here yet. With `MAIL_MEASURE_OUTPUT` every number is app
 - fetched on demand: the same after `on_demand.` (timings of five reads): `reading.newsletter_mb1.on_demand.read.median`;
 - `body_bytes`, `html_bytes` (HTML only: what the sanitiser was given) and `document_bytes` (bytes);
 
-and last `reading.peak_memory` (MB, the process's).
+then `reading.peak_memory` (MB, the process's); and last the hang watchdog's counts: `reading.hangs.over_100ms` and `reading.hangs.over_250ms` (count) and `reading.hangs.longest` (ms).
+
+The main actor must stay responsive while a message is read: the work is done off it, and a 5 MB newsletter takes most of a second. A hang watchdog (the one the app's Debug builds run: every 50 ms it times how long the main actor takes to run an empty job) watches from just before the first measured read to just after the last. Its window holds every read and, between reads, only the test's own checks of each read (microseconds); the test's setup (generating the inputs, the first sync, loading the list) and the report come outside it. A wait of 100 ms or more is a long wait, printed after the table with the reads it overlapped; a wait of 250 ms or more is a hang, and the run fails on one, naming how many and the longest (after writing the numbers). `reading.hangs.longest` is the longest wait of all, long or not. A probe starts every 50 ms, so a block of the main actor shows up to 50 ms shorter than it lasted (a 400 ms block was seen as 354 ms).
 
 The reads from the store are warm: each opens a body file written moments before, so the operating system already holds it in memory. A body stored long ago may have to come from disk, which this does not measure. The file is mapped, not read, at `fetch`, so that cost would show mostly in `parse` (which first touches its pages) and in `read`, not in the `on_demand.` names. With ten and five samples, `.p95` is the slowest sample: the 95th percentile is the sample at rank ⌈0.95 × n⌉ in ascending order, the last one for any n under 20.
 

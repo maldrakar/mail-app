@@ -50,11 +50,24 @@ import Testing
 /// samples, `.p95` is the slowest sample: ``MeasurementReport`` takes the sample at rank
 /// ⌈0.95 × n⌉ in ascending order, the last one for any n under 20.
 ///
+/// The main actor must stay responsive while a message is read (a 5 MB newsletter takes most of a
+/// second off it). A ``MailTrace/HangWatchdog`` (suspending clock, its default probe on the main
+/// actor, its default thresholds) watches from just before the first measured read to just after
+/// the last, so its window holds every read and, between reads, only the test's own checks of
+/// the read and its bookkeeping (comparisons, a look at the tracer's few dozen marks, a few rows
+/// of the report: microseconds, on the main actor because the reader lives there). It leaves out
+/// the test's setup (generating the inputs, the first sync, loading the list) and what follows
+/// (the table and the output file). A wait of 100 ms or more is printed with the reads it
+/// overlapped; a hang (250 ms or more) fails the test, after the numbers are written. A probe
+/// starts every 50 ms, so a block of the main actor is seen up to 50 ms shorter than it lasted.
+///
 /// When `MAIL_MEASURE_OUTPUT` names a file, every number is appended to it as one JSON object per
 /// line, its name starting with `reading.` and the input's name: `read`, `fetch`, `parse`,
 /// `sanitize` (HTML only) and `build` from the store, the same after `on_demand.` for fetches on
 /// demand (timings, so `.median` and `.p95`, ms), and `body_bytes`, `html_bytes` (HTML only) and
-/// `document_bytes` (bytes); last `reading.peak_memory` (MB):
+/// `document_bytes` (bytes); then `reading.peak_memory` (MB); last the watchdog's
+/// `reading.hangs.over_100ms` and `reading.hangs.over_250ms` (count) and `reading.hangs.longest`
+/// (the longest answer, ms):
 /// `{"name":"reading.newsletter_mb1.read.median","value":170,"unit":"ms"}`.
 @MainActor
 @Suite(
@@ -232,35 +245,95 @@ struct ReadingMeasurementTests {
 
     let reader = model.reader
     var report = MeasurementReport(prefix: "reading")
-    for (input, inputUIDs) in zip(inputs, uids) {
-      let copyIDs = try inputUIDs.map { try #require(ids[$0]) }
-      var onDemand: [Sample] = []
-      for id in copyIDs {
-        onDemand.append(
-          try await Self.read(id, input, fetching: true, reader: reader, tracer: tracer, server))
-      }
-      var stored: [Sample] = []
-      for _ in 0...Self.storedRepetitions {
-        stored.append(
-          try await Self.read(
-            copyIDs[0], input, fetching: false, reader: reader, tracer: tracer, server))
-      }
-      Self.add(Array(stored.dropFirst()), as: input.name, to: &report)
-      Self.add(Array(onDemand.dropFirst()), as: "\(input.name).on_demand", to: &report)
-      let last = try #require(stored.last)
-      report.value("\(input.name).body_bytes", Double(last.bodyBytes), unit: "bytes")
-      if let html = last.htmlBytes {
-        report.value("\(input.name).html_bytes", Double(html), unit: "bytes")
-      }
-      report.value("\(input.name).document_bytes", Double(last.documentBytes), unit: "bytes")
+    // The watchdog's own tracer: `tracer` is emptied before each read. Its times and the reads'
+    // share one origin, so that each long wait can be matched with the reads it overlapped.
+    let origin = ContinuousClock.now
+    let hangTracer = RecordingTracer(now: { ContinuousClock.now - origin })
+    var reads: [ReadWindow] = []
+    func measure(_ id: MessageID, _ input: Input, fetching: Bool, label: String) async throws
+      -> Sample
+    {
+      let begin = ContinuousClock.now - origin
+      let sample = try await Self.read(
+        id, input, fetching: fetching, reader: reader, tracer: tracer, server)
+      reads.append(ReadWindow(label: label, begin: begin, end: ContinuousClock.now - origin))
+      return sample
     }
+    // Watches the measured reads only (see above). Stopped below in one place, after the last
+    // read or the first error.
+    let watchdog = HangWatchdog(tracer: hangTracer)
+    watchdog.start()
+    var thrown: (any Error)?
+    do {
+      for (input, inputUIDs) in zip(inputs, uids) {
+        let copyIDs = try inputUIDs.map { try #require(ids[$0]) }
+        var onDemand: [Sample] = []
+        for (copy, id) in copyIDs.enumerated() {
+          onDemand.append(
+            try await measure(
+              id, input, fetching: true,
+              label: "\(input.name) fetched on demand, copy \(copy + 1) of \(copies)"))
+        }
+        var stored: [Sample] = []
+        for repetition in 0...Self.storedRepetitions {
+          stored.append(
+            try await measure(
+              copyIDs[0], input, fetching: false,
+              label: "\(input.name) from the store, read \(repetition + 1) of "
+                + "\(Self.storedRepetitions + 1)"))
+        }
+        Self.add(Array(stored.dropFirst()), as: input.name, to: &report)
+        Self.add(Array(onDemand.dropFirst()), as: "\(input.name).on_demand", to: &report)
+        let last = try #require(stored.last)
+        report.value("\(input.name).body_bytes", Double(last.bodyBytes), unit: "bytes")
+        if let html = last.htmlBytes {
+          report.value("\(input.name).html_bytes", Double(html), unit: "bytes")
+        }
+        report.value("\(input.name).document_bytes", Double(last.documentBytes), unit: "bytes")
+      }
+    } catch {
+      thrown = error
+    }
+    await watchdog.stop()
+    if let thrown { throw thrown }
+    let hangs = watchdog.summary
     report.value("peak_memory", PeakMemory.residentMegabytes, unit: "MB")
+    report.value("hangs.over_100ms", Double(hangs.longWaits), unit: "count")
+    report.value("hangs.over_250ms", Double(hangs.hangs), unit: "count")
+    report.value("hangs.longest", hangs.longest.milliseconds, unit: "ms")
 
     print(
       report.table(
         title: "Reading messages: \(Self.storedRepetitions) reads from the store and "
           + "\(Self.onDemandRepetitions) fetches on demand of each"))
+    let longWaits = Self.describe(hangTracer.records(of: .hang), during: reads)
+    for wait in longWaits { print("Main actor long wait: \(wait)") }
     try report.appendToRequestedOutput()
+    #expect(
+      hangs.hangs == 0,
+      """
+      the main actor hung \(hangs.hangs) time(s) for 250 ms or more while reading, the longest \
+      \(MeasurementLine.format(hangs.longest.milliseconds)) ms; long waits: \
+      \(longWaits.joined(separator: "; "))
+      """)
+  }
+
+  /// When a read ran, from the watchdog's tracer's origin.
+  struct ReadWindow {
+    var label: String
+    var begin: Duration
+    var end: Duration
+  }
+
+  /// Each long wait the watchdog reported (`hang` events: their time is the answer, their value
+  /// the wait in whole milliseconds), with the reads it overlapped.
+  static func describe(_ events: [RecordingTracer.Record], during reads: [ReadWindow]) -> [String] {
+    events.map { event in
+      let start = event.time - .milliseconds(event.value)
+      let overlapped = reads.filter { $0.begin < event.time && $0.end > start }.map(\.label)
+      let when = overlapped.isEmpty ? "between reads" : overlapped.joined(separator: ", ")
+      return "\(event.value) ms, during \(when)"
+    }
   }
 
   /// The timings of `samples`, named after `name`.
