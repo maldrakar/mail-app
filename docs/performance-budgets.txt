@@ -1,0 +1,28 @@
+# The ratio budgets of decision record 0028 (docs/decisions/0028-performance-budgets.md), read by
+# `swift run performance-budgets` (Sources/PerformanceBudgets) and the scheduled workflow
+# .github/workflows/performance-budgets.yml. Each budget bounds the ratio numerator / denominator
+# of two numbers measured in the same session, named as the measurements' JSON lines name them
+# (docs/performance.md). The sizes are part of the names (store.c100000, sync.c50000.m5), so a
+# run at another size has none of these names and fails as missing, never as a pass.
+#
+# One budget per line, fields separated by spaces:
+#   id  row  direction  bound  numerator  denominator
+# id: unique, named in the output and in the list of broken budgets; row: the row of 0028's
+# budget table the budget implements; direction: at-most (ratio <= bound) or at-least
+# (ratio >= bound). Only the owner changes a bound, through a record that supersedes 0028.
+# Absolute budgets are not here: they hold only on the reference machine.
+
+# Row 1: with the sidebars and 50 pages open, against 1 page.
+header-settled  1  at-most   2.8  store.c100000.write.header.pages_50.settled.median  store.c100000.write.header.pages_1.settled.median
+flag-settled    1  at-most   2.8  store.c100000.write.flag.pages_50.settled.median    store.c100000.write.flag.pages_1.settled.median
+batch-rate      1  at-least  0.6  store.c100000.write.batch_1000.pages_50.rate       store.c100000.write.batch_1000.pages_1.rate
+
+# Row 2: commit of a new header with the sidebars and 50 pages open, against nothing open.
+header-commit   2  at-most   2    store.c100000.write.header.pages_50.commit.median   store.c100000.write.header.pages_0.commit.median
+
+# Row 3: median of a page 50,000 messages deep, against the first page.
+deep-page       3  at-most   2    store.c100000.deep_page.median                      store.c100000.first_page.median
+
+# Row 4: five mailboxes, first sync at 50,000 messages against 5,000.
+sync-messages   4  at-least  0.5  sync.c50000.m5.first.rate                           sync.c5000.m5.first.rate
+sync-bodies     4  at-least  0.5  sync.c50000.m5.bodies.rate                          sync.c5000.m5.bodies.rate

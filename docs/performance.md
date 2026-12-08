@@ -141,3 +141,16 @@ Each of these was measured while other builds ran on the machine, so the figures
 - A batch of 1,000 new messages above an open list grows its first page to 1,200 rows in one step (its query restarts once). The list still settles 2.6 to 2.9 times later than the batch commits (27.3 to 31.0 ms against 9.64 to 11.8 ms): after the batch the first page reads its 1,200 rows again, which takes 12.2 to 13.9 ms on its own, besides the sidebars' fetches. Reading only the rows above the page's first message would remove most of it. With a list open the batch rate (32,200 to 36,600 /s) is the same however many pages are loaded, but stays below the rate with nothing open (81,500 to 111,300 /s).
 - Not measured: drawing the list and the sidebar in the app's views, the reading view, bodies' files and their download (only the records of stored bodies are measured), search, a mailbox shown while its first sync runs, a debug build, a slower Mac or disk, more than 100,000 messages, and stores grown over time (deleted rows, fragmentation).
 - The generated mail has no pending user actions; with many pending, the writes cost more.
+
+## Checking the ratio budgets
+
+The ratio budgets of [0028](decisions/0028-performance-budgets.md) are listed in [performance-budgets.txt](performance-budgets.txt), each with the two JSON names it divides, its bound and the record's row. To compare measurements with them:
+
+```sh
+swift run performance-budgets store.jsonl sync.jsonl            # every budget
+swift run performance-budgets --only store. store.jsonl          # only the store's budgets
+```
+
+It prints one line per budget (ratio, bound, PASS or FAIL, and the two numbers) and exits 0 only if every budget checked passed: a number that is missing, or a ratio that cannot be computed, fails too, and unreadable input exits 2. The files are read in order and a name given again takes its last line, so a re-measure appended to the same file, or given in a later file, is the one compared. `--failed PATH` writes the ids of the budgets that did not pass, and `--recheck PATH` then judges only those.
+
+`scripts/performance-budgets.sh store|sync OUTDIR` does what the scheduled workflow (`.github/workflows/performance-budgets.yml`) does for one part, at the record's sizes: `store` runs the store measurement above at 100,000 messages (rows 1 to 3), `sync` runs `scripts/measure-first-sync.sh` with five mailboxes and bodies at 5,000 and at 50,000 messages (row 4, needs Dovecot). It compares the part and, if a budget did not pass, measures the part once more and judges again only what failed: a budget is broken only if it is outside its bound twice. OUTDIR gets the JSON lines, the measurements' output, the comparisons and a `verdict`. It is heavy: run it on request only, one at a time. In the workflow the store part runs every night on Linux (where the list has no system charset decoder; both sides of each ratio are measured the same way) and the first-sync part once a week on macOS; a budget broken on a scheduled run opens an issue titled "Performance budget broken (scheduled check)", or comments on it if it is open. The absolute budgets are not checked there.

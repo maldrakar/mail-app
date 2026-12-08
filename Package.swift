@@ -217,6 +217,23 @@ let package = Package(
       ],
       swiftSettings: strictSettings
     ),
+    // A development tool, not part of the app: compares the ratio budgets of record 0028
+    // (docs/performance-budgets.txt) with the measurements' JSON lines, for the scheduled
+    // workflow and local runs. Portable, Foundation only.
+    .executableTarget(
+      name: "performance-budgets",
+      dependencies: ["PerformanceBudgets"],
+      swiftSettings: strictSettings
+    ),
+    .target(
+      name: "PerformanceBudgets",
+      swiftSettings: strictSettings
+    ),
+    .testTarget(
+      name: "PerformanceBudgetsTests",
+      dependencies: ["PerformanceBudgets"],
+      swiftSettings: strictSettings
+    ),
     .testTarget(
       name: "MailAppModelTests",
       dependencies: [
