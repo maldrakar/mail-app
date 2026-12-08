@@ -75,7 +75,7 @@ let package = Package(
       name: "MailAppModel",
       dependencies: [
         "MailContent", "MailCredentials", "MailEngine", "MailModel", "MailProvider", "MailStore",
-        "MailSync",
+        "MailSync", "MailTrace",
       ],
       swiftSettings: strictSettings
     ),
@@ -86,7 +86,7 @@ let package = Package(
       name: "MailAppUI",
       dependencies: [
         "MailAppModel", "MailContent", "MailContentApple", "MailCredentials",
-        "MailCredentialsKeychain", "MailEngine", "MailModel",
+        "MailCredentialsKeychain", "MailEngine", "MailModel", "MailTrace", "MailTraceSignpost",
       ],
       swiftSettings: strictSettings
     ),
@@ -96,7 +96,7 @@ let package = Package(
       name: "MailEngine",
       dependencies: [
         "MailContent", "MailCredentials", "MailModel", "MailProvider", "MailProviderIMAP",
-        "MailStore", "MailSync",
+        "MailStore", "MailSync", "MailTrace",
       ],
       swiftSettings: strictSettings
     ),
@@ -104,7 +104,7 @@ let package = Package(
     // interface only. Portable, no IMAP types.
     .target(
       name: "MailSync",
-      dependencies: ["MailModel", "MailProvider", "MailStore"],
+      dependencies: ["MailModel", "MailProvider", "MailStore", "MailTrace"],
       swiftSettings: strictSettings
     ),
     // Reading a stored message (0021): MIME parsing, transfer encodings, charsets, header text,
@@ -253,6 +253,7 @@ let package = Package(
       dependencies: [
         "MailAppModel", "MailContent", "MailContentApple", "MailCredentials", "MailEngine",
         "MailModel", "MailProvider", "MailProviderTestSupport", "MailStore", "MailSync",
+        "MailTrace",
         // To hold a write transaction from a second connection while the store opens.
         .product(name: "GRDB", package: "GRDB.swift"),
       ],
@@ -304,6 +305,7 @@ let package = Package(
       name: "MailSyncTests",
       dependencies: [
         "MailModel", "MailProvider", "MailProviderTestSupport", "MailStore", "MailSync",
+        "MailTrace",
       ],
       swiftSettings: strictSettings
     ),

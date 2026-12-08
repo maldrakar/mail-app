@@ -5,6 +5,7 @@ import MailModel
 import MailProvider
 import MailStore
 import MailSync
+import MailTrace
 import Observation
 
 /// The app's state: the local store, the accounts in it (every one of them, 0011), each
@@ -129,6 +130,8 @@ public final class AppModel {
   @ObservationIgnored private var undoneByAccount: [AccountID: [UndoneAction]] = [:]
   /// Entries dismissed here whose removal the report has not shown yet.
   @ObservationIgnored var dismissedUndone: Set<UndoneActionID> = []
+  /// Whether `sidebar.shown` was marked: once, the first time every account has mailboxes.
+  @ObservationIgnored private var markedSidebarShown = false
   /// The messages a delete under way is carrying out; another delete leaves them to it.
   @ObservationIgnored var messagesBeingDeleted: Set<MessageID> = []
   /// Hand each account's drafts over to ``drafts``, one task per account.
@@ -137,7 +140,9 @@ public final class AppModel {
   /// Creates the model; nothing is opened until ``open()``.
   public init(environment: MailAppEnvironment) {
     self.environment = environment
-    reader = MessageReader(copies: AttachmentCopies(root: environment.openedAttachmentsDirectory))
+    reader = MessageReader(
+      copies: AttachmentCopies(root: environment.openedAttachmentsDirectory),
+      tracer: environment.tracer)
   }
 
   isolated deinit {
@@ -263,7 +268,7 @@ public final class AppModel {
     else { return }
     messageList = MessageList(
       database: engine.database, mailbox: item.mailbox, pageSize: messagePageSize,
-      additionalCharsets: environment.additionalCharsets)
+      additionalCharsets: environment.additionalCharsets, tracer: environment.tracer)
   }
 
   /// Selects a message of the shown list (or none) and opens it in the reading view, which
@@ -326,6 +331,10 @@ public final class AppModel {
       storeState = .opening
       let environment = environment
       task = Task {
+        // `store.open`: until the engine is made, or the open fails.
+        let tracer = environment.tracer
+        let traced = tracer.begin(.storeOpen)
+        defer { tracer.end(traced) }
         let database = try await environment.openDatabase()
         return MailEngine(
           database: database, credentialStore: environment.credentialStore,
@@ -333,7 +342,8 @@ public final class AppModel {
             environment.makeProvider(account, credentials)
           },
           clock: environment.clock, policy: environment.syncPolicy,
-          reportBug: environment.reportBug, bodiesDirectory: environment.dataDirectory)
+          reportBug: environment.reportBug, bodiesDirectory: environment.dataDirectory,
+          tracer: tracer)
       }
       opening = task
     }
@@ -366,7 +376,13 @@ public final class AppModel {
 
   private func reloadAccounts() async throws {
     guard let engine else { return }
+    // `accounts.read`, ended however this ends; its value is the number of accounts read.
+    let tracer = environment.tracer
+    let traced = tracer.begin(.accountsRead)
+    var read = 0
+    defer { tracer.end(traced, value: read) }
     let stored = try await engine.accounts()
+    read = stored.count
     accounts = stored
     storeState = .open
     observeMailboxes(of: stored, in: engine.database)
@@ -431,6 +447,7 @@ public final class AppModel {
   private func received(_ summaries: [MailboxSummary], of account: AccountID) {
     let items = MailboxItem.items(summaries)
     if mailboxes[account] != items { mailboxes[account] = items }
+    markSidebarShownOnce()
     // A selected mailbox that is gone (deleted on the server) is no longer selected. Any other
     // change (new mail, read state) leaves the selection and its list as they are.
     if let selected = selectedMailboxID, messageList?.mailbox.accountID == account,
@@ -438,6 +455,18 @@ public final class AppModel {
     {
       selectMailbox(nil)
     }
+  }
+
+  /// Marks `sidebar.shown` the first time every account has its mailboxes read (an account
+  /// that has not synced yet has none, and counts once that is read), with the number of
+  /// mailboxes as its value.
+  private func markSidebarShownOnce() {
+    guard !markedSidebarShown, !accounts.isEmpty,
+      accounts.allSatisfy({ mailboxes[$0.id] != nil })
+    else { return }
+    markedSidebarShown = true
+    environment.tracer.event(
+      .sidebarShown, value: mailboxes.values.reduce(0) { $0 + $1.count })
   }
 
   /// Reading an account's mailboxes failed: the store is shown as failed, and ``open()``

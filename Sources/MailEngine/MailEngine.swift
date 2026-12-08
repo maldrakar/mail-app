@@ -5,6 +5,7 @@ import MailProvider
 import MailProviderIMAP
 import MailStore
 import MailSync
+import MailTrace
 import Synchronization
 
 /// The facade apps and the command-line client use: accounts with their credentials, sync of
@@ -54,6 +55,8 @@ public actor MailEngine {
   /// The engine's clock and policy, which the wait for another process's send uses.
   let clock: any SyncClock
   let policy: SyncPolicy
+  /// Marks reading a message (`body.fetch`, `message.parse`, `html.sanitize`); sync has it too.
+  nonisolated let tracer: any Tracer
   /// Called with a draft's identifier after a call read the draft holding a returned message's
   /// file and before it reads that file: a test restores the draft there, as a call made at
   /// the same time could. For tests.
@@ -77,6 +80,7 @@ public actor MailEngine {
   ///     there; a missing `bodiesDirectory` is created owner-only, an existing one is left as it
   ///     is. With `nil`, no bodies are downloaded or returned. It is also the data directory
   ///     whose lock a start takes (see "Several processes").
+  ///   - tracer: Marks reading a message, and sync's passes and mailboxes.
   ///
   /// Creating an engine does not block, and neither does ``start()``. Opening the database
   /// can: open it with ``MailStore/MailDatabase/openInBackground(at:)`` from an actor that must
@@ -106,7 +110,8 @@ public actor MailEngine {
     random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
     policy: SyncPolicy = SyncPolicy(),
     reportBug: @escaping @Sendable (String) -> Void = SyncEngine.defaultBugReporter,
-    bodiesDirectory: URL? = nil
+    bodiesDirectory: URL? = nil,
+    tracer: any Tracer = NoTracer()
   ) {
     self.database = database
     self.credentials = credentialStore
@@ -118,9 +123,10 @@ public actor MailEngine {
     self.lockedDirectory = bodiesDirectory
     self.clock = clock
     self.policy = policy
+    self.tracer = tracer
     self.sync = SyncEngine(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
-      policy: policy, reportBug: reportBug, bodiesDirectory: bodiesDirectory)
+      policy: policy, reportBug: reportBug, bodiesDirectory: bodiesDirectory, tracer: tracer)
   }
 
   /// Creates an engine that reaches accounts over IMAP.
@@ -128,7 +134,7 @@ public actor MailEngine {
   /// - Parameters:
   ///   - imapOptions: Connection limits and TLS trust for every account.
   ///   - bodiesDirectory: Where message bodies are stored as files; see
-  ///     ``init(database:credentialStore:providerFactory:clock:random:policy:reportBug:bodiesDirectory:)``.
+  ///     ``init(database:credentialStore:providerFactory:clock:random:policy:reportBug:bodiesDirectory:tracer:)``.
   public init(
     database: MailDatabase,
     credentialStore: any CredentialStore,

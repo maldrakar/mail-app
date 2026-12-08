@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailStore
+import MailTrace
 import Synchronization
 
 /// Keeps the local store equal to the server for every account, through the provider interface
@@ -73,6 +74,8 @@ public actor SyncEngine {
   ///   - bodiesDirectory: Where message bodies are stored as files (0015), normally a directory
   ///     next to the database that holds nothing else; it is created owner-only when needed.
   ///     With `nil`, the engine neither downloads nor returns bodies.
+  ///   - tracer: Marks each account's passes (`sync.pass`) and the mailboxes synced
+  ///     (`sync.mailbox`).
   public init(
     database: MailDatabase,
     providerFactory: @escaping ProviderFactory,
@@ -80,12 +83,14 @@ public actor SyncEngine {
     random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
     policy: SyncPolicy = SyncPolicy(),
     reportBug: @escaping @Sendable (String) -> Void = SyncEngine.defaultBugReporter,
-    bodiesDirectory: URL? = nil
+    bodiesDirectory: URL? = nil,
+    tracer: any Tracer = NoTracer()
   ) {
     context = SyncContext(
       database: database, providerFactory: providerFactory, clock: clock, random: random,
       policy: policy, hub: SyncStatusHub(), reportBug: reportBug,
-      bodies: bodiesDirectory.map { BodyStore(directory: $0, database: database) })
+      bodies: bodiesDirectory.map { BodyStore(directory: $0, database: database) },
+      tracer: tracer)
   }
 
   // MARK: Accounts

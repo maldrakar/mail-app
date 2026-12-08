@@ -2,6 +2,7 @@ import Foundation
 import MailModel
 import MailProvider
 import MailStore
+import MailTrace
 
 /// Everything the engine's account syncers share.
 struct SyncContext: Sendable {
@@ -14,6 +15,8 @@ struct SyncContext: Sendable {
   var reportBug: @Sendable (String) -> Void
   /// Where message bodies are stored; `nil` when the engine keeps no bodies.
   var bodies: BodyStore?
+  /// Marks passes and mailboxes (`sync.pass`, `sync.mailbox`).
+  var tracer: any Tracer = NoTracer()
 }
 
 /// Synchronises one account: one task, one session at a time, independent of every other

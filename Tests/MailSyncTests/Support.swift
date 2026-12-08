@@ -3,6 +3,7 @@ import MailModel
 import MailProvider
 import MailProviderTestSupport
 import MailStore
+import MailTrace
 import Synchronization
 import Testing
 
@@ -204,7 +205,7 @@ struct Harness {
 
   init(
     policy: SyncPolicy = .testing, random: Double = 0, expectBugs: Bool = false,
-    database: MailDatabase? = nil, bodiesDirectory: URL? = nil
+    database: MailDatabase? = nil, bodiesDirectory: URL? = nil, tracer: any Tracer = NoTracer()
   ) throws {
     let database = try database ?? MailDatabase.inMemory()
     let bugs = BugRecorder(expected: expectBugs)
@@ -215,7 +216,7 @@ struct Harness {
     engine = SyncEngine(
       database: database, providerFactory: { [servers] in servers.provider(for: $0) },
       clock: clock, random: { random }, policy: policy, reportBug: bugs.handler,
-      bodiesDirectory: bodiesDirectory)
+      bodiesDirectory: bodiesDirectory, tracer: tracer)
   }
 
   /// Stores an account served by `server` and gives it to the engine.
