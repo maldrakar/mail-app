@@ -263,11 +263,15 @@ public final class MailDatabase: Sendable {
           == true
       else { throw MailStoreError.accountNotFound(account) }
 
+      // A mailbox listed as stored is not written: a write would change no value but still
+      // count as a change of `mailbox`, which every message list's page and every sidebar
+      // reads, so each sync pass would make them all fetch again.
       let upsert = try db.cachedStatement(
         sql: """
           INSERT INTO mailbox (accountId, path, delimiter, role) VALUES (?, ?, ?, ?)
           ON CONFLICT (accountId, path) DO UPDATE
           SET delimiter = excluded.delimiter, role = excluded.role
+          WHERE delimiter IS NOT excluded.delimiter OR role IS NOT excluded.role
           """)
       for descriptor in descriptors {
         try upsert.execute(arguments: [

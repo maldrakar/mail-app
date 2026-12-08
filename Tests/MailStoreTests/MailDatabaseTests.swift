@@ -335,6 +335,54 @@ import Testing
     #expect(try await store.mailboxes(of: boxes[0].accountID).count == 2)
   }
 
+  /// A listing that matches what is stored writes no row (a write would count as a change of
+  /// `mailbox` for every observation that reads it); a changed delimiter or role is written.
+  /// The result is the stored mailboxes either way.
+  @Test func mailboxListUpsertWritesOnlyChangedMailboxes() async throws {
+    // In the order of the result, by path.
+    var listing = [
+      MailboxDescriptor(path: "Flat", delimiter: nil),
+      MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
+      MailboxDescriptor(path: "Sent", delimiter: "/", role: .sent),
+    ]
+    let (store, account, boxes) = try await Fixtures.store(mailboxes: listing)
+    #expect(boxes.map(\.path) == listing.map(\.path))
+    /// Lists `listing` and returns the result and how many rows the write changed.
+    func relist() async throws -> ([Mailbox], Int) {
+      let before = try await store.writer.write { $0.totalChangesCount }
+      let result = try await store.upsertMailboxes(listing, for: account.id)
+      let after = try await store.writer.write { $0.totalChangesCount }
+      return (result, after - before)
+    }
+
+    var (result, changed) = try await relist()
+    #expect(changed == 0)
+    #expect(result == boxes)
+
+    listing[2] = MailboxDescriptor(path: "Sent", delimiter: ".", role: .sent)
+    (result, changed) = try await relist()
+    #expect(changed == 1)
+    var expected = boxes
+    expected[2].delimiter = "."
+    #expect(result == expected)
+
+    listing[0] = MailboxDescriptor(path: "Flat", delimiter: nil, role: .archive)
+    (result, changed) = try await relist()
+    #expect(changed == 1)
+    expected[0].role = .archive
+    #expect(result == expected)
+
+    listing[0] = MailboxDescriptor(path: "Flat", delimiter: "/", role: .archive)
+    (result, changed) = try await relist()
+    #expect(changed == 1)
+    expected[0].delimiter = "/"
+    #expect(result == expected)
+
+    (result, changed) = try await relist()
+    #expect(changed == 0)
+    #expect(result == expected)
+  }
+
   @Test func mailboxListUpsertRemovesVanishedMailboxes() async throws {
     let (store, account, boxes) = try await Fixtures.store(mailboxes: [
       MailboxDescriptor(path: "INBOX", delimiter: "/", role: .inbox),
